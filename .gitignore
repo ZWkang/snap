@@ -1,0 +1,13 @@
+# Local agent skills and personal workflow rules
+.agents/
+.artideck/
+
+# Dependencies & build outputs
+node_modules/
+dist/
+out/
+
+# Environment & OS
+.env
+.env.local
+.DS_Store
