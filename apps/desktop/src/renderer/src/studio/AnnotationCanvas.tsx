@@ -1,0 +1,863 @@
+import {
+  addAnnotationNode,
+  clampRectToBounds,
+  getInkSpec,
+  nextStepNumber,
+  normalizeRect,
+  removeAnnotationNode,
+  setDocumentCrop,
+  updateAnnotationNode,
+  type AnnotationNode,
+  type ArrowAnnotationNode,
+  type EllipseAnnotationNode,
+  type FreehandAnnotationNode,
+  type InkTokenId,
+  type LineAnnotationNode,
+  type Point,
+  type Rect,
+  type RectAnnotationNode,
+  type RedactAnnotationNode,
+  type SnapDocument,
+  type SpotlightAnnotationNode,
+  type StepCounterAnnotationNode,
+  type TextAnnotationNode,
+} from "@snap/core";
+import { cn } from "@snap/design";
+import { ShieldAlertIcon, XIcon } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import {
+  computeBackdropLayout,
+  getAnnotationNodeBounds,
+  getEffectiveCropRect,
+  renderDocumentToCanvas,
+  translateAnnotationNode,
+} from "./render-scene";
+
+export type StudioTool =
+  | "select"
+  | "crop"
+  | "arrow"
+  | "line"
+  | "rect"
+  | "ellipse"
+  | "freehand"
+  | "text"
+  | "blur"
+  | "redact"
+  | "highlight"
+  | "step"
+  | "spotlight";
+
+export interface PrivacyCandidate {
+  readonly id: string;
+  readonly label: string;
+  readonly matchedText: string;
+  readonly rect: Rect;
+}
+
+export interface AnnotationCanvasProps {
+  readonly image: HTMLImageElement | null;
+  readonly document: SnapDocument;
+  readonly activeTool: StudioTool;
+  readonly activeInk: InkTokenId;
+  readonly strokeWidth: number;
+  readonly haloEnabled: boolean;
+  readonly redactMode: "solid" | "mosaic" | "blur";
+  readonly zoom: number;
+  readonly selectedNodeId: string | null;
+  readonly privacyCandidates: readonly PrivacyCandidate[];
+  readonly onSelectNode: (id: string | null) => void;
+  readonly onCommitDocument: (next: SnapDocument, coalesceKey?: string) => void;
+  readonly onDismissCandidate: (id: string) => void;
+  readonly onApplyCandidate: (id: string) => void;
+}
+
+interface TextEditorState {
+  readonly nodeId: string | null;
+  readonly position: Point;
+  readonly value: string;
+  readonly ink: InkTokenId;
+  readonly fontSize: number;
+  readonly fontFamily: "sans" | "mono";
+  readonly withPill: boolean;
+}
+
+type PointerSession =
+  | { readonly kind: "idle" }
+  | {
+      readonly kind: "draw";
+      readonly tool: StudioTool;
+      readonly start: Point;
+      readonly nodeId: string;
+      readonly points: Point[];
+    }
+  | {
+      readonly kind: "crop";
+      readonly start: Point;
+    }
+  | {
+      readonly kind: "move";
+      readonly nodeId: string;
+      readonly originPoint: Point;
+      readonly originNode: AnnotationNode;
+      readonly coalesceKey: string;
+      readonly moved: boolean;
+    };
+
+function createNodeId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function pointToSegmentDistance(p: Point, a: Point, b: Point): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 0.001) return Math.hypot(p.x - a.x, p.y - a.y);
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  const projX = a.x + t * dx;
+  const projY = a.y + t * dy;
+  return Math.hypot(p.x - projX, p.y - projY);
+}
+
+function hitTestNode(node: AnnotationNode, pt: Point): boolean {
+  const tolerance = 8;
+  if (node.type === "line" || node.type === "arrow") {
+    return (
+      pointToSegmentDistance(pt, node.start, node.end) <= Math.max(tolerance, node.strokeWidth + 6)
+    );
+  }
+  if (node.type === "freehand") {
+    const threshold = node.highlighter
+      ? Math.max(12, node.strokeWidth * 2.5)
+      : Math.max(tolerance, node.strokeWidth + 6);
+    for (let i = 1; i < node.points.length; i += 1) {
+      const prev = node.points[i - 1];
+      const curr = node.points[i];
+      if (prev && curr && pointToSegmentDistance(pt, prev, curr) <= threshold) {
+        return true;
+      }
+    }
+    const first = node.points[0];
+    return Boolean(first && Math.hypot(pt.x - first.x, pt.y - first.y) <= threshold);
+  }
+  if (node.type === "step") {
+    return Math.hypot(pt.x - node.position.x, pt.y - node.position.y) <= 16;
+  }
+
+  const bounds = getAnnotationNodeBounds(node);
+  return (
+    pt.x >= bounds.x - 4 &&
+    pt.x <= bounds.x + bounds.width + 4 &&
+    pt.y >= bounds.y - 4 &&
+    pt.y <= bounds.y + bounds.height + 4
+  );
+}
+
+function findTopmostNodeAt(doc: SnapDocument, pt: Point): AnnotationNode | null {
+  for (let i = doc.nodeOrder.length - 1; i >= 0; i -= 1) {
+    const id = doc.nodeOrder[i];
+    if (!id) continue;
+    const node = doc.nodes[id];
+    if (!node) continue;
+    if (hitTestNode(node, pt)) return node;
+  }
+  return null;
+}
+
+function buildDraftNode(
+  tool: StudioTool,
+  nodeId: string,
+  start: Point,
+  current: Point,
+  points: readonly Point[],
+  ink: InkTokenId,
+  strokeWidth: number,
+  halo: boolean,
+  redactMode: "solid" | "mosaic" | "blur",
+): AnnotationNode | null {
+  switch (tool) {
+    case "arrow": {
+      const node: ArrowAnnotationNode = {
+        id: nodeId,
+        type: "arrow",
+        ink,
+        strokeWidth,
+        halo,
+        start,
+        end: current,
+      };
+      return node;
+    }
+    case "line": {
+      const node: LineAnnotationNode = {
+        id: nodeId,
+        type: "line",
+        ink,
+        strokeWidth,
+        halo,
+        start,
+        end: current,
+      };
+      return node;
+    }
+    case "rect": {
+      const node: RectAnnotationNode = {
+        id: nodeId,
+        type: "rect",
+        ink,
+        strokeWidth,
+        halo,
+        rect: normalizeRect(start, current),
+        radius: 6,
+        fillOpacity: 0,
+      };
+      return node;
+    }
+    case "ellipse": {
+      const node: EllipseAnnotationNode = {
+        id: nodeId,
+        type: "ellipse",
+        ink,
+        strokeWidth,
+        halo,
+        rect: normalizeRect(start, current),
+      };
+      return node;
+    }
+    case "freehand":
+    case "highlight": {
+      const node: FreehandAnnotationNode = {
+        id: nodeId,
+        type: "freehand",
+        ink,
+        strokeWidth,
+        halo,
+        points: [...points],
+        highlighter: tool === "highlight",
+      };
+      return node;
+    }
+    case "blur":
+    case "redact": {
+      const node: RedactAnnotationNode = {
+        id: nodeId,
+        type: "redact",
+        ink,
+        strokeWidth,
+        halo: false,
+        rect: normalizeRect(start, current),
+        mode: redactMode,
+        blockSize: 12,
+        source: "manual",
+      };
+      return node;
+    }
+    case "spotlight": {
+      const node: SpotlightAnnotationNode = {
+        id: nodeId,
+        type: "spotlight",
+        ink,
+        strokeWidth,
+        halo: false,
+        rect: normalizeRect(start, current),
+        dimOpacity: 0.58,
+        radius: 8,
+      };
+      return node;
+    }
+    default:
+      return null;
+  }
+}
+
+function isMeaningfulDraft(node: AnnotationNode): boolean {
+  switch (node.type) {
+    case "arrow":
+    case "line":
+      return Math.hypot(node.end.x - node.start.x, node.end.y - node.start.y) >= 4;
+    case "rect":
+    case "ellipse":
+    case "redact":
+    case "spotlight":
+      return node.rect.width >= 4 && node.rect.height >= 4;
+    case "freehand":
+      return node.points.length >= 2;
+    case "step":
+    case "text":
+      return true;
+  }
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || target.isContentEditable;
+}
+
+export function AnnotationCanvas({
+  image,
+  document: doc,
+  activeTool,
+  activeInk,
+  strokeWidth,
+  haloEnabled,
+  redactMode,
+  zoom,
+  selectedNodeId,
+  privacyCandidates,
+  onSelectNode,
+  onCommitDocument,
+  onDismissCandidate,
+  onApplyCandidate,
+}: AnnotationCanvasProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textInputRef = useRef<HTMLInputElement | null>(null);
+  const pointerSessionRef = useRef<PointerSession>({ kind: "idle" });
+  const dragSeqRef = useRef(0);
+  const isComposingRef = useRef(false);
+  const textCancelledRef = useRef(false);
+
+  const [draftNode, setDraftNode] = useState<AnnotationNode | null>(null);
+  const [draftCrop, setDraftCrop] = useState<Rect | null>(null);
+  const [textEditor, setTextEditor] = useState<TextEditorState | null>(null);
+
+  const scale = Math.max(0.25, zoom / 100);
+  const crop = useMemo(() => getEffectiveCropRect(doc), [doc]);
+  const layout = useMemo(() => computeBackdropLayout(doc, true), [doc]);
+  const displayWidth = Math.max(1, Math.round(layout.canvasWidth * scale));
+  const displayHeight = Math.max(1, Math.round(layout.canvasHeight * scale));
+
+  const previewDoc = useMemo(() => {
+    if (!draftNode) return doc;
+    return addAnnotationNode(doc, draftNode);
+  }, [doc, draftNode]);
+
+  // Focus text input whenever inline editor opens
+  useEffect(() => {
+    if (!textEditor) return;
+    textCancelledRef.current = false;
+    const frame = window.requestAnimationFrame(() => {
+      textInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [textEditor?.position.x, textEditor?.position.y, textEditor?.nodeId]);
+
+  // Render scene to high-DPI canvas whenever document, draft, image, or zoom changes
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !image) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    const renderScale = Math.min(4, Math.max(1, scale * dpr));
+    const targetW = Math.max(1, Math.round(layout.canvasWidth * renderScale));
+    const targetH = Math.max(1, Math.round(layout.canvasHeight * renderScale));
+
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    renderDocumentToCanvas(ctx, image, previewDoc, renderScale, { includeBackdrop: true });
+  }, [image, previewDoc, layout.canvasWidth, layout.canvasHeight, scale]);
+
+  // Delete / Backspace removes selected annotation node
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!selectedNodeId || textEditor) return;
+      if (isEditableElement(event.target)) return;
+      if (event.key !== "Delete" && event.key !== "Backspace") return;
+      if (!doc.nodes[selectedNodeId]) return;
+
+      event.preventDefault();
+      onCommitDocument(removeAnnotationNode(doc, selectedNodeId));
+      onSelectNode(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [doc, selectedNodeId, textEditor, onCommitDocument, onSelectNode]);
+
+  const toDocPoint = useCallback(
+    (clientX: number, clientY: number): Point => {
+      const canvas = canvasRef.current;
+      if (!canvas) return { x: 0, y: 0 };
+      const rect = canvas.getBoundingClientRect();
+      const canvasLogicalX = (clientX - rect.left) / scale;
+      const canvasLogicalY = (clientY - rect.top) / scale;
+      return {
+        x: canvasLogicalX - layout.imageOffsetX + crop.x,
+        y: canvasLogicalY - layout.imageOffsetY + crop.y,
+      };
+    },
+    [crop.x, crop.y, layout.imageOffsetX, layout.imageOffsetY, scale],
+  );
+
+  const toOverlayRect = useCallback(
+    (docRect: Rect): { left: number; top: number; width: number; height: number } => ({
+      left: (docRect.x - crop.x + layout.imageOffsetX) * scale,
+      top: (docRect.y - crop.y + layout.imageOffsetY) * scale,
+      width: docRect.width * scale,
+      height: docRect.height * scale,
+    }),
+    [crop.x, crop.y, layout.imageOffsetX, layout.imageOffsetY, scale],
+  );
+
+  const commitTextEditor = useCallback(
+    (editor: TextEditorState) => {
+      const trimmed = editor.value.trim();
+      setTextEditor(null);
+      if (!trimmed) {
+        if (editor.nodeId) {
+          onCommitDocument(removeAnnotationNode(doc, editor.nodeId));
+          onSelectNode(null);
+        }
+        return;
+      }
+
+      if (editor.nodeId && doc.nodes[editor.nodeId]) {
+        const nextDoc = updateAnnotationNode(doc, editor.nodeId, (existing) =>
+          existing.type === "text" ? { ...existing, text: trimmed } : existing,
+        );
+        onCommitDocument(nextDoc);
+        onSelectNode(editor.nodeId);
+        return;
+      }
+
+      const newNode: TextAnnotationNode = {
+        id: createNodeId("text"),
+        type: "text",
+        ink: editor.ink,
+        strokeWidth,
+        halo: haloEnabled,
+        position: editor.position,
+        text: trimmed,
+        fontSize: editor.fontSize,
+        fontFamily: editor.fontFamily,
+        withPill: editor.withPill,
+      };
+      onCommitDocument(addAnnotationNode(doc, newNode));
+      onSelectNode(newNode.id);
+    },
+    [doc, haloEnabled, onCommitDocument, onSelectNode, strokeWidth],
+  );
+
+  const handlePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLCanvasElement>) => {
+      if (event.button !== 0 || !image) return;
+      if (textEditor) {
+        commitTextEditor(textEditor);
+        return;
+      }
+
+      const pt = toDocPoint(event.clientX, event.clientY);
+
+      if (activeTool === "select") {
+        const hit = findTopmostNodeAt(doc, pt);
+        if (!hit) {
+          onSelectNode(null);
+          pointerSessionRef.current = { kind: "idle" };
+          return;
+        }
+        onSelectNode(hit.id);
+        dragSeqRef.current += 1;
+        pointerSessionRef.current = {
+          kind: "move",
+          nodeId: hit.id,
+          originPoint: pt,
+          originNode: hit,
+          coalesceKey: `move-${hit.id}-${dragSeqRef.current}`,
+          moved: false,
+        };
+        event.currentTarget.setPointerCapture(event.pointerId);
+        return;
+      }
+
+      if (activeTool === "step") {
+        const stepNode: StepCounterAnnotationNode = {
+          id: createNodeId("step"),
+          type: "step",
+          ink: activeInk,
+          strokeWidth,
+          halo: haloEnabled,
+          position: { x: Math.round(pt.x), y: Math.round(pt.y) },
+          stepNumber: nextStepNumber(doc),
+        };
+        onCommitDocument(addAnnotationNode(doc, stepNode));
+        onSelectNode(stepNode.id);
+        return;
+      }
+
+      if (activeTool === "text") {
+        setTextEditor({
+          nodeId: null,
+          position: { x: Math.round(pt.x), y: Math.round(pt.y) },
+          value: "",
+          ink: activeInk,
+          fontSize: 14,
+          fontFamily: "sans",
+          withPill: true,
+        });
+        return;
+      }
+
+      if (activeTool === "crop") {
+        const clampedStart: Point = {
+          x: Math.max(0, Math.min(doc.source.width, pt.x)),
+          y: Math.max(0, Math.min(doc.source.height, pt.y)),
+        };
+        pointerSessionRef.current = { kind: "crop", start: clampedStart };
+        setDraftCrop({
+          x: Math.round(clampedStart.x),
+          y: Math.round(clampedStart.y),
+          width: 0,
+          height: 0,
+        });
+        event.currentTarget.setPointerCapture(event.pointerId);
+        return;
+      }
+
+      // Drawing tools
+      const nodeId = createNodeId(activeTool);
+      const startPt: Point = { x: Math.round(pt.x), y: Math.round(pt.y) };
+      pointerSessionRef.current = {
+        kind: "draw",
+        tool: activeTool,
+        start: startPt,
+        nodeId,
+        points: [startPt],
+      };
+      event.currentTarget.setPointerCapture(event.pointerId);
+    },
+    [
+      activeInk,
+      activeTool,
+      commitTextEditor,
+      doc,
+      haloEnabled,
+      image,
+      onCommitDocument,
+      onSelectNode,
+      strokeWidth,
+      textEditor,
+      toDocPoint,
+    ],
+  );
+
+  const handlePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLCanvasElement>) => {
+      const session = pointerSessionRef.current;
+      if (session.kind === "idle") return;
+
+      const pt = toDocPoint(event.clientX, event.clientY);
+
+      if (session.kind === "move") {
+        const dx = pt.x - session.originPoint.x;
+        const dy = pt.y - session.originPoint.y;
+        if (!session.moved && Math.hypot(dx, dy) < 2) return;
+        pointerSessionRef.current = { ...session, moved: true };
+        const movedNode = translateAnnotationNode(session.originNode, dx, dy);
+        const nextDoc = updateAnnotationNode(doc, session.nodeId, () => movedNode);
+        onCommitDocument(nextDoc, session.coalesceKey);
+        return;
+      }
+
+      if (session.kind === "crop") {
+        const sourceBounds: Rect = {
+          x: 0,
+          y: 0,
+          width: doc.source.width,
+          height: doc.source.height,
+        };
+        const nextCrop = clampRectToBounds(normalizeRect(session.start, pt), sourceBounds);
+        setDraftCrop(nextCrop);
+        return;
+      }
+
+      if (session.kind === "draw") {
+        const currPt: Point = { x: Math.round(pt.x), y: Math.round(pt.y) };
+        if (session.tool === "freehand" || session.tool === "highlight") {
+          const last = session.points[session.points.length - 1];
+          if (!last || Math.hypot(currPt.x - last.x, currPt.y - last.y) >= 2) {
+            session.points.push(currPt);
+          }
+        }
+        const nextDraft = buildDraftNode(
+          session.tool,
+          session.nodeId,
+          session.start,
+          currPt,
+          session.points,
+          activeInk,
+          strokeWidth,
+          haloEnabled,
+          redactMode,
+        );
+        setDraftNode(nextDraft);
+      }
+    },
+    [activeInk, doc, haloEnabled, onCommitDocument, redactMode, strokeWidth, toDocPoint],
+  );
+
+  const handlePointerUp = useCallback(
+    (event: ReactPointerEvent<HTMLCanvasElement>) => {
+      const session = pointerSessionRef.current;
+      if (session.kind === "idle") return;
+
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      pointerSessionRef.current = { kind: "idle" };
+
+      if (session.kind === "crop") {
+        if (draftCrop && draftCrop.width >= 16 && draftCrop.height >= 16) {
+          onCommitDocument(setDocumentCrop(doc, draftCrop));
+        }
+        setDraftCrop(null);
+        return;
+      }
+
+      if (session.kind === "draw") {
+        if (draftNode && isMeaningfulDraft(draftNode)) {
+          onCommitDocument(addAnnotationNode(doc, draftNode));
+        }
+        setDraftNode(null);
+      }
+    },
+    [doc, draftCrop, draftNode, onCommitDocument],
+  );
+
+  const handleDoubleClick = useCallback(
+    (event: ReactMouseEvent<HTMLCanvasElement>) => {
+      if (activeTool !== "select") return;
+      const pt = toDocPoint(event.clientX, event.clientY);
+      const hit = findTopmostNodeAt(doc, pt);
+      if (hit?.type === "text") {
+        setTextEditor({
+          nodeId: hit.id,
+          position: hit.position,
+          value: hit.text,
+          ink: hit.ink,
+          fontSize: hit.fontSize,
+          fontFamily: hit.fontFamily,
+          withPill: hit.withPill,
+        });
+      }
+    },
+    [activeTool, doc, toDocPoint],
+  );
+
+  const handleTextKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLInputElement>) => {
+      if (!textEditor) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        textCancelledRef.current = true;
+        setTextEditor(null);
+        return;
+      }
+      if (
+        event.key === "Enter" &&
+        !isComposingRef.current &&
+        !event.nativeEvent.isComposing &&
+        event.keyCode !== 229
+      ) {
+        event.preventDefault();
+        commitTextEditor(textEditor);
+      }
+    },
+    [commitTextEditor, textEditor],
+  );
+
+  const selectedNode = selectedNodeId ? (doc.nodes[selectedNodeId] ?? null) : null;
+  const selectedBox = useMemo(() => {
+    if (!selectedNode) return null;
+    return toOverlayRect(getAnnotationNodeBounds(selectedNode));
+  }, [selectedNode, toOverlayRect]);
+
+  const draftCropOverlay = useMemo(() => {
+    if (!draftCrop || draftCrop.width < 2 || draftCrop.height < 2) return null;
+    return toOverlayRect(draftCrop);
+  }, [draftCrop, toOverlayRect]);
+
+  const cursorClass =
+    activeTool === "select"
+      ? "cursor-default"
+      : activeTool === "text"
+        ? "cursor-text"
+        : "cursor-crosshair";
+
+  const textEditorInk = textEditor ? getInkSpec(textEditor.ink) : null;
+  const textEditorPos = textEditor
+    ? {
+        left: (textEditor.position.x - crop.x + layout.imageOffsetX) * scale,
+        top: (textEditor.position.y - crop.y + layout.imageOffsetY) * scale,
+      }
+    : null;
+
+  return (
+    <div
+      className="relative inline-block shrink-0 select-none"
+      style={{ width: displayWidth, height: displayHeight }}
+    >
+      <canvas
+        ref={canvasRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onDoubleClick={handleDoubleClick}
+        className={cn("block rounded-sm shadow-[var(--shadow-overlay)] touch-none", cursorClass)}
+        style={{ width: displayWidth, height: displayHeight }}
+      />
+
+      {/* Selected Node Bounding Frame */}
+      {selectedBox && !textEditor ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute border border-foreground/80"
+          style={{
+            left: selectedBox.left - 2,
+            top: selectedBox.top - 2,
+            width: selectedBox.width + 4,
+            height: selectedBox.height + 4,
+          }}
+        >
+          <span className="absolute -top-1 -left-1 size-2 rounded-xs border border-foreground bg-background" />
+          <span className="absolute -top-1 -right-1 size-2 rounded-xs border border-foreground bg-background" />
+          <span className="absolute -bottom-1 -left-1 size-2 rounded-xs border border-foreground bg-background" />
+          <span className="absolute -right-1 -bottom-1 size-2 rounded-xs border border-foreground bg-background" />
+        </div>
+      ) : null}
+
+      {/* Interactive Crop Drag Preview */}
+      {draftCropOverlay && draftCrop ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute border border-dashed border-foreground bg-background/10"
+          style={{
+            left: draftCropOverlay.left,
+            top: draftCropOverlay.top,
+            width: draftCropOverlay.width,
+            height: draftCropOverlay.height,
+          }}
+        >
+          <span className="absolute -top-6 left-0 inline-flex h-5 items-center rounded-sm border bg-popover px-1.5 font-mono text-[10px] font-medium text-popover-foreground tabular-nums whitespace-nowrap shadow-[var(--shadow-card)]">
+            {draftCrop.width} × {draftCrop.height}
+          </span>
+        </div>
+      ) : null}
+
+      {/* Auto-Redact Privacy Candidate Overlay Boxes */}
+      {privacyCandidates.map((candidate) => {
+        const box = toOverlayRect(candidate.rect);
+        const outOfView =
+          box.left + box.width < 0 ||
+          box.top + box.height < 0 ||
+          box.left > displayWidth ||
+          box.top > displayHeight;
+        if (outOfView) return null;
+
+        const chipAbove = box.top >= 26;
+
+        return (
+          <div
+            key={candidate.id}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute rounded-xs border border-dashed border-warning bg-warning-soft/50 transition-colors hover:bg-warning-soft/75"
+            style={{
+              left: box.left,
+              top: box.top,
+              width: Math.max(12, box.width),
+              height: Math.max(12, box.height),
+            }}
+          >
+            {/* Clicking the dashed region itself applies redaction */}
+            <button
+              type="button"
+              aria-label={`一键脱敏 ${candidate.label}`}
+              onClick={() => onApplyCandidate(candidate.id)}
+              className="absolute inset-0 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-warning"
+            />
+
+            {/* Floating Solid 1px Hairline Action Chip */}
+            <div
+              className={cn(
+                "absolute left-0 z-20 flex h-6 max-w-48 items-center gap-1 rounded-md border border-warning/70 bg-popover px-1.5 text-[11px] text-popover-foreground shadow-[var(--shadow-card)]",
+                chipAbove ? "-top-7" : "top-full mt-1",
+              )}
+            >
+              <button
+                type="button"
+                onClick={() => onApplyCandidate(candidate.id)}
+                className="flex min-w-0 items-center gap-1 font-medium whitespace-nowrap hover:text-warning"
+                title={`点击遮罩：${candidate.matchedText}`}
+              >
+                <ShieldAlertIcon className="size-3 shrink-0 text-warning" />
+                <span className="min-w-0 truncate">{candidate.label}</span>
+              </button>
+              <button
+                type="button"
+                aria-label={`忽略 ${candidate.label}`}
+                onClick={() => onDismissCandidate(candidate.id)}
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <XIcon className="size-2.5" />
+              </button>
+            </div>
+          </div>
+        );
+      })}
+
+      {/* Native Inline Text Input (Full Chinese IME Support) */}
+      {textEditor && textEditorPos && textEditorInk ? (
+        <input
+          ref={textInputRef}
+          type="text"
+          value={textEditor.value}
+          placeholder="输入注释，回车确认..."
+          onChange={(e) =>
+            setTextEditor((prev) => (prev ? { ...prev, value: e.target.value } : null))
+          }
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            isComposingRef.current = false;
+          }}
+          onKeyDown={handleTextKeyDown}
+          onBlur={() => {
+            if (!textCancelledRef.current && textEditor) {
+              commitTextEditor(textEditor);
+            }
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute z-30 min-w-36 rounded-md px-2 py-1 text-sm font-medium outline-none ring-2 ring-ring"
+          style={{
+            left: Math.max(4, textEditorPos.left - 8),
+            top: Math.max(4, textEditorPos.top - 4),
+            backgroundColor: textEditor.ink === "obsidian" ? "#fafafa" : "#0a0a0a",
+            color: textEditor.ink === "obsidian" ? "#171717" : textEditorInk.hex,
+            border:
+              textEditor.ink === "obsidian"
+                ? "1px solid rgba(23, 23, 23, 0.2)"
+                : "1px solid rgba(255, 255, 255, 0.2)",
+            fontSize: `${Math.max(12, Math.round(textEditor.fontSize * scale))}px`,
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}

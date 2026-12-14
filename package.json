@@ -12,6 +12,7 @@
     "design:preview": "bun --filter @snap/design preview",
     "desktop:dev": "bun --filter @snap/desktop dev",
     "desktop:build": "bun --filter @snap/desktop build",
+    "desktop:app": "bun run desktop:build && bun scripts/package-mac-app.ts",
     "desktop:preview": "bun --filter @snap/desktop preview",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
@@ -28,5 +29,8 @@
     "oxfmt": "^0.81.0",
     "oxlint": "^1.96.0",
     "typescript": "^7.0.2"
-  }
+  },
+  "trustedDependencies": [
+    "electron"
+  ]
 }

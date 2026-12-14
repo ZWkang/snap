@@ -24,7 +24,13 @@ const CATEGORIES: readonly DesignPageEntry["category"][] = ["Foundations", "Comp
 
 export function WorkbenchApp() {
   const { preference, resolved, setPreference } = useTheme("system");
-  const [activeId, setActiveId] = useState<string>(DESIGN_PAGES[0]?.id ?? "foundations");
+  const [activeId, setActiveId] = useState<string>(() => {
+    const hashId = window.location.hash.replace(/^#/, "");
+    if (hashId && DESIGN_PAGES.some((page) => page.id === hashId)) {
+      return hashId;
+    }
+    return DESIGN_PAGES[0]?.id ?? "foundations";
+  });
   const [cmdOpen, setCmdOpen] = useState(false);
 
   const activeEntry = DESIGN_PAGES.find((page) => page.id === activeId) ?? DESIGN_PAGES[0];

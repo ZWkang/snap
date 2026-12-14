@@ -64,14 +64,26 @@
   --sidebar-border: rgba(23, 23, 23, 0.08);
   --sidebar-ring: #52525b;
 
-  /* Tactile materials: frosted glass + machined keycap bevels */
-  --surface-glass: rgba(255, 255, 255, 0.84);
+  /* Tactile materials: solid opaque 1px hairline surfaces + machined keycap bevels */
+  --surface-glass: #ffffff;
+  --surface-glass-hud: #ffffff;
+  --surface-optical-pill: #0a0a0a;
+  --dot-grid: rgba(23, 23, 23, 0.08);
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+
+  /* Domain B · Canvas Annotation Ink (theme-invariant image data) */
+  --ink-crimson: #e5484d;
+  --ink-amber: #f59e0b;
+  --ink-emerald: #10b981;
+  --ink-cobalt: #2563eb;
+  --ink-violet: #8b5cf6;
+  --ink-obsidian: #171717;
+  --ink-chalk: #fafafa;
   --shadow-btn-primary: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 2px rgba(0, 0, 0, 0.14);
   --shadow-btn-secondary: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 1px 2px rgba(0, 0, 0, 0.05);
   --shadow-overlay:
-    0 0 0 1px rgba(23, 23, 23, 0.08), 0 12px 32px -4px rgba(0, 0, 0, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.8);
+    0 0 0 1px rgba(23, 23, 23, 0.12), 0 12px 32px -4px rgba(0, 0, 0, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
 
   --radius: 0.5rem;
   --row-height: 2.25rem;
@@ -84,51 +96,54 @@
 .dark {
   color-scheme: dark;
 
-  --background: #111113;
+  --background: #000000;
   --foreground: #ededed;
-  --card: #18181b;
+  --card: #0a0a0a;
   --card-foreground: #ededed;
-  --popover: #18181b;
+  --popover: #0a0a0a;
   --popover-foreground: #ededed;
-  --secondary: #222226;
+  --secondary: #141416;
   --secondary-foreground: #ededed;
-  --muted: #222226;
-  --muted-foreground: #94949b;
-  --accent: #222226;
+  --muted: #141416;
+  --muted-foreground: #9a9aa2;
+  --accent: #141416;
   --accent-foreground: #ededed;
 
   --primary: #ededed;
-  --primary-foreground: #111113;
+  --primary-foreground: #000000;
   --signal: #ededed;
-  --signal-foreground: #111113;
+  --signal-foreground: #000000;
   --signal-soft: rgba(237, 237, 237, 0.12);
 
-  --border: rgba(237, 237, 237, 0.1);
-  --input: rgba(237, 237, 237, 0.18);
+  --border: rgba(255, 255, 255, 0.12);
+  --input: rgba(255, 255, 255, 0.2);
   --ring: #a1a1aa;
 
   --destructive: #f87171;
-  --destructive-foreground: #111113;
+  --destructive-foreground: #000000;
   --positive: #4cc38a;
   --positive-soft: rgba(76, 195, 138, 0.14);
   --warning: #f59e0b;
   --warning-soft: rgba(245, 158, 11, 0.14);
 
-  --sidebar: #141416;
+  --sidebar: #050506;
   --sidebar-foreground: #ededed;
   --sidebar-primary: #ededed;
-  --sidebar-primary-foreground: #111113;
-  --sidebar-accent: #222226;
+  --sidebar-primary-foreground: #000000;
+  --sidebar-accent: #141416;
   --sidebar-accent-foreground: #ededed;
-  --sidebar-border: rgba(237, 237, 237, 0.09);
+  --sidebar-border: rgba(255, 255, 255, 0.1);
   --sidebar-ring: #a1a1aa;
 
-  --surface-glass: rgba(24, 24, 27, 0.82);
-  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.3);
-  --shadow-btn-primary: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 1px 3px rgba(0, 0, 0, 0.4);
-  --shadow-btn-secondary: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --surface-glass: #0a0a0a;
+  --surface-glass-hud: #0a0a0a;
+  --surface-optical-pill: #0a0a0a;
+  --dot-grid: rgba(255, 255, 255, 0.09);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.5);
+  --shadow-btn-primary: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 1px 3px rgba(0, 0, 0, 0.5);
+  --shadow-btn-secondary: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.45);
   --shadow-overlay:
-    0 0 0 1px rgba(255, 255, 255, 0.09), 0 16px 40px -6px rgba(0, 0, 0, 0.6),
+    0 0 0 1px rgba(255, 255, 255, 0.15), 0 16px 40px -6px rgba(0, 0, 0, 0.8),
     inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 

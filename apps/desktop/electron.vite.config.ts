@@ -28,6 +28,17 @@ export default defineConfig({
         "@": resolve("src/renderer/src"),
       },
     },
+    build: {
+      rollupOptions: {
+        input: {
+          index: resolve("src/renderer/index.html"),
+          overlay: resolve("src/renderer/overlay.html"),
+          pin: resolve("src/renderer/pin.html"),
+          preview: resolve("src/renderer/preview.html"),
+          guide: resolve("src/renderer/guide.html"),
+        },
+      },
+    },
     plugins: [react(), tailwindcss()],
   },
 });

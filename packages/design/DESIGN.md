@@ -23,11 +23,11 @@
 
 | Role              | Light     | Dark      | Usage                                             |
 | ----------------- | --------- | --------- | ------------------------------------------------- |
-| Background        | `#fafafa` | `#111113` | Main canvas floor                                 |
-| Card / Popover    | `#ffffff` | `#18181b` | Elevated surfaces and overlays                    |
-| Secondary / Muted | `#f4f4f5` | `#222226` | Soft fills, inactive controls, secondary buttons  |
+| Background        | `#fafafa` | `#000000` | Main canvas floor (Vercel Pure Black dark)        |
+| Card / Popover    | `#ffffff` | `#0a0a0a` | Elevated surfaces and solid hairline overlays     |
+| Secondary / Muted | `#f4f4f5` | `#141416` | Soft fills, inactive controls, secondary buttons  |
 | Primary           | `#171717` | `#ededed` | High-contrast primary actions (off-white on dark) |
-| Muted Text        | `#6e6e73` | `#94949b` | Captions, metadata, timestamps (≥ 4.5:1)          |
+| Muted Text        | `#6e6e73` | `#9a9aa2` | Captions, metadata, timestamps (≥ 4.5:1)          |
 | Signal / Active   | `#171717` | `#ededed` | Monochrome active badges, live progress, keybars  |
 | Focus Ring        | `#52525b` | `#a1a1aa` | Crisp 1px border + 2px subtle neutral focus aura  |
 | Positive          | `#15803d` | `#4cc38a` | Verified checks and passed states                 |
@@ -42,7 +42,7 @@
 
 ### Materials, Spacing, Radius & Motion
 
-- **Materials**: Subtle top specular bevel on keycap buttons and cards (`--shadow-btn-primary`, `--shadow-btn-secondary`, `--shadow-card`); frosted glass (`--surface-glass` + `backdrop-blur-md`) with double-ring elevation (`--shadow-overlay`) on dialogs, popovers, and menus.
+- **Materials**: Solid opaque Vercel surfaces (`#0a0a0a` / `#ffffff`) with crisp 1px hairlines (`--shadow-overlay`), subtle top specular bevel on keycap buttons and cards (`--shadow-btn-primary`, `--shadow-btn-secondary`, `--shadow-card`), and on-demand floating contextual pills in Studio (zero blurred glass overhead; Domain B `--ink-*` 7-color annotation inks stay theme-invariant).
 - **Grid**: 4px base (`4, 8, 12, 16, 20, 24, 32`). Standard row height `36px` (`2.25rem`).
 - **Radius**: `4px` badges/keycaps (`rounded-sm`), `6px` menu/list items (`rounded-md`), `8px` controls (`rounded-lg`), `12px` cards/dialogs (`rounded-xl`).
 - **Motion**: Powered by `motion/react` + `@number-flow/react` via `MotionProvider` (`reducedMotion="user"`). Interruptible spring `SPRING_SNAPPY` (`visualDuration: 0.22, bounce: 0.14`) for shared layout tabs/nav pills; `140ms cubic-bezier(0.22, 1, 0.36, 1)` for micro-states; button active press `scale(0.98)`; ambient shimmer/beacon strictly on live running states.

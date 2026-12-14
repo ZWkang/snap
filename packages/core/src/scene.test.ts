@@ -1,0 +1,438 @@
+import { describe, expect, test } from "bun:test";
+import {
+  FRAME_PRESETS,
+  addAnnotationNode,
+  canRedo,
+  canUndo,
+  createDocumentHistory,
+  createSnapDocument,
+  detectSensitiveInText,
+  findSensitiveRectsInOcrLines,
+  nextStepNumber,
+  pushDocumentState,
+  redoDocument,
+  removeAnnotationNode,
+  resetDocumentHistory,
+  setDocumentBackdrop,
+  setDocumentCrop,
+  undoDocument,
+  updateAnnotationNode,
+  type RectAnnotationNode,
+  type SensitiveCategory,
+  type SnapDocument,
+  type SnapDocumentSource,
+  type StepCounterAnnotationNode,
+} from "./index";
+
+const SAMPLE_SOURCE: SnapDocumentSource = {
+  width: 1440,
+  height: 900,
+  scaleFactor: 2,
+  colorSpace: "display-p3",
+  appName: "Ghostty",
+  windowTitle: "snap — zsh",
+};
+
+function makeDoc(id = "doc-1"): SnapDocument {
+  return createSnapDocument(id, SAMPLE_SOURCE, "2026-12-14T00:00:00.000Z");
+}
+
+function makeRectNode(id: string, x = 20, y = 30): RectAnnotationNode {
+  return {
+    id,
+    type: "rect",
+    ink: "crimson",
+    strokeWidth: 3,
+    halo: true,
+    rect: { x, y, width: 120, height: 80 },
+    radius: 6,
+    fillOpacity: 0,
+  };
+}
+
+function makeStepNode(id: string, stepNumber: number, x = 40, y = 50): StepCounterAnnotationNode {
+  return {
+    id,
+    type: "step",
+    ink: "cobalt",
+    strokeWidth: 2,
+    halo: true,
+    position: { x, y },
+    stepNumber,
+  };
+}
+
+describe("@snap/core scene document", () => {
+  test("createSnapDocument initializes defaults and full-source crop", () => {
+    const doc = makeDoc("capture-42");
+
+    expect(doc.schemaVersion).toBe(1);
+    expect(doc.id).toBe("capture-42");
+    expect(doc.createdAt).toBe("2026-12-14T00:00:00.000Z");
+    expect(doc.source).toEqual(SAMPLE_SOURCE);
+    expect(doc.cropRect).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
+    expect(doc.backdrop).toEqual(FRAME_PRESETS.none);
+    expect(doc.nodes).toEqual({});
+    expect(doc.nodeOrder).toEqual([]);
+    expect(doc.burnedInRedactions).toBe(false);
+  });
+
+  test("addAnnotationNode, updateAnnotationNode, and removeAnnotationNode stay immutable", () => {
+    const base = makeDoc();
+    const first = makeRectNode("n-1", 10, 20);
+    const second = makeRectNode("n-2", 60, 80);
+
+    const withFirst = addAnnotationNode(base, first);
+    const withBoth = addAnnotationNode(withFirst, second);
+
+    expect(base.nodeOrder).toEqual([]);
+    expect(withBoth.nodeOrder).toEqual(["n-1", "n-2"]);
+    expect(withBoth.nodes["n-1"]).toEqual(first);
+    expect(withBoth.nodes["n-2"]).toEqual(second);
+
+    // Re-adding an existing ID updates the node without duplicating nodeOrder
+    const replacedFirst = makeRectNode("n-1", 99, 101);
+    const afterReAdd = addAnnotationNode(withBoth, replacedFirst);
+    expect(afterReAdd.nodeOrder).toEqual(["n-1", "n-2"]);
+    expect(afterReAdd.nodes["n-1"]).toEqual(replacedFirst);
+
+    const updated = updateAnnotationNode(afterReAdd, "n-2", (node) =>
+      node.type === "rect" ? { ...node, ink: "emerald", strokeWidth: 5 } : node,
+    );
+    expect(updated.nodes["n-2"]?.ink).toBe("emerald");
+    expect(updated.nodes["n-2"]?.strokeWidth).toBe(5);
+    expect(afterReAdd.nodes["n-2"]?.ink).toBe("crimson");
+
+    // Updating a missing node returns the exact original document reference
+    expect(updateAnnotationNode(updated, "missing", (n) => n)).toBe(updated);
+
+    const removed = removeAnnotationNode(updated, "n-1");
+    expect(removed.nodeOrder).toEqual(["n-2"]);
+    expect(removed.nodes["n-1"]).toBeUndefined();
+    expect(removed.nodes["n-2"]?.id).toBe("n-2");
+
+    // Removing a missing node returns the exact original document reference
+    expect(removeAnnotationNode(removed, "missing")).toBe(removed);
+  });
+
+  test("nextStepNumber tracks the highest step counter across mixed nodes", () => {
+    let doc = makeDoc();
+    expect(nextStepNumber(doc)).toBe(1);
+
+    doc = addAnnotationNode(doc, makeRectNode("r-1"));
+    expect(nextStepNumber(doc)).toBe(1);
+
+    doc = addAnnotationNode(doc, makeStepNode("s-1", 1));
+    doc = addAnnotationNode(doc, makeStepNode("s-3", 3));
+    expect(nextStepNumber(doc)).toBe(4);
+
+    doc = removeAnnotationNode(doc, "s-3");
+    expect(nextStepNumber(doc)).toBe(2);
+  });
+
+  test("setDocumentBackdrop and setDocumentCrop update frame and crop immutably", () => {
+    const base = makeDoc();
+    const framed = setDocumentBackdrop(base, "pr-compact");
+    expect(framed.backdrop).toEqual(FRAME_PRESETS["pr-compact"]);
+    expect(base.backdrop).toEqual(FRAME_PRESETS.none);
+
+    const cropped = setDocumentCrop(framed, { x: 100, y: 50, width: 800, height: 500 });
+    expect(cropped.cropRect).toEqual({ x: 100, y: 50, width: 800, height: 500 });
+    expect(framed.cropRect).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
+  });
+});
+
+describe("@snap/core document history", () => {
+  test("createDocumentHistory, undoDocument, redoDocument, and resetDocumentHistory", () => {
+    const d0 = makeDoc();
+    const d1 = addAnnotationNode(d0, makeRectNode("n-1", 10, 10));
+    const d2 = addAnnotationNode(d1, makeRectNode("n-2", 40, 40));
+    const d3 = setDocumentBackdrop(d1, "light-card");
+
+    const initial = createDocumentHistory(d0);
+    expect(initial.maxDepth).toBe(100);
+    expect(canUndo(initial)).toBe(false);
+    expect(canRedo(initial)).toBe(false);
+    expect(undoDocument(initial)).toBe(initial);
+    expect(redoDocument(initial)).toBe(initial);
+
+    // Pushing identical reference is a no-op
+    expect(pushDocumentState(initial, d0)).toBe(initial);
+
+    const h1 = pushDocumentState(initial, d1, { timestamp: 1000 });
+    const h2 = pushDocumentState(h1, d2, { timestamp: 2000 });
+    expect(canUndo(h2)).toBe(true);
+    expect(canRedo(h2)).toBe(false);
+    expect(h2.past).toHaveLength(2);
+    expect(h2.present).toBe(d2);
+
+    const afterUndo1 = undoDocument(h2);
+    expect(afterUndo1.present).toBe(d1);
+    expect(canUndo(afterUndo1)).toBe(true);
+    expect(canRedo(afterUndo1)).toBe(true);
+
+    const afterUndo2 = undoDocument(afterUndo1);
+    expect(afterUndo2.present).toBe(d0);
+    expect(canUndo(afterUndo2)).toBe(false);
+    expect(canRedo(afterUndo2)).toBe(true);
+
+    const afterRedo1 = redoDocument(afterUndo2);
+    expect(afterRedo1.present).toBe(d1);
+
+    // Pushing a new branch clears future stack
+    const branched = pushDocumentState(afterRedo1, d3, { timestamp: 3000 });
+    expect(branched.present).toBe(d3);
+    expect(branched.future).toHaveLength(0);
+    expect(canRedo(branched)).toBe(false);
+
+    const reset = resetDocumentHistory(d3, 25);
+    expect(reset.present).toBe(d3);
+    expect(reset.past).toHaveLength(0);
+    expect(reset.future).toHaveLength(0);
+    expect(reset.maxDepth).toBe(25);
+  });
+
+  test("pushDocumentState coalesces continuous edits within 400ms window into one undo step", () => {
+    const d0 = makeDoc();
+    const drag1 = addAnnotationNode(d0, makeRectNode("n-1", 10, 10));
+    const drag2 = addAnnotationNode(d0, makeRectNode("n-1", 25, 18));
+    const drag3 = addAnnotationNode(d0, makeRectNode("n-1", 40, 26));
+    const afterPause = addAnnotationNode(d0, makeRectNode("n-1", 100, 80));
+    const otherKey = setDocumentBackdrop(afterPause, "presentation-16-9");
+
+    let history = createDocumentHistory(d0);
+    history = pushDocumentState(history, drag1, { coalesceKey: "drag:n-1", timestamp: 1000 });
+    history = pushDocumentState(history, drag2, { coalesceKey: "drag:n-1", timestamp: 1180 });
+    history = pushDocumentState(history, drag3, { coalesceKey: "drag:n-1", timestamp: 1580 });
+
+    // All three drag frames remain a single undo step
+    expect(history.past).toHaveLength(1);
+    expect(history.past[0]).toBe(d0);
+    expect(history.present).toBe(drag3);
+
+    // Exceeding the 400ms window commits a new undo frame
+    history = pushDocumentState(history, afterPause, {
+      coalesceKey: "drag:n-1",
+      timestamp: 1981,
+    });
+    expect(history.past).toHaveLength(2);
+    expect(history.past[1]).toBe(drag3);
+    expect(history.present).toBe(afterPause);
+
+    // Switching coalesceKey commits a new undo frame immediately even within 400ms
+    history = pushDocumentState(history, otherKey, {
+      coalesceKey: "backdrop",
+      timestamp: 2050,
+    });
+    expect(history.past).toHaveLength(3);
+    expect(history.present).toBe(otherKey);
+
+    // Undoing resets coalesce state so subsequent edits with the same key do not coalesce
+    const undone = undoDocument(history);
+    const postUndo = pushDocumentState(undone, drag1, {
+      coalesceKey: "backdrop",
+      timestamp: 2100,
+    });
+    expect(postUndo.past).toHaveLength(3);
+    expect(postUndo.present).toBe(drag1);
+  });
+
+  test("pushDocumentState prunes oldest past entries when exceeding maxDepth", () => {
+    const docs = [
+      makeDoc("d0"),
+      makeDoc("d1"),
+      makeDoc("d2"),
+      makeDoc("d3"),
+      makeDoc("d4"),
+      makeDoc("d5"),
+    ] as const;
+
+    let history = createDocumentHistory(docs[0], 3);
+    for (let i = 1; i < docs.length; i += 1) {
+      const nextDoc = docs[i];
+      if (nextDoc) {
+        history = pushDocumentState(history, nextDoc, { timestamp: i * 1000 });
+      }
+    }
+
+    expect(history.present.id).toBe("d5");
+    expect(history.past.map((d) => d.id)).toEqual(["d2", "d3", "d4"]);
+  });
+});
+
+describe("@snap/core privacy detector", () => {
+  test("detects API keys, tokens, JWTs, private key headers, and env secrets", () => {
+    const fakeOpenAi = ["sk", "AbCdEf1234567890GhIjKlMnOp"].join("-");
+    const fakeAnthropic = ["sk", "ant", "api03", "9876543210abcdefghij_XYZ"].join("-");
+    const fakeGithubPat = ["ghp", "1234567890abcdefghijklmnopqrstuvwxyz"].join("_");
+    const fakeFineGithub = ["github", "pat", "11ABCDEFG0123456789_abcdef0123456789"].join("_");
+    const fakeAwsKey = ["AKIA", "IOSFODNN7EXAMPLE"].join("");
+    const fakeSlack = ["xoxb", "1234567890", "abcdefghijklmno"].join("-");
+    const fakeBearer = ["Bearer ", "tok_live_9876543210abcdef"].join("");
+    const fakeJwt = [
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+      "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNuYXAifQ",
+      "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    ].join(".");
+    const fakePem = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+    const fakeEnvLine = ["DATABASE_PASSWORD", '"s3cr3t_p4ssw0rd_99"'].join("=");
+    const fakeOverlapEnv = ["OPENAI_API_KEY", fakeOpenAi].join("=");
+
+    const samples: ReadonlyArray<{
+      readonly text: string;
+      readonly expectedCategory: SensitiveCategory;
+      readonly expectedValue: string;
+    }> = [
+      { text: `key=${fakeOpenAi}`, expectedCategory: "api-key", expectedValue: fakeOpenAi },
+      { text: `key=${fakeAnthropic}`, expectedCategory: "api-key", expectedValue: fakeAnthropic },
+      {
+        text: `token: ${fakeGithubPat}`,
+        expectedCategory: "api-key",
+        expectedValue: fakeGithubPat,
+      },
+      { text: fakeFineGithub, expectedCategory: "api-key", expectedValue: fakeFineGithub },
+      { text: `aws=${fakeAwsKey}`, expectedCategory: "api-key", expectedValue: fakeAwsKey },
+      { text: `slack ${fakeSlack}`, expectedCategory: "api-key", expectedValue: fakeSlack },
+      {
+        text: `Authorization: ${fakeBearer}`,
+        expectedCategory: "api-key",
+        expectedValue: fakeBearer,
+      },
+      { text: `Authorization: Bearer ${fakeJwt}`, expectedCategory: "jwt", expectedValue: fakeJwt },
+      { text: fakePem, expectedCategory: "private-key", expectedValue: fakePem },
+      { text: fakeEnvLine, expectedCategory: "env-secret", expectedValue: "s3cr3t_p4ssw0rd_99" },
+      { text: fakeOverlapEnv, expectedCategory: "api-key", expectedValue: fakeOpenAi },
+    ];
+
+    for (const sample of samples) {
+      const matches = detectSensitiveInText(sample.text);
+      expect(matches).toHaveLength(1);
+      const match = matches[0];
+      expect(match?.category).toBe(sample.expectedCategory);
+      expect(match?.value).toBe(sample.expectedValue);
+      expect(sample.text.slice(match?.start ?? 0, match?.end ?? 0)).toBe(sample.expectedValue);
+    }
+  });
+
+  test("detects emails, phone numbers, and IPv4 addresses without overlap duplication", () => {
+    const line =
+      "Contact alice.dev+snap@company.io or +1 (415) 555-0199 from 192.168.1.42 / 8.8.8.8";
+    const matches = detectSensitiveInText(line);
+
+    expect(matches.map((m) => ({ category: m.category, value: m.value }))).toEqual([
+      { category: "email", value: "alice.dev+snap@company.io" },
+      { category: "phone", value: "+1 (415) 555-0199" },
+      { category: "ipv4", value: "192.168.1.42" },
+      { category: "ipv4", value: "8.8.8.8" },
+    ]);
+
+    const phoneSamples = [
+      "Call 415-555-0199 now",
+      "Support: (415) 555-0199.",
+      "CN mobile +86 138 0013 8000",
+      "Direct 138-0013-8000",
+    ];
+    for (const sample of phoneSamples) {
+      const phoneMatches = detectSensitiveInText(sample);
+      expect(phoneMatches).toHaveLength(1);
+      expect(phoneMatches[0]?.category).toBe("phone");
+    }
+
+    // Sentence-ending period after email should not break detection
+    const sentenceEmail = detectSensitiveInText("Send reports to security@example.com.");
+    expect(sentenceEmail).toHaveLength(1);
+    expect(sentenceEmail[0]?.value).toBe("security@example.com");
+  });
+
+  test("produces zero false positives on clean normal source code and logs", () => {
+    const cleanLines = [
+      'import type { Rect } from "@snap/core";',
+      "export function createSnapDocument(id: string, width = 1440): number {",
+      '  const version = "1.2.3";',
+      '  const prefixedVersion = "v1.2.3.4";',
+      '  const invalidIp = "256.10.0.1";',
+      '  const createdAt = "2026-12-14T13:41:21Z";',
+      "  const unixTimestamp = 1700000000;",
+      "  const millisTimestamp = 1700000000123;",
+      '  const uuid = "550e8400-e29b-41d4-a716-446655440000";',
+      '  const retinaAsset = "assets/toolbar-icon@2x.png";',
+      '  const headerDoc = "Use Bearer authentication for API routes";',
+      "  const PASSWORD_MIN_LENGTH = 12;",
+      "  const token = getToken();",
+      "  if (token === expectedToken) return width;",
+      "  const color = rgba(17, 17, 19, 0.62);",
+      '  const envTemplate = "API_KEY=${OPENAI_KEY}";',
+      "  const flag = PASSWORD=true;",
+      "  return width - 200 - 3000;",
+      "}",
+    ];
+
+    for (const line of cleanLines) {
+      expect(detectSensitiveInText(line)).toEqual([]);
+    }
+  });
+
+  test("findSensitiveRectsInOcrLines projects character slices with 2px padding and clamps to image bounds", () => {
+    const emailLine = "Contact: alice@example.com"; // length 26; email is [9, 26)
+    const edgeIpLine = "10.0.0.1"; // full line match at top-left edge
+    const multiMatchLine = "bob@acme.io 10.0.0.2";
+
+    const results = findSensitiveRectsInOcrLines(
+      [
+        {
+          text: emailLine,
+          box: { x: 0.1, y: 0.2, width: 0.52, height: 0.04 },
+        },
+        {
+          text: edgeIpLine,
+          box: { x: 0, y: 0, width: 0.1, height: 0.04 },
+        },
+        {
+          text: multiMatchLine,
+          box: { x: 0.5, y: 0.96, width: 0.5, height: 0.04 },
+        },
+      ],
+      1000,
+      500,
+    );
+
+    expect(results).toHaveLength(4);
+
+    // Line 0: rawX = (0.1 + 0.52 * (9/26)) * 1000 = 280, rawW = (0.52 * (17/26)) * 1000 = 340
+    // rawY = 100, rawH = 20 -> with 2px padding: { x: 278, y: 98, width: 344, height: 24 }
+    expect(results[0]).toEqual({
+      id: "privacy-0-0-email",
+      category: "email",
+      label: "Email Address",
+      matchedText: "alice@example.com",
+      rect: { x: 278, y: 98, width: 344, height: 24 },
+    });
+
+    // Line 1: flush at (0, 0) -> padded (-2, -2, 104, 24) clamped to (0, 0, 102, 22)
+    expect(results[1]).toEqual({
+      id: "privacy-1-0-ipv4",
+      category: "ipv4",
+      label: "IPv4 Address",
+      matchedText: "10.0.0.1",
+      rect: { x: 0, y: 0, width: 102, height: 22 },
+    });
+
+    // Line 2: flush at bottom-right edge (right=1000, bottom=500) -> clamped strictly within bounds
+    const emailCandidate = results[2];
+    const ipCandidate = results[3];
+    expect(emailCandidate?.category).toBe("email");
+    expect(ipCandidate?.category).toBe("ipv4");
+    expect((ipCandidate?.rect.x ?? 0) + (ipCandidate?.rect.width ?? 0)).toBeLessThanOrEqual(1000);
+    expect((ipCandidate?.rect.y ?? 0) + (ipCandidate?.rect.height ?? 0)).toBeLessThanOrEqual(500);
+    expect(emailCandidate?.rect.x ?? 0).toBeLessThan(ipCandidate?.rect.x ?? 0);
+
+    // Invalid image dimensions return empty
+    expect(
+      findSensitiveRectsInOcrLines(
+        [{ text: edgeIpLine, box: { x: 0, y: 0, width: 1, height: 1 } }],
+        0,
+        500,
+      ),
+    ).toEqual([]);
+  });
+});
