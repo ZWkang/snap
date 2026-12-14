@@ -3,20 +3,23 @@ import type { SnapDocument } from "./scene";
 const DEFAULT_MAX_DEPTH = 100;
 const DEFAULT_COALESCE_WINDOW_MS = 400;
 
-export interface DocumentHistory {
-  readonly past: readonly SnapDocument[];
-  readonly present: SnapDocument;
-  readonly future: readonly SnapDocument[];
+export interface HistoryStack<T> {
+  readonly past: readonly T[];
+  readonly present: T;
+  readonly future: readonly T[];
   readonly lastCoalesceKey: string | null;
   readonly lastTimestamp: number;
   readonly maxDepth: number;
 }
 
-export interface PushDocumentStateOptions {
+export interface PushHistoryStateOptions {
   readonly coalesceKey?: string;
   readonly timestamp?: number;
   readonly coalesceWindowMs?: number;
 }
+
+export type DocumentHistory = HistoryStack<SnapDocument>;
+export type PushDocumentStateOptions = PushHistoryStateOptions;
 
 function normalizeMaxDepth(maxDepth: number): number {
   if (!Number.isFinite(maxDepth)) {
@@ -25,7 +28,7 @@ function normalizeMaxDepth(maxDepth: number): number {
   return Math.max(0, Math.floor(maxDepth));
 }
 
-function prunePast(past: readonly SnapDocument[], maxDepth: number): readonly SnapDocument[] {
+function prunePast<T>(past: readonly T[], maxDepth: number): readonly T[] {
   if (maxDepth <= 0) {
     return [];
   }
@@ -35,13 +38,10 @@ function prunePast(past: readonly SnapDocument[], maxDepth: number): readonly Sn
   return past.slice(past.length - maxDepth);
 }
 
-export function createDocumentHistory(
-  doc: SnapDocument,
-  maxDepth = DEFAULT_MAX_DEPTH,
-): DocumentHistory {
+export function createHistoryStack<T>(initial: T, maxDepth = DEFAULT_MAX_DEPTH): HistoryStack<T> {
   return {
     past: [],
-    present: doc,
+    present: initial,
     future: [],
     lastCoalesceKey: null,
     lastTimestamp: 0,
@@ -49,11 +49,11 @@ export function createDocumentHistory(
   };
 }
 
-export function pushDocumentState(
-  history: DocumentHistory,
-  next: SnapDocument,
-  options?: PushDocumentStateOptions,
-): DocumentHistory {
+export function pushHistoryState<T>(
+  history: HistoryStack<T>,
+  next: T,
+  options?: PushHistoryStateOptions,
+): HistoryStack<T> {
   if (Object.is(next, history.present)) {
     return history;
   }
@@ -91,11 +91,11 @@ export function pushDocumentState(
   };
 }
 
-export function undoDocument(history: DocumentHistory): DocumentHistory {
-  const previous = history.past[history.past.length - 1];
-  if (!previous) {
+export function undoHistory<T>(history: HistoryStack<T>): HistoryStack<T> {
+  if (history.past.length === 0) {
     return history;
   }
+  const previous = history.past[history.past.length - 1] as T;
 
   return {
     ...history,
@@ -107,11 +107,11 @@ export function undoDocument(history: DocumentHistory): DocumentHistory {
   };
 }
 
-export function redoDocument(history: DocumentHistory): DocumentHistory {
-  const next = history.future[0];
-  if (!next) {
+export function redoHistory<T>(history: HistoryStack<T>): HistoryStack<T> {
+  if (history.future.length === 0) {
     return history;
   }
+  const next = history.future[0] as T;
 
   const nextPast = prunePast([...history.past, history.present], history.maxDepth);
 
@@ -125,17 +125,52 @@ export function redoDocument(history: DocumentHistory): DocumentHistory {
   };
 }
 
-export function canUndo(history: DocumentHistory): boolean {
+export function canUndoHistory<T>(history: HistoryStack<T>): boolean {
   return history.past.length > 0;
 }
 
-export function canRedo(history: DocumentHistory): boolean {
+export function canRedoHistory<T>(history: HistoryStack<T>): boolean {
   return history.future.length > 0;
+}
+
+export function resetHistory<T>(initial: T, maxDepth = DEFAULT_MAX_DEPTH): HistoryStack<T> {
+  return createHistoryStack(initial, maxDepth);
+}
+
+export function createDocumentHistory(
+  doc: SnapDocument,
+  maxDepth = DEFAULT_MAX_DEPTH,
+): DocumentHistory {
+  return createHistoryStack(doc, maxDepth);
+}
+
+export function pushDocumentState(
+  history: DocumentHistory,
+  next: SnapDocument,
+  options?: PushDocumentStateOptions,
+): DocumentHistory {
+  return pushHistoryState(history, next, options);
+}
+
+export function undoDocument(history: DocumentHistory): DocumentHistory {
+  return undoHistory(history);
+}
+
+export function redoDocument(history: DocumentHistory): DocumentHistory {
+  return redoHistory(history);
+}
+
+export function canUndo(history: DocumentHistory): boolean {
+  return canUndoHistory(history);
+}
+
+export function canRedo(history: DocumentHistory): boolean {
+  return canRedoHistory(history);
 }
 
 export function resetDocumentHistory(
   doc: SnapDocument,
   maxDepth = DEFAULT_MAX_DEPTH,
 ): DocumentHistory {
-  return createDocumentHistory(doc, maxDepth);
+  return resetHistory(doc, maxDepth);
 }

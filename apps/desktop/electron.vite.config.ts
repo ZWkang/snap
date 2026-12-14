@@ -36,6 +36,8 @@ export default defineConfig({
           pin: resolve("src/renderer/pin.html"),
           preview: resolve("src/renderer/preview.html"),
           guide: resolve("src/renderer/guide.html"),
+          recordingBorder: resolve("src/renderer/recording-border.html"),
+          recordingHud: resolve("src/renderer/recording-hud.html"),
         },
       },
     },

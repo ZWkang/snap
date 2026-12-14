@@ -1,4 +1,18 @@
-import type { CaptureMode, Rect, SnapDocument } from "@snap/core";
+import type {
+  CaptureMode,
+  MediaKind,
+  RecordingAudioConfig,
+  RecordingCountdownSeconds,
+  RecordingFormat,
+  RecordingFps,
+  RecordingPreferences,
+  RecordingSessionState,
+  RecordingTarget,
+  Rect,
+  SnapDocument,
+  VideoExportPreset,
+  VideoProjectDocument,
+} from "@snap/core";
 
 export const IPC_CHANNELS = {
   ping: "app:ping",
@@ -31,6 +45,43 @@ export const IPC_CHANNELS = {
   studioOpenItem: "studio:open-item",
   studioCaptureCreated: "studio:capture-created",
   studioHistoryChanged: "studio:history-changed",
+  studioGetVideoDocument: "studio:get-video-document",
+  studioSaveVideoDocument: "studio:save-video-document",
+  studioExportVideo: "studio:export-video",
+  studioCancelExport: "studio:cancel-export",
+  studioExportProgress: "studio:export-progress",
+  studioExtractVideoFrame: "studio:extract-video-frame",
+  studioGetStorageStats: "studio:get-storage-stats",
+  studioPruneRecordings: "studio:prune-recordings",
+  studioListRecoverableRecordings: "studio:list-recoverable-recordings",
+  studioRecoverRecording: "studio:recover-recording",
+  studioDiscardRecoverableRecording: "studio:discard-recoverable-recording",
+  studioOpenQuickLook: "studio:open-quick-look",
+  recordingListAudioDevices: "recording:list-audio-devices",
+  recordingGetPreferences: "recording:get-preferences",
+  recordingUpdatePreferences: "recording:update-preferences",
+  recordingTestMicStart: "recording:test-mic-start",
+  recordingTestMicStop: "recording:test-mic-stop",
+  recordingStartSelection: "recording:start-selection",
+  recordingBridgeFromScreenshot: "recording:bridge-from-screenshot",
+  recordingRevertToScreenshot: "recording:revert-to-screenshot",
+  recordingEnterArranging: "recording:enter-arranging",
+  recordingResumeFromArranging: "recording:resume-from-arranging",
+  recordingCancelArranging: "recording:cancel-arranging",
+  recordingBegin: "recording:begin",
+  recordingPause: "recording:pause",
+  recordingResume: "recording:resume",
+  recordingStop: "recording:stop",
+  recordingRestart: "recording:restart",
+  recordingDiscard: "recording:discard",
+  recordingToggleMicMute: "recording:toggle-mic-mute",
+  recordingToggleSysAudioMute: "recording:toggle-sys-audio-mute",
+  recordingGetState: "recording:get-state",
+  recordingHudMoveBy: "recording:hud-move-by",
+  recordingHudSetCollapsed: "recording:hud-set-collapsed",
+  recordingStateChanged: "recording:state-changed",
+  recordingMeter: "recording:meter",
+  recordingToast: "recording:toast",
   pinCreate: "pin:create",
   pinUpdate: "pin:update",
   pinClose: "pin:close",
@@ -59,9 +110,15 @@ export const DEFAULT_HOTKEYS = {
   area: "Control+Shift+A",
   fullscreen: "Control+Shift+F",
   ocr: "Control+Shift+O",
+  record: "Control+Shift+V",
   togglePins: "Control+Shift+H",
   togglePinClickThrough: "Control+Shift+T",
   openLibrary: "Control+Shift+L",
+} as const;
+
+export const RECORDING_DYNAMIC_HOTKEYS = {
+  pauseResume: "Control+Shift+K",
+  discard: "Control+Shift+X",
 } as const;
 
 export interface AppVersions {
@@ -86,12 +143,35 @@ export interface CapturePermissions {
   readonly isPackaged: boolean;
 }
 
+export interface AudioDeviceInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly isDefault: boolean;
+  readonly isBuiltIn: boolean;
+}
+
+export interface AudioDevicesSnapshot {
+  readonly inputs: readonly AudioDeviceInfo[];
+  readonly outputs: readonly AudioDeviceInfo[];
+  readonly echoRisk: boolean;
+}
+
+export interface NativeRecordingPermissions {
+  readonly screen: ScreenPermissionState;
+  readonly microphone: ScreenPermissionState;
+  readonly macOsVersion: string;
+  readonly supportsSystemAudio: boolean;
+  readonly supportsNativeMicrophone: boolean;
+}
+
 export interface WindowSnapTarget {
   readonly windowId: number;
   readonly appName: string;
   readonly title: string;
   readonly bounds: Rect;
 }
+
+export type OverlayIntent = "still" | "motion";
 
 export interface OverlayPreparePayload {
   readonly sessionId: string;
@@ -107,6 +187,11 @@ export interface OverlayPreparePayload {
   readonly safeTopInset: number;
   readonly isFocusedDisplay: boolean;
   readonly initialAction?: "default" | "ocr";
+  readonly intent?: OverlayIntent;
+  readonly initialSelection?: Rect | null;
+  readonly initialRecordingPrefs?: RecordingPreferences;
+  readonly lastRecordingSelection?: RecordingTarget | null;
+  readonly bridgedFromFrozenStill?: boolean;
 }
 
 export type CaptureCommitAction = "copy" | "save" | "studio" | "pin" | "ocr";
@@ -140,6 +225,15 @@ export interface CaptureItemSummary {
   readonly windowTitle?: string;
   readonly ocrText?: string;
   readonly tags: readonly string[];
+  readonly mediaKind?: MediaKind;
+  readonly mediaUrl?: string;
+  readonly posterUrl?: string;
+  readonly durationMs?: number;
+  readonly fps?: number;
+  readonly codec?: string;
+  readonly hasSystemAudio?: boolean;
+  readonly hasMicAudio?: boolean;
+  readonly hasVideoEdits?: boolean;
 }
 
 export interface CaptureCommitResult {
@@ -179,9 +273,151 @@ export interface PinWindowState {
   readonly clickThrough: boolean;
 }
 
+export type PreviewChipAction =
+  | "pin"
+  | "studio"
+  | "copy"
+  | "ocr"
+  | "delete"
+  | "compress-pr"
+  | "convert-gif"
+  | "copy-path"
+  | "reveal";
+
+export interface PreviewChipFinalizingJob {
+  readonly jobId: string;
+  readonly label: string;
+  readonly progress: number | null;
+  readonly cancellable?: boolean;
+}
+
 export interface PreviewChipPayload {
   readonly item: CaptureItemSummary;
   readonly badgeText: string;
+  readonly mediaKind?: MediaKind;
+  readonly posterUrl?: string;
+  readonly mediaUrl?: string;
+  readonly durationMs?: number;
+  readonly finalizingJob?: PreviewChipFinalizingJob | null;
+}
+
+export interface StartRecordingSelectionOptions {
+  readonly initialTarget?: RecordingTarget | null;
+  readonly format?: RecordingFormat;
+  readonly bridgedFromFrozenStill?: boolean;
+}
+
+export interface BridgeFromScreenshotRequest {
+  readonly sessionId: string;
+  readonly displayId: number;
+  readonly selection: Rect;
+  readonly scaleFactor: number;
+  readonly windowTarget?: WindowSnapTarget | null;
+}
+
+export interface BeginRecordingRequest {
+  readonly target: RecordingTarget;
+  readonly format: RecordingFormat;
+  readonly fps: RecordingFps;
+  readonly countdownSeconds: RecordingCountdownSeconds;
+  readonly audio: Pick<
+    RecordingAudioConfig,
+    "captureSystemAudio" | "captureMicrophone" | "microphoneDeviceId"
+  >;
+}
+
+export interface RecordingStateSnapshot extends RecordingSessionState {
+  readonly displayBounds?: Rect;
+  readonly targetAppName?: string;
+  readonly targetWindowTitle?: string;
+  readonly registeredHotkeys?: {
+    readonly record: boolean;
+    readonly pauseResume: boolean;
+    readonly discard: boolean;
+  };
+  readonly micTestActive?: boolean;
+  readonly finalizingProgress?: number | null;
+}
+
+export interface RecordingMeterPayload {
+  readonly sessionId: string | null;
+  readonly elapsedMs: number;
+  readonly micRms: number;
+  readonly sysRms: number;
+  readonly bytesWritten: number;
+}
+
+export type RecordingToastTone = "info" | "warning" | "error";
+
+export interface RecordingToastAction {
+  readonly id: "resume" | "open-settings" | "reveal" | "dismiss";
+  readonly label: string;
+}
+
+export interface RecordingToastPayload {
+  readonly id: string;
+  readonly tone: RecordingToastTone;
+  readonly title: string;
+  readonly detail?: string;
+  readonly durationMs?: number;
+  readonly action?: RecordingToastAction;
+}
+
+export interface VideoExportRequest {
+  readonly itemId: string;
+  readonly preset: VideoExportPreset;
+  readonly mode: "save" | "copy" | "library";
+  readonly document?: VideoProjectDocument;
+  readonly jobId?: string;
+}
+
+export interface VideoExportResult {
+  readonly ok: boolean;
+  readonly jobId?: string;
+  readonly item?: CaptureItemSummary;
+  readonly outputPath?: string | null;
+  readonly byteSize?: number;
+  readonly cancelled?: boolean;
+  readonly error?: string;
+}
+
+export interface VideoExportProgressPayload {
+  readonly jobId: string;
+  readonly itemId: string;
+  readonly preset: VideoExportPreset;
+  readonly progress: number;
+  readonly stage?: string;
+  readonly status: "running" | "done" | "error" | "cancelled";
+  readonly outputPath?: string | null;
+  readonly error?: string;
+}
+
+export interface ExtractVideoFrameOptions {
+  readonly action?: "studio" | "pin" | "copy";
+}
+
+export interface StorageQuotaStats {
+  readonly imageCount: number;
+  readonly imageBytes: number;
+  readonly recordingCount: number;
+  readonly recordingBytes: number;
+  readonly recordingQuotaBytes: number;
+  readonly recordingRetentionDays: number;
+  readonly diskFreeBytes: number | null;
+  readonly diskLowWarning: boolean;
+}
+
+export interface PruneRecordingsOptions {
+  readonly targetBytes?: number;
+  readonly maxAgeDays?: number;
+}
+
+export interface RecoverableRecordingInfo {
+  readonly id: string;
+  readonly stagingPath: string;
+  readonly createdAt: string;
+  readonly byteSize: number;
+  readonly estimatedDurationMs?: number;
 }
 
 export type PermissionGuidePhase = "intro" | "companion" | "granted";
@@ -196,6 +432,7 @@ export interface PermissionGuideState {
 export interface DesktopApi {
   readonly versions: AppVersions;
   readonly hotkeys: typeof DEFAULT_HOTKEYS;
+  readonly recordingHotkeys: typeof RECORDING_DYNAMIC_HOTKEYS;
   ping(): Promise<string>;
   capture: {
     start(
@@ -217,6 +454,43 @@ export interface DesktopApi {
     onPrepare(listener: (payload: OverlayPreparePayload) => void): () => void;
     onReset(listener: () => void): () => void;
     notifyFrameReady(sessionId: string, displayId: number): void;
+  };
+  recording: {
+    listAudioDevices(): Promise<AudioDevicesSnapshot>;
+    getPreferences(): Promise<RecordingPreferences>;
+    updatePreferences(patch: Partial<RecordingPreferences>): Promise<RecordingPreferences>;
+    testMicStart(deviceId?: string | null): Promise<{ ok: boolean; error?: string }>;
+    testMicStop(): Promise<void>;
+    startSelection(
+      options?: StartRecordingSelectionOptions,
+    ): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }>;
+    bridgeFromScreenshot(
+      request: BridgeFromScreenshotRequest,
+    ): Promise<{ ok: boolean; error?: string }>;
+    revertToScreenshot(): Promise<{ ok: boolean; error?: string }>;
+    enterArranging(pendingSelection?: RecordingTarget | null): Promise<{ ok: boolean }>;
+    resumeFromArranging(): Promise<{ ok: boolean }>;
+    cancelArranging(): Promise<void>;
+    begin(
+      request: BeginRecordingRequest,
+    ): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }>;
+    pause(): Promise<{ ok: boolean }>;
+    resume(): Promise<{ ok: boolean }>;
+    stop(): Promise<{ ok: boolean; item?: CaptureItemSummary; error?: string }>;
+    restart(): Promise<{ ok: boolean; error?: string }>;
+    discard(force?: boolean): Promise<{
+      ok: boolean;
+      needsConfirm?: boolean;
+      confirmExpiresAtMs?: number;
+    }>;
+    toggleMicMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
+    toggleSysAudioMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
+    getState(): Promise<RecordingStateSnapshot>;
+    hudMoveBy(dx: number, dy: number): void;
+    hudSetCollapsed(collapsed: boolean): Promise<void>;
+    onStateChanged(listener: (snapshot: RecordingStateSnapshot) => void): () => void;
+    onMeter(listener: (meter: RecordingMeterPayload) => void): () => void;
+    onToast(listener: (toast: RecordingToastPayload) => void): () => void;
   };
   studio: {
     listRecent(query?: string): Promise<readonly CaptureItemSummary[]>;
@@ -250,6 +524,31 @@ export interface DesktopApi {
       suggestedName?: string,
     ): Promise<{ ok: boolean; savedPath?: string | null; cancelled?: boolean }>;
     revealPath(filePath: string): Promise<void>;
+    getVideoDocument(
+      itemId: string,
+    ): Promise<{ item: CaptureItemSummary; document: VideoProjectDocument } | null>;
+    saveVideoDocument(
+      itemId: string,
+      document: VideoProjectDocument,
+    ): Promise<{ ok: boolean; item?: CaptureItemSummary }>;
+    exportVideo(request: VideoExportRequest): Promise<VideoExportResult>;
+    cancelExport(jobId: string): Promise<{ ok: boolean }>;
+    onExportProgress(listener: (event: VideoExportProgressPayload) => void): () => void;
+    extractVideoFrame(
+      itemId: string,
+      timeMs: number,
+      options?: ExtractVideoFrameOptions,
+    ): Promise<{ ok: boolean; item?: CaptureItemSummary; error?: string }>;
+    getStorageStats(): Promise<StorageQuotaStats>;
+    pruneRecordings(
+      options?: PruneRecordingsOptions,
+    ): Promise<{ ok: boolean; removedCount: number; freedBytes: number }>;
+    listRecoverableRecordings(): Promise<readonly RecoverableRecordingInfo[]>;
+    recoverRecording(
+      recoverableId: string,
+    ): Promise<{ ok: boolean; item?: CaptureItemSummary; error?: string }>;
+    discardRecoverableRecording(recoverableId: string): Promise<{ ok: boolean }>;
+    openQuickLook(itemId: string): Promise<{ ok: boolean; error?: string }>;
     onCaptureCreated(listener: (item: CaptureItemSummary) => void): () => void;
     onHistoryChanged(listener: () => void): () => void;
     onOpenItem(listener: (itemId: string) => void): () => void;
@@ -273,10 +572,7 @@ export interface DesktopApi {
   preview: {
     dismiss(): Promise<void>;
     startDrag(itemId: string): void;
-    performAction(
-      itemId: string,
-      action: "pin" | "studio" | "copy" | "ocr" | "delete",
-    ): Promise<void>;
+    performAction(itemId: string, action: PreviewChipAction): Promise<void>;
     onShow(listener: (payload: PreviewChipPayload) => void): () => void;
   };
   guide: {

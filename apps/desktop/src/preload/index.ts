@@ -1,16 +1,35 @@
-import type { CaptureMode, Rect, SnapDocument } from "@snap/core";
+import type {
+  CaptureMode,
+  RecordingPreferences,
+  RecordingTarget,
+  Rect,
+  SnapDocument,
+  VideoProjectDocument,
+} from "@snap/core";
 import { contextBridge, ipcRenderer } from "electron";
 import {
   DEFAULT_HOTKEYS,
   IPC_CHANNELS,
+  RECORDING_DYNAMIC_HOTKEYS,
+  type BeginRecordingRequest,
+  type BridgeFromScreenshotRequest,
   type CaptureCommitRequest,
   type CaptureItemSummary,
   type CapturePermissions,
   type DesktopApi,
+  type ExtractVideoFrameOptions,
   type OverlayPreparePayload,
   type PermissionGuideState,
   type PinWindowState,
+  type PreviewChipAction,
   type PreviewChipPayload,
+  type PruneRecordingsOptions,
+  type RecordingMeterPayload,
+  type RecordingStateSnapshot,
+  type RecordingToastPayload,
+  type StartRecordingSelectionOptions,
+  type VideoExportProgressPayload,
+  type VideoExportRequest,
 } from "../shared/ipc";
 
 function subscribeIpc<T>(channel: string, listener: (payload: T) => void): () => void {
@@ -40,6 +59,7 @@ const desktopApi: DesktopApi = {
     node: process.versions.node,
   },
   hotkeys: DEFAULT_HOTKEYS,
+  recordingHotkeys: RECORDING_DYNAMIC_HOTKEYS,
   ping: () => ipcRenderer.invoke(IPC_CHANNELS.ping),
   capture: {
     start: (mode: CaptureMode = "area", initialAction: "default" | "ocr" = "default") =>
@@ -69,6 +89,47 @@ const desktopApi: DesktopApi = {
       ipcRenderer.send(IPC_CHANNELS.overlayFrameReady, { sessionId, displayId });
     },
   },
+  recording: {
+    listAudioDevices: () => ipcRenderer.invoke(IPC_CHANNELS.recordingListAudioDevices),
+    getPreferences: () => ipcRenderer.invoke(IPC_CHANNELS.recordingGetPreferences),
+    updatePreferences: (patch: Partial<RecordingPreferences>) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingUpdatePreferences, patch),
+    testMicStart: (deviceId?: string | null) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingTestMicStart, deviceId),
+    testMicStop: () => ipcRenderer.invoke(IPC_CHANNELS.recordingTestMicStop),
+    startSelection: (options?: StartRecordingSelectionOptions) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingStartSelection, options),
+    bridgeFromScreenshot: (request: BridgeFromScreenshotRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingBridgeFromScreenshot, request),
+    revertToScreenshot: () => ipcRenderer.invoke(IPC_CHANNELS.recordingRevertToScreenshot),
+    enterArranging: (pendingSelection?: RecordingTarget | null) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingEnterArranging, pendingSelection),
+    resumeFromArranging: () => ipcRenderer.invoke(IPC_CHANNELS.recordingResumeFromArranging),
+    cancelArranging: () => ipcRenderer.invoke(IPC_CHANNELS.recordingCancelArranging),
+    begin: (request: BeginRecordingRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingBegin, request),
+    pause: () => ipcRenderer.invoke(IPC_CHANNELS.recordingPause),
+    resume: () => ipcRenderer.invoke(IPC_CHANNELS.recordingResume),
+    stop: () => ipcRenderer.invoke(IPC_CHANNELS.recordingStop),
+    restart: () => ipcRenderer.invoke(IPC_CHANNELS.recordingRestart),
+    discard: (force?: boolean) => ipcRenderer.invoke(IPC_CHANNELS.recordingDiscard, force),
+    toggleMicMute: (muted?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingToggleMicMute, muted),
+    toggleSysAudioMute: (muted?: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingToggleSysAudioMute, muted),
+    getState: () => ipcRenderer.invoke(IPC_CHANNELS.recordingGetState),
+    hudMoveBy: (dx: number, dy: number) => {
+      ipcRenderer.send(IPC_CHANNELS.recordingHudMoveBy, { dx, dy });
+    },
+    hudSetCollapsed: (collapsed: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingHudSetCollapsed, collapsed),
+    onStateChanged: (listener: (snapshot: RecordingStateSnapshot) => void) =>
+      subscribeIpc(IPC_CHANNELS.recordingStateChanged, listener),
+    onMeter: (listener: (meter: RecordingMeterPayload) => void) =>
+      subscribeIpc(IPC_CHANNELS.recordingMeter, listener),
+    onToast: (listener: (toast: RecordingToastPayload) => void) =>
+      subscribeIpc(IPC_CHANNELS.recordingToast, listener),
+  },
   studio: {
     listRecent: (query?: string) => ipcRenderer.invoke(IPC_CHANNELS.studioListRecent, query),
     getDocument: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioGetDocument, itemId),
@@ -86,6 +147,27 @@ const desktopApi: DesktopApi = {
     saveBytes: (pngBytes: Uint8Array, suggestedName?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.studioSaveBytes, pngBytes, suggestedName),
     revealPath: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.studioRevealPath, filePath),
+    getVideoDocument: (itemId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioGetVideoDocument, itemId),
+    saveVideoDocument: (itemId: string, document: VideoProjectDocument) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioSaveVideoDocument, itemId, document),
+    exportVideo: (request: VideoExportRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioExportVideo, request),
+    cancelExport: (jobId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioCancelExport, jobId),
+    onExportProgress: (listener: (event: VideoExportProgressPayload) => void) =>
+      subscribeIpc(IPC_CHANNELS.studioExportProgress, listener),
+    extractVideoFrame: (itemId: string, timeMs: number, options?: ExtractVideoFrameOptions) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioExtractVideoFrame, itemId, timeMs, options),
+    getStorageStats: () => ipcRenderer.invoke(IPC_CHANNELS.studioGetStorageStats),
+    pruneRecordings: (options?: PruneRecordingsOptions) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioPruneRecordings, options),
+    listRecoverableRecordings: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioListRecoverableRecordings),
+    recoverRecording: (recoverableId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioRecoverRecording, recoverableId),
+    discardRecoverableRecording: (recoverableId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioDiscardRecoverableRecording, recoverableId),
+    openQuickLook: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioOpenQuickLook, itemId),
     onCaptureCreated: (listener: (item: CaptureItemSummary) => void) =>
       subscribeIpc(IPC_CHANNELS.studioCaptureCreated, listener),
     onHistoryChanged: (listener: () => void) =>
@@ -111,7 +193,7 @@ const desktopApi: DesktopApi = {
     startDrag: (itemId: string) => {
       ipcRenderer.send(IPC_CHANNELS.previewStartDrag, itemId);
     },
-    performAction: (itemId: string, action: "pin" | "studio" | "copy" | "ocr" | "delete") =>
+    performAction: (itemId: string, action: PreviewChipAction) =>
       ipcRenderer.invoke(IPC_CHANNELS.previewAction, itemId, action),
     onShow: (listener: (payload: PreviewChipPayload) => void) =>
       subscribeIpc(IPC_CHANNELS.previewShow, listener),
