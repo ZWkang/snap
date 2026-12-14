@@ -1,4 +1,4 @@
-import { nativeImage } from "electron";
+import { nativeImage, nativeTheme } from "electron";
 
 function clampByte(value: number): number {
   return Math.max(0, Math.min(255, Math.round(value)));
@@ -115,6 +115,80 @@ export function createTrayIcon(): Electron.NativeImage {
     icon.setTemplateImage(true);
   }
   return icon;
+}
+
+/**
+ * Compact 18x18pt (@2x Retina 36x36px) menu bar icon for active recording / paused state.
+ * Renders monochrome viewfinder strokes + a high-contrast red (recording) or amber (paused)
+ * status dot badge without calling tray.setTitle() so the menu bar never widens near the notch.
+ */
+export function createRecordingTrayIcon(paused = false): Electron.NativeImage {
+  const size = 36;
+  const buffer = Buffer.alloc(size * size * 4);
+  const darkMenuBar = nativeTheme.shouldUseDarkColors;
+  const fg = darkMenuBar ? 250 : 18;
+  const halo = darkMenuBar ? 12 : 250;
+
+  // High-contrast status dot badge (bottom-right quadrant)
+  const badgeCx = 26.5;
+  const badgeCy = 26.5;
+  const badgeRadius = 6.2;
+  const haloRadius = 8.0;
+  // RGB for #ef4444 (red) or #f59e0b (amber)
+  const dotR = paused ? 245 : 239;
+  const dotG = paused ? 158 : 68;
+  const dotB = paused ? 11 : 68;
+
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const px = x + 0.5;
+      const py = y + 0.5;
+
+      const baseCov = viewfinderCoverage(px, py, size, 6.5, 6.5, 1.55, 2.2);
+      const distToBadge = Math.hypot(px - badgeCx, py - badgeCy);
+      const haloCov = Math.max(0, Math.min(1, 0.5 - (distToBadge - haloRadius)));
+      const dotCov = Math.max(0, Math.min(1, 0.5 - (distToBadge - badgeRadius)));
+
+      // Composite: base viewfinder -> subtle contrast halo -> crisp status dot
+      let r = fg;
+      let g = fg;
+      let b = fg;
+      let a = baseCov;
+
+      if (haloCov > 0) {
+        const outA = haloCov * 0.85 + a * (1 - haloCov * 0.85);
+        if (outA > 0) {
+          r = (halo * haloCov * 0.85 + r * a * (1 - haloCov * 0.85)) / outA;
+          g = (halo * haloCov * 0.85 + g * a * (1 - haloCov * 0.85)) / outA;
+          b = (halo * haloCov * 0.85 + b * a * (1 - haloCov * 0.85)) / outA;
+          a = outA;
+        }
+      }
+
+      if (dotCov > 0) {
+        const outA = dotCov + a * (1 - dotCov);
+        if (outA > 0) {
+          r = (dotR * dotCov + r * a * (1 - dotCov)) / outA;
+          g = (dotG * dotCov + g * a * (1 - dotCov)) / outA;
+          b = (dotB * dotCov + b * a * (1 - dotCov)) / outA;
+          a = outA;
+        }
+      }
+
+      const offset = (y * size + x) * 4;
+      // Electron createFromBitmap uses premultiplied BGRA on macOS
+      buffer[offset] = clampByte(b * a);
+      buffer[offset + 1] = clampByte(g * a);
+      buffer[offset + 2] = clampByte(r * a);
+      buffer[offset + 3] = clampByte(a * 255);
+    }
+  }
+
+  return nativeImage.createFromBitmap(buffer, {
+    width: size,
+    height: size,
+    scaleFactor: 2,
+  });
 }
 
 /**

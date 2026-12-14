@@ -1,6 +1,12 @@
 import { fileURLToPath } from "node:url";
+import type { RecordingPreferences, RecordingTarget } from "@snap/core";
 import { app, BrowserWindow, screen, type Display } from "electron";
-import { IPC_CHANNELS, type OverlayPreparePayload } from "../shared/ipc";
+import {
+  IPC_CHANNELS,
+  type BridgeFromScreenshotRequest,
+  type OverlayPreparePayload,
+} from "../shared/ipc";
+import { collectCgWindowIds } from "./recording/window-id";
 
 interface OverlaySlot {
   readonly displayId: number;
@@ -8,10 +14,17 @@ interface OverlaySlot {
   loaded: boolean;
 }
 
+interface SavedStillOverlayState {
+  readonly sessionId: string;
+  readonly payloads: readonly OverlayPreparePayload[];
+  readonly focusedDisplayId: number;
+}
+
 export class OverlayPool {
   private readonly slots = new Map<number, OverlaySlot>();
   private readonly pendingReady = new Map<string, () => void>();
   private activeSessionId: string | null = null;
+  private savedStillState: SavedStillOverlayState | null = null;
   private disposed = false;
 
   init(): void {
@@ -47,6 +60,62 @@ export class OverlayPool {
       }
       this.createSlot(display);
     }
+  }
+
+  getWindowIds(): readonly number[] {
+    return collectCgWindowIds(Array.from(this.slots.values(), (slot) => slot.window));
+  }
+
+  broadcastToAll(channel: string, payload: unknown): void {
+    for (const slot of this.slots.values()) {
+      if (!slot.loaded || slot.window.isDestroyed()) continue;
+      slot.window.webContents.send(channel, payload);
+    }
+  }
+
+  hasSavedStillState(): boolean {
+    return this.savedStillState !== null;
+  }
+
+  consumeSavedStillSessionId(): string | null {
+    const sessionId = this.savedStillState?.sessionId ?? null;
+    this.savedStillState = null;
+    return sessionId;
+  }
+
+  async bridgeToMotion(
+    request: BridgeFromScreenshotRequest,
+    prefs: RecordingPreferences,
+    lastSelection: RecordingTarget | null,
+  ): Promise<boolean> {
+    const saved = this.savedStillState;
+    if (!saved || saved.payloads.length === 0) {
+      return false;
+    }
+
+    const motionPayloads: OverlayPreparePayload[] = saved.payloads.map((payload) => ({
+      ...payload,
+      imageUrl: "",
+      intent: "motion",
+      initialSelection: payload.displayId === request.displayId ? request.selection : null,
+      initialRecordingPrefs: prefs,
+      lastRecordingSelection: lastSelection,
+      bridgedFromFrozenStill: true,
+    }));
+
+    // Keep savedStillState intact so revertToStill() can restore frozen frames losslessly
+    await this.prepareAndShowInternal(motionPayloads, request.displayId, false);
+    return true;
+  }
+
+  async revertToStill(): Promise<boolean> {
+    const saved = this.savedStillState;
+    if (!saved || saved.payloads.length === 0) {
+      return false;
+    }
+
+    await this.prepareAndShowInternal(saved.payloads, saved.focusedDisplayId, false);
+    return true;
   }
 
   private createSlot(display: Display): OverlaySlot {
@@ -130,11 +199,33 @@ export class OverlayPool {
     payloads: readonly OverlayPreparePayload[],
     focusedDisplayId: number,
   ): Promise<void> {
+    await this.prepareAndShowInternal(payloads, focusedDisplayId, true);
+  }
+
+  private async prepareAndShowInternal(
+    payloads: readonly OverlayPreparePayload[],
+    focusedDisplayId: number,
+    updateSavedStill: boolean,
+  ): Promise<void> {
     this.syncDisplays();
     const sessionId = payloads[0]?.sessionId ?? null;
     this.activeSessionId = sessionId;
 
+    const isMotion = payloads[0]?.intent === "motion";
+    if (updateSavedStill) {
+      if (!isMotion && sessionId) {
+        this.savedStillState = {
+          sessionId,
+          payloads,
+          focusedDisplayId,
+        };
+      } else {
+        this.savedStillState = null;
+      }
+    }
+
     const waitTasks: Promise<void>[] = [];
+    const readyTimeoutMs = isMotion ? 160 : 700;
 
     for (const payload of payloads) {
       const slot = this.slots.get(payload.displayId);
@@ -161,7 +252,7 @@ export class OverlayPool {
         const timer = setTimeout(() => {
           this.pendingReady.delete(readyKey);
           resolve();
-        }, 700);
+        }, readyTimeoutMs);
 
         this.pendingReady.set(readyKey, () => {
           clearTimeout(timer);
@@ -223,6 +314,7 @@ export class OverlayPool {
 
   destroyAll(): void {
     this.disposed = true;
+    this.savedStillState = null;
     screen.removeListener("display-added", this.handleDisplayChange);
     screen.removeListener("display-removed", this.handleDisplayChange);
     screen.removeListener("display-metrics-changed", this.handleDisplayChange);

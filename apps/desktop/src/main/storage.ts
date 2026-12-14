@@ -1,25 +1,74 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { createSnapDocument, type SnapDocument, type SnapDocumentSource } from "@snap/core";
-import { app } from "electron";
-import type { CaptureItemSummary } from "../shared/ipc";
-import { MEDIA_SCHEME } from "./protocol";
+import {
+  access,
+  copyFile,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  statfs,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
+import {
+  createSnapDocument,
+  createVideoProjectDocument,
+  hasVideoEdits,
+  isVideoAsset,
+  normalizeMediaKind,
+  RECORDING_LIMITS,
+  type MediaKind,
+  type SnapDocument,
+  type SnapDocumentSource,
+  type VideoExportPreset,
+  type VideoProjectDocument,
+  type VideoProjectSource,
+  type VideoTrimRange,
+} from "@snap/core";
+import type {
+  CaptureItemSummary,
+  PruneRecordingsOptions,
+  RecoverableRecordingInfo,
+  StorageQuotaStats,
+} from "../shared/ipc";
+import { MEDIA_SCHEME, type MediaFileResolver, type MediaVariant } from "./protocol-core";
 
 const DEFAULT_MAX_AGE_DAYS = 30;
 const DEFAULT_MAX_ITEMS = 500;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const SAFE_ITEM_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+const SAFE_EXPORTED_FILENAME_PATTERN = /^exported\.(mp4|gif|mov|webm)$/i;
 
-interface LibraryIndexFile {
-  readonly version: 1;
+interface LibraryIndexFileV2 {
+  readonly version: 2;
   readonly items: readonly CaptureItemSummary[];
+  readonly exportedVariants?: Readonly<Record<string, string>>;
+}
+
+export interface StatFsResult {
+  readonly bavail: number;
+  readonly bsize: number;
+}
+
+export interface DiskSpaceStatus {
+  readonly available: boolean;
+  readonly freeBytes: number | null;
+  readonly canStartRecording: boolean;
+  readonly lowSpaceWarning: boolean;
+  readonly mustForceStop: boolean;
 }
 
 export interface CaptureLibraryStoreOptions {
-  readonly baseDir?: string;
+  readonly baseDir?: string | (() => string);
   readonly maxAgeDays?: number;
   readonly maxItems?: number;
+  readonly recordingMaxAgeDays?: number;
+  readonly recordingMaxBytes?: number;
+  readonly now?: () => number;
+  readonly statfsFn?: (path: string) => Promise<StatFsResult>;
 }
 
 export interface CreateCaptureItemInput {
@@ -31,6 +80,54 @@ export interface CreateCaptureItemInput {
   readonly appName?: string;
   readonly windowTitle?: string;
   readonly ocrText?: string;
+}
+
+export interface CreateVideoItemInput {
+  readonly id?: string;
+  readonly mediaKind?: "video" | "gif";
+  readonly sourceVideoPath: string;
+  readonly sourcePosterPath?: string | null;
+  readonly sourceExportedPath?: string | null;
+  readonly moveSource?: boolean;
+  readonly width: number;
+  readonly height: number;
+  readonly scaleFactor?: number;
+  readonly durationMs: number;
+  readonly fps: number;
+  readonly codec: string;
+  readonly hasSystemAudio: boolean;
+  readonly hasMicAudio: boolean;
+  readonly byteSize?: number;
+  readonly savedPath?: string | null;
+  readonly appName?: string;
+  readonly windowTitle?: string;
+  readonly exportPreset?: VideoExportPreset;
+}
+
+export interface StagingSessionPaths {
+  readonly stagingId: string;
+  readonly dirPath: string;
+  readonly rawVideoPath: string;
+  readonly posterPath: string;
+  readonly exportedGifPath: string;
+  readonly configPath: string;
+}
+
+export interface RecordExportedVariantOptions {
+  readonly mediaKind?: "video" | "gif";
+  readonly savedPath?: string | null;
+  readonly moveSource?: boolean;
+}
+
+export interface RecordExportedVariantResult {
+  readonly item: CaptureItemSummary;
+  readonly exportedPath: string;
+  readonly byteSize: number;
+}
+
+export interface PruneRecordingsResult {
+  readonly removedCount: number;
+  readonly freedBytes: number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -57,8 +154,39 @@ function buildRawImageUrl(id: string, updatedAt: string): string {
   return `${MEDIA_SCHEME}://item/${encodeURIComponent(id)}/raw?v=${encodeURIComponent(updatedAt)}`;
 }
 
-function nextTimestamp(previous?: string): string {
-  const nowMs = Date.now();
+function buildVideoUrl(id: string, updatedAt: string): string {
+  return `${MEDIA_SCHEME}://item/${encodeURIComponent(id)}/video?v=${encodeURIComponent(updatedAt)}`;
+}
+
+function buildPosterUrl(id: string, updatedAt: string): string {
+  return `${MEDIA_SCHEME}://item/${encodeURIComponent(id)}/poster?v=${encodeURIComponent(updatedAt)}`;
+}
+
+function applyItemUrls(item: CaptureItemSummary, updatedAt: string): CaptureItemSummary {
+  const mediaKind = normalizeMediaKind(item.mediaKind);
+  if (isVideoAsset(mediaKind)) {
+    const posterUrl = buildPosterUrl(item.id, updatedAt);
+    const mediaUrl = buildVideoUrl(item.id, updatedAt);
+    return {
+      ...item,
+      mediaKind,
+      updatedAt,
+      imageUrl: posterUrl,
+      rawImageUrl: posterUrl,
+      posterUrl,
+      mediaUrl,
+    };
+  }
+  return {
+    ...item,
+    mediaKind: "image",
+    updatedAt,
+    imageUrl: buildImageUrl(item.id, updatedAt),
+    rawImageUrl: buildRawImageUrl(item.id, updatedAt),
+  };
+}
+
+function nextTimestamp(nowMs: number, previous?: string): string {
   const prevMs = previous ? Date.parse(previous) : Number.NaN;
   if (Number.isFinite(prevMs) && nowMs <= prevMs) {
     return new Date(prevMs + 1).toISOString();
@@ -76,6 +204,20 @@ function compareItemsNewestFirst(a: CaptureItemSummary, b: CaptureItemSummary): 
     return updatedDiff;
   }
   return b.id.localeCompare(a.id);
+}
+
+function compareItemsLruOldestFirst(a: CaptureItemSummary, b: CaptureItemSummary): number {
+  const updatedA = Date.parse(a.updatedAt || a.createdAt);
+  const updatedB = Date.parse(b.updatedAt || b.createdAt);
+  if (Number.isFinite(updatedA) && Number.isFinite(updatedB) && updatedA !== updatedB) {
+    return updatedA - updatedB;
+  }
+  const createdA = Date.parse(a.createdAt);
+  const createdB = Date.parse(b.createdAt);
+  if (Number.isFinite(createdA) && Number.isFinite(createdB) && createdA !== createdB) {
+    return createdA - createdB;
+  }
+  return a.id.localeCompare(b.id);
 }
 
 function computeHasAnnotations(document: SnapDocument): boolean {
@@ -99,6 +241,8 @@ function normalizeSummary(raw: unknown): CaptureItemSummary | null {
   const tags = Array.isArray(raw.tags)
     ? raw.tags.filter((tag): tag is string => typeof tag === "string" && tag.length > 0)
     : [];
+  const mediaKind: MediaKind = normalizeMediaKind(raw.mediaKind);
+  const videoLike = isVideoAsset(mediaKind);
 
   const summary: CaptureItemSummary = {
     id: raw.id,
@@ -108,8 +252,10 @@ function normalizeSummary(raw: unknown): CaptureItemSummary | null {
     height: raw.height,
     scaleFactor,
     byteSize,
-    imageUrl: buildImageUrl(raw.id, updatedAt),
-    rawImageUrl: buildRawImageUrl(raw.id, updatedAt),
+    imageUrl: videoLike ? buildPosterUrl(raw.id, updatedAt) : buildImageUrl(raw.id, updatedAt),
+    rawImageUrl: videoLike
+      ? buildPosterUrl(raw.id, updatedAt)
+      : buildRawImageUrl(raw.id, updatedAt),
     savedPath,
     starred,
     hasAnnotations,
@@ -120,6 +266,19 @@ function normalizeSummary(raw: unknown): CaptureItemSummary | null {
       : {}),
     ...(typeof raw.ocrText === "string" ? { ocrText: raw.ocrText } : {}),
     tags,
+    mediaKind,
+    ...(videoLike
+      ? {
+          mediaUrl: buildVideoUrl(raw.id, updatedAt),
+          posterUrl: buildPosterUrl(raw.id, updatedAt),
+          durationMs: isFiniteNumber(raw.durationMs) && raw.durationMs >= 0 ? raw.durationMs : 0,
+          fps: isFinitePositiveNumber(raw.fps) ? raw.fps : 30,
+          codec: typeof raw.codec === "string" && raw.codec.length > 0 ? raw.codec : "h264",
+          hasSystemAudio: raw.hasSystemAudio === true,
+          hasMicAudio: raw.hasMicAudio === true,
+          hasVideoEdits: raw.hasVideoEdits === true,
+        }
+      : {}),
   };
 
   return summary;
@@ -127,22 +286,45 @@ function normalizeSummary(raw: unknown): CaptureItemSummary | null {
 
 function parseIndexEntries(raw: unknown): {
   readonly items: readonly CaptureItemSummary[];
+  readonly exportedVariants: ReadonlyMap<string, string>;
+  readonly needsMigration: boolean;
   readonly hadInvalidEntries: boolean;
 } {
   let rawItems: unknown[] | null = null;
+  let needsMigration = false;
+  const exportedVariants = new Map<string, string>();
+
   if (isRecord(raw) && Array.isArray(raw.items)) {
     rawItems = raw.items;
+    if (raw.version !== 2) {
+      needsMigration = true;
+    }
+    if (isRecord(raw.exportedVariants)) {
+      for (const [key, value] of Object.entries(raw.exportedVariants)) {
+        if (
+          isSafeItemId(key) &&
+          typeof value === "string" &&
+          SAFE_EXPORTED_FILENAME_PATTERN.test(value)
+        ) {
+          exportedVariants.set(key, value);
+        }
+      }
+    }
   } else if (Array.isArray(raw)) {
     rawItems = raw;
+    needsMigration = true;
   }
 
   if (!rawItems) {
-    return { items: [], hadInvalidEntries: true };
+    return { items: [], exportedVariants, needsMigration: true, hadInvalidEntries: true };
   }
 
   const deduped = new Map<string, CaptureItemSummary>();
   let hadInvalidEntries = false;
   for (const entry of rawItems) {
+    if (isRecord(entry) && entry.mediaKind === undefined) {
+      needsMigration = true;
+    }
     const normalized = normalizeSummary(entry);
     if (!normalized) {
       hadInvalidEntries = true;
@@ -157,6 +339,8 @@ function parseIndexEntries(raw: unknown): {
 
   return {
     items: Array.from(deduped.values()),
+    exportedVariants,
+    needsMigration,
     hadInvalidEntries,
   };
 }
@@ -187,6 +371,43 @@ function isValidSnapDocument(value: unknown): value is SnapDocument {
   return true;
 }
 
+function isValidVideoTrimRange(value: unknown): value is VideoTrimRange {
+  if (!isRecord(value)) return false;
+  return (
+    isFiniteNumber(value.startMs) &&
+    isFiniteNumber(value.endMs) &&
+    value.startMs >= 0 &&
+    value.endMs >= value.startMs
+  );
+}
+
+function isValidVideoExportPreset(value: unknown): value is VideoExportPreset {
+  return value === "mp4-original" || value === "mp4-pr-10mb" || value === "gif-compact";
+}
+
+function isValidVideoProjectDocument(value: unknown): value is VideoProjectDocument {
+  if (!isRecord(value)) return false;
+  if (value.version !== 1) return false;
+  if (!isRecord(value.source)) return false;
+  if (
+    !isFiniteNumber(value.source.durationMs) ||
+    value.source.durationMs < 0 ||
+    !isFinitePositiveNumber(value.source.width) ||
+    !isFinitePositiveNumber(value.source.height) ||
+    !isFinitePositiveNumber(value.source.fps) ||
+    typeof value.source.codec !== "string"
+  ) {
+    return false;
+  }
+  if (!isValidVideoTrimRange(value.trim)) return false;
+  if (!Array.isArray(value.cutSegments) || !value.cutSegments.every(isValidVideoTrimRange)) {
+    return false;
+  }
+  if (!isRecord(value.audio) || typeof value.audio.mute !== "boolean") return false;
+  if (!isValidVideoExportPreset(value.exportPreset)) return false;
+  return true;
+}
+
 function buildFallbackDocument(item: CaptureItemSummary): SnapDocument {
   const source: SnapDocumentSource = {
     width: item.width,
@@ -206,11 +427,40 @@ function buildFallbackDocument(item: CaptureItemSummary): SnapDocument {
   };
 }
 
+function buildFallbackVideoDocument(item: CaptureItemSummary): VideoProjectDocument {
+  const source: VideoProjectSource = {
+    durationMs: item.durationMs ?? 0,
+    width: item.width,
+    height: item.height,
+    fps: item.fps ?? 30,
+    codec: item.codec ?? "h264",
+    hasSystemAudio: item.hasSystemAudio === true,
+    hasMicAudio: item.hasMicAudio === true,
+    byteSize: item.byteSize,
+    ...(item.appName ? { appName: item.appName } : {}),
+    ...(item.windowTitle ? { windowTitle: item.windowTitle } : {}),
+  };
+  const exportPreset: VideoExportPreset =
+    normalizeMediaKind(item.mediaKind) === "gif" ? "gif-compact" : "mp4-original";
+  return createVideoProjectDocument(source, { exportPreset });
+}
+
 function matchesSearchQuery(item: CaptureItemSummary, needleLower: string): boolean {
   if (item.id.toLowerCase().includes(needleLower)) return true;
   if (item.ocrText && item.ocrText.toLowerCase().includes(needleLower)) return true;
   if (item.appName && item.appName.toLowerCase().includes(needleLower)) return true;
   if (item.windowTitle && item.windowTitle.toLowerCase().includes(needleLower)) return true;
+  const mediaKind = normalizeMediaKind(item.mediaKind);
+  if (mediaKind.includes(needleLower)) return true;
+  if (mediaKind === "video" && ("mp4".includes(needleLower) || "录屏".includes(needleLower))) {
+    return true;
+  }
+  if (mediaKind === "gif" && ("gif".includes(needleLower) || "录屏".includes(needleLower))) {
+    return true;
+  }
+  if (mediaKind === "image" && ("png".includes(needleLower) || "图片".includes(needleLower))) {
+    return true;
+  }
   for (const tag of item.tags) {
     if (tag.toLowerCase().includes(needleLower)) return true;
   }
@@ -237,25 +487,90 @@ async function writeFileAtomic(targetPath: string, data: Buffer | string): Promi
   }
 }
 
-export class CaptureLibraryStore {
-  private readonly customBaseDir: string | null;
+async function moveOrCopyFile(
+  sourcePath: string,
+  targetPath: string,
+  moveSource: boolean,
+): Promise<void> {
+  if (sourcePath === targetPath) {
+    return;
+  }
+  if (moveSource) {
+    try {
+      await rename(sourcePath, targetPath);
+      return;
+    } catch {
+      // Cross-device rename fallback: atomic copy then remove source
+    }
+  }
+  const tmpTarget = `${targetPath}.${randomUUID()}.tmp`;
+  try {
+    await copyFile(sourcePath, tmpTarget);
+    await rename(tmpTarget, targetPath);
+  } catch (error) {
+    await rm(tmpTarget, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  if (moveSource) {
+    await rm(sourcePath, { force: true }).catch(() => undefined);
+  }
+}
+
+function normalizeExportExtension(filePath: string): ".mp4" | ".gif" | ".mov" | ".webm" {
+  const ext = extname(filePath).toLowerCase();
+  if (ext === ".gif" || ext === ".mov" || ext === ".webm" || ext === ".mp4") {
+    return ext;
+  }
+  return ".mp4";
+}
+
+export class CaptureLibraryStore implements MediaFileResolver {
+  private readonly baseDirOption: string | (() => string) | null;
   private readonly maxAgeMs: number;
   private readonly maxItems: number;
+  private readonly recordingMaxAgeDays: number;
+  private readonly recordingMaxAgeMs: number;
+  private readonly recordingMaxBytes: number;
+  private readonly now: () => number;
+  private readonly statfsFn: (path: string) => Promise<StatFsResult>;
   private readonly items = new Map<string, CaptureItemSummary>();
+  private readonly exportedVariants = new Map<string, string>();
+  private readonly itemRefs = new Map<string, number>();
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(options: CaptureLibraryStoreOptions = {}) {
-    this.customBaseDir = options.baseDir ?? null;
+    this.baseDirOption = options.baseDir ?? null;
     this.maxAgeMs = Math.max(1, options.maxAgeDays ?? DEFAULT_MAX_AGE_DAYS) * MS_PER_DAY;
     this.maxItems = Math.max(1, options.maxItems ?? DEFAULT_MAX_ITEMS);
+    this.recordingMaxAgeDays = Math.max(
+      1,
+      options.recordingMaxAgeDays ?? RECORDING_LIMITS.retentionMaxAgeDays,
+    );
+    this.recordingMaxAgeMs = this.recordingMaxAgeDays * MS_PER_DAY;
+    this.recordingMaxBytes = Math.max(
+      0,
+      options.recordingMaxBytes ?? RECORDING_LIMITS.retentionMaxBytes,
+    );
+    this.now = options.now ?? (() => Date.now());
+    this.statfsFn = options.statfsFn ?? (async (target) => statfs(target));
   }
 
-  private getBaseDir(): string {
-    return this.customBaseDir ?? join(app.getPath("userData"), "library");
+  getBaseDir(): string {
+    if (typeof this.baseDirOption === "function") {
+      return this.baseDirOption();
+    }
+    if (typeof this.baseDirOption === "string" && this.baseDirOption.length > 0) {
+      return this.baseDirOption;
+    }
+    return join(tmpdir(), "snap-library");
   }
 
   private getCapturesDir(): string {
     return join(this.getBaseDir(), "captures");
+  }
+
+  private getStagingRootDir(): string {
+    return join(this.getBaseDir(), ".staging");
   }
 
   private getIndexPath(): string {
@@ -270,9 +585,32 @@ export class CaptureLibraryStore {
     return join(this.getCapturesDir(), itemId);
   }
 
+  acquireItemRef(itemId: string): number {
+    const next = (this.itemRefs.get(itemId) ?? 0) + 1;
+    this.itemRefs.set(itemId, next);
+    return next;
+  }
+
+  releaseItemRef(itemId: string): number {
+    const current = this.itemRefs.get(itemId) ?? 0;
+    if (current <= 1) {
+      this.itemRefs.delete(itemId);
+      return 0;
+    }
+    const next = current - 1;
+    this.itemRefs.set(itemId, next);
+    return next;
+  }
+
+  getItemRefCount(itemId: string): number {
+    return this.itemRefs.get(itemId) ?? 0;
+  }
+
   async init(): Promise<void> {
     await mkdir(this.getCapturesDir(), { recursive: true });
+    await mkdir(this.getStagingRootDir(), { recursive: true });
     this.items.clear();
+    this.exportedVariants.clear();
 
     const indexPath = this.getIndexPath();
     let dirty = false;
@@ -280,16 +618,19 @@ export class CaptureLibraryStore {
     try {
       const rawText = await readFile(indexPath, "utf8");
       const parsed: unknown = JSON.parse(rawText);
-      const { items, hadInvalidEntries } = parseIndexEntries(parsed);
-      if (hadInvalidEntries) {
+      const { items, exportedVariants, needsMigration, hadInvalidEntries } =
+        parseIndexEntries(parsed);
+      if (needsMigration || hadInvalidEntries) {
         dirty = true;
       }
 
       const existenceChecks = await Promise.all(
         items.map(async (item) => {
           const itemDir = this.getItemDir(item.id);
-          const renderedPath = join(itemDir, "rendered.png");
-          const exists = (await pathExists(itemDir)) && (await pathExists(renderedPath));
+          const mediaKind = normalizeMediaKind(item.mediaKind);
+          const requiredFile = isVideoAsset(mediaKind) ? "raw.mp4" : "rendered.png";
+          const exists =
+            (await pathExists(itemDir)) && (await pathExists(join(itemDir, requiredFile)));
           return { item, exists };
         }),
       );
@@ -297,6 +638,10 @@ export class CaptureLibraryStore {
       for (const { item, exists } of existenceChecks) {
         if (exists) {
           this.items.set(item.id, item);
+          const exportedName = exportedVariants.get(item.id);
+          if (exportedName) {
+            this.exportedVariants.set(item.id, exportedName);
+          }
         } else {
           dirty = true;
         }
@@ -314,7 +659,7 @@ export class CaptureLibraryStore {
 
   async createItem(input: CreateCaptureItemInput): Promise<CaptureItemSummary> {
     const id = randomUUID();
-    const now = new Date().toISOString();
+    const nowIso = new Date(this.now()).toISOString();
     const itemDir = this.getItemDir(id);
     await mkdir(itemDir, { recursive: true });
 
@@ -330,7 +675,7 @@ export class CaptureLibraryStore {
       ...(input.appName ? { appName: input.appName } : {}),
       ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
     };
-    const initialDoc = createSnapDocument(id, source, now);
+    const initialDoc = createSnapDocument(id, source, nowIso);
 
     await Promise.all([
       writeFileAtomic(join(itemDir, "raw.png"), input.pngBuffer),
@@ -340,14 +685,14 @@ export class CaptureLibraryStore {
 
     const summary: CaptureItemSummary = {
       id,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: nowIso,
+      updatedAt: nowIso,
       width: safeWidth,
       height: safeHeight,
       scaleFactor: safeScale,
       byteSize: input.pngBuffer.byteLength,
-      imageUrl: buildImageUrl(id, now),
-      rawImageUrl: buildRawImageUrl(id, now),
+      imageUrl: buildImageUrl(id, nowIso),
+      rawImageUrl: buildRawImageUrl(id, nowIso),
       savedPath: input.savedPath,
       starred: false,
       hasAnnotations: false,
@@ -356,6 +701,107 @@ export class CaptureLibraryStore {
       ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
       ...(input.ocrText !== undefined ? { ocrText: input.ocrText } : {}),
       tags: [],
+      mediaKind: "image",
+    };
+
+    this.items.set(id, summary);
+    await this.pruneRetention();
+    await this.persistIndex();
+    return summary;
+  }
+
+  async createVideoItem(input: CreateVideoItemInput): Promise<CaptureItemSummary> {
+    const id = input.id && isSafeItemId(input.id) ? input.id : randomUUID();
+    const nowIso = new Date(this.now()).toISOString();
+    const itemDir = this.getItemDir(id);
+    await mkdir(itemDir, { recursive: true });
+
+    const moveSource = input.moveSource ?? true;
+    const rawVideoPath = join(itemDir, "raw.mp4");
+    const posterPath = join(itemDir, "poster.jpg");
+    await moveOrCopyFile(input.sourceVideoPath, rawVideoPath, moveSource);
+
+    if (input.sourcePosterPath && (await pathExists(input.sourcePosterPath))) {
+      await moveOrCopyFile(input.sourcePosterPath, posterPath, moveSource);
+    }
+
+    let exportedByteSize = 0;
+    if (input.sourceExportedPath && (await pathExists(input.sourceExportedPath))) {
+      const ext = normalizeExportExtension(input.sourceExportedPath);
+      const exportedFileName = `exported${ext}`;
+      const exportedTargetPath = join(itemDir, exportedFileName);
+      await moveOrCopyFile(input.sourceExportedPath, exportedTargetPath, moveSource);
+      this.exportedVariants.set(id, exportedFileName);
+      const exportedStats = await stat(exportedTargetPath).catch(() => null);
+      if (exportedStats?.isFile()) {
+        exportedByteSize = exportedStats.size;
+      }
+    }
+
+    const videoStats = await stat(rawVideoPath).catch(() => null);
+    const rawByteSize =
+      videoStats?.isFile() && videoStats.size >= 0
+        ? videoStats.size
+        : Math.max(0, input.byteSize ?? 0);
+
+    const mediaKind: "video" | "gif" = input.mediaKind ?? "video";
+    const reportedByteSize =
+      mediaKind === "gif" && exportedByteSize > 0 ? exportedByteSize : rawByteSize;
+
+    const safeWidth = Math.max(1, Math.round(input.width));
+    const safeHeight = Math.max(1, Math.round(input.height));
+    const safeScale =
+      input.scaleFactor !== undefined && input.scaleFactor > 0 ? input.scaleFactor : 1;
+    const safeDurationMs = Math.max(0, Math.round(input.durationMs));
+    const safeFps = input.fps > 0 ? Math.round(input.fps) : 30;
+    const safeCodec = input.codec.trim() || "h264";
+
+    const docSource: VideoProjectSource = {
+      durationMs: safeDurationMs,
+      width: safeWidth,
+      height: safeHeight,
+      fps: safeFps,
+      codec: safeCodec,
+      hasSystemAudio: input.hasSystemAudio,
+      hasMicAudio: input.hasMicAudio,
+      byteSize: reportedByteSize,
+      ...(input.appName ? { appName: input.appName } : {}),
+      ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
+    };
+    const initialDoc = createVideoProjectDocument(docSource, {
+      exportPreset: input.exportPreset ?? (mediaKind === "gif" ? "gif-compact" : "mp4-original"),
+    });
+
+    await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(initialDoc, null, 2));
+
+    const posterUrl = buildPosterUrl(id, nowIso);
+    const mediaUrl = buildVideoUrl(id, nowIso);
+    const summary: CaptureItemSummary = {
+      id,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      width: safeWidth,
+      height: safeHeight,
+      scaleFactor: safeScale,
+      byteSize: reportedByteSize,
+      imageUrl: posterUrl,
+      rawImageUrl: posterUrl,
+      savedPath: input.savedPath ?? null,
+      starred: false,
+      hasAnnotations: false,
+      burnedInRedactions: false,
+      ...(input.appName ? { appName: input.appName } : {}),
+      ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
+      tags: [],
+      mediaKind,
+      mediaUrl,
+      posterUrl,
+      durationMs: safeDurationMs,
+      fps: safeFps,
+      codec: safeCodec,
+      hasSystemAudio: input.hasSystemAudio,
+      hasMicAudio: input.hasMicAudio,
+      hasVideoEdits: false,
     };
 
     this.items.set(id, summary);
@@ -383,7 +829,7 @@ export class CaptureLibraryStore {
   ): Promise<{ item: CaptureItemSummary; document: SnapDocument } | null> {
     if (!isSafeItemId(itemId)) return null;
     const item = this.items.get(itemId);
-    if (!item) return null;
+    if (!item || isVideoAsset(item)) return null;
 
     const itemDir = this.getItemDir(itemId);
     const hasRendered = await pathExists(join(itemDir, "rendered.png"));
@@ -417,7 +863,7 @@ export class CaptureLibraryStore {
   ): Promise<CaptureItemSummary | null> {
     if (!isSafeItemId(itemId)) return null;
     const existing = this.items.get(itemId);
-    if (!existing) return null;
+    if (!existing || isVideoAsset(existing)) return null;
 
     const itemDir = this.getItemDir(itemId);
     await mkdir(itemDir, { recursive: true });
@@ -434,16 +880,16 @@ export class CaptureLibraryStore {
       writeFileAtomic(join(itemDir, "rendered.png"), renderedPngBytes),
     ]);
 
-    const updatedAt = nextTimestamp(existing.updatedAt);
-    const updated: CaptureItemSummary = {
-      ...existing,
+    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+    const updated = applyItemUrls(
+      {
+        ...existing,
+        byteSize: renderedPngBytes.byteLength,
+        hasAnnotations: computeHasAnnotations(nextDocument),
+        burnedInRedactions,
+      },
       updatedAt,
-      byteSize: renderedPngBytes.byteLength,
-      imageUrl: buildImageUrl(itemId, updatedAt),
-      rawImageUrl: buildRawImageUrl(itemId, updatedAt),
-      hasAnnotations: computeHasAnnotations(nextDocument),
-      burnedInRedactions,
-    };
+    );
 
     this.items.set(itemId, updated);
     await this.persistIndex();
@@ -457,7 +903,7 @@ export class CaptureLibraryStore {
   ): Promise<CaptureItemSummary | null> {
     if (!isSafeItemId(itemId)) return null;
     const existing = this.items.get(itemId);
-    if (!existing) return null;
+    if (!existing || isVideoAsset(existing)) return null;
 
     const itemDir = this.getItemDir(itemId);
     await mkdir(itemDir, { recursive: true });
@@ -474,34 +920,149 @@ export class CaptureLibraryStore {
       writeFileAtomic(join(itemDir, "scene.json"), JSON.stringify(nextDocument, null, 2)),
     ]);
 
-    const updatedAt = nextTimestamp(existing.updatedAt);
-    const updated: CaptureItemSummary = {
-      ...existing,
+    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+    const updated = applyItemUrls(
+      {
+        ...existing,
+        byteSize: burnedPngBytes.byteLength,
+        hasAnnotations: computeHasAnnotations(nextDocument),
+        burnedInRedactions: true,
+      },
       updatedAt,
-      byteSize: burnedPngBytes.byteLength,
-      imageUrl: buildImageUrl(itemId, updatedAt),
-      rawImageUrl: buildRawImageUrl(itemId, updatedAt),
-      hasAnnotations: computeHasAnnotations(nextDocument),
-      burnedInRedactions: true,
-    };
+    );
 
     this.items.set(itemId, updated);
     await this.persistIndex();
     return updated;
   }
 
+  async getVideoDocument(
+    itemId: string,
+  ): Promise<{ item: CaptureItemSummary; document: VideoProjectDocument } | null> {
+    if (!isSafeItemId(itemId)) return null;
+    const item = this.items.get(itemId);
+    if (!item || !isVideoAsset(item)) return null;
+
+    const itemDir = this.getItemDir(itemId);
+    if (!(await pathExists(join(itemDir, "raw.mp4")))) {
+      return null;
+    }
+
+    const docPath = join(itemDir, "video.json");
+    try {
+      const rawText = await readFile(docPath, "utf8");
+      const parsed: unknown = JSON.parse(rawText);
+      if (isValidVideoProjectDocument(parsed)) {
+        return { item, document: parsed };
+      }
+    } catch {
+      // Reconstruct clean VideoProjectDocument if video.json is missing or corrupt
+    }
+
+    return { item, document: buildFallbackVideoDocument(item) };
+  }
+
+  async saveVideoDocument(
+    itemId: string,
+    document: VideoProjectDocument,
+  ): Promise<CaptureItemSummary | null> {
+    if (!isSafeItemId(itemId)) return null;
+    const existing = this.items.get(itemId);
+    if (!existing || !isVideoAsset(existing)) return null;
+
+    const itemDir = this.getItemDir(itemId);
+    await mkdir(itemDir, { recursive: true });
+
+    const normalizedDoc: VideoProjectDocument = {
+      version: 1,
+      source: {
+        ...document.source,
+        durationMs: Math.max(0, Math.round(document.source.durationMs)),
+      },
+      trim: {
+        startMs: Math.max(0, Math.round(document.trim.startMs)),
+        endMs: Math.max(0, Math.round(document.trim.endMs)),
+      },
+      cutSegments: document.cutSegments.map((seg) => ({
+        startMs: Math.max(0, Math.round(seg.startMs)),
+        endMs: Math.max(0, Math.round(seg.endMs)),
+      })),
+      audio: {
+        mute: Boolean(document.audio.mute),
+      },
+      exportPreset: document.exportPreset,
+    };
+
+    await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(normalizedDoc, null, 2));
+
+    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+    const updated = applyItemUrls(
+      {
+        ...existing,
+        hasVideoEdits: hasVideoEdits(normalizedDoc),
+      },
+      updatedAt,
+    );
+
+    this.items.set(itemId, updated);
+    await this.persistIndex();
+    return updated;
+  }
+
+  async recordExportedVariant(
+    itemId: string,
+    sourcePath: string,
+    options: RecordExportedVariantOptions = {},
+  ): Promise<RecordExportedVariantResult | null> {
+    if (!isSafeItemId(itemId)) return null;
+    const existing = this.items.get(itemId);
+    if (!existing || !isVideoAsset(existing)) return null;
+
+    const itemDir = this.getItemDir(itemId);
+    await mkdir(itemDir, { recursive: true });
+
+    const ext = normalizeExportExtension(sourcePath);
+    const fileName = `exported${ext}`;
+    const targetPath = join(itemDir, fileName);
+
+    await moveOrCopyFile(sourcePath, targetPath, options.moveSource ?? false);
+    const fileStats = await stat(targetPath);
+    const byteSize = fileStats.size;
+
+    this.exportedVariants.set(itemId, fileName);
+
+    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+    const nextMediaKind = options.mediaKind ?? existing.mediaKind ?? "video";
+    const updated = applyItemUrls(
+      {
+        ...existing,
+        mediaKind: nextMediaKind,
+        savedPath: options.savedPath !== undefined ? options.savedPath : existing.savedPath,
+      },
+      updatedAt,
+    );
+
+    this.items.set(itemId, updated);
+    await this.persistIndex();
+    return {
+      item: updated,
+      exportedPath: targetPath,
+      byteSize,
+    };
+  }
+
   async updateOcrText(itemId: string, ocrText: string): Promise<CaptureItemSummary | null> {
     const existing = this.items.get(itemId);
     if (!existing) return null;
 
-    const updatedAt = nextTimestamp(existing.updatedAt);
-    const updated: CaptureItemSummary = {
-      ...existing,
+    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+    const updated = applyItemUrls(
+      {
+        ...existing,
+        ocrText,
+      },
       updatedAt,
-      imageUrl: buildImageUrl(itemId, updatedAt),
-      rawImageUrl: buildRawImageUrl(itemId, updatedAt),
-      ocrText,
-    };
+    );
 
     this.items.set(itemId, updated);
     await this.persistIndex();
@@ -512,14 +1073,14 @@ export class CaptureLibraryStore {
     const existing = this.items.get(itemId);
     if (!existing) return null;
 
-    const updatedAt = nextTimestamp(existing.updatedAt);
-    const updated: CaptureItemSummary = {
-      ...existing,
+    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+    const updated = applyItemUrls(
+      {
+        ...existing,
+        savedPath,
+      },
       updatedAt,
-      imageUrl: buildImageUrl(itemId, updatedAt),
-      rawImageUrl: buildRawImageUrl(itemId, updatedAt),
-      savedPath,
-    };
+    );
 
     this.items.set(itemId, updated);
     await this.persistIndex();
@@ -530,14 +1091,14 @@ export class CaptureLibraryStore {
     const existing = this.items.get(itemId);
     if (!existing) return null;
 
-    const updatedAt = nextTimestamp(existing.updatedAt);
-    const updated: CaptureItemSummary = {
-      ...existing,
+    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+    const updated = applyItemUrls(
+      {
+        ...existing,
+        starred: !existing.starred,
+      },
       updatedAt,
-      imageUrl: buildImageUrl(itemId, updatedAt),
-      rawImageUrl: buildRawImageUrl(itemId, updatedAt),
-      starred: !existing.starred,
-    };
+    );
 
     this.items.set(itemId, updated);
     await this.persistIndex();
@@ -550,6 +1111,7 @@ export class CaptureLibraryStore {
     }
 
     this.items.delete(itemId);
+    this.exportedVariants.delete(itemId);
     await rm(this.getItemDir(itemId), { recursive: true, force: true }).catch(() => undefined);
     await this.persistIndex();
     return true;
@@ -565,32 +1127,279 @@ export class CaptureLibraryStore {
     }
   }
 
-  getImageFilePath(itemId: string, variant: "rendered" | "raw"): string | null {
-    if (!isSafeItemId(itemId) || !this.items.has(itemId)) {
+  async readPosterBuffer(itemId: string): Promise<Buffer | null> {
+    const filePath = this.getPosterFilePath(itemId);
+    if (!filePath) return null;
+    try {
+      return await readFile(filePath);
+    } catch {
       return null;
+    }
+  }
+
+  getImageFilePath(itemId: string, variant: "rendered" | "raw"): string | null {
+    if (!isSafeItemId(itemId)) return null;
+    const item = this.items.get(itemId);
+    if (!item) return null;
+    if (isVideoAsset(item)) {
+      return join(this.getItemDir(itemId), variant === "raw" ? "raw.mp4" : "poster.jpg");
     }
     const fileName = variant === "raw" ? "raw.png" : "rendered.png";
     return join(this.getItemDir(itemId), fileName);
   }
 
+  getPosterFilePath(itemId: string): string | null {
+    if (!isSafeItemId(itemId)) return null;
+    const item = this.items.get(itemId);
+    if (!item) return null;
+    if (isVideoAsset(item)) {
+      return join(this.getItemDir(itemId), "poster.jpg");
+    }
+    return join(this.getItemDir(itemId), "rendered.png");
+  }
+
+  getVideoFilePath(itemId: string): string | null {
+    if (!isSafeItemId(itemId)) return null;
+    const item = this.items.get(itemId);
+    if (!item || !isVideoAsset(item)) return null;
+    return join(this.getItemDir(itemId), "raw.mp4");
+  }
+
+  async getPrimaryMediaFilePath(itemId: string): Promise<string | null> {
+    if (!isSafeItemId(itemId)) return null;
+    const item = this.items.get(itemId);
+    if (!item) return null;
+    const mediaKind = normalizeMediaKind(item.mediaKind);
+    if (mediaKind === "image") {
+      return join(this.getItemDir(itemId), "rendered.png");
+    }
+    if (mediaKind === "gif") {
+      const exported = await this.resolveExportedFilePath(itemId);
+      if (exported && exported.endsWith(".gif")) {
+        return exported;
+      }
+    }
+    return join(this.getItemDir(itemId), "raw.mp4");
+  }
+
+  getExportedTargetPath(itemId: string, extension: ".mp4" | ".gif"): string | null {
+    if (!isSafeItemId(itemId) || !this.items.has(itemId)) return null;
+    return join(this.getItemDir(itemId), `exported${extension}`);
+  }
+
+  async resolveMediaFilePath(itemId: string, variant: MediaVariant): Promise<string | null> {
+    if (!isSafeItemId(itemId)) return null;
+    const item = this.items.get(itemId);
+    if (!item) return null;
+
+    const itemDir = this.getItemDir(itemId);
+    const videoLike = isVideoAsset(item);
+
+    switch (variant) {
+      case "rendered":
+        return join(itemDir, videoLike ? "poster.jpg" : "rendered.png");
+      case "raw":
+        return join(itemDir, videoLike ? "raw.mp4" : "raw.png");
+      case "frame":
+        return join(itemDir, "frame.png");
+      case "video":
+        return videoLike ? join(itemDir, "raw.mp4") : null;
+      case "poster":
+        return join(itemDir, videoLike ? "poster.jpg" : "rendered.png");
+      case "exported":
+        return this.resolveExportedFilePath(itemId);
+    }
+  }
+
+  private async resolveExportedFilePath(itemId: string): Promise<string | null> {
+    const itemDir = this.getItemDir(itemId);
+    const recorded = this.exportedVariants.get(itemId);
+    if (recorded && SAFE_EXPORTED_FILENAME_PATTERN.test(recorded)) {
+      const candidate = join(itemDir, recorded);
+      if (await pathExists(candidate)) {
+        return candidate;
+      }
+    }
+    for (const fallbackName of ["exported.gif", "exported.mp4"]) {
+      const candidate = join(itemDir, fallbackName);
+      if (await pathExists(candidate)) {
+        this.exportedVariants.set(itemId, fallbackName);
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  async checkDiskSpace(): Promise<DiskSpaceStatus> {
+    const baseDir = this.getBaseDir();
+    try {
+      await mkdir(baseDir, { recursive: true });
+      const stats = await this.statfsFn(baseDir);
+      const freeBytes = Math.max(0, Math.floor(stats.bavail * stats.bsize));
+      return {
+        available: true,
+        freeBytes,
+        canStartRecording: freeBytes >= RECORDING_LIMITS.diskRefuseBytes,
+        lowSpaceWarning: freeBytes < RECORDING_LIMITS.diskWarnBytes,
+        mustForceStop: freeBytes < RECORDING_LIMITS.diskForceStopBytes,
+      };
+    } catch {
+      return {
+        available: false,
+        freeBytes: null,
+        canStartRecording: true,
+        lowSpaceWarning: false,
+        mustForceStop: false,
+      };
+    }
+  }
+
+  async getStorageStats(): Promise<StorageQuotaStats> {
+    let imageCount = 0;
+    let imageBytes = 0;
+    let recordingCount = 0;
+    let recordingBytes = 0;
+
+    for (const item of this.items.values()) {
+      const size = Math.max(0, item.byteSize);
+      if (isVideoAsset(item)) {
+        recordingCount += 1;
+        recordingBytes += size;
+      } else {
+        imageCount += 1;
+        imageBytes += size;
+      }
+    }
+
+    const disk = await this.checkDiskSpace();
+    return {
+      imageCount,
+      imageBytes,
+      recordingCount,
+      recordingBytes,
+      recordingQuotaBytes: this.recordingMaxBytes,
+      recordingRetentionDays: this.recordingMaxAgeDays,
+      diskFreeBytes: disk.freeBytes,
+      diskLowWarning: disk.lowSpaceWarning,
+    };
+  }
+
+  async pruneRecordings(options?: PruneRecordingsOptions): Promise<PruneRecordingsResult> {
+    const maxAgeMs =
+      options?.maxAgeDays !== undefined
+        ? Math.max(0, options.maxAgeDays) * MS_PER_DAY
+        : this.recordingMaxAgeMs;
+    const targetBytes =
+      options?.targetBytes !== undefined
+        ? Math.max(0, options.targetBytes)
+        : this.recordingMaxBytes;
+
+    const result = await this.pruneRecordingPool(maxAgeMs, targetBytes);
+    if (result.removedCount > 0) {
+      await this.persistIndex();
+    }
+    return result;
+  }
+
+  async createStagingSession(sessionId?: string): Promise<StagingSessionPaths> {
+    const stagingId = sessionId && isSafeItemId(sessionId) ? sessionId : randomUUID();
+    const dirPath = join(this.getStagingRootDir(), stagingId);
+    await mkdir(dirPath, { recursive: true });
+    return {
+      stagingId,
+      dirPath,
+      rawVideoPath: join(dirPath, "raw.mp4"),
+      posterPath: join(dirPath, "poster.jpg"),
+      exportedGifPath: join(dirPath, "exported.gif"),
+      configPath: join(dirPath, "record-config.json"),
+    };
+  }
+
+  getStagingDir(stagingId: string): string | null {
+    if (!isSafeItemId(stagingId)) return null;
+    return join(this.getStagingRootDir(), stagingId);
+  }
+
+  async listRecoverableStagingDirs(
+    activeStagingIds?: ReadonlySet<string>,
+  ): Promise<readonly RecoverableRecordingInfo[]> {
+    const stagingRoot = this.getStagingRootDir();
+    let entries: string[];
+    try {
+      entries = await readdir(stagingRoot);
+    } catch {
+      return [];
+    }
+
+    const results: RecoverableRecordingInfo[] = [];
+    for (const entry of entries) {
+      if (!isSafeItemId(entry)) continue;
+      if (activeStagingIds?.has(entry)) continue;
+
+      const rawPath = join(stagingRoot, entry, "raw.mp4");
+      try {
+        const fileStats = await stat(rawPath);
+        if (!fileStats.isFile() || fileStats.size <= 0) continue;
+        const createdDate =
+          Number.isFinite(fileStats.birthtimeMs) && fileStats.birthtimeMs > 0
+            ? new Date(fileStats.birthtimeMs)
+            : new Date(fileStats.mtimeMs);
+        results.push({
+          id: entry,
+          stagingPath: rawPath,
+          createdAt: createdDate.toISOString(),
+          byteSize: fileStats.size,
+        });
+      } catch {
+        // Ignore staging dirs without a valid raw.mp4
+      }
+    }
+
+    results.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    return results;
+  }
+
+  async discardStagingSession(stagingId: string): Promise<boolean> {
+    if (!isSafeItemId(stagingId)) return false;
+    const dirPath = join(this.getStagingRootDir(), stagingId);
+    if (!(await pathExists(dirPath))) {
+      return false;
+    }
+    await rm(dirPath, { recursive: true, force: true });
+    return true;
+  }
+
   private async pruneRetention(): Promise<boolean> {
-    const sorted = Array.from(this.items.values()).toSorted(compareItemsNewestFirst);
-    const cutoffMs = Date.now() - this.maxAgeMs;
+    const imagePruned = await this.pruneImagePool();
+    const recordingPruned = await this.pruneRecordingPool(
+      this.recordingMaxAgeMs,
+      this.recordingMaxBytes,
+    );
+    return imagePruned || recordingPruned.removedCount > 0;
+  }
+
+  private async pruneImagePool(): Promise<boolean> {
+    const images = Array.from(this.items.values())
+      .filter((item) => !isVideoAsset(item))
+      .toSorted(compareItemsNewestFirst);
+    const cutoffMs = this.now() - this.maxAgeMs;
     const toRemove = new Set<string>();
 
-    for (const item of sorted) {
-      if (item.starred) continue;
+    for (const item of images) {
+      if (item.starred || this.getItemRefCount(item.id) > 0) continue;
       const createdMs = Date.parse(item.createdAt);
       if (Number.isFinite(createdMs) && createdMs < cutoffMs) {
         toRemove.add(item.id);
       }
     }
 
-    let remainingCount = sorted.length - toRemove.size;
+    let remainingCount = images.length - toRemove.size;
     if (remainingCount > this.maxItems) {
-      for (let i = sorted.length - 1; i >= 0 && remainingCount > this.maxItems; i -= 1) {
-        const item = sorted[i];
-        if (!item || item.starred || toRemove.has(item.id)) continue;
+      for (let i = images.length - 1; i >= 0 && remainingCount > this.maxItems; i -= 1) {
+        const item = images[i];
+        if (!item || item.starred || this.getItemRefCount(item.id) > 0 || toRemove.has(item.id)) {
+          continue;
+        }
         toRemove.add(item.id);
         remainingCount -= 1;
       }
@@ -600,24 +1409,87 @@ export class CaptureLibraryStore {
       return false;
     }
 
+    await this.removeItemIds(toRemove);
+    return true;
+  }
+
+  private async pruneRecordingPool(
+    maxAgeMs: number,
+    targetBytes: number,
+  ): Promise<PruneRecordingsResult> {
+    const nonStarredRecordings = Array.from(this.items.values())
+      .filter((item) => isVideoAsset(item) && !item.starred)
+      .toSorted(compareItemsLruOldestFirst);
+
+    const cutoffMs = this.now() - maxAgeMs;
+    const toRemove = new Set<string>();
+    let freedBytes = 0;
+
+    // 1) Age-based expiration for non-starred unlocked recordings
+    for (const item of nonStarredRecordings) {
+      if (this.getItemRefCount(item.id) > 0) continue;
+      const createdMs = Date.parse(item.createdAt);
+      if (Number.isFinite(createdMs) && createdMs < cutoffMs) {
+        toRemove.add(item.id);
+        freedBytes += Math.max(0, item.byteSize);
+      }
+    }
+
+    // 2) Size-based LRU eviction for remaining non-starred recordings
+    let remainingBytes = 0;
+    for (const item of nonStarredRecordings) {
+      if (!toRemove.has(item.id)) {
+        remainingBytes += Math.max(0, item.byteSize);
+      }
+    }
+
+    if (remainingBytes > targetBytes) {
+      for (const item of nonStarredRecordings) {
+        if (remainingBytes <= targetBytes) break;
+        if (toRemove.has(item.id) || this.getItemRefCount(item.id) > 0) continue;
+        toRemove.add(item.id);
+        const itemSize = Math.max(0, item.byteSize);
+        remainingBytes = Math.max(0, remainingBytes - itemSize);
+        freedBytes += itemSize;
+      }
+    }
+
+    if (toRemove.size === 0) {
+      return { removedCount: 0, freedBytes: 0 };
+    }
+
+    await this.removeItemIds(toRemove);
+    return { removedCount: toRemove.size, freedBytes };
+  }
+
+  private async removeItemIds(itemIds: ReadonlySet<string>): Promise<void> {
     const deletions: Promise<void>[] = [];
-    for (const itemId of toRemove) {
+    for (const itemId of itemIds) {
       this.items.delete(itemId);
+      this.exportedVariants.delete(itemId);
       deletions.push(
         rm(this.getItemDir(itemId), { recursive: true, force: true }).catch(() => undefined),
       );
     }
     await Promise.all(deletions);
-    return true;
   }
 
   private persistIndex(): Promise<void> {
     const run = async (): Promise<void> => {
       const baseDir = this.getBaseDir();
       await mkdir(baseDir, { recursive: true });
-      const payload: LibraryIndexFile = {
-        version: 1,
+      const exportedVariantsObj: Record<string, string> = {};
+      for (const [id, fileName] of this.exportedVariants.entries()) {
+        if (this.items.has(id)) {
+          exportedVariantsObj[id] = fileName;
+        }
+      }
+      const payload: LibraryIndexFileV2 = {
+        version: 2,
         items: Array.from(this.items.values()).toSorted(compareItemsNewestFirst),
+        ...(Object.keys(exportedVariantsObj).length > 0
+          ? { exportedVariants: exportedVariantsObj }
+          : {}),
       };
       const tmpPath = this.getIndexTmpPath();
       const indexPath = this.getIndexPath();

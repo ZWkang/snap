@@ -1,0 +1,1102 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { RECORDING_LIMITS, type RecordingTarget, type Rect } from "@snap/core";
+import {
+  RECORDING_DYNAMIC_HOTKEYS,
+  type AudioDevicesSnapshot,
+  type BridgeFromScreenshotRequest,
+  type CaptureItemSummary,
+  type NativeRecordingPermissions,
+  type PreviewChipPayload,
+  type RecordingMeterPayload,
+  type RecordingStateSnapshot,
+  type RecordingToastPayload,
+  type ScreenPermissionState,
+  type VideoExportProgressPayload,
+} from "../../shared/ipc";
+import { CaptureLibraryStore } from "../storage";
+import type {
+  ClipboardFileHelperResult,
+  ExtractFrameHelperResult,
+  RecordHelperCommand,
+  RecordHelperConfig,
+  RecordHelperEvent,
+  RecordingBackend,
+  RecordingSessionHandle,
+  RecoverHelperResult,
+  TranscodeHelperConfig,
+  TranscodeHelperEvent,
+  TranscodeJobHandle,
+} from "./backend";
+import { parseRecordHelperEvent, parseTranscodeHelperEvent } from "./macos-sck-backend";
+import { RecordingManager, type RecordingHost, type RecordingTimerAdapter } from "./manager";
+import { MemoryRecordingPreferencesStore } from "./preferences";
+import { parseCgWindowIdFromMediaSourceId } from "./window-id";
+
+interface ScheduledTimer {
+  readonly id: number;
+  readonly callback: () => void;
+  readonly intervalMs: number | null;
+  dueAtMs: number;
+  cleared: boolean;
+}
+
+class FakeClock {
+  nowMs = 1_700_000_000_000;
+  private nextId = 1;
+  private readonly timers = new Map<number, ScheduledTimer>();
+
+  readonly adapter: RecordingTimerAdapter = {
+    setTimeout: (callback, ms) => {
+      const id = this.nextId++;
+      this.timers.set(id, {
+        id,
+        callback,
+        intervalMs: null,
+        dueAtMs: this.nowMs + ms,
+        cleared: false,
+      });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimeout: (handle) => {
+      const entry = this.timers.get(handle as unknown as number);
+      if (entry) {
+        entry.cleared = true;
+        this.timers.delete(entry.id);
+      }
+    },
+    setInterval: (callback, ms) => {
+      const id = this.nextId++;
+      this.timers.set(id, {
+        id,
+        callback,
+        intervalMs: ms,
+        dueAtMs: this.nowMs + ms,
+        cleared: false,
+      });
+      return id as unknown as ReturnType<typeof setInterval>;
+    },
+    clearInterval: (handle) => {
+      const entry = this.timers.get(handle as unknown as number);
+      if (entry) {
+        entry.cleared = true;
+        this.timers.delete(entry.id);
+      }
+    },
+  };
+
+  async advance(ms: number): Promise<void> {
+    const target = this.nowMs + ms;
+    while (true) {
+      let nextDue: ScheduledTimer | null = null;
+      for (const timer of this.timers.values()) {
+        if (timer.cleared || timer.dueAtMs > target) continue;
+        if (!nextDue || timer.dueAtMs < nextDue.dueAtMs) {
+          nextDue = timer;
+        }
+      }
+      if (!nextDue) break;
+      this.nowMs = nextDue.dueAtMs;
+      if (nextDue.intervalMs !== null) {
+        nextDue.dueAtMs = this.nowMs + nextDue.intervalMs;
+      } else {
+        nextDue.cleared = true;
+        this.timers.delete(nextDue.id);
+      }
+      nextDue.callback();
+      await flushMicrotasks();
+    }
+    this.nowMs = target;
+    await flushMicrotasks();
+  }
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 1_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error("Timed out waiting for async condition");
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+class MockRecordingSessionHandle implements RecordingSessionHandle {
+  readonly sessionId: string;
+  readonly config: RecordHelperConfig;
+  readonly commands: RecordHelperCommand[] = [];
+  killed = false;
+  autoEmitStoppedOnStop = true;
+  private readonly listeners = new Set<(event: RecordHelperEvent) => void>();
+  private resolveExit!: (res: { code: number | null; signal: NodeJS.Signals | null }) => void;
+  private readonly exitPromise: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+
+  constructor(config: RecordHelperConfig) {
+    this.sessionId = config.sessionId;
+    this.config = config;
+    this.exitPromise = new Promise((resolve) => {
+      this.resolveExit = resolve;
+    });
+  }
+
+  emit(event: RecordHelperEvent): void {
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
+
+  finishProcess(code: number | null = 0): void {
+    this.resolveExit({ code, signal: null });
+  }
+
+  async sendCommand(command: RecordHelperCommand): Promise<void> {
+    this.commands.push(command);
+    if (command.type === "stop" && this.autoEmitStoppedOnStop) {
+      await writeFile(this.config.outputPath, Buffer.alloc(1024, 0x55));
+      await writeFile(this.config.posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      this.emit({
+        type: "stopped",
+        sessionId: this.sessionId,
+        outputPath: this.config.outputPath,
+        posterPath: this.config.posterPath,
+        durationMs: 4_500,
+        width: 1280,
+        height: 720,
+        fps: this.config.fps,
+        codec: "h264",
+        sizeBytes: 1024,
+        hasSystemAudio: this.config.captureSystemAudio,
+        hasMicAudio: this.config.captureMicrophone,
+        aborted: false,
+      });
+      this.finishProcess(0);
+    } else if (command.type === "abort") {
+      this.finishProcess(0);
+    }
+  }
+
+  onEvent(listener: (event: RecordHelperEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  waitForExit(): Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }> {
+    return this.exitPromise;
+  }
+
+  kill(): void {
+    this.killed = true;
+    this.finishProcess(null);
+  }
+}
+
+class MockRecordingBackend implements RecordingBackend {
+  available = true;
+  readonly startedConfigs: RecordHelperConfig[] = [];
+  readonly transcodeConfigs: TranscodeHelperConfig[] = [];
+  readonly copiedFiles: string[] = [];
+  lastSession: MockRecordingSessionHandle | null = null;
+  autoEmitStoppedOnStop = true;
+  delayTranscode = false;
+  transcodeControls: {
+    readonly emitProgress: (p: number) => void;
+    readonly resolveDone: () => Promise<void>;
+  } | null = null;
+
+  isAvailable(): boolean {
+    return this.available;
+  }
+
+  async getPermissions(): Promise<NativeRecordingPermissions> {
+    return {
+      screen: "granted",
+      microphone: "granted",
+      macOsVersion: "15.4",
+      supportsSystemAudio: true,
+      supportsNativeMicrophone: true,
+    };
+  }
+
+  async listAudioDevices(): Promise<AudioDevicesSnapshot> {
+    return {
+      inputs: [{ id: "mic-1", name: "Built-in Mic", isDefault: true, isBuiltIn: true }],
+      outputs: [{ id: "spk-1", name: "Speakers", isDefault: true, isBuiltIn: true }],
+      echoRisk: true,
+    };
+  }
+
+  async startRecording(config: RecordHelperConfig): Promise<RecordingSessionHandle> {
+    this.startedConfigs.push(config);
+    const handle = new MockRecordingSessionHandle(config);
+    handle.autoEmitStoppedOnStop = this.autoEmitStoppedOnStop;
+    this.lastSession = handle;
+    return handle;
+  }
+
+  startTranscode(config: TranscodeHelperConfig, jobId = "mock-job"): TranscodeJobHandle {
+    this.transcodeConfigs.push(config);
+    const listeners = new Set<(event: TranscodeHelperEvent) => void>();
+    let cancelled = false;
+    let resolveDoneFn!: (event: Extract<TranscodeHelperEvent, { readonly type: "done" }>) => void;
+    let rejectDoneFn!: (err: Error) => void;
+
+    const done = new Promise<Extract<TranscodeHelperEvent, { readonly type: "done" }>>(
+      (resolve, reject) => {
+        resolveDoneFn = resolve;
+        rejectDoneFn = reject;
+      },
+    );
+
+    const completeNow = async (): Promise<void> => {
+      if (cancelled) return;
+      await writeFile(config.outputPath, Buffer.alloc(512, 0x77));
+      const doneEvent: Extract<TranscodeHelperEvent, { readonly type: "done" }> = {
+        type: "done",
+        outputPath: config.outputPath,
+        durationMs: 4_500,
+        width: 720,
+        height: 404,
+        sizeBytes: 512,
+        format: config.format,
+      };
+      for (const listener of listeners) {
+        listener(doneEvent);
+      }
+      resolveDoneFn(doneEvent);
+    };
+
+    if (this.delayTranscode) {
+      this.transcodeControls = {
+        emitProgress: (progress: number) => {
+          for (const listener of listeners) {
+            listener({ type: "progress", progress, stage: "encoding" });
+          }
+        },
+        resolveDone: completeNow,
+      };
+    } else {
+      queueMicrotask(() => {
+        for (const listener of listeners) {
+          listener({ type: "progress", progress: 0.5, stage: "encoding" });
+        }
+        void completeNow();
+      });
+    }
+
+    return {
+      jobId,
+      onEvent: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      cancel: () => {
+        cancelled = true;
+        for (const listener of listeners) {
+          listener({ type: "error", code: "cancelled", message: "已取消" });
+        }
+        rejectDoneFn(new Error("Transcode cancelled"));
+      },
+      done,
+    };
+  }
+
+  async recoverRecording(
+    _damagedPath: string,
+    outputPath: string,
+    posterPath: string,
+  ): Promise<RecoverHelperResult> {
+    await writeFile(outputPath, Buffer.alloc(640, 0x33));
+    await writeFile(posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    return {
+      ok: true,
+      recovered: true,
+      durationMs: 3200,
+      width: 1280,
+      height: 720,
+      sizeBytes: 640,
+    };
+  }
+
+  async extractFrame(
+    _videoPath: string,
+    _timeMs: number,
+    outputPngPath: string,
+  ): Promise<ExtractFrameHelperResult> {
+    await writeFile(outputPngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    return { ok: true, outputPath: outputPngPath, width: 1280, height: 720 };
+  }
+
+  async copyFileToClipboard(filePath: string): Promise<ClipboardFileHelperResult> {
+    this.copiedFiles.push(filePath);
+    return { ok: true };
+  }
+}
+
+interface MockHostContext {
+  readonly host: RecordingHost;
+  readonly registeredShortcuts: Map<string, () => void>;
+  readonly toasts: RecordingToastPayload[];
+  readonly states: RecordingStateSnapshot[];
+  readonly meters: RecordingMeterPayload[];
+  readonly previewPayloads: PreviewChipPayload[];
+  readonly exportProgressEvents: VideoExportProgressPayload[];
+  readonly createdItems: CaptureItemSummary[];
+  readonly openedInStudio: string[];
+  readonly pinnedItems: string[];
+  readonly quickLookPaths: string[];
+  screenPermission: ScreenPermissionState;
+  micPermission: ScreenPermissionState;
+  permissionGuideOpenedCount: number;
+  overlayVisible: boolean;
+  borderRect: Rect | null;
+  hudMode: "hidden" | "arranging" | "recording";
+  bridgedActive: boolean;
+  bridgedFramesReleased: number;
+  revertedToScreenshotCount: number;
+  failShortcutRegistrations: Set<string>;
+}
+
+function createMockHost(): MockHostContext {
+  const registeredShortcuts = new Map<string, () => void>();
+  const toasts: RecordingToastPayload[] = [];
+  const states: RecordingStateSnapshot[] = [];
+  const meters: RecordingMeterPayload[] = [];
+  const previewPayloads: PreviewChipPayload[] = [];
+  const exportProgressEvents: VideoExportProgressPayload[] = [];
+  const createdItems: CaptureItemSummary[] = [];
+  const openedInStudio: string[] = [];
+  const pinnedItems: string[] = [];
+  const quickLookPaths: string[] = [];
+  const failShortcutRegistrations = new Set<string>();
+
+  const ctx: MockHostContext = {
+    registeredShortcuts,
+    toasts,
+    states,
+    meters,
+    previewPayloads,
+    exportProgressEvents,
+    createdItems,
+    openedInStudio,
+    pinnedItems,
+    quickLookPaths,
+    screenPermission: "granted",
+    micPermission: "granted",
+    permissionGuideOpenedCount: 0,
+    overlayVisible: false,
+    borderRect: null,
+    hudMode: "hidden",
+    bridgedActive: false,
+    bridgedFramesReleased: 0,
+    revertedToScreenshotCount: 0,
+    failShortcutRegistrations,
+    host: {
+      getDisplays: () => [
+        {
+          id: 1,
+          bounds: { x: 0, y: 0, width: 1440, height: 900 },
+          workArea: { x: 0, y: 24, width: 1440, height: 876 },
+          scaleFactor: 2,
+          isFocused: true,
+        },
+      ],
+      getCursorScreenPoint: () => ({ x: 500, y: 400 }),
+      listWindows: async () => [],
+      getScreenPermission: () => ctx.screenPermission,
+      openScreenPermissionGuide: () => {
+        ctx.permissionGuideOpenedCount += 1;
+      },
+      requestMicrophoneAccess: async () => ctx.micPermission,
+      showMotionOverlay: async () => {
+        ctx.overlayVisible = true;
+      },
+      hideOverlay: () => {
+        ctx.overlayVisible = false;
+      },
+      bridgeOverlayFromScreenshot: async () => {
+        ctx.overlayVisible = true;
+        ctx.bridgedActive = true;
+        return true;
+      },
+      revertOverlayToScreenshot: async () => {
+        if (!ctx.bridgedActive) return false;
+        ctx.bridgedActive = false;
+        ctx.revertedToScreenshotCount += 1;
+        return true;
+      },
+      releaseBridgedScreenshotFrames: () => {
+        ctx.bridgedActive = false;
+        ctx.bridgedFramesReleased += 1;
+      },
+      showBorderWindow: (rect) => {
+        ctx.borderRect = rect;
+      },
+      hideBorderWindow: () => {
+        ctx.borderRect = null;
+      },
+      showHudForArranging: () => {
+        ctx.hudMode = "arranging";
+      },
+      showHudForRecording: () => {
+        ctx.hudMode = "recording";
+      },
+      updateHudCollapsed: () => undefined,
+      moveHudBy: () => undefined,
+      hideHud: () => {
+        ctx.hudMode = "hidden";
+      },
+      collectExclusionWindowIds: (excludePins) => (excludePins ? [101, 102, 201] : [101, 102]),
+      showPreviewChip: (payload) => {
+        previewPayloads.push(payload);
+      },
+      dismissPreviewChip: () => undefined,
+      registerShortcut: (accelerator, callback) => {
+        if (failShortcutRegistrations.has(accelerator)) {
+          return false;
+        }
+        registeredShortcuts.set(accelerator, callback);
+        return true;
+      },
+      unregisterShortcut: (accelerator) => {
+        registeredShortcuts.delete(accelerator);
+      },
+      broadcastState: (snapshot) => {
+        states.push(snapshot);
+      },
+      broadcastMeter: (meter) => {
+        meters.push(meter);
+      },
+      broadcastToast: (toast) => {
+        toasts.push(toast);
+      },
+      broadcastExportProgress: (event) => {
+        exportProgressEvents.push(event);
+      },
+      notifyCaptureCreated: (item) => {
+        createdItems.push(item);
+      },
+      notifyHistoryChanged: () => undefined,
+      openItemInStudio: (itemId) => {
+        openedInStudio.push(itemId);
+      },
+      createPinForImageItem: async (itemId) => {
+        pinnedItems.push(itemId);
+        return { ok: true, pinId: `pin-${itemId}` };
+      },
+      writePngToClipboard: async () => undefined,
+      showSaveVideoDialog: async () => null,
+      openQuickLook: async (filePath) => {
+        quickLookPaths.push(filePath);
+        return { ok: true };
+      },
+    },
+  };
+
+  return ctx;
+}
+
+const SAMPLE_REGION: RecordingTarget = {
+  kind: "region",
+  displayId: 1,
+  localRect: { x: 100, y: 120, width: 640, height: 360 },
+  scaleFactor: 2,
+};
+
+const SAMPLE_WINDOW: RecordingTarget = {
+  kind: "window",
+  windowId: 888,
+  displayId: 1,
+  scaleFactor: 2,
+  bounds: { x: 100, y: 100, width: 800, height: 600 },
+  appName: "Terminal",
+  windowTitle: "zsh",
+};
+
+describe("RecordingManager full lifecycle & guards", () => {
+  it("enforces 600ms stop debounce, dynamic hotkey registration/cleanup, and blocks screenshot hotkeys", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-debounce-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      assert.equal((await manager.startSelection()).ok, true);
+      assert.equal(hostCtx.overlayVisible, true);
+
+      const begun = await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(begun.ok, true);
+      assert.equal(manager.isBlockingScreenshotHotkeys(), true);
+      assert.deepEqual(hostCtx.borderRect, { x: 100, y: 120, width: 640, height: 360 });
+      assert.equal(hostCtx.hudMode, "recording");
+      assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.pauseResume), true);
+      assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.discard), true);
+      assert.deepEqual(backend.startedConfigs[0]?.excludeWindowIds, [101, 102, 201]);
+
+      backend.lastSession?.emit({
+        type: "started",
+        sessionId: backend.lastSession.sessionId,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+
+      // Within 600ms -> Ctrl+Shift+V is debounced and ignored
+      await clock.advance(350);
+      await manager.handleRecordHotkey();
+      assert.equal(manager.getStateSnapshot().phase, "recording");
+
+      // After >=600ms -> Ctrl+Shift+V stops, finalizes, copies NSURL, and shows PreviewChip
+      await clock.advance(300);
+      await manager.handleRecordHotkey();
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.pauseResume), false);
+      assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.discard), false);
+      assert.equal(hostCtx.createdItems.length, 1);
+      assert.equal(backend.copiedFiles.length, 1);
+      assert.equal(hostCtx.previewPayloads.at(-1)?.badgeText, "已存 · 可粘贴/拖出");
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces Ctrl+Shift+X discard double-confirm when elapsedMs >= 3s and expires after 3s", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-discard-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+
+      // Emit meter at 4000ms (>=3s threshold)
+      backend.lastSession?.emit({
+        type: "meter",
+        elapsedMs: 4_000,
+        micRms: 0,
+        sysRms: 0,
+        bytesWritten: 2048,
+      });
+
+      // 1st press arms confirmation toast
+      const first = await manager.discard(false);
+      assert.equal(first.ok, false);
+      assert.equal(first.needsConfirm, true);
+      assert.ok(hostCtx.toasts.some((t) => t.title.includes("3s 内再按 ⌃⇧X")));
+      assert.equal(manager.getStateSnapshot().phase, "recording");
+
+      // Wait >3s so confirmation window expires
+      await clock.advance(RECORDING_LIMITS.discardConfirmWindowMs + 100);
+      const expiredRetry = await manager.discard(false);
+      assert.equal(expiredRetry.ok, false);
+      assert.equal(expiredRetry.needsConfirm, true);
+
+      // 2nd press within 3s confirms discard
+      await clock.advance(1_000);
+      const confirmed = await manager.discard(false);
+      assert.equal(confirmed.ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(hostCtx.createdItems.length, 0);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-pauses region recording on space-changed while continuing single-window recording", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-space-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      // Region target -> space-changed triggers auto-pause
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      backend.lastSession?.emit({ type: "space-changed" });
+      await flushMicrotasks();
+
+      assert.equal(manager.getStateSnapshot().phase, "paused");
+      assert.equal(manager.getStateSnapshot().pauseReason, "space-changed");
+      assert.ok(hostCtx.toasts.some((t) => t.action?.id === "resume"));
+      await manager.discard(true);
+
+      // Window target -> space-changed does NOT pause and border window is not mounted
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_WINDOW,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(hostCtx.borderRect, null);
+      backend.lastSession?.emit({ type: "space-changed" });
+      await flushMicrotasks();
+      assert.equal(manager.getStateSnapshot().phase, "recording");
+      await manager.discard(true);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces Disk Guard (<500MB refuse, <300MB force stop) and 30min remind / 60min auto-stop on pause", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-guards-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      let freeBytes = 400 * 1024 * 1024; // 400MB -> refuse start
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: freeBytes / 4096, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      const refused = await manager.startSelection();
+      assert.equal(refused.ok, false);
+      assert.ok(hostCtx.toasts.some((t) => t.title.includes("<500MB")));
+
+      // Increase disk to 10GB, start recording, then drop below 300MB during 5s Disk Guard check
+      freeBytes = 10 * 1024 * 1024 * 1024;
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+
+      freeBytes = 200 * 1024 * 1024; // <300MB -> force stop on next 5s poll
+      await clock.advance(5_000);
+      await waitForCondition(() => manager.getStateSnapshot().phase === "idle");
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(hostCtx.createdItems.length, 1);
+      assert.ok(hostCtx.toasts.some((t) => t.title.includes("300MB")));
+
+      // Pause 30min reminder & 60min auto-finalize
+      freeBytes = 10 * 1024 * 1024 * 1024;
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      await manager.pause("user");
+      assert.equal(manager.getStateSnapshot().phase, "paused");
+
+      await clock.advance(RECORDING_LIMITS.pauseRemindMs);
+      assert.equal(manager.getStateSnapshot().phase, "paused");
+      assert.ok(hostCtx.toasts.some((t) => t.title.includes("30 分钟")));
+
+      await clock.advance(RECORDING_LIMITS.pauseAutoStopMs - RECORDING_LIMITS.pauseRemindMs);
+      await waitForCondition(() => manager.getStateSnapshot().phase === "idle");
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(hostCtx.createdItems.length, 2);
+      assert.ok(hostCtx.toasts.some((t) => t.title.includes("60 分钟")));
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports bridgeFromScreenshot / revertToScreenshot, arranging round-trip, and countdown skip/cancel", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-bridge-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 3 }),
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      // 1) Bridge from frozen still screenshot -> revert losslessly without releasing frames
+      const bridgeReq: BridgeFromScreenshotRequest = {
+        sessionId: "still-sess-1",
+        displayId: 1,
+        selection: SAMPLE_REGION.localRect,
+        scaleFactor: 2,
+      };
+      assert.equal((await manager.bridgeFromScreenshot(bridgeReq)).ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      assert.equal(manager.getStateSnapshot().bridgedFromFrozenStill, true);
+      assert.equal(hostCtx.bridgedFramesReleased, 0);
+
+      assert.equal((await manager.revertToScreenshot()).ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(hostCtx.revertedToScreenshotCount, 1);
+      assert.equal(hostCtx.bridgedFramesReleased, 0);
+
+      // 2) Arranging round-trip preserves pendingSelection
+      await manager.startSelection();
+      assert.equal((await manager.enterArranging(SAMPLE_REGION)).ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "arranging");
+      assert.deepEqual(manager.getStateSnapshot().pendingSelection, SAMPLE_REGION);
+      assert.equal(hostCtx.hudMode, "arranging");
+      assert.equal(hostCtx.overlayVisible, false);
+
+      assert.equal((await manager.resumeFromArranging()).ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      assert.deepEqual(manager.getStateSnapshot().target, SAMPLE_REGION);
+      assert.equal(hostCtx.hudMode, "hidden");
+      assert.equal(hostCtx.overlayVisible, true);
+
+      // 3) Countdown: Esc returns to selecting, Ctrl+Shift+V skips directly to recording
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 3,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(manager.getStateSnapshot().phase, "countdown");
+      assert.equal(manager.getStateSnapshot().countdownRemaining, 3);
+      assert.equal(hostCtx.registeredShortcuts.has("Escape"), true);
+
+      // Simulate pressing Escape during countdown -> back to selecting
+      hostCtx.registeredShortcuts.get("Escape")?.();
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+
+      // Begin again with 3s countdown and skip via Ctrl+Shift+V
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 3,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      await clock.advance(1_000);
+      assert.equal(manager.getStateSnapshot().countdownRemaining, 2);
+
+      await manager.handleRecordHotkey();
+      assert.equal(manager.getStateSnapshot().phase, "recording");
+      assert.equal(hostCtx.bridgedFramesReleased, 1);
+      await manager.discard(true);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles finalizing >250ms capsule, macOS 15 permission-revoked gently, export refCount lock, frame extract & recovery", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-studio-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      // 1) Delayed stop triggers >250ms finalizing capsule in PreviewChip
+      backend.autoEmitStoppedOnStop = false;
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      const stopPromise = manager.stop();
+      await clock.advance(300);
+      assert.ok(hostCtx.previewPayloads.some((p) => p.finalizingJob != null));
+
+      const session = backend.lastSession!;
+      await writeFile(session.config.outputPath, Buffer.alloc(1024, 0x42));
+      await writeFile(session.config.posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      session.emit({
+        type: "stopped",
+        sessionId: session.sessionId,
+        outputPath: session.config.outputPath,
+        posterPath: session.config.posterPath,
+        durationMs: 5_000,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        codec: "h264",
+        sizeBytes: 1024,
+        hasSystemAudio: false,
+        hasMicAudio: false,
+        aborted: false,
+      });
+      session.finishProcess(0);
+
+      const stopRes = await stopPromise;
+      assert.equal(stopRes.ok, true);
+      const savedVideo = stopRes.item!;
+
+      // 2) Export holds item refCount lock while transcoding and releases in finally
+      backend.delayTranscode = true;
+      const exportPromise = manager.exportVideo({
+        itemId: savedVideo.id,
+        preset: "mp4-pr-10mb",
+        mode: "copy",
+      });
+      await waitForCondition(() => backend.transcodeControls !== null);
+      assert.equal(store.getItemRefCount(savedVideo.id), 1);
+
+      backend.transcodeControls?.emitProgress(0.6);
+      await backend.transcodeControls?.resolveDone();
+      const exportRes = await exportPromise;
+      assert.equal(exportRes.ok, true);
+      assert.equal(store.getItemRefCount(savedVideo.id), 0);
+      assert.ok(hostCtx.exportProgressEvents.some((e) => e.status === "done"));
+
+      // 3) Frame extraction creates image capture item and opens in Studio / Pin
+      const extracted = await manager.extractVideoFrame(savedVideo.id, 1200, { action: "pin" });
+      assert.equal(extracted.ok, true);
+      assert.equal(extracted.item?.mediaKind, "image");
+      assert.equal(hostCtx.pinnedItems.length, 1);
+
+      // 4) QuickLook invokes host with primary media path
+      const ql = await manager.openQuickLook(savedVideo.id);
+      assert.equal(ql.ok, true);
+      assert.equal(hostCtx.quickLookPaths.length, 1);
+
+      // 5) Crash orphan recovery imports into library and removes staging dir
+      const orphan = await store.createStagingSession("orphan-crash-1");
+      await writeFile(orphan.rawVideoPath, Buffer.alloc(512, 0x99));
+      const list = await manager.listRecoverableRecordings();
+      assert.equal(list.length, 1);
+      const recovered = await manager.recoverRecording("orphan-crash-1");
+      assert.equal(recovered.ok, true);
+      assert.equal((await manager.listRecoverableRecordings()).length, 0);
+
+      // 6) macOS 15 -3801 permission-revoked falls back gently without opening PermissionGuide
+      backend.autoEmitStoppedOnStop = true;
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      backend.lastSession?.emit({
+        type: "permission-revoked",
+        message: "SCStream error -3801 user declined TCC",
+      });
+      await flushMicrotasks();
+      assert.equal(manager.getStateSnapshot().phase, "failed");
+      assert.equal(hostCtx.permissionGuideOpenedCount, 0);
+      assert.ok(hostCtx.toasts.some((t) => t.action?.id === "open-settings"));
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("degrades dynamic hotkey conflicts, manages mic test teardown, and flushes active recording on quit", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-conflict-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      hostCtx.failShortcutRegistrations.add(RECORDING_DYNAMIC_HOTKEYS.pauseResume);
+
+      let micStopped = false;
+      const hostWithMic: RecordingHost = {
+        ...hostCtx.host,
+        startMicTestMeter: async () => () => {
+          micStopped = true;
+        },
+      };
+
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: hostWithMic,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      // Mic test starts cleanly and is guaranteed released when recording begins
+      await manager.startSelection();
+      assert.equal((await manager.testMicStart("mic-1")).ok, true);
+      assert.equal(manager.isMicTestActive(), true);
+
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(micStopped, true);
+      assert.equal(manager.isMicTestActive(), false);
+
+      // Ctrl+Shift+K conflict degrades gracefully with toast while Ctrl+Shift+X still registers
+      const snap = manager.getStateSnapshot();
+      assert.equal(snap.registeredHotkeys?.pauseResume, false);
+      assert.equal(snap.registeredHotkeys?.discard, true);
+      assert.ok(hostCtx.toasts.some((t) => t.title.includes("⌃⇧K")));
+
+      // Async quit flush saves the active recording cleanly before exit
+      await manager.flushForQuit(3_000);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(hostCtx.createdItems.length, 1);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses CGWindowID from getMediaSourceId() and validates helper NDJSON events strictly", () => {
+    assert.equal(parseCgWindowIdFromMediaSourceId("window:42819:0"), 42819);
+    assert.equal(parseCgWindowIdFromMediaSourceId("window:9001"), 9001);
+    assert.equal(parseCgWindowIdFromMediaSourceId("screen:1:0"), null);
+    assert.equal(parseCgWindowIdFromMediaSourceId("window:0:0"), null);
+    assert.equal(parseCgWindowIdFromMediaSourceId("invalid"), null);
+
+    assert.deepEqual(
+      parseRecordHelperEvent({
+        type: "meter",
+        elapsedMs: 1200,
+        micRms: 0.25,
+        sysRms: 0.5,
+        bytesWritten: 4096,
+      }),
+      {
+        type: "meter",
+        elapsedMs: 1200,
+        micRms: 0.25,
+        sysRms: 0.5,
+        bytesWritten: 4096,
+      },
+    );
+    assert.equal(parseRecordHelperEvent({ type: "meter", elapsedMs: "bad" }), null);
+
+    assert.deepEqual(
+      parseTranscodeHelperEvent(
+        { type: "progress", progress: 1.5, stage: "muxing" },
+        "mp4-pr-10mb",
+      ),
+      { type: "progress", progress: 1, stage: "muxing" },
+    );
+  });
+});

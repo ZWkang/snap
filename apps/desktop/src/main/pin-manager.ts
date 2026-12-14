@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { Rect } from "@snap/core";
 import { app, BrowserWindow, screen, type Rectangle } from "electron";
 import { IPC_CHANNELS, type PinWindowState } from "../shared/ipc";
+import { collectCgWindowIds } from "./recording/window-id";
 
 const MAX_PIN_WINDOWS = 16;
 const MIN_PIN_DIMENSION = 160;
@@ -180,6 +181,10 @@ export class PinManager {
   private readonly pins = new Map<string, PinEntry>();
   private readonly creationOrder: string[] = [];
   private readonly mruOrder: string[] = [];
+
+  getWindowIds(): readonly number[] {
+    return collectCgWindowIds(Array.from(this.pins.values(), (entry) => entry.window));
+  }
 
   createPin(input: CreatePinInput): PinWindowState {
     while (this.pins.size >= MAX_PIN_WINDOWS) {

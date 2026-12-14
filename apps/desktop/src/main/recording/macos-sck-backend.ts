@@ -1,0 +1,827 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { promisify } from "node:util";
+import type {
+  AudioDeviceInfo,
+  AudioDevicesSnapshot,
+  NativeRecordingPermissions,
+  OcrResult,
+  OcrTextLine,
+  ScreenPermissionState,
+  WindowSnapTarget,
+} from "../../shared/ipc";
+import type {
+  ClipboardFileHelperResult,
+  ExtractFrameHelperResult,
+  RecordHelperCommand,
+  RecordHelperConfig,
+  RecordHelperEvent,
+  RecordingBackend,
+  RecordingSessionHandle,
+  RecoverHelperResult,
+  TranscodeHelperConfig,
+  TranscodeHelperEvent,
+  TranscodeHelperFormat,
+  TranscodeJobHandle,
+} from "./backend";
+import { listSnapHelperSearchPaths, resolveSnapHelperPath } from "./helper-path";
+
+const execFileAsync = promisify(execFile);
+
+const QUICK_CMD_TIMEOUT_MS = 8_000;
+const EXTRACT_FRAME_TIMEOUT_MS = 20_000;
+const RECOVER_TIMEOUT_MS = 90_000;
+const OCR_TIMEOUT_MS = 20_000;
+const WINDOWS_TIMEOUT_MS = 1_500;
+const MAX_HELPER_STDOUT_BYTES = 16 * 1024 * 1024;
+const FORCE_KILL_DELAY_MS = 1_500;
+
+export interface MacOsSckRecordingBackendOptions {
+  readonly helperPath?: string | null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function parsePermissionState(value: unknown): ScreenPermissionState {
+  if (
+    value === "granted" ||
+    value === "denied" ||
+    value === "restricted" ||
+    value === "not-determined" ||
+    value === "unknown"
+  ) {
+    return value;
+  }
+  return "unknown";
+}
+
+function parseAudioDeviceList(raw: unknown): readonly AudioDeviceInfo[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const devices: AudioDeviceInfo[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    if (typeof item.id !== "string" || item.id.length === 0) continue;
+    if (typeof item.name !== "string") continue;
+    devices.push({
+      id: item.id,
+      name: item.name,
+      isDefault: item.isDefault === true,
+      isBuiltIn: item.isBuiltIn === true,
+    });
+  }
+  return devices;
+}
+
+function parseTranscodeFormat(
+  value: unknown,
+  fallback: TranscodeHelperFormat,
+): TranscodeHelperFormat {
+  if (
+    value === "faststart-remux" ||
+    value === "mp4-original" ||
+    value === "mp4-pr-10mb" ||
+    value === "gif-compact"
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
+export function parseRecordHelperEvent(raw: unknown): RecordHelperEvent | null {
+  if (!isRecord(raw) || typeof raw.type !== "string") {
+    return null;
+  }
+
+  switch (raw.type) {
+    case "started": {
+      if (
+        typeof raw.sessionId !== "string" ||
+        !isFiniteNumber(raw.width) ||
+        !isFiniteNumber(raw.height) ||
+        !isFiniteNumber(raw.fps) ||
+        typeof raw.codec !== "string"
+      ) {
+        return null;
+      }
+      return {
+        type: "started",
+        sessionId: raw.sessionId,
+        width: raw.width,
+        height: raw.height,
+        fps: raw.fps,
+        codec: raw.codec,
+        hasSystemAudio: raw.hasSystemAudio === true,
+        hasMicAudio: raw.hasMicAudio === true,
+      };
+    }
+
+    case "meter": {
+      if (
+        !isFiniteNumber(raw.elapsedMs) ||
+        !isFiniteNumber(raw.micRms) ||
+        !isFiniteNumber(raw.sysRms) ||
+        !isFiniteNumber(raw.bytesWritten)
+      ) {
+        return null;
+      }
+      return {
+        type: "meter",
+        elapsedMs: raw.elapsedMs,
+        micRms: raw.micRms,
+        sysRms: raw.sysRms,
+        bytesWritten: raw.bytesWritten,
+      };
+    }
+
+    case "paused": {
+      if (!isFiniteNumber(raw.elapsedMs)) return null;
+      return { type: "paused", elapsedMs: raw.elapsedMs };
+    }
+
+    case "resumed": {
+      if (!isFiniteNumber(raw.elapsedMs)) return null;
+      return { type: "resumed", elapsedMs: raw.elapsedMs };
+    }
+
+    case "space-changed":
+      return { type: "space-changed" };
+
+    case "audio-warning": {
+      if (typeof raw.code !== "string" || typeof raw.message !== "string") return null;
+      return { type: "audio-warning", code: raw.code, message: raw.message };
+    }
+
+    case "target-closed": {
+      if (!isFiniteNumber(raw.windowId)) return null;
+      return { type: "target-closed", windowId: raw.windowId };
+    }
+
+    case "permission-revoked": {
+      if (typeof raw.message !== "string") return null;
+      return { type: "permission-revoked", message: raw.message };
+    }
+
+    case "stopped": {
+      if (
+        typeof raw.sessionId !== "string" ||
+        typeof raw.outputPath !== "string" ||
+        typeof raw.posterPath !== "string" ||
+        !isFiniteNumber(raw.durationMs) ||
+        !isFiniteNumber(raw.width) ||
+        !isFiniteNumber(raw.height) ||
+        !isFiniteNumber(raw.fps) ||
+        typeof raw.codec !== "string" ||
+        !isFiniteNumber(raw.sizeBytes)
+      ) {
+        return null;
+      }
+      return {
+        type: "stopped",
+        sessionId: raw.sessionId,
+        outputPath: raw.outputPath,
+        posterPath: raw.posterPath,
+        durationMs: raw.durationMs,
+        width: raw.width,
+        height: raw.height,
+        fps: raw.fps,
+        codec: raw.codec,
+        sizeBytes: raw.sizeBytes,
+        hasSystemAudio: raw.hasSystemAudio === true,
+        hasMicAudio: raw.hasMicAudio === true,
+        aborted: raw.aborted === true,
+      };
+    }
+
+    case "error": {
+      if (typeof raw.code !== "string" || typeof raw.message !== "string") return null;
+      return { type: "error", code: raw.code, message: raw.message };
+    }
+
+    default:
+      return null;
+  }
+}
+
+export function parseTranscodeHelperEvent(
+  raw: unknown,
+  fallbackFormat: TranscodeHelperFormat,
+): TranscodeHelperEvent | null {
+  if (!isRecord(raw) || typeof raw.type !== "string") {
+    return null;
+  }
+
+  switch (raw.type) {
+    case "progress": {
+      if (!isFiniteNumber(raw.progress)) return null;
+      return {
+        type: "progress",
+        progress: Math.min(1, Math.max(0, raw.progress)),
+        ...(typeof raw.stage === "string" ? { stage: raw.stage } : {}),
+      };
+    }
+
+    case "done": {
+      if (
+        typeof raw.outputPath !== "string" ||
+        !isFiniteNumber(raw.durationMs) ||
+        !isFiniteNumber(raw.width) ||
+        !isFiniteNumber(raw.height) ||
+        !isFiniteNumber(raw.sizeBytes)
+      ) {
+        return null;
+      }
+      return {
+        type: "done",
+        outputPath: raw.outputPath,
+        ...(raw.posterPath === null || typeof raw.posterPath === "string"
+          ? { posterPath: raw.posterPath }
+          : {}),
+        durationMs: raw.durationMs,
+        width: raw.width,
+        height: raw.height,
+        sizeBytes: raw.sizeBytes,
+        format: parseTranscodeFormat(raw.format, fallbackFormat),
+      };
+    }
+
+    case "error": {
+      if (typeof raw.code !== "string" || typeof raw.message !== "string") return null;
+      return { type: "error", code: raw.code, message: raw.message };
+    }
+
+    default:
+      return null;
+  }
+}
+
+function killChildWithEscalation(child: ChildProcess): void {
+  if (child.killed || child.exitCode !== null) {
+    return;
+  }
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    // Process may have already exited
+    return;
+  }
+  const timer = setTimeout(() => {
+    if (child.exitCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore if already dead
+      }
+    }
+  }, FORCE_KILL_DELAY_MS);
+  timer.unref();
+}
+
+function formatChildError(error: unknown, fallback: string): string {
+  if (isRecord(error)) {
+    const stderr = typeof error.stderr === "string" ? error.stderr.trim() : "";
+    if (stderr.length > 0) {
+      return stderr;
+    }
+  }
+  if (error instanceof Error && error.message.length > 0) {
+    return error.message;
+  }
+  return fallback;
+}
+
+export class MacOsSckRecordingBackend implements RecordingBackend {
+  private readonly explicitHelperPath: string | null;
+
+  constructor(options: MacOsSckRecordingBackendOptions = {}) {
+    this.explicitHelperPath = options.helperPath ?? null;
+  }
+
+  resolveBinaryPath(): string | null {
+    return resolveSnapHelperPath({ explicitPath: this.explicitHelperPath });
+  }
+
+  private requireBinaryPath(): string {
+    if (process.platform !== "darwin") {
+      throw new Error("macOS ScreenCaptureKit recording helper is only available on macOS");
+    }
+    const binaryPath = this.resolveBinaryPath();
+    if (!binaryPath) {
+      const searched = listSnapHelperSearchPaths({ explicitPath: this.explicitHelperPath });
+      throw new Error(
+        `Precompiled snap-helper binary not found. Run \`bun run helper:build\` first. Searched: ${searched.join(", ")}`,
+      );
+    }
+    return binaryPath;
+  }
+
+  isAvailable(): boolean {
+    if (process.platform !== "darwin") {
+      return false;
+    }
+    return this.resolveBinaryPath() !== null;
+  }
+
+  private async runJsonCommand(args: readonly string[], timeoutMs: number): Promise<unknown> {
+    const binaryPath = this.requireBinaryPath();
+    try {
+      const { stdout } = await execFileAsync(binaryPath, [...args], {
+        timeout: timeoutMs,
+        maxBuffer: MAX_HELPER_STDOUT_BYTES,
+        encoding: "utf8",
+      });
+      const trimmed = stdout.trim();
+      if (trimmed.length === 0) {
+        throw new Error(`snap-helper ${args[0] ?? ""} returned empty stdout`);
+      }
+      return JSON.parse(trimmed) as unknown;
+    } catch (error) {
+      throw new Error(
+        `snap-helper ${args[0] ?? ""} failed: ${formatChildError(error, "unknown error")}`,
+        { cause: error },
+      );
+    }
+  }
+
+  async getPermissions(): Promise<NativeRecordingPermissions> {
+    const raw = await this.runJsonCommand(["permissions"], QUICK_CMD_TIMEOUT_MS);
+    if (!isRecord(raw)) {
+      throw new Error("snap-helper permissions returned malformed payload");
+    }
+    return {
+      screen: parsePermissionState(raw.screen),
+      microphone: parsePermissionState(raw.microphone),
+      macOsVersion: typeof raw.macOsVersion === "string" ? raw.macOsVersion : "",
+      supportsSystemAudio: raw.supportsSystemAudio === true,
+      supportsNativeMicrophone: raw.supportsNativeMicrophone === true,
+    };
+  }
+
+  async listAudioDevices(): Promise<AudioDevicesSnapshot> {
+    const raw = await this.runJsonCommand(["devices"], QUICK_CMD_TIMEOUT_MS);
+    if (!isRecord(raw)) {
+      throw new Error("snap-helper devices returned malformed payload");
+    }
+    return {
+      inputs: parseAudioDeviceList(raw.inputs),
+      outputs: parseAudioDeviceList(raw.outputs),
+      echoRisk: raw.echoRisk === true,
+    };
+  }
+
+  async startRecording(config: RecordHelperConfig): Promise<RecordingSessionHandle> {
+    const binaryPath = this.requireBinaryPath();
+    const configPath = join(
+      tmpdir(),
+      `snap-record-config-${config.sessionId}-${randomUUID()}.json`,
+    );
+    await writeFile(configPath, JSON.stringify(config), { encoding: "utf8", mode: 0o600 });
+
+    const child = spawn(binaryPath, ["record", "--config-file", configPath], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const listeners = new Set<(event: RecordHelperEvent) => void>();
+    const bufferedEvents: RecordHelperEvent[] = [];
+    const stderrChunks: string[] = [];
+    let sawTerminalEvent = false;
+    let exited = false;
+
+    const emitEvent = (event: RecordHelperEvent): void => {
+      if (event.type === "stopped" || event.type === "error") {
+        sawTerminalEvent = true;
+      }
+      if (listeners.size === 0) {
+        bufferedEvents.push(event);
+        return;
+      }
+      for (const listener of listeners) {
+        listener(event);
+      }
+    };
+
+    child.stdin.on("error", () => {
+      // Handled via command write error or process exit
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (stderrChunks.length < 32) {
+        stderrChunks.push(chunk);
+      }
+    });
+
+    const stdoutReader = createInterface({
+      input: child.stdout,
+      crlfDelay: Number.POSITIVE_INFINITY,
+    });
+    stdoutReader.on("line", (line) => {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) return;
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        const event = parseRecordHelperEvent(parsed);
+        if (event) {
+          emitEvent(event);
+        } else {
+          emitEvent({
+            type: "error",
+            code: "malformed-event",
+            message: `Unrecognized snap-helper record event: ${trimmed.slice(0, 200)}`,
+          });
+        }
+      } catch {
+        emitEvent({
+          type: "error",
+          code: "invalid-json",
+          message: `Invalid JSON from snap-helper record: ${trimmed.slice(0, 200)}`,
+        });
+      }
+    });
+
+    const exitPromise = new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolveExit) => {
+      const finalizeExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+        if (exited) return;
+        exited = true;
+        stdoutReader.close();
+        void rm(configPath, { force: true }).catch(() => undefined);
+        if (!sawTerminalEvent) {
+          const detail = stderrChunks.join("").trim();
+          emitEvent({
+            type: "error",
+            code: "helper-exited",
+            message:
+              detail ||
+              `snap-helper record exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
+          });
+        }
+        resolveExit({ code, signal });
+      };
+
+      child.once("error", (error) => {
+        emitEvent({
+          type: "error",
+          code: "spawn-failed",
+          message: error.message,
+        });
+        finalizeExit(null, null);
+      });
+
+      child.once("exit", (code, signal) => {
+        finalizeExit(code, signal);
+      });
+    });
+
+    return {
+      sessionId: config.sessionId,
+      sendCommand(command: RecordHelperCommand): Promise<void> {
+        return new Promise<void>((resolveWrite, rejectWrite) => {
+          if (exited || child.stdin.destroyed || child.stdin.writableEnded) {
+            rejectWrite(new Error(`Cannot send "${command.type}": snap-helper stdin is closed`));
+            return;
+          }
+          const line = `${JSON.stringify(command)}\n`;
+          child.stdin.write(line, "utf8", (error) => {
+            if (error) {
+              rejectWrite(error);
+            } else {
+              resolveWrite();
+            }
+          });
+        });
+      },
+      onEvent(listener: (event: RecordHelperEvent) => void): () => void {
+        listeners.add(listener);
+        if (bufferedEvents.length > 0) {
+          const queued = bufferedEvents.splice(0, bufferedEvents.length);
+          for (const event of queued) {
+            listener(event);
+          }
+        }
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      waitForExit(): Promise<{
+        readonly code: number | null;
+        readonly signal: NodeJS.Signals | null;
+      }> {
+        return exitPromise;
+      },
+      kill(): void {
+        killChildWithEscalation(child);
+      },
+    };
+  }
+
+  startTranscode(config: TranscodeHelperConfig, requestedJobId?: string): TranscodeJobHandle {
+    const jobId = requestedJobId ?? randomUUID();
+    const listeners = new Set<(event: TranscodeHelperEvent) => void>();
+    const bufferedEvents: TranscodeHelperEvent[] = [];
+    let child: ChildProcess | null = null;
+    let cancelled = false;
+    let settled = false;
+
+    const emitEvent = (event: TranscodeHelperEvent): void => {
+      if (listeners.size === 0) {
+        bufferedEvents.push(event);
+        return;
+      }
+      for (const listener of listeners) {
+        listener(event);
+      }
+    };
+
+    const done = new Promise<Extract<TranscodeHelperEvent, { readonly type: "done" }>>(
+      (resolveDone, rejectDone) => {
+        const settleResolve = (
+          event: Extract<TranscodeHelperEvent, { readonly type: "done" }>,
+        ): void => {
+          if (settled) return;
+          settled = true;
+          resolveDone(event);
+        };
+        const settleReject = (error: Error): void => {
+          if (settled) return;
+          settled = true;
+          rejectDone(error);
+        };
+
+        void (async () => {
+          let binaryPath: string;
+          try {
+            binaryPath = this.requireBinaryPath();
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "snap-helper unavailable";
+            emitEvent({ type: "error", code: "helper-unavailable", message });
+            settleReject(new Error(message));
+            return;
+          }
+
+          if (cancelled) {
+            settleReject(new Error("Transcode cancelled"));
+            return;
+          }
+
+          const configPath = join(tmpdir(), `snap-transcode-config-${jobId}.json`);
+          try {
+            await writeFile(configPath, JSON.stringify(config), { encoding: "utf8", mode: 0o600 });
+          } catch (error) {
+            const message =
+              error instanceof Error ? error.message : "Failed to write transcode config";
+            emitEvent({ type: "error", code: "config-write-failed", message });
+            settleReject(new Error(message));
+            return;
+          }
+
+          if (cancelled) {
+            await rm(configPath, { force: true }).catch(() => undefined);
+            settleReject(new Error("Transcode cancelled"));
+            return;
+          }
+
+          const spawned = spawn(binaryPath, ["transcode", "--config-file", configPath], {
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          child = spawned;
+
+          const stderrChunks: string[] = [];
+          spawned.stderr.setEncoding("utf8");
+          spawned.stderr.on("data", (chunk: string) => {
+            if (stderrChunks.length < 32) {
+              stderrChunks.push(chunk);
+            }
+          });
+
+          const stdoutReader = createInterface({
+            input: spawned.stdout,
+            crlfDelay: Number.POSITIVE_INFINITY,
+          });
+          stdoutReader.on("line", (line) => {
+            const trimmed = line.trim();
+            if (trimmed.length === 0) return;
+            try {
+              const parsed: unknown = JSON.parse(trimmed);
+              const event = parseTranscodeHelperEvent(parsed, config.format);
+              if (!event) {
+                return;
+              }
+              emitEvent(event);
+              if (event.type === "done") {
+                settleResolve(event);
+              } else if (event.type === "error") {
+                settleReject(new Error(`${event.code}: ${event.message}`));
+              }
+            } catch {
+              const errEvent: TranscodeHelperEvent = {
+                type: "error",
+                code: "invalid-json",
+                message: `Invalid JSON from snap-helper transcode: ${trimmed.slice(0, 200)}`,
+              };
+              emitEvent(errEvent);
+              settleReject(new Error(errEvent.message));
+            }
+          });
+
+          spawned.once("error", (error) => {
+            stdoutReader.close();
+            void rm(configPath, { force: true }).catch(() => undefined);
+            if (!cancelled) {
+              emitEvent({ type: "error", code: "spawn-failed", message: error.message });
+            }
+            settleReject(error);
+          });
+
+          spawned.once("exit", (code, signal) => {
+            stdoutReader.close();
+            void rm(configPath, { force: true }).catch(() => undefined);
+            if (settled) return;
+            if (cancelled) {
+              settleReject(new Error("Transcode cancelled"));
+              return;
+            }
+            const detail = stderrChunks.join("").trim();
+            const message =
+              detail ||
+              `snap-helper transcode exited without done event (code=${String(code)}, signal=${String(signal)})`;
+            emitEvent({ type: "error", code: "transcode-failed", message });
+            settleReject(new Error(message));
+          });
+        })();
+      },
+    );
+
+    return {
+      jobId,
+      onEvent(listener: (event: TranscodeHelperEvent) => void): () => void {
+        listeners.add(listener);
+        if (bufferedEvents.length > 0) {
+          const queued = bufferedEvents.splice(0, bufferedEvents.length);
+          for (const event of queued) {
+            listener(event);
+          }
+        }
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      cancel(): void {
+        if (cancelled || settled) return;
+        cancelled = true;
+        emitEvent({ type: "error", code: "cancelled", message: "导出已取消" });
+        if (child) {
+          killChildWithEscalation(child);
+        }
+      },
+      done,
+    };
+  }
+
+  async recoverRecording(
+    damagedPath: string,
+    outputPath: string,
+    posterPath: string,
+  ): Promise<RecoverHelperResult> {
+    const raw = await this.runJsonCommand(
+      ["recover", damagedPath, outputPath, posterPath],
+      RECOVER_TIMEOUT_MS,
+    );
+    if (!isRecord(raw)) {
+      throw new Error("snap-helper recover returned malformed payload");
+    }
+    return {
+      ok: raw.ok === true,
+      recovered: raw.recovered === true,
+      ...(isFiniteNumber(raw.durationMs) ? { durationMs: raw.durationMs } : {}),
+      ...(isFiniteNumber(raw.width) ? { width: raw.width } : {}),
+      ...(isFiniteNumber(raw.height) ? { height: raw.height } : {}),
+      ...(isFiniteNumber(raw.sizeBytes) ? { sizeBytes: raw.sizeBytes } : {}),
+      ...(typeof raw.reason === "string" ? { reason: raw.reason } : {}),
+    };
+  }
+
+  async extractFrame(
+    videoPath: string,
+    timeMs: number,
+    outputPngPath: string,
+  ): Promise<ExtractFrameHelperResult> {
+    const safeTimeMs = Math.max(0, Math.round(timeMs));
+    const raw = await this.runJsonCommand(
+      ["extract-frame", videoPath, String(safeTimeMs), outputPngPath],
+      EXTRACT_FRAME_TIMEOUT_MS,
+    );
+    if (!isRecord(raw)) {
+      throw new Error("snap-helper extract-frame returned malformed payload");
+    }
+    return {
+      ok: raw.ok === true,
+      outputPath: typeof raw.outputPath === "string" ? raw.outputPath : outputPngPath,
+      width: isFiniteNumber(raw.width) ? raw.width : 0,
+      height: isFiniteNumber(raw.height) ? raw.height : 0,
+      ...(typeof raw.error === "string" ? { error: raw.error } : {}),
+    };
+  }
+
+  async copyFileToClipboard(filePath: string): Promise<ClipboardFileHelperResult> {
+    const raw = await this.runJsonCommand(["clipboard-file", filePath], QUICK_CMD_TIMEOUT_MS);
+    if (!isRecord(raw)) {
+      throw new Error("snap-helper clipboard-file returned malformed payload");
+    }
+    return {
+      ok: raw.ok === true,
+      ...(typeof raw.error === "string" ? { error: raw.error } : {}),
+    };
+  }
+
+  async listWindows(excludePid?: number): Promise<readonly WindowSnapTarget[]> {
+    const args =
+      excludePid !== undefined
+        ? ["windows", "--exclude-pid", String(Math.round(excludePid))]
+        : ["windows"];
+    const raw = await this.runJsonCommand(args, WINDOWS_TIMEOUT_MS);
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    const targets: WindowSnapTarget[] = [];
+    for (const item of raw) {
+      if (!isRecord(item) || !isRecord(item.bounds)) continue;
+      if (
+        !isFiniteNumber(item.windowId) ||
+        !isFiniteNumber(item.bounds.x) ||
+        !isFiniteNumber(item.bounds.y) ||
+        !isFiniteNumber(item.bounds.width) ||
+        !isFiniteNumber(item.bounds.height)
+      ) {
+        continue;
+      }
+      targets.push({
+        windowId: Math.round(item.windowId),
+        appName: typeof item.appName === "string" ? item.appName : "",
+        title: typeof item.title === "string" ? item.title : "",
+        bounds: {
+          x: Math.round(item.bounds.x),
+          y: Math.round(item.bounds.y),
+          width: Math.round(item.bounds.width),
+          height: Math.round(item.bounds.height),
+        },
+      });
+    }
+    return targets;
+  }
+
+  async recognizeOcr(imagePath: string): Promise<OcrResult> {
+    const raw = await this.runJsonCommand(["ocr", imagePath], OCR_TIMEOUT_MS);
+    if (!isRecord(raw) || !Array.isArray(raw.lines)) {
+      return {
+        ok: false,
+        engine: "macos-vision",
+        fullText: "",
+        lines: [],
+        error: "snap-helper ocr returned malformed payload",
+      };
+    }
+    const lines: OcrTextLine[] = [];
+    for (const entry of raw.lines) {
+      if (!isRecord(entry) || !isRecord(entry.box)) continue;
+      if (typeof entry.text !== "string") continue;
+      if (
+        !isFiniteNumber(entry.box.x) ||
+        !isFiniteNumber(entry.box.y) ||
+        !isFiniteNumber(entry.box.width) ||
+        !isFiniteNumber(entry.box.height)
+      ) {
+        continue;
+      }
+      lines.push({
+        text: entry.text,
+        box: {
+          x: entry.box.x,
+          y: entry.box.y,
+          width: entry.box.width,
+          height: entry.box.height,
+        },
+        confidence: isFiniteNumber(entry.confidence) ? entry.confidence : 0,
+      });
+    }
+    return {
+      ok: true,
+      engine: "macos-vision",
+      fullText: lines.map((line) => line.text).join("\n"),
+      lines,
+    };
+  }
+}

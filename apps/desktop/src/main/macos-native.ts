@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { app } from "electron";
 import type { OcrResult, OcrTextLine, WindowSnapTarget } from "../shared/ipc";
+import { resolveSnapHelperPath } from "./recording/helper-path";
 
 const execFileAsync = promisify(execFile);
 
@@ -215,6 +216,7 @@ default:
 
 export interface MacOsNativeBridgeOptions {
   readonly binDir?: string;
+  readonly precompiledHelperPath?: string | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -481,6 +483,7 @@ function getErrorCode(error: unknown): string | undefined {
 
 export class MacOsNativeBridge {
   private readonly customBinDir: string | null;
+  private readonly explicitPrecompiledHelperPath: string | null;
   private ready = false;
   private compileFailed = false;
   private compilePromise: Promise<boolean> | null = null;
@@ -488,19 +491,31 @@ export class MacOsNativeBridge {
 
   constructor(options: MacOsNativeBridgeOptions = {}) {
     this.customBinDir = options.binDir ?? null;
+    this.explicitPrecompiledHelperPath = options.precompiledHelperPath ?? null;
   }
 
   private getBinDir(): string {
     return this.customBinDir ?? join(app.getPath("userData"), "bin");
   }
 
-  private getBinaryPath(): string {
+  private getLegacyBinaryPath(): string {
     return join(this.getBinDir(), HELPER_BINARY_NAME);
+  }
+
+  private getPrecompiledBinaryPath(): string | null {
+    return resolveSnapHelperPath({ explicitPath: this.explicitPrecompiledHelperPath });
+  }
+
+  private getActiveBinaryPath(): string {
+    return this.getPrecompiledBinaryPath() ?? this.getLegacyBinaryPath();
   }
 
   isOcrAvailable(): boolean {
     if (process.platform !== "darwin") {
       return false;
+    }
+    if (this.getPrecompiledBinaryPath() !== null) {
+      return true;
     }
     if (this.ready) {
       return true;
@@ -509,7 +524,7 @@ export class MacOsNativeBridge {
       return false;
     }
     try {
-      return existsSync(this.getBinaryPath()) || existsSync(SWIFTC_PATH);
+      return existsSync(this.getLegacyBinaryPath()) || existsSync(SWIFTC_PATH);
     } catch {
       return existsSync(SWIFTC_PATH);
     }
@@ -518,6 +533,12 @@ export class MacOsNativeBridge {
   async ensureReady(): Promise<boolean> {
     if (process.platform !== "darwin") {
       return false;
+    }
+    if (this.getPrecompiledBinaryPath() !== null) {
+      this.ready = true;
+      this.compileFailed = false;
+      this.lastError = null;
+      return true;
     }
     if (this.ready) {
       return true;
@@ -542,8 +563,12 @@ export class MacOsNativeBridge {
       return [];
     }
 
-    // Never block interactive capture start waiting for first-run swiftc compilation.
-    if (!this.ready && !existsSync(this.getBinaryPath())) {
+    // Prefer precompiled snap-helper immediately; otherwise never block capture waiting for swiftc.
+    if (
+      this.getPrecompiledBinaryPath() === null &&
+      !this.ready &&
+      !existsSync(this.getLegacyBinaryPath())
+    ) {
       void this.ensureReady();
       return [];
     }
@@ -630,7 +655,7 @@ export class MacOsNativeBridge {
     const ready = await this.ensureReady();
     if (!ready) return null;
 
-    const binaryPath = this.getBinaryPath();
+    const binaryPath = this.getActiveBinaryPath();
     try {
       const { stdout } = await execFileAsync(binaryPath, [...args], {
         timeout: timeoutMs,
@@ -645,7 +670,8 @@ export class MacOsNativeBridge {
         this.compileFailed = false;
         const rebuilt = await this.ensureReady();
         if (!rebuilt) return null;
-        const { stdout } = await execFileAsync(binaryPath, [...args], {
+        const retryBinaryPath = this.getActiveBinaryPath();
+        const { stdout } = await execFileAsync(retryBinaryPath, [...args], {
           timeout: timeoutMs,
           maxBuffer: MAX_HELPER_STDOUT_BYTES,
           encoding: "utf8",
@@ -657,8 +683,16 @@ export class MacOsNativeBridge {
   }
 
   private async prepareHelperBinary(): Promise<boolean> {
+    const precompiled = this.getPrecompiledBinaryPath();
+    if (precompiled) {
+      this.ready = true;
+      this.compileFailed = false;
+      this.lastError = null;
+      return true;
+    }
+
     const binDir = this.getBinDir();
-    const binaryPath = this.getBinaryPath();
+    const binaryPath = this.getLegacyBinaryPath();
 
     if (await isExecutableFile(binaryPath)) {
       this.ready = true;

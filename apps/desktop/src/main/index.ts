@@ -1,37 +1,56 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   INITIAL_CAPTURE_SESSION,
-  WORKSPACE_NAME,
+  isVideoAsset,
   transitionCaptureSession,
+  WORKSPACE_NAME,
   type CaptureMode,
   type CaptureSessionState,
+  type RecordingPreferences,
+  type RecordingTarget,
   type Rect,
   type SnapDocument,
+  type VideoProjectDocument,
 } from "@snap/core";
 import {
   app,
   BrowserWindow,
-  ClipboardItem,
   clipboard,
+  ClipboardItem,
   dialog,
   globalShortcut,
   ipcMain,
   nativeImage,
   nativeTheme,
   screen,
+  session,
   shell,
+  systemPreferences,
   type Display,
-  type Tray,
 } from "electron";
 import {
   DEFAULT_HOTKEYS,
   IPC_CHANNELS,
+  type BeginRecordingRequest,
+  type BridgeFromScreenshotRequest,
   type CaptureCommitRequest,
   type CaptureCommitResult,
   type CaptureItemSummary,
+  type ExtractVideoFrameOptions,
   type OverlayPreparePayload,
+  type PreviewChipAction,
+  type PruneRecordingsOptions,
+  type RecordingMeterPayload,
+  type RecordingStateSnapshot,
+  type RecordingToastPayload,
+  type ScreenPermissionState,
+  type StartRecordingSelectionOptions,
+  type VideoExportProgressPayload,
+  type VideoExportRequest,
   type WindowSnapTarget,
 } from "../shared/ipc";
 import {
@@ -50,18 +69,46 @@ import {
 import { PinManager } from "./pin-manager";
 import { PreviewChipManager } from "./preview-chip";
 import { installMediaProtocol, registerMediaSchemePrivileges, SessionFrameStore } from "./protocol";
+import { RecordingBorderWindow } from "./recording/border-window";
+import { RecordingHudWindow } from "./recording/hud-window";
+import { MacOsSckRecordingBackend } from "./recording/macos-sck-backend";
+import {
+  RecordingManager,
+  type RecordingDisplayInfo,
+  type RecordingHost,
+} from "./recording/manager";
+import { FileRecordingPreferencesStore } from "./recording/preferences";
 import { CaptureLibraryStore } from "./storage";
-import { createAppTray } from "./tray";
+import { createAppTray, type AppTrayController } from "./tray";
 
 registerMediaSchemePrivileges();
 
 const sessionFrameStore = new SessionFrameStore();
-const libraryStore = new CaptureLibraryStore();
+const libraryStore = new CaptureLibraryStore({
+  baseDir: () => join(app.getPath("userData"), "library"),
+});
 const captureBackend = createCaptureBackend();
+const recordingBackend = new MacOsSckRecordingBackend();
+const recordingPreferencesStore = new FileRecordingPreferencesStore(() =>
+  join(app.getPath("userData"), "recording-preferences.json"),
+);
 const overlayPool = new OverlayPool();
 const pinManager = new PinManager();
 const previewChipManager = new PreviewChipManager();
+const recordingBorderWindow = new RecordingBorderWindow();
+const recordingHudWindow = new RecordingHudWindow();
 const nativeBridge = new MacOsNativeBridge();
+
+let studioWindow: BrowserWindow | null = null;
+let appTray: AppTrayController | null = null;
+let cachedAppDragIcon: Electron.NativeImage | null = null;
+let isQuitting = false;
+let quitFlushInProgress = false;
+let quitFlushCompleted = false;
+let sessionState: CaptureSessionState = INITIAL_CAPTURE_SESSION;
+let restoreStudioAfterCapture = false;
+let captureEscapeRegistered = false;
+
 const permissionGuideManager = new PermissionGuideManager({
   getPermissions: () => captureBackend.getPermissions(nativeBridge.isOcrAvailable()),
   nativeBridge,
@@ -81,10 +128,241 @@ const permissionGuideManager = new PermissionGuideManager({
   },
 });
 
-let studioWindow: BrowserWindow | null = null;
-let appTray: Tray | null = null;
-let cachedAppDragIcon: Electron.NativeImage | null = null;
-let isQuitting = false;
+function toRecordingDisplays(): readonly RecordingDisplayInfo[] {
+  const cursor = screen.getCursorScreenPoint();
+  const focusedId = screen.getDisplayNearestPoint(cursor).id;
+  return screen.getAllDisplays().map((display) => ({
+    id: display.id,
+    bounds: display.bounds,
+    workArea: display.workArea,
+    scaleFactor: display.scaleFactor,
+    isFocused: display.id === focusedId,
+  }));
+}
+
+async function requestMacMicrophoneAccess(): Promise<ScreenPermissionState> {
+  if (process.platform !== "darwin") {
+    return "granted";
+  }
+  const current = systemPreferences.getMediaAccessStatus("microphone");
+  if (current === "granted") {
+    return "granted";
+  }
+  if (current === "not-determined") {
+    const granted = await systemPreferences.askForMediaAccess("microphone");
+    return granted ? "granted" : "denied";
+  }
+  if (current === "denied" || current === "restricted") {
+    return current;
+  }
+  return "unknown";
+}
+
+async function openFileInQuickLook(filePath: string): Promise<{ ok: boolean; error?: string }> {
+  if (process.platform === "darwin") {
+    const qlStarted = await new Promise<boolean>((resolve) => {
+      try {
+        const child = spawn("/usr/bin/qlmanage", ["-p", filePath], {
+          detached: true,
+          stdio: "ignore",
+        });
+        child.once("error", () => resolve(false));
+        child.once("spawn", () => {
+          child.unref();
+          resolve(true);
+        });
+      } catch {
+        resolve(false);
+      }
+    });
+    if (qlStarted) {
+      return { ok: true };
+    }
+  }
+
+  const openError = await shell.openPath(filePath);
+  if (openError) {
+    return { ok: false, error: openError };
+  }
+  return { ok: true };
+}
+
+function broadcastToRecordingConsumers(channel: string, payload: unknown): void {
+  overlayPool.broadcastToAll(channel, payload);
+  if (studioWindow && !studioWindow.isDestroyed()) {
+    studioWindow.webContents.send(channel, payload);
+  }
+}
+
+const recordingHost: RecordingHost = {
+  getDisplays: toRecordingDisplays,
+  getCursorScreenPoint: () => screen.getCursorScreenPoint(),
+  listWindows: () => nativeBridge.listWindows(process.pid),
+  getScreenPermission: () => captureBackend.getPermissions(nativeBridge.isOcrAvailable()).screen,
+  openScreenPermissionGuide: () => {
+    permissionGuideManager.open("intro");
+  },
+  requestMicrophoneAccess: requestMacMicrophoneAccess,
+  showMotionOverlay: (payloads, focusedDisplayId) =>
+    overlayPool.prepareAndShow(payloads, focusedDisplayId),
+  hideOverlay: () => {
+    overlayPool.hideAll();
+  },
+  bridgeOverlayFromScreenshot: async (
+    request: BridgeFromScreenshotRequest,
+    prefs: RecordingPreferences,
+    lastSelection: RecordingTarget | null,
+  ) => {
+    const ok = await overlayPool.bridgeToMotion(request, prefs, lastSelection);
+    if (ok) {
+      unregisterCaptureEscapeShortcut();
+    }
+    return ok;
+  },
+  revertOverlayToScreenshot: async () => {
+    const ok = await overlayPool.revertToStill();
+    if (ok) {
+      registerCaptureEscapeShortcut();
+    }
+    return ok;
+  },
+  releaseBridgedScreenshotFrames: () => {
+    const bridgedSessionId = overlayPool.consumeSavedStillSessionId();
+    if (bridgedSessionId) {
+      sessionFrameStore.clearSession(bridgedSessionId);
+      if (sessionState.phase !== "idle") {
+        unregisterCaptureEscapeShortcut();
+        sessionState = transitionCaptureSession(sessionState, { type: "CANCEL" });
+      }
+    }
+  },
+  showBorderWindow: (globalRect, snapshot) => {
+    recordingBorderWindow.showForRegion(globalRect, snapshot);
+  },
+  hideBorderWindow: () => {
+    recordingBorderWindow.hide();
+  },
+  showHudForArranging: (snapshot, displayWorkArea) => {
+    recordingHudWindow.showForArranging(snapshot, displayWorkArea);
+  },
+  showHudForRecording: (snapshot, targetGlobalRect, displayWorkArea, resetPosition) => {
+    recordingHudWindow.showForRecording(snapshot, targetGlobalRect, displayWorkArea, resetPosition);
+  },
+  updateHudCollapsed: (collapsed, snapshot, targetGlobalRect, displayWorkArea) => {
+    recordingHudWindow.updateCollapsed(collapsed, snapshot, targetGlobalRect, displayWorkArea);
+  },
+  moveHudBy: (dx, dy) => {
+    recordingHudWindow.moveBy(dx, dy);
+  },
+  hideHud: () => {
+    recordingHudWindow.hide();
+  },
+  collectExclusionWindowIds: (excludePins) => {
+    const ids = new Set<number>();
+    for (const id of overlayPool.getWindowIds()) {
+      ids.add(id);
+    }
+    const borderId = recordingBorderWindow.getWindowId();
+    if (borderId !== null) ids.add(borderId);
+    const hudId = recordingHudWindow.getWindowId();
+    if (hudId !== null) ids.add(hudId);
+    const previewId = previewChipManager.getWindowId();
+    if (previewId !== null) ids.add(previewId);
+    if (excludePins) {
+      for (const id of pinManager.getWindowIds()) {
+        ids.add(id);
+      }
+    }
+    return Array.from(ids);
+  },
+  showPreviewChip: (payload) => {
+    previewChipManager.show(payload);
+  },
+  dismissPreviewChip: () => {
+    previewChipManager.dismiss();
+  },
+  registerShortcut: (accelerator, callback) => {
+    try {
+      return globalShortcut.register(accelerator, callback);
+    } catch {
+      return false;
+    }
+  },
+  unregisterShortcut: (accelerator) => {
+    try {
+      globalShortcut.unregister(accelerator);
+    } catch {
+      // Ignore unregister errors during teardown
+    }
+  },
+  broadcastState: (snapshot: RecordingStateSnapshot) => {
+    recordingBorderWindow.pushState(snapshot);
+    recordingHudWindow.pushState(snapshot);
+    broadcastToRecordingConsumers(IPC_CHANNELS.recordingStateChanged, snapshot);
+    appTray?.updateRecordingStatus({
+      phase: snapshot.phase,
+      elapsedMs: snapshot.elapsedMs,
+    });
+  },
+  broadcastMeter: (meter: RecordingMeterPayload) => {
+    recordingHudWindow.pushMeter(meter);
+    broadcastToRecordingConsumers(IPC_CHANNELS.recordingMeter, meter);
+    const phase = recordingManager.getStateSnapshot().phase;
+    if (phase === "recording" || phase === "paused") {
+      appTray?.updateRecordingStatus({ phase, elapsedMs: meter.elapsedMs });
+    }
+  },
+  broadcastToast: (toast: RecordingToastPayload) => {
+    recordingHudWindow.pushToast(toast);
+    broadcastToRecordingConsumers(IPC_CHANNELS.recordingToast, toast);
+  },
+  broadcastExportProgress: (event: VideoExportProgressPayload) => {
+    if (studioWindow && !studioWindow.isDestroyed()) {
+      studioWindow.webContents.send(IPC_CHANNELS.studioExportProgress, event);
+    }
+  },
+  notifyCaptureCreated: (item) => {
+    notifyStudioCaptureCreated(item);
+  },
+  notifyHistoryChanged: () => {
+    notifyStudioHistoryChanged();
+  },
+  openItemInStudio: (itemId) => {
+    openItemInStudio(itemId);
+  },
+  createPinForImageItem: (itemId) => createPinForItem(itemId),
+  writePngToClipboard: (pngBuffer) => writePngToClipboard(pngBuffer),
+  showSaveVideoDialog: async (defaultFileName, extension) => {
+    const targetWindow =
+      studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()
+        ? studioWindow
+        : undefined;
+    const options: Electron.SaveDialogOptions = {
+      title: extension === "gif" ? "导出 GIF 动图" : "导出 MP4 录屏",
+      defaultPath: defaultFileName,
+      filters: [
+        extension === "gif"
+          ? { name: "GIF Image", extensions: ["gif"] }
+          : { name: "MP4 Video", extensions: ["mp4"] },
+      ],
+    };
+    const result = targetWindow
+      ? await dialog.showSaveDialog(targetWindow, options)
+      : await dialog.showSaveDialog(options);
+    if (result.canceled || !result.filePath) {
+      return null;
+    }
+    return result.filePath;
+  },
+  openQuickLook: openFileInQuickLook,
+};
+
+const recordingManager = new RecordingManager({
+  backend: recordingBackend,
+  libraryStore,
+  preferencesStore: recordingPreferencesStore,
+  host: recordingHost,
+});
 
 function getAppDragIcon(): Electron.NativeImage {
   if (!cachedAppDragIcon || cachedAppDragIcon.isEmpty()) {
@@ -92,9 +370,6 @@ function getAppDragIcon(): Electron.NativeImage {
   }
   return cachedAppDragIcon;
 }
-let sessionState: CaptureSessionState = INITIAL_CAPTURE_SESSION;
-let restoreStudioAfterCapture = false;
-let captureEscapeRegistered = false;
 
 function registerCaptureEscapeShortcut(): void {
   if (captureEscapeRegistered) return;
@@ -314,6 +589,11 @@ async function createPinForItem(
   let item = libraryStore.getItem(itemId);
   if (!item) return { ok: false };
 
+  // Videos and GIFs cannot be pinned directly as floating static pin windows
+  if (isVideoAsset(item)) {
+    return { ok: false };
+  }
+
   if (pngBytes && pngBytes.byteLength > 0) {
     const existingDoc = await libraryStore.getDocument(itemId);
     if (existingDoc) {
@@ -337,15 +617,20 @@ async function createPinForItem(
     scaleFactor: item.scaleFactor,
     bounds,
   });
+  recordingManager.refreshExclusions();
   return { ok: true, pinId: state.pinId };
 }
 
 function cancelActiveCapture(restoreFocusToPreviousApp: boolean): void {
   unregisterCaptureEscapeShortcut();
   const prevSessionId = sessionState.sessionId;
+  const savedStillId = overlayPool.consumeSavedStillSessionId();
   overlayPool.hideAll();
   if (prevSessionId) {
     sessionFrameStore.clearSession(prevSessionId);
+  }
+  if (savedStillId && savedStillId !== prevSessionId) {
+    sessionFrameStore.clearSession(savedStillId);
   }
   sessionState = transitionCaptureSession(sessionState, { type: "CANCEL" });
 
@@ -363,6 +648,16 @@ async function startCapture(
   mode: CaptureMode = "area",
   initialAction: "default" | "ocr" = "default",
 ): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }> {
+  if (recordingManager.isBlockingScreenshotHotkeys()) {
+    recordingManager.notifyScreenshotBlockedDuringRecording();
+    return { ok: false, error: "录屏进行中，已暂停截屏快捷键" };
+  }
+
+  const recPhase = recordingManager.getStateSnapshot().phase;
+  if (recPhase === "selecting" || recPhase === "arranging") {
+    await recordingManager.cancelSelection();
+  }
+
   if (sessionState.phase === "preparing" || sessionState.phase === "selecting") {
     cancelActiveCapture(false);
   }
@@ -449,7 +744,7 @@ async function startCapture(
 
       sessionState = transitionCaptureSession(sessionState, { type: "COMPLETE" });
       notifyStudioCaptureCreated(item);
-      previewChipManager.show({ item, badgeText: "全屏已复制" });
+      previewChipManager.show({ item, badgeText: "全屏已复制", mediaKind: "image" });
       void runBackgroundOcr(item.id, pngBuffer);
 
       if (restoreStudioAfterCapture) {
@@ -483,6 +778,7 @@ async function startCapture(
         safeTopInset: Math.max(0, Math.round(frame.display.workArea.y - frame.display.bounds.y)),
         isFocusedDisplay: frame.display.id === focusedDisplay.id,
         initialAction,
+        intent: "still",
       };
     });
 
@@ -510,6 +806,7 @@ async function startCapture(
 async function handleCommitCapture(request: CaptureCommitRequest): Promise<CaptureCommitResult> {
   unregisterCaptureEscapeShortcut();
   sessionState = transitionCaptureSession(sessionState, { type: "BEGIN_EXPORT" });
+  overlayPool.consumeSavedStillSessionId();
   overlayPool.hideAll();
   sessionFrameStore.clearSession(request.sessionId);
 
@@ -531,7 +828,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
 
     if (request.action === "copy") {
       await writePngToClipboard(pngBuffer);
-      previewChipManager.show({ item, badgeText: "已复制" });
+      previewChipManager.show({ item, badgeText: "已复制", mediaKind: "image" });
       void runBackgroundOcr(item.id, pngBuffer);
     } else if (request.action === "save") {
       const saveResult = await savePngWithDialog(pngBuffer);
@@ -539,7 +836,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
       cancelled = saveResult.cancelled;
       if (!cancelled && savedPath) {
         item = (await libraryStore.updateSavedPath(item.id, savedPath)) ?? item;
-        previewChipManager.show({ item, badgeText: "已保存" });
+        previewChipManager.show({ item, badgeText: "已保存", mediaKind: "image" });
       }
       void runBackgroundOcr(item.id, pngBuffer);
     } else if (request.action === "pin") {
@@ -567,10 +864,10 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         ocrText = ocrResult.fullText;
         await clipboard.writeText(ocrResult.fullText);
         item = (await libraryStore.updateOcrText(item.id, ocrResult.fullText)) ?? item;
-        previewChipManager.show({ item, badgeText: "OCR 已复制" });
+        previewChipManager.show({ item, badgeText: "OCR 已复制", mediaKind: "image" });
       } else {
         await writePngToClipboard(pngBuffer);
-        previewChipManager.show({ item, badgeText: "未识到文字 · 已复制" });
+        previewChipManager.show({ item, badgeText: "未识到文字 · 已复制", mediaKind: "image" });
       }
     } else if (request.action === "studio") {
       void runBackgroundOcr(item.id, pngBuffer);
@@ -615,8 +912,14 @@ function registerIpcHandlers(): void {
       startCapture(mode, initialAction),
   );
 
-  ipcMain.handle(IPC_CHANNELS.captureCancel, () => {
-    cancelActiveCapture(true);
+  ipcMain.handle(IPC_CHANNELS.captureCancel, async () => {
+    const recPhase = recordingManager.getStateSnapshot().phase;
+    if (recPhase === "selecting" || recPhase === "arranging" || recPhase === "countdown") {
+      await recordingManager.cancelSelection();
+    }
+    if (sessionState.phase !== "idle") {
+      cancelActiveCapture(true);
+    }
   });
 
   ipcMain.handle(IPC_CHANNELS.captureGetPermissions, () =>
@@ -708,6 +1011,84 @@ function registerIpcHandlers(): void {
     },
   );
 
+  // --- Recording IPC handlers ---
+  ipcMain.handle(IPC_CHANNELS.recordingListAudioDevices, () => recordingManager.listAudioDevices());
+
+  ipcMain.handle(IPC_CHANNELS.recordingGetPreferences, () => recordingManager.getPreferences());
+
+  ipcMain.handle(
+    IPC_CHANNELS.recordingUpdatePreferences,
+    (_event, patch: Partial<RecordingPreferences>) => recordingManager.updatePreferences(patch),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.recordingTestMicStart, (_event, deviceId?: string | null) =>
+    recordingManager.testMicStart(deviceId),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.recordingTestMicStop, () => recordingManager.testMicStop());
+
+  ipcMain.handle(
+    IPC_CHANNELS.recordingStartSelection,
+    (_event, options?: StartRecordingSelectionOptions) => recordingManager.startSelection(options),
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.recordingBridgeFromScreenshot,
+    (_event, request: BridgeFromScreenshotRequest) =>
+      recordingManager.bridgeFromScreenshot(request),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.recordingRevertToScreenshot, () =>
+    recordingManager.revertToScreenshot(),
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.recordingEnterArranging,
+    (_event, pendingSelection?: RecordingTarget | null) =>
+      recordingManager.enterArranging(pendingSelection),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.recordingResumeFromArranging, () =>
+    recordingManager.resumeFromArranging(),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.recordingCancelArranging, () => recordingManager.cancelArranging());
+
+  ipcMain.handle(IPC_CHANNELS.recordingBegin, (_event, request: BeginRecordingRequest) =>
+    recordingManager.begin(request),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.recordingPause, () => recordingManager.pause("user"));
+
+  ipcMain.handle(IPC_CHANNELS.recordingResume, () => recordingManager.resume());
+
+  ipcMain.handle(IPC_CHANNELS.recordingStop, () => recordingManager.stop());
+
+  ipcMain.handle(IPC_CHANNELS.recordingRestart, () => recordingManager.restart());
+
+  ipcMain.handle(IPC_CHANNELS.recordingDiscard, (_event, force?: boolean) =>
+    recordingManager.discard(Boolean(force)),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.recordingToggleMicMute, (_event, muted?: boolean) =>
+    recordingManager.toggleMicMute(muted),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.recordingToggleSysAudioMute, (_event, muted?: boolean) =>
+    recordingManager.toggleSysAudioMute(muted),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.recordingGetState, () => recordingManager.getStateSnapshot());
+
+  ipcMain.on(IPC_CHANNELS.recordingHudMoveBy, (_event, payload: { dx: number; dy: number }) => {
+    recordingManager.hudMoveBy(payload.dx, payload.dy);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.recordingHudSetCollapsed, (_event, collapsed: boolean) =>
+    recordingManager.hudSetCollapsed(Boolean(collapsed)),
+  );
+
+  // --- Studio & Library IPC handlers ---
   ipcMain.handle(IPC_CHANNELS.studioListRecent, (_event, query?: string) =>
     libraryStore.listItems(query),
   );
@@ -744,6 +1125,59 @@ function registerIpcHandlers(): void {
     },
   );
 
+  ipcMain.handle(IPC_CHANNELS.studioGetVideoDocument, (_event, itemId: string) =>
+    recordingManager.getVideoDocument(itemId),
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.studioSaveVideoDocument,
+    (_event, itemId: string, document: VideoProjectDocument) =>
+      recordingManager.saveVideoDocument(itemId, document),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.studioExportVideo, (_event, request: VideoExportRequest) =>
+    recordingManager.exportVideo(request),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.studioCancelExport, (_event, jobId: string) =>
+    recordingManager.cancelExport(jobId),
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.studioExtractVideoFrame,
+    (_event, itemId: string, timeMs: number, options?: ExtractVideoFrameOptions) =>
+      recordingManager.extractVideoFrame(itemId, timeMs, options),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.studioGetStorageStats, () => libraryStore.getStorageStats());
+
+  ipcMain.handle(
+    IPC_CHANNELS.studioPruneRecordings,
+    async (_event, options?: PruneRecordingsOptions) => {
+      const result = await libraryStore.pruneRecordings(options);
+      if (result.removedCount > 0) {
+        notifyStudioHistoryChanged();
+      }
+      return { ok: true, ...result };
+    },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.studioListRecoverableRecordings, () =>
+    recordingManager.listRecoverableRecordings(),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.studioRecoverRecording, (_event, recoverableId: string) =>
+    recordingManager.recoverRecording(recoverableId),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.studioDiscardRecoverableRecording, (_event, recoverableId: string) =>
+    recordingManager.discardRecoverableRecording(recoverableId),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.studioOpenQuickLook, (_event, itemId: string) =>
+    recordingManager.openQuickLook(itemId),
+  );
+
   ipcMain.handle(IPC_CHANNELS.studioToggleStar, async (_event, itemId: string) => {
     const updated = await libraryStore.toggleStar(itemId);
     if (!updated) return { ok: false };
@@ -760,6 +1194,18 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.studioCopyItem, async (_event, itemId: string) => {
+    const item = libraryStore.getItem(itemId);
+    if (!item) return { ok: false };
+    if (isVideoAsset(item)) {
+      const primaryPath = await libraryStore.getPrimaryMediaFilePath(itemId);
+      if (!primaryPath) return { ok: false };
+      try {
+        const res = await recordingBackend.copyFileToClipboard(primaryPath);
+        return { ok: res.ok };
+      } catch {
+        return { ok: false };
+      }
+    }
     const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
     if (!buffer) return { ok: false };
     await writePngToClipboard(buffer);
@@ -775,8 +1221,19 @@ function registerIpcHandlers(): void {
     IPC_CHANNELS.studioCopyPath,
     async (_event, itemId: string, format: "path" | "markdown", pngBytes?: Uint8Array) => {
       const item = libraryStore.getItem(itemId);
+      if (!item) return { ok: false };
+
+      if (isVideoAsset(item)) {
+        const mediaPath = await libraryStore.getPrimaryMediaFilePath(itemId);
+        if (!mediaPath) return { ok: false };
+        const targetPath = item.savedPath ?? mediaPath;
+        const text = format === "markdown" ? `[snap](${targetPath})` : targetPath;
+        await clipboard.writeText(text);
+        return { ok: true, text };
+      }
+
       const renderedPath = libraryStore.getImageFilePath(itemId, "rendered");
-      if (!item || !renderedPath) return { ok: false };
+      if (!renderedPath) return { ok: false };
 
       if (pngBytes && pngBytes.byteLength > 0) {
         await writeFile(renderedPath, Buffer.from(pngBytes));
@@ -790,6 +1247,23 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(IPC_CHANNELS.studioSaveItem, async (_event, itemId: string) => {
+    const item = libraryStore.getItem(itemId);
+    if (!item) return { ok: false };
+
+    if (isVideoAsset(item)) {
+      const preset = item.mediaKind === "gif" ? "gif-compact" : "mp4-original";
+      const result = await recordingManager.exportVideo({
+        itemId,
+        preset,
+        mode: "save",
+      });
+      return {
+        ok: result.ok,
+        savedPath: result.outputPath ?? null,
+        cancelled: result.cancelled ?? false,
+      };
+    }
+
     const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
     if (!buffer) return { ok: false };
     const result = await savePngWithDialog(buffer);
@@ -830,6 +1304,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.pinClose, (_event, pinId: string) => {
     pinManager.closePin(pinId);
+    recordingManager.refreshExclusions();
   });
 
   ipcMain.handle(IPC_CHANNELS.pinToggleAll, () => {
@@ -845,6 +1320,22 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.on(IPC_CHANNELS.previewStartDrag, (_event, itemId: string) => {
+    const item = libraryStore.getItem(itemId);
+    if (!item) return;
+
+    if (isVideoAsset(item)) {
+      // Strictly use poster.jpg as the drag icon thumbnail — never pass MP4 bytes to nativeImage
+      void Promise.all([
+        libraryStore.getPrimaryMediaFilePath(itemId),
+        libraryStore.readPosterBuffer(itemId),
+      ]).then(([filePath, posterBuffer]) => {
+        if (filePath) {
+          previewChipManager.startNativeDrag(filePath, posterBuffer);
+        }
+      });
+      return;
+    }
+
     const filePath = libraryStore.getImageFilePath(itemId, "rendered");
     if (!filePath) return;
     void libraryStore.readImageBuffer(itemId, "rendered").then((buffer) => {
@@ -856,8 +1347,18 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.previewAction,
-    async (_event, itemId: string, action: "pin" | "studio" | "copy" | "ocr" | "delete") => {
+    async (_event, itemId: string, action: PreviewChipAction) => {
+      if (action === "compress-pr") {
+        void recordingManager.runPreviewQuickExport(itemId, "mp4-pr-10mb");
+        return;
+      }
+      if (action === "convert-gif") {
+        void recordingManager.runPreviewQuickExport(itemId, "gif-compact");
+        return;
+      }
+
       previewChipManager.dismiss();
+
       if (action === "studio") {
         openItemInStudio(itemId);
         return;
@@ -866,7 +1367,32 @@ function registerIpcHandlers(): void {
         await createPinForItem(itemId);
         return;
       }
+
+      const item = libraryStore.getItem(itemId);
+      if (action === "copy-path") {
+        if (!item) return;
+        const targetPath = item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId));
+        if (targetPath) {
+          await clipboard.writeText(targetPath);
+        }
+        return;
+      }
+      if (action === "reveal") {
+        if (!item) return;
+        const targetPath = item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId));
+        if (targetPath) {
+          shell.showItemInFolder(targetPath);
+        }
+        return;
+      }
       if (action === "copy") {
+        if (item && isVideoAsset(item)) {
+          const primaryPath = await libraryStore.getPrimaryMediaFilePath(itemId);
+          if (primaryPath) {
+            await recordingBackend.copyFileToClipboard(primaryPath).catch(() => undefined);
+          }
+          return;
+        }
         const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
         if (buffer) {
           await writePngToClipboard(buffer);
@@ -874,6 +1400,7 @@ function registerIpcHandlers(): void {
         return;
       }
       if (action === "ocr") {
+        if (item && isVideoAsset(item)) return;
         const buffer =
           (await libraryStore.readImageBuffer(itemId, "raw")) ??
           (await libraryStore.readImageBuffer(itemId, "rendered"));
@@ -898,6 +1425,16 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.ocrRecognizeItem,
     async (_event, itemId: string, mode: "smart" | "code" = "smart") => {
+      const item = libraryStore.getItem(itemId);
+      if (item && isVideoAsset(item)) {
+        return {
+          ok: false,
+          engine: "unavailable" as const,
+          fullText: "",
+          lines: [],
+          error: "视频资产请先抽帧为静态截图后再进行 OCR 识别",
+        };
+      }
       const buffer =
         (await libraryStore.readImageBuffer(itemId, "raw")) ??
         (await libraryStore.readImageBuffer(itemId, "rendered"));
@@ -930,44 +1467,99 @@ function registerIpcHandlers(): void {
   });
 }
 
+function safeRegisterShortcut(accelerator: string, handler: () => void): boolean {
+  try {
+    return globalShortcut.register(accelerator, handler);
+  } catch {
+    return false;
+  }
+}
+
 function registerShortcuts(): void {
-  globalShortcut.register(DEFAULT_HOTKEYS.area, () => {
-    void startCapture("area", "default");
-  });
-  globalShortcut.register(DEFAULT_HOTKEYS.fullscreen, () => {
-    void startCapture("fullscreen", "default");
-  });
-  globalShortcut.register(DEFAULT_HOTKEYS.ocr, () => {
-    void startCapture("area", "ocr");
-  });
-  globalShortcut.register(DEFAULT_HOTKEYS.togglePins, () => {
-    pinManager.toggleAllVisibility();
-  });
-  globalShortcut.register(DEFAULT_HOTKEYS.togglePinClickThrough, () => {
-    pinManager.toggleActiveClickThrough();
-  });
-  globalShortcut.register(DEFAULT_HOTKEYS.openLibrary, () => {
-    showStudioWindow();
-  });
+  const results = {
+    area: safeRegisterShortcut(DEFAULT_HOTKEYS.area, () => {
+      if (recordingManager.isBlockingScreenshotHotkeys()) {
+        recordingManager.notifyScreenshotBlockedDuringRecording();
+        return;
+      }
+      void startCapture("area", "default");
+    }),
+    fullscreen: safeRegisterShortcut(DEFAULT_HOTKEYS.fullscreen, () => {
+      if (recordingManager.isBlockingScreenshotHotkeys()) {
+        recordingManager.notifyScreenshotBlockedDuringRecording();
+        return;
+      }
+      void startCapture("fullscreen", "default");
+    }),
+    ocr: safeRegisterShortcut(DEFAULT_HOTKEYS.ocr, () => {
+      if (recordingManager.isBlockingScreenshotHotkeys()) {
+        recordingManager.notifyScreenshotBlockedDuringRecording();
+        return;
+      }
+      void startCapture("area", "ocr");
+    }),
+    record: safeRegisterShortcut(DEFAULT_HOTKEYS.record, () => {
+      void recordingManager.handleRecordHotkey();
+    }),
+    togglePins: safeRegisterShortcut(DEFAULT_HOTKEYS.togglePins, () => {
+      pinManager.toggleAllVisibility();
+    }),
+    togglePinClickThrough: safeRegisterShortcut(DEFAULT_HOTKEYS.togglePinClickThrough, () => {
+      pinManager.toggleActiveClickThrough();
+    }),
+    openLibrary: safeRegisterShortcut(DEFAULT_HOTKEYS.openLibrary, () => {
+      showStudioWindow();
+    }),
+  };
+
+  recordingManager.setRecordHotkeyRegistered(results.record);
+
+  const failed = Object.entries(results)
+    .filter(([, ok]) => !ok)
+    .map(([name]) => name);
+  if (failed.length > 0) {
+    console.warn(`[snap] Global shortcut registration conflict for: ${failed.join(", ")}`);
+  }
+}
+
+function cleanupAllResources(): void {
+  captureEscapeRegistered = false;
+  globalShortcut.unregisterAll();
+  recordingManager.dispose();
+  recordingBorderWindow.destroy();
+  recordingHudWindow.destroy();
+  overlayPool.destroyAll();
+  permissionGuideManager.destroy();
+  pinManager.destroyAll();
+  previewChipManager.destroy();
+  sessionFrameStore.clearAllSessions();
+  appTray?.destroy();
+  appTray = null;
 }
 
 registerIpcHandlers();
 
 void app.whenReady().then(async () => {
-  await libraryStore.init();
+  await Promise.all([libraryStore.init(), recordingManager.init()]);
   installMediaProtocol(sessionFrameStore, libraryStore);
   overlayPool.init();
+
+  // Strictly block unsolicited microphone access in renderer unless explicit mic test is active
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    if (permission === "media") {
+      callback(recordingManager.isMicTestActive());
+      return;
+    }
+    callback(false);
+  });
 
   const hadPendingOnboarding = await consumeOnboardingPending();
   const initialPerms = captureBackend.getPermissions(nativeBridge.isOcrAvailable());
   const needsMacPermission = process.platform === "darwin" && initialPerms.screen !== "granted";
 
   if (needsMacPermission) {
-    // Open the sleek standalone onboarding companion instead of a huge empty Studio backdrop
     permissionGuideManager.open(hadPendingOnboarding ? "companion" : "intro");
   } else if (hadPendingOnboarding || process.argv.includes("--resume-capture")) {
-    // User just finished granting macOS Screen Recording and relaunched snap:
-    // show the crisp "权限已就绪" confirmation card instead of hijacking the screen.
     permissionGuideManager.open("intro");
   } else {
     getOrCreateStudioWindow();
@@ -982,6 +1574,19 @@ void app.whenReady().then(async () => {
 
   appTray = createAppTray({
     onCapture: (mode, initialAction) => void startCapture(mode, initialAction),
+    onStartRecording: () => void recordingManager.handleRecordHotkey(),
+    onStopRecording: () => void recordingManager.stop(),
+    onTogglePauseRecording: () => {
+      const phase = recordingManager.getStateSnapshot().phase;
+      if (phase === "paused") {
+        void recordingManager.resume();
+      } else if (phase === "recording") {
+        void recordingManager.pause("user");
+      }
+    },
+    onDiscardRecording: () => void recordingManager.discard(false),
+    onResumeArranging: () => void recordingManager.resumeFromArranging(),
+    onCancelArranging: () => void recordingManager.cancelArranging(),
     onTogglePins: () => {
       pinManager.toggleAllVisibility();
     },
@@ -1007,17 +1612,22 @@ void app.whenReady().then(async () => {
   });
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
   isQuitting = true;
-  captureEscapeRegistered = false;
-  globalShortcut.unregisterAll();
-  overlayPool.destroyAll();
-  permissionGuideManager.destroy();
-  pinManager.destroyAll();
-  previewChipManager.destroy();
-  sessionFrameStore.clearAllSessions();
-  appTray?.destroy();
-  appTray = null;
+  if (!quitFlushCompleted && (recordingManager.isBusy() || recordingManager.isMicTestActive())) {
+    event.preventDefault();
+    if (!quitFlushInProgress) {
+      quitFlushInProgress = true;
+      void recordingManager.flushForQuit(3_000).finally(() => {
+        quitFlushCompleted = true;
+        cleanupAllResources();
+        app.exit(0);
+      });
+    }
+    return;
+  }
+
+  cleanupAllResources();
 });
 
 app.on("window-all-closed", () => {
