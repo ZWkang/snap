@@ -29,6 +29,172 @@ public enum RecordCommandError: LocalizedError {
   }
 }
 
+/// Pure, deterministic state machine for recording timeline PTS monotonicity,
+/// pre-first-frame pause/resume offset guarding, microphone hardware suspension
+/// across `mute -> pause -> resume -> unmute`, and versioned window exclusions.
+public struct RecordingTimelineState: Sendable {
+  public private(set) var firstFramePTS: CMTime?
+  public private(set) var firstFrameHostTime: CFAbsoluteTime?
+  public private(set) var pausedDurationOffset: CMTime = .zero
+  public private(set) var accumulatedPausedSeconds: Double = 0.0
+  public private(set) var pauseStartedHostTime: CFAbsoluteTime?
+  public private(set) var hasWrittenVideoFrame: Bool = false
+  public private(set) var lastWrittenVideoPTS: CMTime = .zero
+  public private(set) var lastVideoFrameHostTime: CFAbsoluteTime = 0
+
+  public private(set) var isPaused: Bool = false
+  public private(set) var isMicMuted: Bool = false
+  public private(set) var isSysMuted: Bool = false
+  public private(set) var isMicHardwareSuspended: Bool = false
+
+  public private(set) var excludeWindowIds: Set<UInt32>
+  public private(set) var exclusionsVersion: UInt64 = 0
+  public private(set) var appliedExclusionsVersion: UInt64 = 0
+
+  public init(excludeWindowIds: [UInt32] = []) {
+    self.excludeWindowIds = Set(excludeWindowIds)
+  }
+
+  public func currentElapsedSeconds(nowHost: CFAbsoluteTime) -> Double {
+    guard let startHost = firstFrameHostTime else { return 0.0 }
+    let reference = pauseStartedHostTime ?? nowHost
+    return max(0.0, reference - startHost - accumulatedPausedSeconds)
+  }
+
+  /// Anchors first frame at `.zero` and returns a strictly monotonic PTS for every subsequent
+  /// frame (even when frame 0 was at `.zero` and frame 1 arrives with `adjustedPTS <= .zero`).
+  public mutating func nextVideoPTS(
+    rawPTS: CMTime,
+    nowHost: CFAbsoluteTime
+  ) -> (pts: CMTime, isFirstSessionFrame: Bool)? {
+    guard rawPTS.isValid, !rawPTS.isIndefinite else { return nil }
+
+    let isFirstSessionFrame: Bool
+    if firstFramePTS == nil {
+      firstFramePTS = rawPTS
+      firstFrameHostTime = nowHost
+      isFirstSessionFrame = true
+    } else {
+      isFirstSessionFrame = false
+    }
+
+    guard let basePTS = firstFramePTS else { return nil }
+    let adjustedPTS = CMTimeSubtract(CMTimeSubtract(rawPTS, basePTS), pausedDurationOffset)
+    guard adjustedPTS.isValid, CMTimeGetSeconds(adjustedPTS) >= 0 else { return nil }
+
+    let finalPTS: CMTime
+    if !hasWrittenVideoFrame {
+      finalPTS = CMTimeCompare(adjustedPTS, .zero) < 0 ? .zero : adjustedPTS
+    } else {
+      let minNextPTS = CMTimeAdd(lastWrittenVideoPTS, CMTime(value: 1, timescale: 600))
+      finalPTS = CMTimeCompare(adjustedPTS, minNextPTS) < 0 ? minNextPTS : adjustedPTS
+    }
+    return (finalPTS, isFirstSessionFrame)
+  }
+
+  public mutating func recordVideoFrameWritten(pts: CMTime, nowHost: CFAbsoluteTime) {
+    hasWrittenVideoFrame = true
+    lastWrittenVideoPTS = pts
+    lastVideoFrameHostTime = nowHost
+  }
+
+  /// Returns `targetPTS` for trailing static frame padding only when strictly greater than
+  /// `lastWrittenVideoPTS` after at least one video frame has been written.
+  public func trailingStaticFramePTS(nowHost: CFAbsoluteTime) -> CMTime? {
+    guard hasWrittenVideoFrame else { return nil }
+    let elapsed = currentElapsedSeconds(nowHost: nowHost)
+    let targetPTS = CMTime(seconds: elapsed, preferredTimescale: 600)
+    return CMTimeCompare(targetPTS, lastWrittenVideoPTS) > 0 ? targetPTS : nil
+  }
+
+  /// Transitions into paused state. Only records `pauseStartedHostTime` once `firstFrameHostTime`
+  /// exists so pre-first-frame `pause -> resume` never accumulates a negative PTS offset.
+  /// Returns `suspendMicHardware = true` when mic hardware should be suspended.
+  public mutating func beginPause(
+    nowHost: CFAbsoluteTime,
+    hasMicAudioActive: Bool
+  ) -> (elapsedMs: Int, suspendMicHardware: Bool) {
+    isPaused = true
+    if firstFrameHostTime != nil {
+      pauseStartedHostTime = nowHost
+    } else {
+      pauseStartedHostTime = nil
+    }
+    let elapsedMs = Int((currentElapsedSeconds(nowHost: nowHost) * 1000.0).rounded())
+    var shouldSuspend = false
+    if hasMicAudioActive && !isMicHardwareSuspended {
+      isMicHardwareSuspended = true
+      shouldSuspend = true
+    }
+    return (elapsedMs, shouldSuspend)
+  }
+
+  /// Transitions out of paused state. Accumulates pause delta ONLY if the first video frame
+  /// had already arrived before pausing. Returns `resumeMicHardware = true` when mic hardware
+  /// is currently suspended and the mic is unmuted.
+  public mutating func endPause(
+    nowHost: CFAbsoluteTime,
+    hasMicAudioActive: Bool
+  ) -> (elapsedMs: Int, resumeMicHardware: Bool) {
+    if firstFrameHostTime != nil, let pauseStart = pauseStartedHostTime {
+      let delta = max(0.0, nowHost - pauseStart)
+      accumulatedPausedSeconds += delta
+      pausedDurationOffset = CMTimeAdd(
+        pausedDurationOffset,
+        CMTime(seconds: delta, preferredTimescale: 600)
+      )
+    }
+    pauseStartedHostTime = nil
+    isPaused = false
+    let elapsedMs = Int((currentElapsedSeconds(nowHost: nowHost) * 1000.0).rounded())
+
+    var shouldResume = false
+    if hasMicAudioActive && !isMicMuted && isMicHardwareSuspended {
+      isMicHardwareSuspended = false
+      shouldResume = true
+    }
+    return (elapsedMs, shouldResume)
+  }
+
+  /// Updates mute state; if unmuting during active unpaused recording while mic hardware was
+  /// previously suspended by a pause (e.g. `mute -> pause -> resume -> unmute`), signals
+  /// `resumeMicHardware = true` so the microphone is re-activated immediately.
+  public mutating func setMicMuted(
+    _ muted: Bool,
+    isRunning: Bool,
+    isFinishing: Bool,
+    hasMicAudioActive: Bool
+  ) -> Bool {
+    isMicMuted = muted
+    if !muted && isRunning && !isPaused && !isFinishing && hasMicAudioActive && isMicHardwareSuspended {
+      isMicHardwareSuspended = false
+      return true
+    }
+    return false
+  }
+
+  public mutating func setSysMuted(_ muted: Bool) {
+    isSysMuted = muted
+  }
+
+  public mutating func updateExclusions(_ windowIds: [UInt32]) -> UInt64 {
+    excludeWindowIds = Set(windowIds)
+    exclusionsVersion &+= 1
+    return exclusionsVersion
+  }
+
+  public func snapshotExclusions() -> (ids: Set<UInt32>, version: UInt64) {
+    (excludeWindowIds, exclusionsVersion)
+  }
+
+  public mutating func markExclusionsApplied(version: UInt64) -> Bool {
+    if version > appliedExclusionsVersion {
+      appliedExclusionsVersion = version
+    }
+    return exclusionsVersion > appliedExclusionsVersion
+  }
+}
+
 /// Streams true fragmented MP4 segments (`ftyp + moov`, then atomic `moof + mdat` pairs)
 /// straight to disk as `AVAssetWriter(contentType: .mpeg4Movie)` emits them so a `kill -9`
 /// crash at any moment leaves all completed 2s fragments recoverable by `IsoBmffScanner`.
@@ -88,6 +254,14 @@ public final class FragmentedMp4FileSink: NSObject, AVAssetWriterDelegate, @unch
   }
 }
 
+/// Serializes async `SCStream.updateConfiguration` and `SCStream.updateContentFilter` calls
+/// so rapid `mute -> pause -> resume -> unmute` and `update-exclusions` commands apply in strict order.
+private actor StreamControlSerializer {
+  func run(_ operation: @Sendable () async -> Void) async {
+    await operation()
+  }
+}
+
 /// Manages a live ScreenCaptureKit + VideoToolbox 8-bit H.264 BT.709 fMP4 recording session
 /// controlled via stdin/stdout NDJSON with anti-zombie OrphanGuard, pause/resume PTS alignment,
 /// last-frame static padding, 10Hz metering, audio mixing, window exclusion updates, and Space alerts.
@@ -97,12 +271,12 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   private let mediaQueue = DispatchQueue(label: "com.snap.helper.record.media", qos: .userInteractive)
   private let audioQueue = DispatchQueue(label: "com.snap.helper.record.audio", qos: .userInteractive)
   private let timerQueue = DispatchQueue(label: "com.snap.helper.record.timers", qos: .utility)
+  private let streamControl = StreamControlSerializer()
 
   private var stream: SCStream?
   private var streamConfig: SCStreamConfiguration?
   private var targetDisplayId: CGDirectDisplayID?
   private var lockedOutputSize = EvenSize(width: 1280, height: 720)
-  private var currentExcludeWindowIds: Set<UInt32>
 
   private var writer: AVAssetWriter?
   private var segmentSink: FragmentedMp4FileSink?
@@ -115,20 +289,11 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   private var legacyMicSession: AVCaptureSession?
   private var hasSystemAudioActive = false
   private var hasMicAudioActive = false
-  private var isMicMuted = false
-  private var isSysMuted = false
 
-  // Timeline & Pause PTS tracking
+  // Timeline, pause/resume PTS, mic hardware suspension, and versioned exclusions
   private var isRunning = false
-  private var isPaused = false
   private var isFinishing = false
-  private var firstFramePTS: CMTime?
-  private var pausedDurationOffset: CMTime = .zero
-  private var pauseStartedHostTime: CFAbsoluteTime?
-  private var firstFrameHostTime: CFAbsoluteTime?
-  private var accumulatedPausedSeconds: Double = 0.0
-  private var lastWrittenVideoPTS: CMTime = .zero
-  private var lastVideoFrameHostTime: CFAbsoluteTime = 0
+  private var timeline: RecordingTimelineState
   private var cachedLastPixelBuffer: CVPixelBuffer?
 
   // Timers & Observers
@@ -143,7 +308,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
 
   public init(config: RecordHelperConfig) {
     self.config = config
-    self.currentExcludeWindowIds = Set(config.excludeWindowIds)
+    self.timeline = RecordingTimelineState(excludeWindowIds: config.excludeWindowIds)
     super.init()
   }
 
@@ -201,17 +366,21 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       throw error
     }
 
+    // Snapshot exclusions under stateLock to prevent startup data race with stdin loop
+    let initialExclusions = stateLock.withLock { timeline.snapshotExclusions() }
+
     let filter: SCContentFilter
     let scConfig = SCStreamConfiguration()
     let outputSize: EvenSize
+    var resolvedDisplayId: CGDirectDisplayID? = nil
 
     switch config.target {
     case let .region(displayId, localRect, scaleFactor):
       guard let display = findDisplay(id: displayId, in: content.displays) else {
         throw RecordCommandError.displayNotFound(displayId)
       }
-      targetDisplayId = display.displayID
-      let excluded = content.windows.filter { currentExcludeWindowIds.contains($0.windowID) }
+      resolvedDisplayId = display.displayID
+      let excluded = content.windows.filter { initialExclusions.ids.contains($0.windowID) }
       filter = SCContentFilter(display: display, excludingWindows: excluded)
       scConfig.sourceRect = CGRect(
         x: localRect.x,
@@ -231,8 +400,8 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       guard let display = findDisplay(id: displayId, in: content.displays) else {
         throw RecordCommandError.displayNotFound(displayId)
       }
-      targetDisplayId = display.displayID
-      let excluded = content.windows.filter { currentExcludeWindowIds.contains($0.windowID) }
+      resolvedDisplayId = display.displayID
+      let excluded = content.windows.filter { initialExclusions.ids.contains($0.windowID) }
       filter = SCContentFilter(display: display, excludingWindows: excluded)
       scConfig.sourceRect = CGRect(
         x: 0,
@@ -263,8 +432,6 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       // Lock initial even canvas and aspectFit on window resize so VideoToolbox never crashes
       scConfig.scalesToFit = true
     }
-
-    lockedOutputSize = outputSize
 
     // Video encoding invariants: sRGB + even dimensions + target fps
     scConfig.width = outputSize.width
@@ -306,18 +473,15 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       }
     }
 
-    self.hasSystemAudioActive = wantSystemAudio
-    self.hasMicAudioActive = wantMicAudio
-    self.streamConfig = scConfig
-
-    // Prepare AVAssetWriter (.mp4 + 2s fMP4 fragments + 8-bit H.264 High BT.709 + 1s GOP + AAC-LC)
+    // Prepare AVAssetWriter (true segmented fMP4: ftyp + moov upfront + 2s moof/mdat fragments)
     try setupAssetWriter(
       outputSize: outputSize,
       includeAudio: wantSystemAudio || wantMicAudio
     )
 
+    let mixerInstance: AudioMixer?
     if wantSystemAudio || wantMicAudio {
-      self.audioMixer = AudioMixer(
+      let mixer = AudioMixer(
         enableSystem: wantSystemAudio,
         enableMic: wantMicAudio,
         onWarning: { code, message in
@@ -326,6 +490,15 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
           )
         }
       )
+      // Sync any mute commands that arrived during startup before capture started
+      let (initialMicMuted, initialSysMuted) = stateLock.withLock {
+        (timeline.isMicMuted, timeline.isSysMuted)
+      }
+      mixer.setMicMuted(initialMicMuted)
+      mixer.setSystemMuted(initialSysMuted)
+      mixerInstance = mixer
+    } else {
+      mixerInstance = nil
     }
 
     let scStream = SCStream(filter: filter, configuration: scConfig, delegate: self)
@@ -339,15 +512,29 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       }
     }
 
-    self.stream = scStream
+    stateLock.withLock {
+      self.targetDisplayId = resolvedDisplayId
+      self.lockedOutputSize = outputSize
+      self.hasSystemAudioActive = wantSystemAudio
+      self.hasMicAudioActive = wantMicAudio
+      self.streamConfig = scConfig
+      self.audioMixer = mixerInstance
+      self.stream = scStream
+    }
+
     try await scStream.startCapture()
 
     if let legacyMic = legacyMicSession {
       legacyMic.startRunning()
     }
 
-    stateLock.withLock {
+    let needsExclusionCatchup: Bool = stateLock.withLock {
       isRunning = true
+      return timeline.markExclusionsApplied(version: initialExclusions.version)
+    }
+
+    if needsExclusionCatchup {
+      await applyLatestExclusionsIfNeeded()
     }
 
     startTimers()
@@ -510,6 +697,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     }
   }
 
+  /// Runs exclusively on `mediaQueue`.
   private func handleVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
     guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
@@ -530,7 +718,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     let nowHost = CFAbsoluteTimeGetCurrent()
 
     stateLock.lock()
-    guard isRunning, !isPaused, !isFinishing,
+    guard isRunning, !timeline.isPaused, !isFinishing,
           let writer = self.writer,
           let vInput = self.videoInput,
           let adaptor = self.pixelBufferAdaptor,
@@ -540,65 +728,46 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       return
     }
 
-    if firstFramePTS == nil {
-      firstFramePTS = rawPTS
-      firstFrameHostTime = nowHost
+    guard let next = timeline.nextVideoPTS(rawPTS: rawPTS, nowHost: nowHost) else {
+      stateLock.unlock()
+      return
+    }
+
+    if next.isFirstSessionFrame && !writerSessionStarted {
       writer.startSession(atSourceTime: .zero)
       writerSessionStarted = true
     }
-
-    guard let basePTS = firstFramePTS else {
-      stateLock.unlock()
-      return
-    }
-
-    let adjustedPTS = CMTimeSubtract(CMTimeSubtract(rawPTS, basePTS), pausedDurationOffset)
-    guard adjustedPTS.isValid, CMTimeGetSeconds(adjustedPTS) >= 0 else {
-      stateLock.unlock()
-      return
-    }
-
-    // Guarantee strictly monotonic PTS
-    let minNextPTS = writerSessionStarted && lastWrittenVideoPTS > .zero
-      ? CMTimeAdd(lastWrittenVideoPTS, CMTime(value: 1, timescale: 600))
-      : .zero
-    let finalPTS = adjustedPTS < minNextPTS ? minNextPTS : adjustedPTS
 
     let copied = copyPixelBuffer(pixelBuffer)
     if let copied {
       cachedLastPixelBuffer = copied
     }
 
-    let canAppend = vInput.isReadyForMoreMediaData
-    if canAppend {
-      if adaptor.append(pixelBuffer, withPresentationTime: finalPTS) {
-        lastWrittenVideoPTS = finalPTS
-        lastVideoFrameHostTime = nowHost
+    if vInput.isReadyForMoreMediaData {
+      if adaptor.append(pixelBuffer, withPresentationTime: next.pts) {
+        timeline.recordVideoFrameWritten(pts: next.pts, nowHost: nowHost)
       }
     }
     stateLock.unlock()
   }
 
+  /// Must be called ONLY on `mediaQueue` while holding `stateLock`.
   /// Appends the cached last frame at `stopPTS` before pausing or stopping so static desktop
   /// scenes preserve exact visual duration without premature freeze truncation.
-  private func appendTrailingStaticFrameLocked() {
+  private func appendTrailingStaticFrameOnMediaQueueLocked(nowHost: CFAbsoluteTime) {
     guard writerSessionStarted,
           let writer = self.writer,
           let vInput = self.videoInput,
           let adaptor = self.pixelBufferAdaptor,
           let cached = self.cachedLastPixelBuffer,
           writer.status == .writing,
-          vInput.isReadyForMoreMediaData
+          vInput.isReadyForMoreMediaData,
+          let targetPTS = timeline.trailingStaticFramePTS(nowHost: nowHost)
     else {
       return
     }
-    let elapsed = currentElapsedSecondsLocked()
-    let targetPTS = CMTime(seconds: elapsed, preferredTimescale: 600)
-    if CMTimeCompare(targetPTS, lastWrittenVideoPTS) > 0 {
-      if adaptor.append(cached, withPresentationTime: targetPTS) {
-        lastWrittenVideoPTS = targetPTS
-        lastVideoFrameHostTime = CFAbsoluteTimeGetCurrent()
-      }
+    if adaptor.append(cached, withPresentationTime: targetPTS) {
+      timeline.recordVideoFrameWritten(pts: targetPTS, nowHost: nowHost)
     }
   }
 
@@ -654,7 +823,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     meter.resume()
     self.meterTimer = meter
 
-    // 1fps Static Screen Heartbeat
+    // 1fps Static Screen Heartbeat (confined to mediaQueue)
     let heartbeat = DispatchSource.makeTimerSource(queue: mediaQueue)
     heartbeat.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
     heartbeat.setEventHandler { [weak self] in
@@ -663,7 +832,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     heartbeat.resume()
     self.heartbeatTimer = heartbeat
 
-    // 20ms Audio Mixer Drain Timer
+    // 20ms Audio Mixer Drain Timer (confined to audioQueue)
     if audioMixer != nil {
       let drain = DispatchSource.makeTimerSource(queue: audioQueue)
       drain.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20))
@@ -698,10 +867,13 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   }
 
   private func emitMeterTick() {
-    stateLock.lock()
-    let active = isRunning && !isPaused && !isFinishing
-    let elapsedMs = Int((currentElapsedSecondsLocked() * 1000.0).rounded())
-    stateLock.unlock()
+    let nowHost = CFAbsoluteTimeGetCurrent()
+    let (active, elapsedMs): (Bool, Int) = stateLock.withLock {
+      (
+        isRunning && !timeline.isPaused && !isFinishing,
+        Int((timeline.currentElapsedSeconds(nowHost: nowHost) * 1000.0).rounded())
+      )
+    }
 
     guard active else { return }
 
@@ -724,38 +896,46 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     )
   }
 
+  /// Runs exclusively on `mediaQueue`.
   private func emitStaticHeartbeatIfNeeded() {
+    let now = CFAbsoluteTimeGetCurrent()
     stateLock.lock()
     defer { stateLock.unlock() }
-    guard isRunning, !isPaused, !isFinishing, writerSessionStarted else { return }
-    let now = CFAbsoluteTimeGetCurrent()
-    if now - lastVideoFrameHostTime >= 0.95 {
-      appendTrailingStaticFrameLocked()
+    guard isRunning, !timeline.isPaused, !isFinishing, writerSessionStarted else { return }
+    if now - timeline.lastVideoFrameHostTime >= 0.95 {
+      appendTrailingStaticFrameOnMediaQueueLocked(nowHost: now)
     }
   }
 
+  /// Runs exclusively on `audioQueue`.
   private func drainAudioToWriter() {
-    stateLock.lock()
-    let active = isRunning && !isPaused && !isFinishing && writerSessionStarted
-    let elapsed = currentElapsedSecondsLocked()
-    let aInput = self.audioInput
-    let writerStatus = self.writer?.status
-    stateLock.unlock()
+    let nowHost = CFAbsoluteTimeGetCurrent()
+    let snapshot: (active: Bool, elapsed: Double, aInput: AVAssetWriterInput?, writerStatus: AVAssetWriter.Status?, mixer: AudioMixer?) = stateLock.withLock {
+      (
+        isRunning && !timeline.isPaused && !isFinishing && writerSessionStarted,
+        timeline.currentElapsedSeconds(nowHost: nowHost),
+        self.audioInput,
+        self.writer?.status,
+        self.audioMixer
+      )
+    }
 
-    guard active, writerStatus == .writing, let aInput, let mixer = audioMixer else { return }
+    guard snapshot.active,
+          snapshot.writerStatus == .writing,
+          let aInput = snapshot.aInput,
+          let mixer = snapshot.mixer
+    else {
+      return
+    }
 
-    let samples = mixer.drainMixedSampleBuffers(upToElapsedSeconds: elapsed)
-    for sample in samples {
-      if aInput.isReadyForMoreMediaData {
-        _ = aInput.append(sample)
-      }
+    let samples = mixer.drainMixedSampleBuffers(upToElapsedSeconds: snapshot.elapsed)
+    for sample in samples where aInput.isReadyForMoreMediaData {
+      _ = aInput.append(sample)
     }
   }
 
   private func checkWindowLiveness(windowId: UInt32) {
-    stateLock.lock()
-    let active = isRunning && !isFinishing
-    stateLock.unlock()
+    let active = stateLock.withLock { isRunning && !isFinishing }
     guard active else { return }
 
     let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowId)) as? [[String: Any]]
@@ -768,12 +948,6 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     }
   }
 
-  private func currentElapsedSecondsLocked() -> Double {
-    guard let startHost = firstFrameHostTime else { return 0.0 }
-    let reference = pauseStartedHostTime ?? CFAbsoluteTimeGetCurrent()
-    return max(0.0, reference - startHost - accumulatedPausedSeconds)
-  }
-
   // MARK: - Workspace & Device Observers
 
   private func installWorkspaceObservers() {
@@ -783,9 +957,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       queue: nil
     ) { [weak self] _ in
       guard let self else { return }
-      self.stateLock.lock()
-      let active = self.isRunning && !self.isFinishing
-      self.stateLock.unlock()
+      let active = self.stateLock.withLock { self.isRunning && !self.isFinishing }
       if active {
         ThreadSafeIO.shared.emitNDJSON(RecordEventPayload.spaceChanged())
       }
@@ -797,9 +969,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       queue: nil
     ) { [weak self] notification in
       guard let self else { return }
-      self.stateLock.lock()
-      let active = self.isRunning && !self.isFinishing && self.hasMicAudioActive
-      self.stateLock.unlock()
+      let active = self.stateLock.withLock { self.isRunning && !self.isFinishing && self.hasMicAudioActive }
       guard active else { return }
       let deviceName = (notification.object as? AVCaptureDevice)?.localizedName ?? "Audio device"
       self.audioMixer?.resetConverter(for: .microphone)
@@ -867,18 +1037,19 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     case .resume:
       handleResume()
     case let .setMicMuted(muted):
-      stateLock.lock()
-      isMicMuted = muted
-      stateLock.unlock()
-      audioMixer?.setMicMuted(muted)
+      handleSetMicMuted(muted)
     case let .setSysAudioMuted(muted):
-      stateLock.lock()
-      isSysMuted = muted
-      stateLock.unlock()
+      stateLock.withLock { timeline.setSysMuted(muted) }
       audioMixer?.setSystemMuted(muted)
     case let .updateExclusions(windowIds):
-      Task {
-        await self.handleUpdateExclusions(windowIds)
+      let shouldApplyNow: Bool = stateLock.withLock {
+        _ = timeline.updateExclusions(windowIds)
+        return isRunning && !isFinishing
+      }
+      if shouldApplyNow {
+        Task {
+          await self.applyLatestExclusionsIfNeeded()
+        }
       }
     case .stop:
       Task {
@@ -891,91 +1062,122 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     }
   }
 
-  private func handlePause() {
-    var elapsedMs = 0
-    var shouldSuspendMic = false
-
-    stateLock.lock()
-    guard isRunning, !isPaused, !isFinishing else {
-      stateLock.unlock()
-      return
+  private func handleSetMicMuted(_ muted: Bool) {
+    let shouldResumeHardware: Bool = stateLock.withLock {
+      timeline.setMicMuted(
+        muted,
+        isRunning: isRunning,
+        isFinishing: isFinishing,
+        hasMicAudioActive: hasMicAudioActive
+      )
     }
-    // Pad trailing static frame right up to pause boundary
-    appendTrailingStaticFrameLocked()
-    isPaused = true
-    pauseStartedHostTime = CFAbsoluteTimeGetCurrent()
-    elapsedMs = Int((currentElapsedSecondsLocked() * 1000.0).rounded())
-    shouldSuspendMic = hasMicAudioActive
-    stateLock.unlock()
+    audioMixer?.setMicMuted(muted)
+    if shouldResumeHardware {
+      enqueueMicrophoneHardwareUpdate(suspend: false)
+    }
+  }
+
+  private func handlePause() {
+    // Run on mediaQueue so trailing static frame append never races with handleVideoSampleBuffer
+    let result: (didPause: Bool, elapsedMs: Int, suspendMicHardware: Bool) = mediaQueue.sync {
+      let nowHost = CFAbsoluteTimeGetCurrent()
+      return stateLock.withLock {
+        guard isRunning, !timeline.isPaused, !isFinishing else {
+          return (false, 0, false)
+        }
+        appendTrailingStaticFrameOnMediaQueueLocked(nowHost: nowHost)
+        let transition = timeline.beginPause(nowHost: nowHost, hasMicAudioActive: hasMicAudioActive)
+        return (true, transition.elapsedMs, transition.suspendMicHardware)
+      }
+    }
+
+    guard result.didPause else { return }
 
     audioMixer?.setPaused(true)
-    if shouldSuspendMic {
-      suspendMicrophoneHardware(suspend: true)
+    if result.suspendMicHardware {
+      enqueueMicrophoneHardwareUpdate(suspend: true)
     }
-    ThreadSafeIO.shared.emitNDJSON(RecordEventPayload.paused(elapsedMs: elapsedMs))
+    ThreadSafeIO.shared.emitNDJSON(RecordEventPayload.paused(elapsedMs: result.elapsedMs))
   }
 
   private func handleResume() {
-    var elapsedMs = 0
-    var shouldResumeMic = false
+    let nowHost = CFAbsoluteTimeGetCurrent()
+    let result: (didResume: Bool, elapsedMs: Int, resumeMicHardware: Bool) = stateLock.withLock {
+      guard isRunning, timeline.isPaused, !isFinishing else {
+        return (false, 0, false)
+      }
+      let transition = timeline.endPause(nowHost: nowHost, hasMicAudioActive: hasMicAudioActive)
+      return (true, transition.elapsedMs, transition.resumeMicHardware)
+    }
 
-    stateLock.lock()
-    guard isRunning, isPaused, !isFinishing else {
-      stateLock.unlock()
-      return
-    }
-    if let pauseStart = pauseStartedHostTime {
-      let delta = max(0.0, CFAbsoluteTimeGetCurrent() - pauseStart)
-      accumulatedPausedSeconds += delta
-      pausedDurationOffset = CMTimeAdd(
-        pausedDurationOffset,
-        CMTime(seconds: delta, preferredTimescale: 600)
-      )
-      pauseStartedHostTime = nil
-    }
-    isPaused = false
-    elapsedMs = Int((currentElapsedSecondsLocked() * 1000.0).rounded())
-    shouldResumeMic = hasMicAudioActive && !isMicMuted
-    stateLock.unlock()
+    guard result.didResume else { return }
 
     audioMixer?.setPaused(false)
-    if shouldResumeMic {
-      suspendMicrophoneHardware(suspend: false)
+    if result.resumeMicHardware {
+      enqueueMicrophoneHardwareUpdate(suspend: false)
     }
-    ThreadSafeIO.shared.emitNDJSON(RecordEventPayload.resumed(elapsedMs: elapsedMs))
+    ThreadSafeIO.shared.emitNDJSON(RecordEventPayload.resumed(elapsedMs: result.elapsedMs))
   }
 
-  private func suspendMicrophoneHardware(suspend: Bool) {
-    if #available(macOS 15.0, *), let scStream = self.stream, let cfg = self.streamConfig {
-      cfg.captureMicrophone = !suspend
-      Task {
-        try? await scStream.updateConfiguration(cfg)
-      }
-    } else if let legacyMic = self.legacyMicSession {
-      if suspend {
-        legacyMic.stopRunning()
-      } else {
-        legacyMic.startRunning()
+  private func enqueueMicrophoneHardwareUpdate(suspend: Bool) {
+    Task {
+      await self.streamControl.run { [weak self] in
+        guard let self else { return }
+        let (scStream, cfg, legacyMic, stillActive): (SCStream?, SCStreamConfiguration?, AVCaptureSession?, Bool) = self.stateLock.withLock {
+          (self.stream, self.streamConfig, self.legacyMicSession, self.isRunning && !self.isFinishing)
+        }
+        guard stillActive else { return }
+        if #available(macOS 15.0, *), let scStream, let cfg {
+          cfg.captureMicrophone = !suspend
+          try? await scStream.updateConfiguration(cfg)
+        } else if let legacyMic {
+          if suspend {
+            legacyMic.stopRunning()
+          } else {
+            legacyMic.startRunning()
+          }
+        }
       }
     }
   }
 
-  private func handleUpdateExclusions(_ windowIds: [UInt32]) async {
-    let (displayId, active, excludeSet): (CGDirectDisplayID?, Bool, Set<UInt32>) = stateLock.withLock {
-      currentExcludeWindowIds = Set(windowIds)
-      return (targetDisplayId, isRunning && !isFinishing, currentExcludeWindowIds)
-    }
+  private func applyLatestExclusionsIfNeeded() async {
+    await streamControl.run { [weak self] in
+      guard let self else { return }
+      while true {
+        let snapshot: (displayId: CGDirectDisplayID?, active: Bool, scStream: SCStream?, ids: Set<UInt32>, version: UInt64) = self.stateLock.withLock {
+          let ex = self.timeline.snapshotExclusions()
+          return (
+            self.targetDisplayId,
+            self.isRunning && !self.isFinishing,
+            self.stream,
+            ex.ids,
+            ex.version
+          )
+        }
 
-    guard active, let displayId, let scStream = self.stream else { return }
+        guard snapshot.active, let displayId = snapshot.displayId, let scStream = snapshot.scStream else {
+          return
+        }
 
-    do {
-      let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-      guard let display = content.displays.first(where: { $0.displayID == displayId }) else { return }
-      let excluded = content.windows.filter { excludeSet.contains($0.windowID) }
-      let newFilter = SCContentFilter(display: display, excludingWindows: excluded)
-      try await scStream.updateContentFilter(newFilter)
-    } catch {
-      ThreadSafeIO.shared.writeStderr("update-exclusions failed: \(error.localizedDescription)")
+        do {
+          let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+          guard let display = content.displays.first(where: { $0.displayID == displayId }) else { return }
+          let excluded = content.windows.filter { snapshot.ids.contains($0.windowID) }
+          let newFilter = SCContentFilter(display: display, excludingWindows: excluded)
+          try await scStream.updateContentFilter(newFilter)
+        } catch {
+          ThreadSafeIO.shared.writeStderr("update-exclusions failed: \(error.localizedDescription)")
+          return
+        }
+
+        let hasNewer = self.stateLock.withLock {
+          self.timeline.markExclusionsApplied(version: snapshot.version)
+        }
+        if !hasNewer {
+          return
+        }
+      }
     }
   }
 
@@ -994,19 +1196,34 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     }
   }
 
+  private func runBarrier(on queue: DispatchQueue, _ work: @escaping @Sendable () -> Void) async {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      queue.async {
+        work()
+        continuation.resume()
+      }
+    }
+  }
+
   private func finalizeRecording(aborted: Bool, emitStoppedEvent: Bool) async {
-    let snapshot: (alreadyFinishing: Bool, finalElapsedMs: Int, outSize: EvenSize, sysActive: Bool, micActive: Bool) = stateLock.withLock {
+    let nowHost = CFAbsoluteTimeGetCurrent()
+    let snapshot: (
+      alreadyFinishing: Bool,
+      wasPaused: Bool,
+      finalElapsedMs: Int,
+      outSize: EvenSize,
+      sysActive: Bool,
+      micActive: Bool
+    ) = stateLock.withLock {
       if isFinishing {
-        return (true, 0, lockedOutputSize, hasSystemAudioActive, hasMicAudioActive)
+        return (true, false, 0, lockedOutputSize, hasSystemAudioActive, hasMicAudioActive)
       }
       isFinishing = true
       isRunning = false
-      if !aborted && !isPaused {
-        appendTrailingStaticFrameLocked()
-      }
       return (
         false,
-        Int((currentElapsedSecondsLocked() * 1000.0).rounded()),
+        timeline.isPaused,
+        Int((timeline.currentElapsedSeconds(nowHost: nowHost) * 1000.0).rounded()),
         lockedOutputSize,
         hasSystemAudioActive,
         hasMicAudioActive
@@ -1031,24 +1248,46 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
 
     if let scStream = stream {
       try? await scStream.stopCapture()
-      self.stream = nil
+      stateLock.withLock { self.stream = nil }
     }
 
-    // Drain any final buffered audio up to finalElapsedMs
-    if !aborted, let aInput = audioInput, let mixer = audioMixer, writerSessionStarted, writer?.status == .writing {
-      let tailSamples = mixer.drainMixedSampleBuffers(upToElapsedSeconds: Double(finalElapsedMs) / 1000.0)
-      for sample in tailSamples where aInput.isReadyForMoreMediaData {
-        _ = aInput.append(sample)
+    // Drain any in-flight video callbacks on mediaQueue, pad trailing frame, and mark videoInput finished
+    // strictly on mediaQueue (zero concurrent access with handleVideoSampleBuffer / heartbeatTimer).
+    await runBarrier(on: mediaQueue) { [weak self] in
+      guard let self else { return }
+      self.stateLock.lock()
+      defer { self.stateLock.unlock() }
+      if !aborted && !snapshot.wasPaused {
+        self.appendTrailingStaticFrameOnMediaQueueLocked(nowHost: CFAbsoluteTimeGetCurrent())
+      }
+      if !aborted && self.writerSessionStarted {
+        self.videoInput?.markAsFinished()
       }
     }
 
-    if let writer = self.writer {
-      if aborted || !writerSessionStarted {
-        writer.cancelWriting()
+    // Drain any in-flight audio callbacks on audioQueue, flush final mixed tail audio, and mark audioInput
+    // finished strictly on audioQueue (zero concurrent access with drainAudioToWriter).
+    await runBarrier(on: audioQueue) { [weak self] in
+      guard let self else { return }
+      let audioState: (started: Bool, writerStatus: AVAssetWriter.Status?, aInput: AVAssetWriterInput?, mixer: AudioMixer?) = self.stateLock.withLock {
+        (self.writerSessionStarted, self.writer?.status, self.audioInput, self.audioMixer)
+      }
+      guard !aborted, audioState.started else { return }
+      if audioState.writerStatus == .writing, let aInput = audioState.aInput, let mixer = audioState.mixer {
+        let tailSamples = mixer.drainMixedSampleBuffers(upToElapsedSeconds: Double(finalElapsedMs) / 1000.0)
+        for sample in tailSamples where aInput.isReadyForMoreMediaData {
+          _ = aInput.append(sample)
+        }
+      }
+      audioState.aInput?.markAsFinished()
+    }
+
+    let (writerRef, sessionStarted) = stateLock.withLock { (self.writer, self.writerSessionStarted) }
+    if let writerRef {
+      if aborted || !sessionStarted {
+        writerRef.cancelWriting()
       } else {
-        videoInput?.markAsFinished()
-        audioInput?.markAsFinished()
-        await writer.finishWriting()
+        await writerRef.finishWriting()
       }
     }
     segmentSink?.close()

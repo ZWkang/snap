@@ -110,6 +110,42 @@ public enum ExtractFrameCommand {
     try writeImage(cgImage, to: posterURL, utType: UTType.jpeg, quality: 0.85)
   }
 
+  /// Writes a JPEG poster directly from a packed RGBA8888 buffer (e.g. first trimmed/cut GIF frame)
+  /// so edited exports never leak trimmed-off intro frames from the raw source file.
+  public static func writePosterJPEG(
+    rgba: [UInt8],
+    width: Int,
+    height: Int,
+    posterPath: String
+  ) throws {
+    guard width > 0, height > 0, rgba.count >= width * height * 4 else {
+      throw ExtractFrameError.encodeFailed("Invalid RGBA buffer for poster JPEG")
+    }
+    let data = Data(rgba)
+    guard let provider = CGDataProvider(data: data as CFData),
+          let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+          let cgImage = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+          )
+    else {
+      throw ExtractFrameError.encodeFailed("Unable to construct CGImage from RGBA buffer")
+    }
+
+    let posterURL = URL(fileURLWithPath: posterPath)
+    try ensureParentDirectory(for: posterURL)
+    try writeImage(cgImage, to: posterURL, utType: UTType.jpeg, quality: 0.85)
+  }
+
   public static func ensureParentDirectory(for url: URL) throws {
     let parent = url.deletingLastPathComponent()
     if !FileManager.default.fileExists(atPath: parent.path) {

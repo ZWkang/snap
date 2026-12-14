@@ -382,13 +382,16 @@ final class SnapHelperTests: XCTestCase {
     XCTAssertGreaterThan(prRes.sizeBytes, 0)
     XCTAssertLessThan(prRes.sizeBytes, 512_000)
 
-    // (E) Test transcode: gif-compact
+    // (E) Test transcode: gif-compact WITH trim excising RED intro [0..500ms] + poster privacy check
     let gifURL = tempDir.appendingPathComponent("compact.gif")
+    let gifPosterURL = tempDir.appendingPathComponent("compact-gif-poster.jpg")
     let gifRes = try await TranscodeCommand.run(
       config: TranscodeHelperConfig(
         inputPath: sourceURL.path,
         outputPath: gifURL.path,
+        posterPath: gifPosterURL.path,
         format: .gifCompact,
+        trim: TimeRangeMs(startMs: 550, endMs: 1450),
         gifMaxWidth: 240,
         gifFps: 10
       ),
@@ -399,6 +402,10 @@ final class SnapHelperTests: XCTestCase {
     let gifData = try Data(contentsOf: gifURL)
     XCTAssertEqual(String(data: gifData.prefix(6), encoding: .ascii), "GIF89a")
     XCTAssertEqual(gifData.last, 0x3B)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: gifPosterURL.path))
+    let gifPosterPixel = try sampleCenterRGB(pngURL: gifPosterURL)
+    XCTAssertGreaterThan(gifPosterPixel.g, 180, "Trimmed GIF poster must reflect trimmed GREEN start, never raw RED intro")
+    XCTAssertLessThan(gifPosterPixel.r, 80, "Trimmed GIF poster must NOT leak excised RED intro frame")
 
     // (F) Test recover: corrupt the tail of the real fragmented MP4 and recover cleanly!
     let damagedURL = tempDir.appendingPathComponent("crashed-tail.mp4")
@@ -517,6 +524,62 @@ final class SnapHelperTests: XCTestCase {
     guardObj.notifyStdinEOF()
     guardObj.notifyStdinEOF()
     XCTAssertEqual(box.snapshot(), ["stdin-eof"])
+  }
+
+  func testRecordingTimelineStatePtsMicAndExclusionsInvariants() {
+    // 1. Pre-first-frame pause -> resume must NOT accumulate pause offset (P1-4b)
+    var state = RecordingTimelineState(excludeWindowIds: [10])
+    let prePause = state.beginPause(nowHost: 100.0, hasMicAudioActive: true)
+    XCTAssertEqual(prePause.elapsedMs, 0)
+    XCTAssertTrue(prePause.suspendMicHardware)
+    let preResume = state.endPause(nowHost: 105.0, hasMicAudioActive: true)
+    XCTAssertEqual(preResume.elapsedMs, 0)
+    XCTAssertTrue(preResume.resumeMicHardware)
+    XCTAssertEqual(state.accumulatedPausedSeconds, 0.0, accuracy: 0.0001)
+    XCTAssertEqual(CMTimeCompare(state.pausedDurationOffset, .zero), 0)
+
+    // 2. Strictly monotonic PTS after frame 0 at .zero even on duplicate rawPTS (P1-4a)
+    let f0 = state.nextVideoPTS(rawPTS: CMTime(seconds: 20.0, preferredTimescale: 600), nowHost: 106.0)
+    XCTAssertNotNil(f0)
+    XCTAssertEqual(f0?.isFirstSessionFrame, true)
+    XCTAssertEqual(CMTimeCompare(f0!.pts, .zero), 0)
+    state.recordVideoFrameWritten(pts: f0!.pts, nowHost: 106.0)
+    XCTAssertTrue(state.hasWrittenVideoFrame)
+
+    let f1Dup = state.nextVideoPTS(rawPTS: CMTime(seconds: 20.0, preferredTimescale: 600), nowHost: 106.01)
+    XCTAssertNotNil(f1Dup)
+    XCTAssertEqual(f1Dup?.isFirstSessionFrame, false)
+    XCTAssertGreaterThan(CMTimeCompare(f1Dup!.pts, .zero), 0, "Frame 1 must be strictly > .zero even if rawPTS repeats")
+    state.recordVideoFrameWritten(pts: f1Dup!.pts, nowHost: 106.01)
+
+    // 3. mute -> pause -> resume -> unmute MUST re-enable suspended mic hardware (P1-3)
+    XCTAssertFalse(state.setMicMuted(true, isRunning: true, isFinishing: false, hasMicAudioActive: true))
+    let p2 = state.beginPause(nowHost: 107.0, hasMicAudioActive: true)
+    XCTAssertTrue(p2.suspendMicHardware)
+    XCTAssertTrue(state.isMicHardwareSuspended)
+
+    let r2 = state.endPause(nowHost: 110.0, hasMicAudioActive: true)
+    XCTAssertFalse(r2.resumeMicHardware, "Mic stays suspended on resume while muted")
+    XCTAssertTrue(state.isMicHardwareSuspended)
+    XCTAssertEqual(state.accumulatedPausedSeconds, 3.0, accuracy: 0.01)
+
+    let shouldResumeOnUnmute = state.setMicMuted(false, isRunning: true, isFinishing: false, hasMicAudioActive: true)
+    XCTAssertTrue(shouldResumeOnUnmute, "Unmuting after mute->pause->resume MUST resume suspended mic hardware")
+    XCTAssertFalse(state.isMicHardwareSuspended)
+
+    // Verify post-pause PTS subtracts accumulated 3.0s pause offset cleanly
+    let f2 = state.nextVideoPTS(rawPTS: CMTime(seconds: 24.5, preferredTimescale: 600), nowHost: 110.5)
+    XCTAssertNotNil(f2)
+    XCTAssertEqual(CMTimeGetSeconds(f2!.pts), 1.5, accuracy: 0.02)
+
+    // 4. Startup exclusion version catch-up (P1-4c)
+    let initialSnap = state.snapshotExclusions()
+    XCTAssertEqual(initialSnap.ids, [10])
+    let v1 = state.updateExclusions([20, 30])
+    XCTAssertEqual(v1, initialSnap.version + 1)
+    XCTAssertTrue(state.markExclusionsApplied(version: initialSnap.version), "Must detect newer exclusions arrived during startup")
+    XCTAssertEqual(state.snapshotExclusions().ids, [20, 30])
+    XCTAssertFalse(state.markExclusionsApplied(version: v1))
   }
 
   func testAudioMixerResamplesMixesAndHotMutes() throws {

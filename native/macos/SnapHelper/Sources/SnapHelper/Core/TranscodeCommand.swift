@@ -482,7 +482,12 @@ public enum TranscodeCommand {
 
     onProgress(0.95, "finalizing")
     if let posterPath, !posterPath.isEmpty {
-      try await ExtractFrameCommand.generatePosterJPEG(videoPath: inputURL.path, posterPath: posterPath)
+      try ExtractFrameCommand.writePosterJPEG(
+        rgba: frames[0].rgba,
+        width: gifSize.width,
+        height: gifSize.height,
+        posterPath: posterPath
+      )
     }
 
     onProgress(1.0, "done")
