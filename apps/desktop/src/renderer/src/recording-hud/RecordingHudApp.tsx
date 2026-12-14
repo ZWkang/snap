@@ -1,0 +1,659 @@
+import {
+  AudioLevelDot,
+  Kbd,
+  LiveBeacon,
+  MotionProvider,
+  Separator,
+  Spinner,
+  TooltipProvider,
+  cn,
+  useTheme,
+} from "@snap/design";
+import {
+  AlertTriangleIcon,
+  AppWindowIcon,
+  GripVerticalIcon,
+  InfoIcon,
+  MicIcon,
+  MicOffIcon,
+  Minimize2Icon,
+  MoreHorizontalIcon,
+  PauseIcon,
+  PlayIcon,
+  RotateCcwIcon,
+  SquareIcon,
+  Trash2Icon,
+  Volume2Icon,
+  VolumeXIcon,
+  XIcon,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
+import type {
+  RecordingMeterPayload,
+  RecordingStateSnapshot,
+  RecordingToastAction,
+  RecordingToastPayload,
+} from "../../../shared/ipc";
+import { formatDurationClock } from "../lib/format-media";
+
+const DRAG_MOVE_THRESHOLD_PX = 3;
+const DEFAULT_TOAST_DURATION_MS = 3500;
+
+interface DragSession {
+  readonly pointerId: number;
+  lastScreenX: number;
+  lastScreenY: number;
+  totalTravel: number;
+}
+
+interface ActiveToast extends RecordingToastPayload {
+  readonly createdAt: number;
+}
+
+export function RecordingHudApp() {
+  useTheme("system");
+
+  const [snapshot, setSnapshot] = useState<RecordingStateSnapshot | null>(null);
+  const [meter, setMeter] = useState<RecordingMeterPayload | null>(null);
+  const [toasts, setToasts] = useState<readonly ActiveToast[]>([]);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [localDiscardConfirmUntilMs, setLocalDiscardConfirmUntilMs] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [clockAnchor, setClockAnchor] = useState<{
+    readonly elapsedMs: number;
+    readonly atMs: number;
+  }>(() => ({
+    elapsedMs: 0,
+    atMs: Date.now(),
+  }));
+
+  const dragRef = useRef<DragSession | null>(null);
+  const lastDragTravelRef = useRef(0);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+
+  const dismissToast = useCallback((id: string) => {
+    const existingTimer = toastTimersRef.current.get(id);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const pushToast = useCallback((payload: RecordingToastPayload) => {
+    const existingTimer = toastTimersRef.current.get(payload.id);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+    }
+
+    setToasts((prev) => {
+      const filtered = prev.filter((item) => item.id !== payload.id);
+      return [...filtered.slice(-2), { ...payload, createdAt: Date.now() }];
+    });
+
+    const duration = payload.durationMs ?? DEFAULT_TOAST_DURATION_MS;
+    if (duration > 0) {
+      const timerId = window.setTimeout(() => {
+        toastTimersRef.current.delete(payload.id);
+        setToasts((prev) => prev.filter((item) => item.id !== payload.id));
+      }, duration);
+      toastTimersRef.current.set(payload.id, timerId);
+    }
+  }, []);
+
+  useEffect(() => {
+    const desktop = window.desktop;
+    if (!desktop) return;
+
+    let cancelled = false;
+    void desktop.recording
+      .getState()
+      .then((initial) => {
+        if (cancelled) return;
+        setSnapshot(initial);
+        setClockAnchor({ elapsedMs: initial.elapsedMs, atMs: Date.now() });
+      })
+      .catch(() => {
+        // Ignore if recording service is not initialized yet
+      });
+
+    const unsubState = desktop.recording.onStateChanged((next) => {
+      setSnapshot(next);
+      setClockAnchor({ elapsedMs: next.elapsedMs, atMs: Date.now() });
+      if (next.phase !== "recording" && next.phase !== "paused") {
+        setOverflowOpen(false);
+        setLocalDiscardConfirmUntilMs(null);
+      }
+      if (next.discardConfirmExpiresAtMs === null) {
+        setLocalDiscardConfirmUntilMs(null);
+      }
+    });
+
+    const unsubMeter = desktop.recording.onMeter((nextMeter) => {
+      setMeter(nextMeter);
+      setClockAnchor({ elapsedMs: nextMeter.elapsedMs, atMs: Date.now() });
+    });
+
+    const unsubToast = desktop.recording.onToast((payload) => {
+      pushToast(payload);
+    });
+
+    const timersMap = toastTimersRef.current;
+    return () => {
+      cancelled = true;
+      unsubState();
+      unsubMeter();
+      unsubToast();
+      for (const timerId of timersMap.values()) {
+        window.clearTimeout(timerId);
+      }
+      timersMap.clear();
+    };
+  }, [pushToast]);
+
+  // Smooth clock ticker while recording or while discard confirmation window is active
+  const phase = snapshot?.phase ?? "idle";
+  const discardExpiresAt =
+    snapshot?.discardConfirmExpiresAtMs ?? localDiscardConfirmUntilMs ?? null;
+  const needsClockTick = phase === "recording" || discardExpiresAt !== null;
+
+  useEffect(() => {
+    if (!needsClockTick) return;
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [needsClockTick]);
+
+  // Close overflow menu on Escape
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOverflowOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [overflowOpen]);
+
+  // Pointer-capture drag controller sending deltas to recording.hudMoveBy(dx, dy)
+  // Strictly avoids -webkit-app-region: drag to prevent click-swallowing and macOS resize bugs.
+  const handleDragPointerDown = useCallback((event: PointerEvent<HTMLElement>) => {
+    if (event.button !== 0) return;
+    event.stopPropagation();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer
+    }
+    lastDragTravelRef.current = 0;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      lastScreenX: event.screenX,
+      lastScreenY: event.screenY,
+      totalTravel: 0,
+    };
+  }, []);
+
+  const handleDragPointerMove = useCallback((event: PointerEvent<HTMLElement>) => {
+    const active = dragRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    const dx = Math.round(event.screenX - active.lastScreenX);
+    const dy = Math.round(event.screenY - active.lastScreenY);
+    if (dx === 0 && dy === 0) return;
+
+    active.lastScreenX += dx;
+    active.lastScreenY += dy;
+    active.totalTravel += Math.hypot(dx, dy);
+    lastDragTravelRef.current = active.totalTravel;
+    window.desktop?.recording.hudMoveBy(dx, dy);
+  }, []);
+
+  const handleDragPointerEnd = useCallback((event: PointerEvent<HTMLElement>) => {
+    const active = dragRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    lastDragTravelRef.current = active.totalTravel;
+    dragRef.current = null;
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore if pointer already released
+    }
+  }, []);
+
+  const handleDiscardClick = useCallback(async () => {
+    const desktop = window.desktop;
+    if (!desktop) return;
+    const confirmActive = discardExpiresAt !== null && Date.now() <= discardExpiresAt;
+    const result = await desktop.recording.discard(confirmActive);
+    if (result.needsConfirm) {
+      const expiresAt = result.confirmExpiresAtMs ?? Date.now() + 3000;
+      setLocalDiscardConfirmUntilMs(expiresAt);
+      pushToast({
+        id: "discard-confirm",
+        tone: "warning",
+        title: "3s 内再按 ⌃⇧X 或再次点击放弃确认",
+        durationMs: Math.max(1500, expiresAt - Date.now()),
+      });
+    } else if (result.ok) {
+      setOverflowOpen(false);
+      setLocalDiscardConfirmUntilMs(null);
+    }
+  }, [discardExpiresAt, pushToast]);
+
+  const handleToastAction = useCallback(
+    (toastItem: ActiveToast, action: RecordingToastAction) => {
+      const desktop = window.desktop;
+      dismissToast(toastItem.id);
+      if (!desktop) return;
+      switch (action.id) {
+        case "resume":
+          void desktop.recording.resume();
+          break;
+        case "open-settings":
+          void desktop.capture.openPermissionSettings();
+          break;
+        case "reveal":
+          void desktop.capture.revealAppInFinder();
+          break;
+        case "dismiss":
+          break;
+      }
+    },
+    [dismissToast],
+  );
+
+  if (!snapshot) {
+    return null;
+  }
+
+  const isRecording = phase === "recording";
+  const isPaused = phase === "paused";
+  const isArranging = phase === "arranging";
+  const isFinalizing = phase === "finalizing";
+
+  const displayElapsedMs = isRecording
+    ? clockAnchor.elapsedMs + Math.max(0, nowMs - clockAnchor.atMs)
+    : (meter?.elapsedMs ?? snapshot.elapsedMs);
+
+  const discardConfirmActive = discardExpiresAt !== null && nowMs <= discardExpiresAt;
+  const hasExplicitSpaceToast = toasts.some((t) => t.action?.id === "resume");
+  const showSpacePausedBanner =
+    isPaused && snapshot.pauseReason === "space-changed" && !hasExplicitSpaceToast;
+
+  const hasVisibleHud = isArranging || isRecording || isPaused || isFinalizing;
+  if (!hasVisibleHud && toasts.length === 0) {
+    return null;
+  }
+
+  return (
+    <MotionProvider>
+      <TooltipProvider delay={250}>
+        <div className="fixed inset-0 flex flex-col items-end gap-1.5 overflow-hidden bg-transparent p-1.5 select-none">
+          {/* Sub-state 1: Arranging Desktop Windows Panel */}
+          {isArranging ? (
+            <div className="flex h-8 max-w-full items-center gap-1.5 rounded-xl bg-popover px-2 text-xs text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
+              <div
+                role="presentation"
+                title="拖动位置"
+                onPointerDown={handleDragPointerDown}
+                onPointerMove={handleDragPointerMove}
+                onPointerUp={handleDragPointerEnd}
+                onPointerCancel={handleDragPointerEnd}
+                className="inline-flex h-6 w-4 shrink-0 cursor-grab items-center justify-center text-muted-foreground hover:text-foreground active:cursor-grabbing"
+              >
+                <GripVerticalIcon className="size-3.5" />
+              </div>
+
+              <span className="size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+              <span className="font-medium text-foreground">整理底窗中</span>
+
+              <Separator orientation="vertical" className="mx-0.5 h-4 shrink-0" />
+
+              <button
+                type="button"
+                onClick={() => void window.desktop?.recording.resumeFromArranging()}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground shadow-[var(--shadow-btn-primary)] hover:opacity-90"
+              >
+                <span>继续选区</span>
+                <Kbd className="bg-primary-foreground/15 text-primary-foreground">⌃⇧V</Kbd>
+              </button>
+
+              <button
+                type="button"
+                aria-label="取消录屏"
+                title="取消录屏"
+                onClick={() => void window.desktop?.recording.cancelArranging()}
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <XIcon className="size-3.5" />
+              </button>
+            </div>
+          ) : null}
+
+          {/* Sub-state 2: Recording / Paused Island (Collapsed vs Expanded) */}
+          {isRecording || isPaused ? (
+            snapshot.hudCollapsed ? (
+              <button
+                type="button"
+                title="点击展开录屏控制栏，按住拖动位置"
+                aria-label="展开录屏控制栏"
+                onPointerDown={handleDragPointerDown}
+                onPointerMove={handleDragPointerMove}
+                onPointerUp={handleDragPointerEnd}
+                onPointerCancel={handleDragPointerEnd}
+                onClick={() => {
+                  if (lastDragTravelRef.current >= DRAG_MOVE_THRESHOLD_PX) return;
+                  void window.desktop?.recording.hudSetCollapsed(false);
+                }}
+                className="inline-flex h-6 min-w-[44px] cursor-grab items-center justify-center gap-1 rounded-lg bg-popover px-1.5 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)] active:cursor-grabbing"
+              >
+                <span
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    isRecording ? "bg-destructive" : "bg-warning",
+                  )}
+                />
+                <span className="font-mono text-[11px] leading-none font-medium tabular-nums">
+                  {formatDurationClock(displayElapsedMs)}
+                </span>
+              </button>
+            ) : (
+              <div className="flex max-w-full flex-col items-end gap-1.5">
+                <div className="flex h-[30px] max-w-full items-center gap-1 rounded-xl bg-popover px-1.5 text-xs text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
+                  {/* High-Frequency Safe Zone */}
+                  <div
+                    role="presentation"
+                    title="拖动控制栏"
+                    onPointerDown={handleDragPointerDown}
+                    onPointerMove={handleDragPointerMove}
+                    onPointerUp={handleDragPointerEnd}
+                    onPointerCancel={handleDragPointerEnd}
+                    className="inline-flex h-6 w-3.5 shrink-0 cursor-grab items-center justify-center text-muted-foreground hover:text-foreground active:cursor-grabbing"
+                  >
+                    <GripVerticalIcon className="size-3" />
+                  </div>
+
+                  <LiveBeacon
+                    active={isRecording}
+                    tone={isRecording ? "destructive" : "warning"}
+                    className="mx-0.5 size-2"
+                  />
+
+                  <span className="min-w-[38px] font-mono text-[11px] font-medium text-foreground tabular-nums">
+                    {formatDurationClock(displayElapsedMs)}
+                  </span>
+
+                  {/* Audio Hot-Toggle + 2px Level Micro-Dots */}
+                  {snapshot.audio.captureMicrophone ? (
+                    <button
+                      type="button"
+                      title={snapshot.audio.micMuted ? "取消麦克风静音" : "静音麦克风"}
+                      aria-label={snapshot.audio.micMuted ? "取消麦克风静音" : "静音麦克风"}
+                      aria-pressed={snapshot.audio.micMuted}
+                      onClick={() => void window.desktop?.recording.toggleMicMute()}
+                      className={cn(
+                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted",
+                        snapshot.audio.micMuted
+                          ? "text-destructive"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {snapshot.audio.micMuted ? (
+                        <MicOffIcon className="size-3 shrink-0" />
+                      ) : (
+                        <MicIcon className="size-3 shrink-0" />
+                      )}
+                      <AudioLevelDot
+                        level={meter?.micRms ?? 0}
+                        muted={snapshot.audio.micMuted || isPaused}
+                      />
+                    </button>
+                  ) : null}
+
+                  {snapshot.audio.captureSystemAudio ? (
+                    <button
+                      type="button"
+                      title={snapshot.audio.sysAudioMuted ? "取消系统音静音" : "静音系统音"}
+                      aria-label={snapshot.audio.sysAudioMuted ? "取消系统音静音" : "静音系统音"}
+                      aria-pressed={snapshot.audio.sysAudioMuted}
+                      onClick={() => void window.desktop?.recording.toggleSysAudioMute()}
+                      className={cn(
+                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted",
+                        snapshot.audio.sysAudioMuted
+                          ? "text-destructive"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {snapshot.audio.sysAudioMuted ? (
+                        <VolumeXIcon className="size-3 shrink-0" />
+                      ) : (
+                        <Volume2Icon className="size-3 shrink-0" />
+                      )}
+                      <AudioLevelDot
+                        level={meter?.sysRms ?? 0}
+                        muted={snapshot.audio.sysAudioMuted || isPaused}
+                      />
+                    </button>
+                  ) : null}
+
+                  {/* Single-Window Privacy Badge */}
+                  {snapshot.target?.kind === "window" ? (
+                    <span
+                      title={`仅录主窗：${snapshot.targetAppName ?? snapshot.target.appName ?? "单窗"}`}
+                      className="inline-flex h-5 max-w-[74px] shrink-0 items-center gap-1 rounded-sm bg-muted px-1 text-[10px] text-muted-foreground"
+                    >
+                      <AppWindowIcon className="size-2.5 shrink-0" />
+                      <span className="min-w-0 truncate">
+                        {snapshot.targetAppName || snapshot.target.appName || "单窗"}
+                      </span>
+                    </span>
+                  ) : null}
+
+                  <Separator orientation="vertical" className="mx-0.5 h-3.5 shrink-0" />
+
+                  <button
+                    type="button"
+                    title={isPaused ? "继续录制 (⌃⇧K)" : "暂停录制 (⌃⇧K)"}
+                    aria-label={isPaused ? "继续录制" : "暂停录制"}
+                    onClick={() =>
+                      void (isPaused
+                        ? window.desktop?.recording.resume()
+                        : window.desktop?.recording.pause())
+                    }
+                    className={cn(
+                      "inline-flex size-5.5 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted",
+                      isPaused ? "text-warning" : "text-foreground",
+                    )}
+                  >
+                    {isPaused ? (
+                      <PlayIcon className="size-3 fill-current" />
+                    ) : (
+                      <PauseIcon className="size-3 fill-current" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    title="停止录制并保存 (⌃⇧V)"
+                    aria-label="停止录制"
+                    onClick={() => void window.desktop?.recording.stop()}
+                    className="inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md bg-destructive/15 px-1.5 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/25"
+                  >
+                    <SquareIcon className="size-2.5 shrink-0 fill-current" />
+                    <span>停止</span>
+                  </button>
+
+                  {/* Strict Divider isolating Low-Frequency Destructive Actions */}
+                  <Separator orientation="vertical" className="mx-0.5 h-3.5 shrink-0" />
+
+                  <button
+                    type="button"
+                    title="折叠为边角计时标"
+                    aria-label="折叠控制栏"
+                    onClick={() => {
+                      setOverflowOpen(false);
+                      void window.desktop?.recording.hudSetCollapsed(true);
+                    }}
+                    className="inline-flex size-5.5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <Minimize2Icon className="size-3" />
+                  </button>
+
+                  <button
+                    type="button"
+                    title="更多操作（重录 / 放弃）"
+                    aria-label="更多操作"
+                    aria-expanded={overflowOpen}
+                    onClick={() => setOverflowOpen((prev) => !prev)}
+                    className={cn(
+                      "inline-flex size-5.5 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted",
+                      overflowOpen || discardConfirmActive
+                        ? "bg-muted text-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <MoreHorizontalIcon className="size-3.5" />
+                  </button>
+                </div>
+
+                {/* Inline Non-Clipping Overflow Micro-Menu (Restart / Discard) */}
+                {overflowOpen ? (
+                  <div
+                    role="menu"
+                    aria-label="录屏次级操作"
+                    className="flex items-center gap-1 rounded-lg bg-popover p-1 text-xs text-popover-foreground shadow-[var(--shadow-overlay)]"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setOverflowOpen(false);
+                        void window.desktop?.recording.restart();
+                      }}
+                      className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+                    >
+                      <RotateCcwIcon className="size-3 shrink-0" />
+                      <span>重录</span>
+                    </button>
+
+                    <Separator orientation="vertical" className="h-3.5 shrink-0" />
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => void handleDiscardClick()}
+                      className={cn(
+                        "inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-colors",
+                        discardConfirmActive
+                          ? "bg-destructive text-destructive-foreground"
+                          : "text-destructive hover:bg-destructive/15",
+                      )}
+                    >
+                      <Trash2Icon className="size-3 shrink-0" />
+                      <span>{discardConfirmActive ? "确认放弃" : "放弃"}</span>
+                      <Kbd className="bg-current/10 text-current">⌃⇧X</Kbd>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            )
+          ) : null}
+
+          {/* Sub-state 3: Finalizing Status Pill */}
+          {isFinalizing ? (
+            <div className="flex h-7 items-center gap-1.5 rounded-xl bg-popover px-2.5 text-[11px] text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
+              <Spinner className="size-3 shrink-0 text-muted-foreground" />
+              <span className="font-medium text-foreground">正在封装录屏</span>
+              {snapshot.finalizingProgress !== null && snapshot.finalizingProgress !== undefined ? (
+                <span className="font-mono text-muted-foreground tabular-nums">
+                  {Math.round(snapshot.finalizingProgress * 100)}%
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Non-Focus-Stealing Toast Stack */}
+          {showSpacePausedBanner ? (
+            <div
+              role="status"
+              className="flex max-w-full items-center gap-2 rounded-lg border border-warning/45 bg-popover px-2.5 py-1 text-[11px] text-popover-foreground shadow-[var(--shadow-overlay)]"
+            >
+              <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" />
+              <span className="truncate text-foreground">已切出录制桌面 · 自动暂停</span>
+              <button
+                type="button"
+                onClick={() => void window.desktop?.recording.resume()}
+                className="inline-flex h-5 shrink-0 items-center rounded-md bg-primary px-1.5 text-[10px] font-medium text-primary-foreground hover:opacity-90"
+              >
+                继续
+              </button>
+            </div>
+          ) : null}
+
+          {discardConfirmActive && !toasts.some((t) => t.id === "discard-confirm") ? (
+            <div
+              role="status"
+              className="flex max-w-full items-center gap-1.5 rounded-lg border border-warning/45 bg-popover px-2.5 py-1 text-[11px] text-warning shadow-[var(--shadow-overlay)]"
+            >
+              <AlertTriangleIcon className="size-3.5 shrink-0" />
+              <span className="truncate font-medium">3s 内再按 ⌃⇧X 确认放弃</span>
+            </div>
+          ) : null}
+
+          {toasts.map((item) => (
+            <div
+              key={item.id}
+              role={item.tone === "error" ? "alert" : "status"}
+              className={cn(
+                "flex max-w-full items-center gap-2 rounded-lg border bg-popover px-2.5 py-1 text-[11px] shadow-[var(--shadow-overlay)]",
+                item.tone === "error"
+                  ? "border-destructive/45 text-destructive"
+                  : item.tone === "warning"
+                    ? "border-warning/45 text-warning"
+                    : "border-border text-popover-foreground",
+              )}
+            >
+              {item.tone === "info" ? (
+                <InfoIcon className="size-3.5 shrink-0 text-muted-foreground" />
+              ) : (
+                <AlertTriangleIcon className="size-3.5 shrink-0" />
+              )}
+              <div className="flex min-w-0 flex-col">
+                <span className="truncate font-medium text-foreground">{item.title}</span>
+                {item.detail ? (
+                  <span className="truncate text-[10px] text-muted-foreground">{item.detail}</span>
+                ) : null}
+              </div>
+              {item.action ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (item.action) {
+                      handleToastAction(item, item.action);
+                    }
+                  }}
+                  className="inline-flex h-5 shrink-0 items-center rounded-md border border-border bg-secondary px-1.5 text-[10px] font-medium text-foreground hover:bg-muted"
+                >
+                  {item.action.label}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                aria-label="关闭通知"
+                onClick={() => dismissToast(item.id)}
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <XIcon className="size-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      </TooltipProvider>
+    </MotionProvider>
+  );
+}

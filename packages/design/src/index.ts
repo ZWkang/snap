@@ -10,6 +10,7 @@ export * from "./components/motion/SlidingTabs";
 export * from "./components/motion/ThemeSwitcher";
 export * from "./components/snap/PermissionCompanionCard";
 export * from "./components/snap/PermissionGuide";
+export * from "./components/snap/RecordingPrimitives";
 export * from "./components/ui/alert";
 export * from "./components/ui/alert-dialog";
 export * from "./components/ui/badge";

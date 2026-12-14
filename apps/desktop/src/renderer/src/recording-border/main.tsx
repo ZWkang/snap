@@ -1,10 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "../styles.css";
-
-function RecordingBorderPlaceholder() {
-  return <div className="h-screen w-screen pointer-events-none" />;
-}
+import { RecordingBorderApp } from "./RecordingBorderApp";
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {
@@ -13,6 +10,6 @@ if (!rootElement) {
 
 createRoot(rootElement).render(
   <StrictMode>
-    <RecordingBorderPlaceholder />
+    <RecordingBorderApp />
   </StrictMode>,
 );

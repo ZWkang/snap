@@ -1,25 +1,36 @@
 import {
+  DEFAULT_RECORDING_PREFERENCES,
+  RECORDING_LIMITS,
   clampRectToBounds,
   normalizeRect,
   nudgeRect,
   placeDimensionPill,
+  placeExternalHud,
   placeFloatingHud,
   placeLoupe,
   resizeRectByHandle,
   toPhysicalRect,
   type Point,
+  type RecordingPreferences,
+  type RecordingTarget,
   type Rect,
   type ResizeHandle,
   type Size,
 } from "@snap/core";
-import { Kbd, Separator, cn, useTheme } from "@snap/design";
+import { CountdownReadout, Kbd, MotionProvider, Separator, cn, useTheme } from "@snap/design";
 import {
+  AlertTriangleIcon,
   AppWindowIcon,
+  ArrowLeftIcon,
   CheckIcon,
   CopyIcon,
   DownloadIcon,
+  HistoryIcon,
+  Maximize2Icon,
+  PanelsTopLeftIcon,
   PencilIcon,
   PinIcon,
+  RotateCcwIcon,
   ScanTextIcon,
   XIcon,
 } from "lucide-react";
@@ -32,10 +43,13 @@ import {
   type PointerEvent,
 } from "react";
 import type {
+  AudioDevicesSnapshot,
   CaptureCommitAction,
   OverlayPreparePayload,
+  RecordingStateSnapshot,
   WindowSnapTarget,
 } from "../../../shared/ipc";
+import { PreRecordDock, type PreRecordPopoverKind } from "./PreRecordDock";
 
 const LOUPE_COLS = 15;
 const LOUPE_ROWS = 11;
@@ -43,7 +57,8 @@ const LOUPE_CELL = 8;
 const LOUPE_CANVAS_W = LOUPE_COLS * LOUPE_CELL;
 const LOUPE_CANVAS_H = LOUPE_ROWS * LOUPE_CELL;
 const LOUPE_BOX_SIZE = { width: 132, height: 140 } as const;
-const DOCK_SIZE = { width: 476, height: 40 } as const;
+const DOCK_SIZE = { width: 512, height: 40 } as const;
+const DEFAULT_PRE_RECORD_DOCK_SIZE: Size = { width: 540, height: 40 };
 const PILL_SIZE = { width: 136, height: 24 } as const;
 const PILL_WITH_APP_SIZE = { width: 260, height: 24 } as const;
 const DRAG_THRESHOLD_PX = 4;
@@ -275,6 +290,9 @@ export function OverlayApp() {
   const moveRafRef = useRef<number | null>(null);
   const pendingMoveRef = useRef<Point | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
+  const micTestActiveRef = useRef(false);
+  const startingRecordingRef = useRef(false);
+  const prepareRevisionRef = useRef(0);
 
   const [session, setSession] = useState<OverlayPreparePayload | null>(null);
   const [selection, setSelection] = useState<Rect | null>(null);
@@ -287,6 +305,35 @@ export function OverlayApp() {
   const [hoveredWindow, setHoveredWindow] = useState<WindowSnapTarget | null>(null);
   const [snappedWindow, setSnappedWindow] = useState<WindowSnapTarget | null>(null);
   const [showRuler, setShowRuler] = useState(false);
+
+  // Motion (recording live-curtain) states
+  const [recordingPrefs, setRecordingPrefs] = useState<RecordingPreferences>(
+    DEFAULT_RECORDING_PREFERENCES,
+  );
+  const [recordingTargetKind, setRecordingTargetKind] = useState<
+    "region" | "window" | "fullscreen"
+  >("region");
+  const [downgradedFromWindow, setDowngradedFromWindow] = useState<WindowSnapTarget | null>(null);
+  const [audioDevices, setAudioDevices] = useState<AudioDevicesSnapshot | null>(null);
+  const [recordingState, setRecordingState] = useState<RecordingStateSnapshot | null>(null);
+  const [openPopover, setOpenPopover] = useState<PreRecordPopoverKind>(null);
+  const [micTestActive, setMicTestActive] = useState(false);
+  const [micTestRms, setMicTestRms] = useState(0);
+  const [micTestError, setMicTestError] = useState<string | null>(null);
+  const [recordingError, setRecordingError] = useState<string | null>(null);
+  const [startingRecording, setStartingRecording] = useState(false);
+  const [preRecordDockSize, setPreRecordDockSize] = useState<Size>(DEFAULT_PRE_RECORD_DOCK_SIZE);
+
+  const snappedWindowRef = useRef<WindowSnapTarget | null>(null);
+  snappedWindowRef.current = snappedWindow;
+  const recordingTargetKindRef = useRef<"region" | "window" | "fullscreen">("region");
+  recordingTargetKindRef.current = recordingTargetKind;
+  const recordingPrefsRef = useRef<RecordingPreferences>(DEFAULT_RECORDING_PREFERENCES);
+  recordingPrefsRef.current = recordingPrefs;
+  const openPopoverRef = useRef<PreRecordPopoverKind>(null);
+  openPopoverRef.current = openPopover;
+  const recordingStateRef = useRef<RecordingStateSnapshot | null>(null);
+  recordingStateRef.current = recordingState;
 
   const updateSelection = useCallback((next: Rect | null) => {
     selectionRef.current = next;
@@ -315,6 +362,7 @@ export function OverlayApp() {
   }, []);
 
   const resetOverlay = useCallback(() => {
+    prepareRevisionRef.current += 1;
     releaseActivePointerCapture();
     if (moveRafRef.current !== null) {
       cancelAnimationFrame(moveRafRef.current);
@@ -334,6 +382,11 @@ export function OverlayApp() {
       window.clearTimeout(copiedHexTimerRef.current);
       copiedHexTimerRef.current = null;
     }
+    if (micTestActiveRef.current) {
+      micTestActiveRef.current = false;
+      void window.desktop?.recording.testMicStop();
+    }
+    startingRecordingRef.current = false;
     setIsDragging(false);
     setCursorInside(false);
     setSelection(null);
@@ -343,6 +396,14 @@ export function OverlayApp() {
     setHoveredWindow(null);
     setSnappedWindow(null);
     setShowRuler(false);
+    setRecordingTargetKind("region");
+    setDowngradedFromWindow(null);
+    setOpenPopover(null);
+    setMicTestActive(false);
+    setMicTestRms(0);
+    setMicTestError(null);
+    setRecordingError(null);
+    setStartingRecording(false);
 
     if (bitmapRef.current) {
       bitmapRef.current.close();
@@ -424,54 +485,165 @@ export function OverlayApp() {
     if (!desktop) return;
 
     const unsubPrepare = desktop.overlay.onPrepare((payload) => {
+      const prepareRev = ++prepareRevisionRef.current;
       void (async () => {
+        const motionMode = payload.intent === "motion";
         try {
-          const response = await fetch(payload.imageUrl);
-          const blob = await response.blob();
-          const bitmap = await createImageBitmap(blob);
-
-          if (bitmapRef.current) {
-            bitmapRef.current.close();
+          if (micTestActiveRef.current) {
+            micTestActiveRef.current = false;
+            void desktop.recording.testMicStop();
           }
-          bitmapRef.current = bitmap;
 
           const canvas = backingCanvasRef.current;
-          if (canvas) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-            const ctx = canvas.getContext("2d", { willReadFrequently: true });
-            backingCtxRef.current = ctx;
-            if (ctx) {
-              ctx.clearRect(0, 0, bitmap.width, bitmap.height);
-              ctx.drawImage(bitmap, 0, 0);
+          if (motionMode || !payload.imageUrl) {
+            if (bitmapRef.current) {
+              bitmapRef.current.close();
+              bitmapRef.current = null;
             }
+            backingCtxRef.current = null;
+            loupeCtxRef.current = null;
+            if (canvas) {
+              canvas.width = 0;
+              canvas.height = 0;
+            }
+          } else {
+            const response = await fetch(payload.imageUrl);
+            const blob = await response.blob();
+            const bitmap = await createImageBitmap(blob);
+
+            if (prepareRevisionRef.current !== prepareRev) {
+              bitmap.close();
+              return;
+            }
+
+            if (bitmapRef.current) {
+              bitmapRef.current.close();
+            }
+            bitmapRef.current = bitmap;
+
+            if (canvas) {
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+              const ctx = canvas.getContext("2d", { willReadFrequently: true });
+              backingCtxRef.current = ctx;
+              if (ctx) {
+                ctx.clearRect(0, 0, bitmap.width, bitmap.height);
+                ctx.drawImage(bitmap, 0, 0);
+              }
+            }
+            loupeCtxRef.current = null;
           }
-          loupeCtxRef.current = null;
+
+          if (prepareRevisionRef.current !== prepareRev) return;
 
           const initPt: Point = {
             x: clampValue(payload.initialCursor.x, 0, payload.width),
             y: clampValue(payload.initialCursor.y, 0, payload.height),
           };
           const bounds: Rect = { x: 0, y: 0, width: payload.width, height: payload.height };
+          const clampedInitSelection =
+            motionMode && payload.initialSelection
+              ? clampRectToBounds(payload.initialSelection, bounds)
+              : null;
+          const validInitSelection =
+            clampedInitSelection &&
+            clampedInitSelection.width >= 4 &&
+            clampedInitSelection.height >= 4
+              ? clampedInitSelection
+              : null;
+
           const initialHover =
-            payload.isFocusedDisplay && payload.windows.length > 0
+            !validInitSelection && payload.isFocusedDisplay && payload.windows.length > 0
               ? findWindowAtPoint(payload.windows, initPt, bounds)
               : null;
 
+          const coversFull =
+            validInitSelection !== null &&
+            validInitSelection.width >= payload.width - 2 &&
+            validInitSelection.height >= payload.height - 2;
+
           dragRef.current = { kind: "none" };
           lastSnapClickRef.current = null;
-          selectionRef.current = null;
+          startingRecordingRef.current = false;
+          selectionRef.current = validInitSelection;
           cursorRef.current = initPt;
           hoveredWindowRef.current = initialHover;
           setIsDragging(false);
           setCursor(initPt);
           setCursorInside(payload.isFocusedDisplay);
-          setSelection(null);
+          setSelection(validInitSelection);
           setSnapMode("window");
           setHoveredWindow(initialHover);
           setSnappedWindow(null);
           setShowRuler(false);
+          setRecordingTargetKind(coversFull ? "fullscreen" : "region");
+          setDowngradedFromWindow(null);
+          setOpenPopover(null);
+          setMicTestActive(false);
+          setMicTestRms(0);
+          setMicTestError(null);
+          setRecordingError(null);
+          setStartingRecording(false);
+          if (payload.initialRecordingPrefs) {
+            setRecordingPrefs(payload.initialRecordingPrefs);
+          }
           setSession(payload);
+
+          if (motionMode) {
+            void desktop.recording
+              .listAudioDevices()
+              .then((devices) => {
+                if (prepareRevisionRef.current === prepareRev) {
+                  setAudioDevices(devices);
+                }
+              })
+              .catch(() => {
+                // Keep null devices list if helper unavailable
+              });
+            if (!payload.initialRecordingPrefs) {
+              void desktop.recording
+                .getPreferences()
+                .then((prefs) => {
+                  if (prepareRevisionRef.current === prepareRev) {
+                    setRecordingPrefs(prefs);
+                  }
+                })
+                .catch(() => {
+                  // Fall back to default prefs
+                });
+            }
+            void desktop.recording
+              .getState()
+              .then((state) => {
+                if (prepareRevisionRef.current !== prepareRev) return;
+                setRecordingState(state);
+                const pending = state.pendingSelection;
+                if (
+                  validInitSelection &&
+                  pending &&
+                  pending.kind === "window" &&
+                  pending.displayId === payload.displayId
+                ) {
+                  const matched = payload.windows.find((w) => w.windowId === pending.windowId);
+                  const restoredWindow: WindowSnapTarget = matched
+                    ? {
+                        ...matched,
+                        bounds: clampRectToBounds(matched.bounds, bounds),
+                      }
+                    : {
+                        windowId: pending.windowId,
+                        appName: pending.appName ?? state.targetAppName ?? "",
+                        title: pending.windowTitle ?? state.targetWindowTitle ?? "",
+                        bounds: validInitSelection,
+                      };
+                  setSnappedWindow(restoredWindow);
+                  setRecordingTargetKind("window");
+                }
+              })
+              .catch(() => {
+                // Ignore if recording state unavailable
+              });
+          }
 
           // Hidden macOS BrowserWindows pause requestAnimationFrame until shown,
           // so race rAF against a short 24ms fallback to avoid the 700ms ready stall.
@@ -500,9 +672,31 @@ export function OverlayApp() {
       resetOverlay();
     });
 
+    const unsubRecState = desktop.recording.onStateChanged((snapshot) => {
+      setRecordingState(snapshot);
+      const nextMicTest = Boolean(snapshot.micTestActive);
+      if (!nextMicTest && micTestActiveRef.current) {
+        micTestActiveRef.current = false;
+        setMicTestActive(false);
+        setMicTestRms(0);
+      }
+    });
+
+    const unsubMeter = desktop.recording.onMeter((meter) => {
+      if (micTestActiveRef.current) {
+        setMicTestRms(meter.micRms);
+      }
+    });
+
     return () => {
       unsubPrepare();
       unsubReset();
+      unsubRecState();
+      unsubMeter();
+      if (micTestActiveRef.current) {
+        micTestActiveRef.current = false;
+        void desktop.recording.testMicStop();
+      }
       if (copiedHexTimerRef.current !== null) {
         window.clearTimeout(copiedHexTimerRef.current);
       }
@@ -516,7 +710,7 @@ export function OverlayApp() {
   }, [resetOverlay]);
 
   useEffect(() => {
-    if (!session || !session.isFocusedDisplay) return;
+    if (!session || !session.isFocusedDisplay || session.intent === "motion") return;
     updateLoupeAt(cursorRef.current, session);
   }, [session, updateLoupeAt]);
 
@@ -582,14 +776,406 @@ export function OverlayApp() {
     [session, snappedWindow],
   );
 
+  const stopMicTestIfActive = useCallback(() => {
+    if (!micTestActiveRef.current) return;
+    micTestActiveRef.current = false;
+    setMicTestActive(false);
+    setMicTestRms(0);
+    void window.desktop?.recording.testMicStop();
+  }, []);
+
+  const updateRecordingPrefs = useCallback(
+    (patch: Partial<RecordingPreferences>) => {
+      if (patch.format === "gif") {
+        stopMicTestIfActive();
+        if (openPopoverRef.current === "mic") {
+          setOpenPopover(null);
+        }
+      }
+      setRecordingPrefs((prev) => {
+        const next = { ...prev, ...patch };
+        recordingPrefsRef.current = next;
+        return next;
+      });
+      setRecordingError(null);
+      void window.desktop?.recording
+        .updatePreferences(patch)
+        .then((persisted) => {
+          recordingPrefsRef.current = persisted;
+          setRecordingPrefs(persisted);
+        })
+        .catch(() => {
+          // Keep optimistic preference state if persistence is unavailable
+        });
+    },
+    [stopMicTestIfActive],
+  );
+
+  const handleOpenPopoverChange = useCallback(
+    (next: PreRecordPopoverKind) => {
+      if (openPopoverRef.current === "mic" && next !== "mic") {
+        stopMicTestIfActive();
+      }
+      setOpenPopover(next);
+      if (next === "mic") {
+        void window.desktop?.recording
+          .listAudioDevices()
+          .then((devices) => setAudioDevices(devices))
+          .catch(() => {
+            // Keep existing device snapshot
+          });
+      }
+    },
+    [stopMicTestIfActive],
+  );
+
+  const handleToggleMicTest = useCallback(async () => {
+    const desktop = window.desktop;
+    if (!desktop) return;
+    if (micTestActiveRef.current) {
+      stopMicTestIfActive();
+      return;
+    }
+    setMicTestError(null);
+    const res = await desktop.recording.testMicStart(recordingPrefsRef.current.microphoneDeviceId);
+    if (res.ok) {
+      micTestActiveRef.current = true;
+      setMicTestActive(true);
+    } else {
+      micTestActiveRef.current = false;
+      setMicTestActive(false);
+      setMicTestError(res.error ?? "麦克风测试启动失败，请检查麦克风权限。");
+    }
+  }, [stopMicTestIfActive]);
+
+  const buildCurrentRecordingTarget = useCallback(
+    (rect: Rect | null): RecordingTarget | null => {
+      if (!session || !rect || rect.width < 4 || rect.height < 4) return null;
+      if (recordingTargetKindRef.current === "fullscreen") {
+        return {
+          kind: "fullscreen",
+          displayId: session.displayId,
+          scaleFactor: session.scaleFactor,
+          bounds: { x: 0, y: 0, width: session.width, height: session.height },
+        };
+      }
+      const win = snappedWindowRef.current;
+      if (recordingTargetKindRef.current === "window" && win) {
+        return {
+          kind: "window",
+          windowId: win.windowId,
+          displayId: session.displayId,
+          scaleFactor: session.scaleFactor,
+          bounds: win.bounds,
+          appName: win.appName,
+          windowTitle: win.title,
+        };
+      }
+      return {
+        kind: "region",
+        displayId: session.displayId,
+        localRect: rect,
+        scaleFactor: session.scaleFactor,
+      };
+    },
+    [session],
+  );
+
+  const downgradeWindowToRegion = useCallback((sourceWindow: WindowSnapTarget) => {
+    setDowngradedFromWindow(sourceWindow);
+    setSnappedWindow(null);
+    setRecordingTargetKind("region");
+    setRecordingError(null);
+  }, []);
+
+  const restoreDowngradedWindow = useCallback(() => {
+    if (!downgradedFromWindow || !session) return;
+    const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
+    const clamped = clampRectToBounds(downgradedFromWindow.bounds, bounds);
+    const restored: WindowSnapTarget = { ...downgradedFromWindow, bounds: clamped };
+    updateSelection(clamped);
+    setSnappedWindow(restored);
+    setRecordingTargetKind("window");
+    setDowngradedFromWindow(null);
+    setRecordingError(null);
+  }, [downgradedFromWindow, session, updateSelection]);
+
+  const handleSelectFullscreenRecording = useCallback(() => {
+    if (!session) return;
+    const fullRect: Rect = { x: 0, y: 0, width: session.width, height: session.height };
+    updateSelection(fullRect);
+    updateHoveredWindow(null);
+    setSnappedWindow(null);
+    setDowngradedFromWindow(null);
+    setRecordingTargetKind("fullscreen");
+    setRecordingError(null);
+  }, [session, updateHoveredWindow, updateSelection]);
+
+  const handleApplyLastRecordingSelection = useCallback(() => {
+    if (!session) return;
+    const last = session.lastRecordingSelection ?? recordingStateRef.current?.lastSelection ?? null;
+    if (!last) {
+      setRecordingError("暂无可复用的上次录屏选区");
+      return;
+    }
+    const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
+    setRecordingError(null);
+    updateHoveredWindow(null);
+    setDowngradedFromWindow(null);
+
+    if (last.kind === "fullscreen") {
+      updateSelection(bounds);
+      setSnappedWindow(null);
+      setRecordingTargetKind("fullscreen");
+      return;
+    }
+
+    if (last.kind === "window") {
+      const matched = session.windows.find((w) => w.windowId === last.windowId);
+      if (matched) {
+        const clamped = clampRectToBounds(matched.bounds, bounds);
+        const targetWin: WindowSnapTarget = { ...matched, bounds: clamped };
+        updateSelection(clamped);
+        setSnappedWindow(targetWin);
+        setRecordingTargetKind("window");
+        return;
+      }
+      if (last.bounds) {
+        const clamped = clampRectToBounds(last.bounds, bounds);
+        if (
+          clamped.width >= RECORDING_LIMITS.minDimensionPx &&
+          clamped.height >= RECORDING_LIMITS.minDimensionPx
+        ) {
+          updateSelection(clamped);
+          setSnappedWindow(null);
+          setRecordingTargetKind("region");
+          return;
+        }
+      }
+      setRecordingError("上次录制的窗口当前已关闭或不可见");
+      return;
+    }
+
+    const clamped = clampRectToBounds(last.localRect, bounds);
+    if (
+      clamped.width >= RECORDING_LIMITS.minDimensionPx &&
+      clamped.height >= RECORDING_LIMITS.minDimensionPx
+    ) {
+      updateSelection(clamped);
+      setSnappedWindow(null);
+      setRecordingTargetKind("region");
+    } else {
+      setRecordingError("上次选区尺寸超出当前屏幕范围");
+    }
+  }, [session, updateHoveredWindow, updateSelection]);
+
+  const handleBridgeFromScreenshot = useCallback(async () => {
+    const desktop = window.desktop;
+    const rect = selectionRef.current;
+    if (!desktop || !session || !rect || rect.width < 4 || rect.height < 4) return;
+    const res = await desktop.recording.bridgeFromScreenshot({
+      sessionId: session.sessionId,
+      displayId: session.displayId,
+      selection: rect,
+      scaleFactor: session.scaleFactor,
+      windowTarget: snappedWindowRef.current,
+    });
+    if (!res.ok && res.error) {
+      setRecordingError(res.error);
+    }
+  }, [session]);
+
+  const handleRevertToScreenshot = useCallback(async () => {
+    stopMicTestIfActive();
+    setOpenPopover(null);
+    const res = await window.desktop?.recording.revertToScreenshot();
+    if (res && !res.ok) {
+      void window.desktop?.recording.discard(true);
+    }
+  }, [stopMicTestIfActive]);
+
+  const handleEnterArranging = useCallback(async () => {
+    stopMicTestIfActive();
+    setOpenPopover(null);
+    const pendingTarget = buildCurrentRecordingTarget(selectionRef.current);
+    await window.desktop?.recording.enterArranging(pendingTarget);
+  }, [buildCurrentRecordingTarget, stopMicTestIfActive]);
+
+  const handleCancelMotion = useCallback(async () => {
+    stopMicTestIfActive();
+    setOpenPopover(null);
+    await window.desktop?.recording.discard(true);
+  }, [stopMicTestIfActive]);
+
+  const handleBeginRecording = useCallback(async () => {
+    const desktop = window.desktop;
+    const rect = selectionRef.current;
+    if (!desktop || !session || !rect || startingRecordingRef.current) return;
+    if (
+      recordingTargetKindRef.current === "region" &&
+      (rect.width < RECORDING_LIMITS.minDimensionPx ||
+        rect.height < RECORDING_LIMITS.minDimensionPx)
+    ) {
+      setRecordingError(
+        `录制区域至少需 ${RECORDING_LIMITS.minDimensionPx}×${RECORDING_LIMITS.minDimensionPx}px`,
+      );
+      return;
+    }
+    const target = buildCurrentRecordingTarget(rect);
+    if (!target) return;
+
+    stopMicTestIfActive();
+    setOpenPopover(null);
+    setRecordingError(null);
+    startingRecordingRef.current = true;
+    setStartingRecording(true);
+    try {
+      const prefs = recordingPrefsRef.current;
+      const isGif = prefs.format === "gif";
+      const result = await desktop.recording.begin({
+        target,
+        format: prefs.format,
+        fps: prefs.fps,
+        countdownSeconds: prefs.countdownSeconds,
+        audio: {
+          captureSystemAudio: isGif ? false : prefs.captureSystemAudio,
+          captureMicrophone: isGif ? false : prefs.captureMicrophone,
+          microphoneDeviceId: prefs.microphoneDeviceId,
+        },
+      });
+      if (!result.ok) {
+        if (result.needsPermission) {
+          void desktop.guide.open("intro");
+        }
+        setRecordingError(result.error ?? "无法启动录屏，请检查权限或磁盘可用空间。");
+      }
+    } finally {
+      startingRecordingRef.current = false;
+      setStartingRecording(false);
+    }
+  }, [buildCurrentRecordingTarget, session, stopMicTestIfActive]);
+
   // Global keyboard shortcuts inside active Overlay
   useEffect(() => {
     if (!session) return;
 
     const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
+    const motionMode = session.intent === "motion";
     const defaultAction: CaptureCommitAction = session.initialAction === "ocr" ? "ocr" : "copy";
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+
+      if (motionMode) {
+        const phase = recordingStateRef.current?.phase;
+        if (phase === "countdown") {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            void handleCancelMotion();
+          }
+          return;
+        }
+
+        if (event.key === "Escape") {
+          event.preventDefault();
+          if (openPopoverRef.current !== null) {
+            handleOpenPopoverChange(null);
+            return;
+          }
+          if (session.bridgedFromFrozenStill) {
+            void handleRevertToScreenshot();
+            return;
+          }
+          if (selectionRef.current) {
+            updateSelection(null);
+            setSnappedWindow(null);
+            setDowngradedFromWindow(null);
+            setRecordingTargetKind("region");
+            setRecordingError(null);
+            return;
+          }
+          void handleCancelMotion();
+          return;
+        }
+
+        if (event.key === "Tab") {
+          event.preventDefault();
+          setSnapMode((prev) => {
+            const next = prev === "window" ? "free" : "window";
+            if (next === "free") {
+              updateHoveredWindow(null);
+            } else if (session.windows.length > 0 && !selectionRef.current) {
+              updateHoveredWindow(findWindowAtPoint(session.windows, cursorRef.current, bounds));
+            }
+            return next;
+          });
+          return;
+        }
+
+        if (!event.metaKey && !event.ctrlKey && !event.altKey) {
+          const lower = event.key.toLowerCase();
+          if (lower === "f") {
+            event.preventDefault();
+            handleSelectFullscreenRecording();
+            return;
+          }
+          if (lower === "l") {
+            event.preventDefault();
+            handleApplyLastRecordingSelection();
+            return;
+          }
+          if (lower === "g") {
+            event.preventDefault();
+            const nextFormat = recordingPrefsRef.current.format === "mp4" ? "gif" : "mp4";
+            updateRecordingPrefs({ format: nextFormat });
+            return;
+          }
+          if (lower === "a") {
+            event.preventDefault();
+            updateRecordingPrefs({
+              captureSystemAudio: !recordingPrefsRef.current.captureSystemAudio,
+            });
+            return;
+          }
+          if (lower === "m") {
+            event.preventDefault();
+            updateRecordingPrefs({
+              captureMicrophone: !recordingPrefsRef.current.captureMicrophone,
+            });
+            return;
+          }
+        }
+
+        const currentSelection = selectionRef.current;
+        if (!currentSelection || currentSelection.width < 4 || currentSelection.height < 4) return;
+
+        const step = event.shiftKey ? 10 : 1;
+        if (
+          event.key === "ArrowUp" ||
+          event.key === "ArrowDown" ||
+          event.key === "ArrowLeft" ||
+          event.key === "ArrowRight"
+        ) {
+          event.preventDefault();
+          if (recordingTargetKindRef.current === "window" && snappedWindowRef.current) {
+            downgradeWindowToRegion(snappedWindowRef.current);
+          } else if (recordingTargetKindRef.current === "fullscreen") {
+            setRecordingTargetKind("region");
+          }
+          const dx = event.key === "ArrowLeft" ? -step : event.key === "ArrowRight" ? step : 0;
+          const dy = event.key === "ArrowUp" ? -step : event.key === "ArrowDown" ? step : 0;
+          updateSelection(nudgeRect(currentSelection, dx, dy, bounds));
+          return;
+        }
+
+        if (event.key === "Enter") {
+          event.preventDefault();
+          void handleBeginRecording();
+        }
+        return;
+      }
+
+      // Pure screenshot mode (0 regression, strictly no bare V/G keys)
       if (event.key === "Escape") {
         event.preventDefault();
         void window.desktop?.capture.cancel();
@@ -686,15 +1272,34 @@ export function OverlayApp() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [commitSelection, sampledHex, session, updateHoveredWindow, updateSelection]);
+  }, [
+    commitSelection,
+    downgradeWindowToRegion,
+    handleApplyLastRecordingSelection,
+    handleBeginRecording,
+    handleCancelMotion,
+    handleOpenPopoverChange,
+    handleRevertToScreenshot,
+    handleSelectFullscreenRecording,
+    sampledHex,
+    session,
+    updateHoveredWindow,
+    updateRecordingPrefs,
+    updateSelection,
+  ]);
 
   const applyPointerMove = useCallback(
     (pt: Point) => {
       if (!session) return;
+      if (session.intent === "motion" && recordingStateRef.current?.phase === "countdown") {
+        return;
+      }
       cursorRef.current = pt;
       setCursor(pt);
       setCursorInside(true);
-      updateLoupeAt(pt, session);
+      if (session.intent !== "motion") {
+        updateLoupeAt(pt, session);
+      }
 
       const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
       const drag = dragRef.current;
@@ -708,6 +1313,8 @@ export function OverlayApp() {
           dragRef.current = { ...drag, moved: true };
           updateHoveredWindow(null);
           setSnappedWindow(null);
+          setDowngradedFromWindow(null);
+          setRecordingTargetKind("region");
           setIsDragging(true);
         }
         const next = clampRectToBounds(normalizeRect(drag.start, pt), bounds);
@@ -720,6 +1327,18 @@ export function OverlayApp() {
         const dy = pt.y - drag.originCursor.y;
         if (!drag.moved && Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
           dragRef.current = { ...drag, moved: true };
+          if (
+            session.intent === "motion" &&
+            recordingTargetKindRef.current === "window" &&
+            snappedWindowRef.current
+          ) {
+            downgradeWindowToRegion(snappedWindowRef.current);
+          } else if (
+            session.intent === "motion" &&
+            recordingTargetKindRef.current === "fullscreen"
+          ) {
+            setRecordingTargetKind("region");
+          }
         }
         updateSelection(nudgeRect(drag.originRect, dx, dy, bounds));
         return;
@@ -728,7 +1347,8 @@ export function OverlayApp() {
       if (drag.kind === "resize") {
         const dx = pt.x - drag.originCursor.x;
         const dy = pt.y - drag.originCursor.y;
-        updateSelection(resizeRectByHandle(drag.originRect, drag.handle, dx, dy, bounds, 8));
+        const minDim = session.intent === "motion" ? RECORDING_LIMITS.minDimensionPx : 8;
+        updateSelection(resizeRectByHandle(drag.originRect, drag.handle, dx, dy, bounds, minDim));
         return;
       }
 
@@ -739,7 +1359,14 @@ export function OverlayApp() {
         updateHoveredWindow(null);
       }
     },
-    [session, snapMode, updateHoveredWindow, updateLoupeAt, updateSelection],
+    [
+      downgradeWindowToRegion,
+      session,
+      snapMode,
+      updateHoveredWindow,
+      updateLoupeAt,
+      updateSelection,
+    ],
   );
 
   const finishDrag = useCallback(() => {
@@ -764,8 +1391,10 @@ export function OverlayApp() {
         const candidate = drag.snapCandidate;
         updateSelection(candidate.bounds);
         setSnappedWindow(candidate);
+        setDowngradedFromWindow(null);
+        setRecordingTargetKind("window");
         updateHoveredWindow(null);
-        if (session?.initialAction === "ocr") {
+        if (session?.intent !== "motion" && session?.initialAction === "ocr") {
           void commitSelection("ocr", candidate.bounds, candidate);
         } else {
           lastSnapClickRef.current = { windowId: candidate.windowId, at: Date.now() };
@@ -774,18 +1403,27 @@ export function OverlayApp() {
       }
 
       const current = selectionRef.current;
-      if (current && current.width >= 4 && current.height >= 4) {
-        if (session?.initialAction === "ocr") {
+      const minValid = session?.intent === "motion" ? RECORDING_LIMITS.minDimensionPx : 4;
+      if (current && current.width >= minValid && current.height >= minValid) {
+        if (session?.intent !== "motion" && session?.initialAction === "ocr") {
           void commitSelection("ocr", current, null);
         }
       } else {
         updateSelection(null);
         setSnappedWindow(null);
+        setDowngradedFromWindow(null);
+        setRecordingTargetKind("region");
       }
       return;
     }
 
-    if (drag.kind === "move" && !drag.moved && snappedWindow && lastSnapClickRef.current) {
+    if (
+      session?.intent !== "motion" &&
+      drag.kind === "move" &&
+      !drag.moved &&
+      snappedWindow &&
+      lastSnapClickRef.current
+    ) {
       const elapsed = Date.now() - lastSnapClickRef.current.at;
       if (
         lastSnapClickRef.current.windowId === snappedWindow.windowId &&
@@ -833,12 +1471,28 @@ export function OverlayApp() {
 
   function handlePointerDownStage(event: PointerEvent<HTMLDivElement>) {
     if (!session) return;
+    const motionMode = session.intent === "motion";
+    if (motionMode && recordingStateRef.current?.phase === "countdown") return;
+
+    if (openPopoverRef.current !== null) {
+      handleOpenPopoverChange(null);
+      return;
+    }
+
     if (event.button === 2) {
       event.preventDefault();
       if (selectionRef.current) {
         updateSelection(null);
         setSnappedWindow(null);
+        setDowngradedFromWindow(null);
+        setRecordingTargetKind("region");
         lastSnapClickRef.current = null;
+      } else if (motionMode) {
+        if (session.bridgedFromFrozenStill) {
+          void handleRevertToScreenshot();
+        } else {
+          void handleCancelMotion();
+        }
       } else {
         void window.desktop?.capture.cancel();
       }
@@ -851,7 +1505,9 @@ export function OverlayApp() {
     cursorRef.current = pt;
     setCursor(pt);
     setCursorInside(true);
-    updateLoupeAt(pt, session);
+    if (!motionMode) {
+      updateLoupeAt(pt, session);
+    }
 
     const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
     const snapCandidate =
@@ -862,6 +1518,8 @@ export function OverlayApp() {
     dragRef.current = { kind: "select", start: pt, moved: false, snapCandidate };
     if (!snapCandidate) {
       setSnappedWindow(null);
+      setDowngradedFromWindow(null);
+      setRecordingTargetKind("region");
       setIsDragging(true);
       updateSelection({ x: Math.round(pt.x), y: Math.round(pt.y), width: 0, height: 0 });
     }
@@ -870,7 +1528,11 @@ export function OverlayApp() {
   function handlePointerDownMove(event: PointerEvent<HTMLDivElement>) {
     const currentSelection = selectionRef.current;
     if (!currentSelection || event.button !== 0) return;
+    if (session?.intent === "motion" && recordingStateRef.current?.phase === "countdown") return;
     event.stopPropagation();
+    if (openPopoverRef.current !== null) {
+      handleOpenPopoverChange(null);
+    }
     capturePointerOnStage(event.pointerId);
     const pt: Point = { x: event.clientX, y: event.clientY };
     dragRef.current = {
@@ -885,7 +1547,21 @@ export function OverlayApp() {
   function handlePointerDownHandle(handle: ResizeHandle, event: PointerEvent<HTMLButtonElement>) {
     const currentSelection = selectionRef.current;
     if (!currentSelection || event.button !== 0) return;
+    if (session?.intent === "motion" && recordingStateRef.current?.phase === "countdown") return;
     event.stopPropagation();
+    if (openPopoverRef.current !== null) {
+      handleOpenPopoverChange(null);
+    }
+    // Single-window anti-silent-downgrade: dragging any resize handle immediately downgrades to region mode
+    if (
+      session?.intent === "motion" &&
+      recordingTargetKindRef.current === "window" &&
+      snappedWindowRef.current
+    ) {
+      downgradeWindowToRegion(snappedWindowRef.current);
+    } else if (session?.intent === "motion" && recordingTargetKindRef.current === "fullscreen") {
+      setRecordingTargetKind("region");
+    }
     capturePointerOnStage(event.pointerId);
     const pt: Point = { x: event.clientX, y: event.clientY };
     dragRef.current = { kind: "resize", handle, originCursor: pt, originRect: currentSelection };
@@ -935,11 +1611,18 @@ export function OverlayApp() {
     : { width: 1280, height: 800 };
   const safeTopInset = session?.safeTopInset ?? 0;
   const topBarOffsetPx = Math.max(12, safeTopInset + 10);
-  const isOcrMode = session?.initialAction === "ocr";
+  const isMotionIntent = session?.intent === "motion";
+  const isCountdown = Boolean(isMotionIntent && recordingState?.phase === "countdown");
+  const isOcrMode = !isMotionIntent && session?.initialAction === "ocr";
   const defaultCommitAction: CaptureCommitAction = isOcrMode ? "ocr" : "copy";
-  const hasValidSelection = Boolean(selection && selection.width >= 4 && selection.height >= 4);
+  const minSelectionDim = isMotionIntent ? RECORDING_LIMITS.minDimensionPx : 4;
+  const hasValidSelection = Boolean(
+    selection && selection.width >= minSelectionDim && selection.height >= minSelectionDim,
+  );
   const activeSnapPreview =
-    !hasValidSelection && !isDragging && snapMode === "window" ? hoveredWindow : null;
+    !isCountdown && !hasValidSelection && !isDragging && snapMode === "window"
+      ? hoveredWindow
+      : null;
 
   const displayArea = Math.max(1, viewport.width * viewport.height);
   const previewCoversAlmostScreen = Boolean(
@@ -947,18 +1630,44 @@ export function OverlayApp() {
     (activeSnapPreview.bounds.width * activeSnapPreview.bounds.height) / displayArea > 0.8,
   );
 
-  const scrimCutout: Rect | null =
-    hasValidSelection && selection
+  const countdownCutout: Rect | null = isCountdown
+    ? (selection ??
+      (recordingState?.target?.kind === "region"
+        ? recordingState.target.localRect
+        : (recordingState?.target?.bounds ?? {
+            x: 0,
+            y: 0,
+            width: viewport.width,
+            height: viewport.height,
+          })))
+    : null;
+
+  const scrimCutout: Rect | null = countdownCutout
+    ? countdownCutout
+    : hasValidSelection && selection
       ? selection
       : activeSnapPreview
         ? activeSnapPreview.bounds
         : null;
 
-  const dockPos =
-    hasValidSelection && selection ? placeFloatingHud(selection, viewport, DOCK_SIZE, 12, 8) : null;
+  const stillDockPos =
+    !isMotionIntent && hasValidSelection && selection
+      ? placeFloatingHud(selection, viewport, DOCK_SIZE, 12, 8)
+      : null;
+
+  const motionDockPos =
+    isMotionIntent && !isCountdown && hasValidSelection && selection
+      ? placeExternalHud(selection, preRecordDockSize, viewport, {
+          margin: 12,
+          gap: 10,
+          fullscreenThreshold: RECORDING_LIMITS.fullscreenAreaThreshold,
+          allowFullscreenBottomCenter: true,
+          bottomCenterInset: 24,
+        })
+      : null;
 
   const pillPos =
-    hasValidSelection && selection
+    !isCountdown && hasValidSelection && selection
       ? placeDimensionPill(selection, viewport, snappedWindow ? PILL_WITH_APP_SIZE : PILL_SIZE, 8)
       : null;
 
@@ -966,507 +1675,804 @@ export function OverlayApp() {
     ? placeWindowBadge(activeSnapPreview.bounds, viewport, safeTopInset)
     : null;
 
-  const dockAvoidRect: Rect | undefined = dockPos
-    ? { x: dockPos.x, y: dockPos.y, width: DOCK_SIZE.width, height: DOCK_SIZE.height }
+  const dockAvoidRect: Rect | undefined = stillDockPos
+    ? { x: stillDockPos.x, y: stillDockPos.y, width: DOCK_SIZE.width, height: DOCK_SIZE.height }
     : undefined;
 
-  const showLoupe = Boolean(session && cursorInside && (!hasValidSelection || isDragging));
+  const showCrosshair = Boolean(
+    session && !isCountdown && cursorInside && (!hasValidSelection || isDragging),
+  );
+  const showLoupe = Boolean(!isMotionIntent && showCrosshair);
   const loupePos = placeLoupe(cursor, viewport, LOUPE_BOX_SIZE, 20, 12, dockAvoidRect);
 
   const rulerSegments =
-    session && showRuler
+    session && !isMotionIntent && showRuler
       ? computeRulerGuides(hasValidSelection ? selection : null, cursor, viewport)
       : null;
 
+  const hasLastRecordingSelection = Boolean(
+    session?.lastRecordingSelection ?? recordingState?.lastSelection,
+  );
+  const showCountdownBadge = Boolean(
+    isCountdown &&
+    session &&
+    (recordingState?.target?.displayId === undefined ||
+      recordingState.target.displayId === session.displayId),
+  );
+  const countdownCenter: Point = countdownCutout
+    ? {
+        x: Math.round(
+          clampValue(countdownCutout.x + countdownCutout.width / 2, 120, viewport.width - 120),
+        ),
+        y: Math.round(
+          clampValue(countdownCutout.y + countdownCutout.height / 2, 88, viewport.height - 88),
+        ),
+      }
+    : { x: Math.round(viewport.width / 2), y: Math.round(viewport.height / 2) };
+
   return (
-    <div
-      ref={stageRef}
-      className="fixed inset-0 select-none overflow-hidden"
-      style={{
-        opacity: session ? 1 : 0,
-        cursor: hasValidSelection && !isDragging ? "default" : "crosshair",
-      }}
-      onContextMenu={(e) => e.preventDefault()}
-      onPointerDown={handlePointerDownStage}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerLeave={handlePointerLeave}
-    >
-      {/* Frozen Fullscreen Backing Canvas */}
-      <canvas ref={backingCanvasRef} className="pointer-events-none fixed inset-0 h-full w-full" />
+    <MotionProvider>
+      <div
+        ref={stageRef}
+        className="fixed inset-0 select-none overflow-hidden"
+        style={{
+          opacity: session ? 1 : 0,
+          cursor: isCountdown
+            ? "default"
+            : hasValidSelection && !isDragging
+              ? "default"
+              : "crosshair",
+        }}
+        onContextMenu={(e) => e.preventDefault()}
+        onPointerDown={handlePointerDownStage}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerLeave={handlePointerLeave}
+      >
+        {/* Frozen Fullscreen Backing Canvas (still screenshot mode only) */}
+        <canvas
+          ref={backingCanvasRef}
+          className={cn(
+            "pointer-events-none fixed inset-0 h-full w-full",
+            isMotionIntent && "hidden",
+          )}
+        />
 
-      {session ? (
-        <>
-          {/* SVG evenodd Scrim leaving selection or snapped window 100% uncolored and sharp */}
-          <svg
-            className="pointer-events-none fixed inset-0 h-full w-full"
-            viewBox={`0 0 ${session.width} ${session.height}`}
-            preserveAspectRatio="none"
-            aria-hidden="true"
-          >
-            <path
-              fill="rgba(0, 0, 0, 0.46)"
-              fillRule="evenodd"
-              d={
-                scrimCutout
-                  ? `M0 0 H${session.width} V${session.height} H0 Z M${scrimCutout.x} ${scrimCutout.y} H${scrimCutout.x + scrimCutout.width} V${scrimCutout.y + scrimCutout.height} H${scrimCutout.x} Z`
-                  : `M0 0 H${session.width} V${session.height} H0 Z`
-              }
-            />
-          </svg>
-
-          {/* Dual-contrast 1px Crosshair (visible before selection or while dragging, hidden when cursor ruler replaces it) */}
-          {showLoupe && !(showRuler && !hasValidSelection) ? (
-            <>
-              <div
-                className="pointer-events-none fixed inset-x-0"
-                style={{
-                  top: `${Math.round(cursor.y)}px`,
-                  height: 2,
-                  borderTop: "1px solid rgba(255,255,255,0.72)",
-                  borderBottom: "1px solid rgba(0,0,0,0.48)",
-                }}
+        {session ? (
+          <>
+            {/* SVG evenodd Scrim leaving selection or snapped window 100% uncolored and sharp */}
+            <svg
+              className="pointer-events-none fixed inset-0 h-full w-full"
+              viewBox={`0 0 ${session.width} ${session.height}`}
+              preserveAspectRatio="none"
+              aria-hidden="true"
+            >
+              <path
+                fill={isMotionIntent ? "rgba(0, 0, 0, 0.36)" : "rgba(0, 0, 0, 0.46)"}
+                fillRule="evenodd"
+                d={
+                  scrimCutout
+                    ? `M0 0 H${session.width} V${session.height} H0 Z M${scrimCutout.x} ${scrimCutout.y} H${scrimCutout.x + scrimCutout.width} V${scrimCutout.y + scrimCutout.height} H${scrimCutout.x} Z`
+                    : `M0 0 H${session.width} V${session.height} H0 Z`
+                }
               />
-              <div
-                className="pointer-events-none fixed inset-y-0"
-                style={{
-                  left: `${Math.round(cursor.x)}px`,
-                  width: 2,
-                  borderLeft: "1px solid rgba(255,255,255,0.72)",
-                  borderRight: "1px solid rgba(0,0,0,0.48)",
-                }}
-              />
-            </>
-          ) : null}
+            </svg>
 
-          {/* Smart Window Snap Highlight Frame + App Name Pill */}
-          {activeSnapPreview ? (
-            <>
+            {/* Dual-contrast 1px Crosshair (visible before selection or while dragging, hidden when cursor ruler replaces it) */}
+            {showCrosshair && !(showRuler && !isMotionIntent && !hasValidSelection) ? (
+              <>
+                <div
+                  className="pointer-events-none fixed inset-x-0"
+                  style={{
+                    top: `${Math.round(cursor.y)}px`,
+                    height: 2,
+                    borderTop: "1px solid rgba(255,255,255,0.72)",
+                    borderBottom: "1px solid rgba(0,0,0,0.48)",
+                  }}
+                />
+                <div
+                  className="pointer-events-none fixed inset-y-0"
+                  style={{
+                    left: `${Math.round(cursor.x)}px`,
+                    width: 2,
+                    borderLeft: "1px solid rgba(255,255,255,0.72)",
+                    borderRight: "1px solid rgba(0,0,0,0.48)",
+                  }}
+                />
+              </>
+            ) : null}
+
+            {/* Smart Window Snap Highlight Frame + App Name Pill */}
+            {activeSnapPreview ? (
+              <>
+                <div
+                  className="pointer-events-none fixed"
+                  style={{
+                    boxSizing: "border-box",
+                    left: `${activeSnapPreview.bounds.x}px`,
+                    top: `${activeSnapPreview.bounds.y}px`,
+                    width: `${activeSnapPreview.bounds.width}px`,
+                    height: `${activeSnapPreview.bounds.height}px`,
+                    backgroundColor: previewCoversAlmostScreen
+                      ? "rgba(0, 0, 0, 0.16)"
+                      : "transparent",
+                    border: "2px solid #ffffff",
+                    boxShadow: "inset 0 0 0 1px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(0, 0, 0, 0.78)",
+                  }}
+                />
+                {windowBadgePos ? (
+                  <div
+                    style={{
+                      ...OPTICAL_PILL_STYLE,
+                      left: `${windowBadgePos.x}px`,
+                      top: `${windowBadgePos.y}px`,
+                    }}
+                    className="pointer-events-none fixed flex h-6 max-w-[220px] items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap"
+                  >
+                    <AppWindowIcon className="size-3 shrink-0" />
+                    <span className="min-w-0 truncate">
+                      {activeSnapPreview.appName || activeSnapPreview.title || "窗口"}
+                    </span>
+                    <span
+                      className="shrink-0 font-mono text-[11px] tabular-nums"
+                      style={{ color: "#9a9aa2" }}
+                    >
+                      {activeSnapPreview.bounds.width}×{activeSnapPreview.bounds.height}
+                    </span>
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+
+            {/* Pixel Ruler / Edge-Distance Guides (R toggle) */}
+            {rulerSegments ? (
+              <>
+                <svg
+                  className="pointer-events-none fixed inset-0 h-full w-full"
+                  viewBox={`0 0 ${session.width} ${session.height}`}
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  {rulerSegments.map((seg) => {
+                    if (seg.distance < 1) return null;
+                    const tick = 3.5;
+                    return (
+                      <g key={seg.id}>
+                        {/* Outer dark contrast stroke */}
+                        <line
+                          x1={seg.x1}
+                          y1={seg.y1}
+                          x2={seg.x2}
+                          y2={seg.y2}
+                          stroke="rgba(0, 0, 0, 0.72)"
+                          strokeWidth={3}
+                        />
+                        {/* Inner crisp light dashed guide */}
+                        <line
+                          x1={seg.x1}
+                          y1={seg.y1}
+                          x2={seg.x2}
+                          y2={seg.y2}
+                          stroke="#fafafa"
+                          strokeWidth={1}
+                          strokeDasharray="3 3"
+                        />
+                        {/* End-cap ticks */}
+                        {seg.orientation === "vertical" ? (
+                          <>
+                            <line
+                              x1={seg.x1 - tick}
+                              y1={seg.y1 + 0.5}
+                              x2={seg.x1 + tick}
+                              y2={seg.y1 + 0.5}
+                              stroke="#fafafa"
+                              strokeWidth={1.25}
+                            />
+                            <line
+                              x1={seg.x2 - tick}
+                              y1={seg.y2 - 0.5}
+                              x2={seg.x2 + tick}
+                              y2={seg.y2 - 0.5}
+                              stroke="#fafafa"
+                              strokeWidth={1.25}
+                            />
+                          </>
+                        ) : (
+                          <>
+                            <line
+                              x1={seg.x1 + 0.5}
+                              y1={seg.y1 - tick}
+                              x2={seg.x1 + 0.5}
+                              y2={seg.y1 + tick}
+                              stroke="#fafafa"
+                              strokeWidth={1.25}
+                            />
+                            <line
+                              x1={seg.x2 - 0.5}
+                              y1={seg.y2 - tick}
+                              x2={seg.x2 - 0.5}
+                              y2={seg.y2 + tick}
+                              stroke="#fafafa"
+                              strokeWidth={1.25}
+                            />
+                          </>
+                        )}
+                      </g>
+                    );
+                  })}
+                </svg>
+
+                {rulerSegments.map((seg) =>
+                  seg.distance >= 12 ? (
+                    <div
+                      key={seg.id}
+                      style={{
+                        ...OPTICAL_PILL_STYLE,
+                        left: `${seg.labelX}px`,
+                        top: `${seg.labelY}px`,
+                      }}
+                      className="pointer-events-none fixed flex h-5 items-center rounded-md px-1.5 font-mono text-[11px] font-medium whitespace-nowrap tabular-nums"
+                    >
+                      {seg.label}
+                    </div>
+                  ) : null,
+                )}
+              </>
+            ) : null}
+
+            {/* Top Notch-Safe Control Bar: Still Mode (0 regression) vs Live-Curtain Motion Mode */}
+            {!isDragging && !isCountdown ? (
+              isMotionIntent ? (
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  style={{ top: `${topBarOffsetPx}px` }}
+                  className="fixed left-1/2 z-30 flex max-w-[calc(100vw-24px)] -translate-x-1/2 flex-col items-center gap-1.5"
+                >
+                  <div className="flex h-8 max-w-full items-center gap-1.5 overflow-hidden rounded-lg bg-popover px-2 text-[11px] text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
+                    <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground">
+                      <span className="size-1.5 shrink-0 rounded-full bg-destructive" />
+                      <span>录屏</span>
+                      <span className="text-muted-foreground">·</span>
+                      <span className="font-mono uppercase">{recordingPrefs.format}</span>
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleEnterArranging()}
+                      title="临时收起遮罩以整理桌面窗口"
+                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 font-medium text-foreground shadow-[var(--shadow-btn-secondary)] transition-colors hover:bg-muted"
+                    >
+                      <PanelsTopLeftIcon className="size-3 shrink-0" />
+                      <span>整理底窗</span>
+                    </button>
+
+                    <Separator orientation="vertical" className="h-3.5 shrink-0" />
+
+                    {session.windows.length > 0 ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={toggleSnapMode}
+                          className={cn(
+                            "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-muted",
+                            snapMode === "window"
+                              ? "font-medium text-foreground"
+                              : "text-muted-foreground",
+                          )}
+                        >
+                          <Kbd>Tab</Kbd>
+                          <span>{snapMode === "window" ? "窗口吸附" : "自由框选"}</span>
+                        </button>
+                        <Separator orientation="vertical" className="h-3.5 shrink-0" />
+                      </>
+                    ) : null}
+
+                    <button
+                      type="button"
+                      onClick={handleSelectFullscreenRecording}
+                      className={cn(
+                        "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-muted",
+                        recordingTargetKind === "fullscreen"
+                          ? "font-medium text-foreground"
+                          : "text-muted-foreground",
+                      )}
+                    >
+                      <Maximize2Icon className="size-3 shrink-0" />
+                      <span>全屏</span>
+                      <Kbd>F</Kbd>
+                    </button>
+
+                    <Separator orientation="vertical" className="h-3.5 shrink-0" />
+
+                    <button
+                      type="button"
+                      disabled={!hasLastRecordingSelection}
+                      onClick={handleApplyLastRecordingSelection}
+                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-45"
+                    >
+                      <HistoryIcon className="size-3 shrink-0" />
+                      <span>上次</span>
+                      <Kbd>L</Kbd>
+                    </button>
+
+                    <Separator orientation="vertical" className="h-3.5 shrink-0" />
+
+                    {session.bridgedFromFrozenStill ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleRevertToScreenshot()}
+                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 font-medium text-foreground transition-colors hover:bg-muted"
+                      >
+                        <ArrowLeftIcon className="size-3 shrink-0" />
+                        <span>退回截屏</span>
+                        <Kbd>Esc</Kbd>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelMotion()}
+                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 font-medium text-foreground transition-colors hover:bg-muted"
+                      >
+                        <XIcon className="size-3 shrink-0" />
+                        <span>退出</span>
+                        <Kbd>Esc</Kbd>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Single-Window Honest Privacy Boundary Strip */}
+                  {recordingTargetKind === "window" && snappedWindow ? (
+                    <div className="flex max-w-full items-center gap-2 rounded-lg bg-popover px-2.5 py-1 text-[11px] text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
+                      <AppWindowIcon className="size-3.5 shrink-0 text-foreground" />
+                      <span className="truncate text-muted-foreground">
+                        仅录主窗（防通知穿帮；不含外部下拉/右键菜单）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => downgradeWindowToRegion(snappedWindow)}
+                        className="inline-flex h-5 shrink-0 items-center rounded-md border border-border bg-secondary px-1.5 font-medium text-foreground transition-colors hover:bg-muted"
+                      >
+                        改录屏幕区域（含菜单）
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {/* Anti-Silent-Downgrade Warning Amber Banner */}
+                  {downgradedFromWindow ? (
+                    <div
+                      role="status"
+                      className="flex max-w-full items-center gap-2 rounded-lg border border-warning/50 bg-popover px-2.5 py-1 text-[11px] whitespace-nowrap shadow-[var(--shadow-overlay)]"
+                    >
+                      <span className="inline-flex items-center gap-1.5 rounded-sm bg-warning-soft px-1.5 py-0.5 font-medium text-warning">
+                        <AlertTriangleIcon className="size-3.5 shrink-0" />
+                        <span>已切为「屏幕区域录制」· 选区内通知/弹窗将入镜</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={restoreDowngradedWindow}
+                        className="inline-flex h-5 shrink-0 items-center gap-1 rounded-md border border-warning/40 bg-card px-1.5 font-medium text-foreground transition-colors hover:bg-muted"
+                      >
+                        <RotateCcwIcon className="size-3 shrink-0" />
+                        <span>恢复仅录此窗口</span>
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {/* Inline Recording Error Banner */}
+                  {recordingError ? (
+                    <div
+                      role="alert"
+                      className="flex max-w-full items-center gap-2 rounded-lg border border-destructive/40 bg-popover px-2.5 py-1 text-[11px] text-destructive shadow-[var(--shadow-overlay)]"
+                    >
+                      <AlertTriangleIcon className="size-3.5 shrink-0" />
+                      <span className="truncate">{recordingError}</span>
+                      <button
+                        type="button"
+                        aria-label="关闭提示"
+                        onClick={() => setRecordingError(null)}
+                        className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted"
+                      >
+                        <XIcon className="size-3" />
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  style={{ top: `${topBarOffsetPx}px` }}
+                  className="fixed left-1/2 flex h-8 max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-hidden rounded-lg bg-popover px-2 text-[11px] text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]"
+                >
+                  <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground">
+                    {isOcrMode ? (
+                      <>
+                        <ScanTextIcon className="size-3 shrink-0" />
+                        <span>OCR 框选</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="size-1.5 shrink-0 rounded-full bg-positive" />
+                        <span>截屏模式</span>
+                      </>
+                    )}
+                  </span>
+
+                  <Separator orientation="vertical" className="h-3.5 shrink-0" />
+
+                  {session.windows.length > 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={toggleSnapMode}
+                        className={cn(
+                          "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-muted",
+                          snapMode === "window"
+                            ? "font-medium text-foreground"
+                            : "text-muted-foreground",
+                        )}
+                      >
+                        <Kbd>Tab</Kbd>
+                        <span>{snapMode === "window" ? "窗口吸附" : "自由框选"}</span>
+                      </button>
+                      <Separator orientation="vertical" className="h-3.5 shrink-0" />
+                    </>
+                  ) : (
+                    <>
+                      <span className="inline-flex shrink-0 items-center gap-1 px-1 text-muted-foreground">
+                        <Kbd>拖拽</Kbd> 框选
+                      </span>
+                      <Separator orientation="vertical" className="h-3.5 shrink-0" />
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowRuler((prev) => !prev)}
+                    className={cn(
+                      "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-muted",
+                      showRuler ? "font-medium text-foreground" : "text-muted-foreground",
+                    )}
+                  >
+                    <Kbd>R</Kbd>
+                    <span>标尺</span>
+                  </button>
+                  <Separator orientation="vertical" className="h-3.5 shrink-0" />
+                  <span className="inline-flex shrink-0 items-center gap-1 px-1 text-muted-foreground">
+                    <Kbd>C</Kbd> 吸色
+                  </span>
+                  <Separator orientation="vertical" className="h-3.5 shrink-0" />
+                  <span className="inline-flex shrink-0 items-center gap-1 px-1 text-muted-foreground">
+                    <Kbd>⏎</Kbd> {isOcrMode ? "识别" : "复制"}
+                  </span>
+                  <Separator orientation="vertical" className="h-3.5 shrink-0" />
+                  <button
+                    type="button"
+                    onClick={() => void window.desktop?.capture.cancel()}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 font-medium text-foreground transition-colors hover:bg-muted"
+                  >
+                    <XIcon className="size-3 shrink-0" />
+                    <span>退出</span>
+                    <Kbd>Esc</Kbd>
+                  </button>
+                </div>
+              )
+            ) : null}
+
+            {/* Still-mode inline error notice (e.g., if bridgeFromScreenshot fails) */}
+            {!isMotionIntent && !isDragging && recordingError ? (
+              <div
+                role="alert"
+                onPointerDown={(e) => e.stopPropagation()}
+                style={{ top: `${topBarOffsetPx + 40}px` }}
+                className="fixed left-1/2 z-30 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-2 rounded-lg border border-destructive/40 bg-popover px-2.5 py-1 text-[11px] text-destructive shadow-[var(--shadow-overlay)]"
+              >
+                <AlertTriangleIcon className="size-3.5 shrink-0" />
+                <span className="truncate">{recordingError}</span>
+                <button
+                  type="button"
+                  aria-label="关闭提示"
+                  onClick={() => setRecordingError(null)}
+                  className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted"
+                >
+                  <XIcon className="size-3" />
+                </button>
+              </div>
+            ) : null}
+
+            {/* Selection Frame (1px outer dual-contrast hairline + 8 handles + move drag) */}
+            {!isCountdown && hasValidSelection && selection ? (
+              <div
+                onPointerDown={handlePointerDownMove}
+                onDoubleClick={() => {
+                  if (!isMotionIntent) {
+                    void commitSelection(defaultCommitAction);
+                  }
+                }}
+                className="fixed"
+                style={{
+                  left: `${selection.x - 1}px`,
+                  top: `${selection.y - 1}px`,
+                  width: `${selection.width + 2}px`,
+                  height: `${selection.height + 2}px`,
+                  border: "1px solid #ffffff",
+                  boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.78)",
+                  cursor: "move",
+                }}
+              >
+                {HANDLES.map((h) => (
+                  <button
+                    key={h.id}
+                    type="button"
+                    aria-label={`Resize ${h.id}`}
+                    onPointerDown={(e) => handlePointerDownHandle(h.id, e)}
+                    className={`absolute size-2.5 rounded-[2px] border ${h.posClass}`}
+                    style={{
+                      backgroundColor: "#ffffff",
+                      borderColor: "rgba(0,0,0,0.8)",
+                      cursor: h.cursor,
+                    }}
+                  />
+                ))}
+              </div>
+            ) : null}
+
+            {/* Countdown Perimeter Frame + Restrained Monochrome 3-2-1 Readout */}
+            {isCountdown && countdownCutout ? (
               <div
                 className="pointer-events-none fixed"
                 style={{
-                  boxSizing: "border-box",
-                  left: `${activeSnapPreview.bounds.x}px`,
-                  top: `${activeSnapPreview.bounds.y}px`,
-                  width: `${activeSnapPreview.bounds.width}px`,
-                  height: `${activeSnapPreview.bounds.height}px`,
-                  backgroundColor: previewCoversAlmostScreen
-                    ? "rgba(0, 0, 0, 0.16)"
-                    : "transparent",
+                  left: `${countdownCutout.x - 1}px`,
+                  top: `${countdownCutout.y - 1}px`,
+                  width: `${countdownCutout.width + 2}px`,
+                  height: `${countdownCutout.height + 2}px`,
                   border: "2px solid #ffffff",
-                  boxShadow: "inset 0 0 0 1px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(0, 0, 0, 0.78)",
+                  boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.78)",
                 }}
               />
-              {windowBadgePos ? (
-                <div
-                  style={{
-                    ...OPTICAL_PILL_STYLE,
-                    left: `${windowBadgePos.x}px`,
-                    top: `${windowBadgePos.y}px`,
-                  }}
-                  className="pointer-events-none fixed flex h-6 max-w-[220px] items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap"
-                >
-                  <AppWindowIcon className="size-3 shrink-0" />
-                  <span className="min-w-0 truncate">
-                    {activeSnapPreview.appName || activeSnapPreview.title || "窗口"}
-                  </span>
-                  <span
-                    className="shrink-0 font-mono text-[11px] tabular-nums"
-                    style={{ color: "#9a9aa2" }}
-                  >
-                    {activeSnapPreview.bounds.width}×{activeSnapPreview.bounds.height}
-                  </span>
-                </div>
-              ) : null}
-            </>
-          ) : null}
+            ) : null}
 
-          {/* Pixel Ruler / Edge-Distance Guides (R toggle) */}
-          {rulerSegments ? (
-            <>
-              <svg
-                className="pointer-events-none fixed inset-0 h-full w-full"
-                viewBox={`0 0 ${session.width} ${session.height}`}
-                preserveAspectRatio="none"
-                aria-hidden="true"
+            {showCountdownBadge && recordingState ? (
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                style={{
+                  left: `${countdownCenter.x}px`,
+                  top: `${countdownCenter.y}px`,
+                }}
+                className="fixed z-40 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-2 rounded-2xl bg-popover px-6 py-4 text-popover-foreground shadow-[var(--shadow-overlay)]"
               >
-                {rulerSegments.map((seg) => {
-                  if (seg.distance < 1) return null;
-                  const tick = 3.5;
-                  return (
-                    <g key={seg.id}>
-                      {/* Outer dark contrast stroke */}
-                      <line
-                        x1={seg.x1}
-                        y1={seg.y1}
-                        x2={seg.x2}
-                        y2={seg.y2}
-                        stroke="rgba(0, 0, 0, 0.72)"
-                        strokeWidth={3}
-                      />
-                      {/* Inner crisp light dashed guide */}
-                      <line
-                        x1={seg.x1}
-                        y1={seg.y1}
-                        x2={seg.x2}
-                        y2={seg.y2}
-                        stroke="#fafafa"
-                        strokeWidth={1}
-                        strokeDasharray="3 3"
-                      />
-                      {/* End-cap ticks */}
-                      {seg.orientation === "vertical" ? (
-                        <>
-                          <line
-                            x1={seg.x1 - tick}
-                            y1={seg.y1 + 0.5}
-                            x2={seg.x1 + tick}
-                            y2={seg.y1 + 0.5}
-                            stroke="#fafafa"
-                            strokeWidth={1.25}
-                          />
-                          <line
-                            x1={seg.x2 - tick}
-                            y1={seg.y2 - 0.5}
-                            x2={seg.x2 + tick}
-                            y2={seg.y2 - 0.5}
-                            stroke="#fafafa"
-                            strokeWidth={1.25}
-                          />
-                        </>
-                      ) : (
-                        <>
-                          <line
-                            x1={seg.x1 + 0.5}
-                            y1={seg.y1 - tick}
-                            x2={seg.x1 + 0.5}
-                            y2={seg.y1 + tick}
-                            stroke="#fafafa"
-                            strokeWidth={1.25}
-                          />
-                          <line
-                            x1={seg.x2 - 0.5}
-                            y1={seg.y2 - tick}
-                            x2={seg.x2 - 0.5}
-                            y2={seg.y2 + tick}
-                            stroke="#fafafa"
-                            strokeWidth={1.25}
-                          />
-                        </>
-                      )}
-                    </g>
-                  );
-                })}
-              </svg>
+                <CountdownReadout value={Math.max(1, recordingState.countdownRemaining)} />
+                <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground whitespace-nowrap">
+                  <Kbd>⌃⇧V</Kbd>
+                  <span>跳过</span>
+                  <span>·</span>
+                  <Kbd>Esc</Kbd>
+                  <span>取消</span>
+                </div>
+              </div>
+            ) : null}
 
-              {rulerSegments.map((seg) =>
-                seg.distance >= 12 ? (
-                  <div
-                    key={seg.id}
-                    style={{
-                      ...OPTICAL_PILL_STYLE,
-                      left: `${seg.labelX}px`,
-                      top: `${seg.labelY}px`,
-                    }}
-                    className="pointer-events-none fixed flex h-5 items-center rounded-md px-1.5 font-mono text-[11px] font-medium whitespace-nowrap tabular-nums"
-                  >
-                    {seg.label}
-                  </div>
-                ) : null,
-              )}
-            </>
-          ) : null}
-
-          {/* Top Notch-Safe Capture Control Bar (Solid 1px Hairline, interactive, anti-overflow) */}
-          {!isDragging ? (
-            <div
-              onPointerDown={(e) => e.stopPropagation()}
-              style={{ top: `${topBarOffsetPx}px` }}
-              className="fixed left-1/2 flex h-8 max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-hidden rounded-lg bg-popover px-2 text-[11px] text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]"
-            >
-              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground">
-                {isOcrMode ? (
+            {/* Dimension Pill (Solid Black Optical Pill) */}
+            {!isCountdown && hasValidSelection && selection && pillPos ? (
+              <div
+                className="pointer-events-none fixed flex h-6 items-center gap-1.5 rounded-md px-2 font-mono text-xs font-medium whitespace-nowrap tabular-nums"
+                style={{
+                  ...OPTICAL_PILL_STYLE,
+                  left: `${pillPos.x}px`,
+                  top: `${pillPos.y}px`,
+                }}
+              >
+                {snappedWindow ? (
                   <>
-                    <ScanTextIcon className="size-3 shrink-0" />
-                    <span>OCR 框选</span>
+                    <span className="max-w-[120px] truncate font-sans text-[11px]">
+                      {snappedWindow.appName || snappedWindow.title || "窗口"}
+                    </span>
+                    <span style={{ color: "#9a9aa2" }}>·</span>
                   </>
-                ) : (
+                ) : isMotionIntent && recordingTargetKind === "fullscreen" ? (
                   <>
-                    <span className="size-1.5 shrink-0 rounded-full bg-positive" />
-                    <span>截屏模式</span>
+                    <span className="font-sans text-[11px]">全屏</span>
+                    <span style={{ color: "#9a9aa2" }}>·</span>
                   </>
-                )}
-              </span>
+                ) : null}
+                <span>
+                  {selection.width} × {selection.height}
+                </span>
+                <span style={{ color: "#9a9aa2" }}>@{session.scaleFactor}x</span>
+              </div>
+            ) : null}
 
-              <Separator orientation="vertical" className="h-3.5 shrink-0" />
-
-              {session.windows.length > 0 ? (
-                <>
+            {/* Solid 1px Hairline Floating Capture Dock (Still Screenshot Mode) */}
+            {!isMotionIntent && hasValidSelection && selection && stillDockPos ? (
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                className="fixed flex h-10 max-w-[calc(100vw-24px)] items-center gap-1 overflow-hidden rounded-xl bg-popover p-1 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)] transition-opacity duration-150"
+                style={{
+                  left: `${stillDockPos.x}px`,
+                  top: `${stillDockPos.y}px`,
+                  opacity: isDragging ? 0.25 : 1,
+                  pointerEvents: isDragging ? "none" : "auto",
+                }}
+              >
+                {!isOcrMode ? (
                   <button
                     type="button"
-                    onClick={toggleSnapMode}
-                    className={cn(
-                      "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-muted",
-                      snapMode === "window"
-                        ? "font-medium text-foreground"
-                        : "text-muted-foreground",
-                    )}
+                    onClick={() => void commitSelection("ocr")}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
                   >
-                    <Kbd>Tab</Kbd>
-                    <span>{snapMode === "window" ? "窗口吸附" : "自由框选"}</span>
-                  </button>
-                  <Separator orientation="vertical" className="h-3.5 shrink-0" />
-                </>
-              ) : (
-                <>
-                  <span className="inline-flex shrink-0 items-center gap-1 px-1 text-muted-foreground">
-                    <Kbd>拖拽</Kbd> 框选
-                  </span>
-                  <Separator orientation="vertical" className="h-3.5 shrink-0" />
-                </>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setShowRuler((prev) => !prev)}
-                className={cn(
-                  "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-muted",
-                  showRuler ? "font-medium text-foreground" : "text-muted-foreground",
-                )}
-              >
-                <Kbd>R</Kbd>
-                <span>标尺</span>
-              </button>
-              <Separator orientation="vertical" className="h-3.5 shrink-0" />
-              <span className="inline-flex shrink-0 items-center gap-1 px-1 text-muted-foreground">
-                <Kbd>C</Kbd> 吸色
-              </span>
-              <Separator orientation="vertical" className="h-3.5 shrink-0" />
-              <span className="inline-flex shrink-0 items-center gap-1 px-1 text-muted-foreground">
-                <Kbd>⏎</Kbd> {isOcrMode ? "识别" : "复制"}
-              </span>
-              <Separator orientation="vertical" className="h-3.5 shrink-0" />
-              <button
-                type="button"
-                onClick={() => void window.desktop?.capture.cancel()}
-                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 font-medium text-foreground transition-colors hover:bg-muted"
-              >
-                <XIcon className="size-3 shrink-0" />
-                <span>退出</span>
-                <Kbd>Esc</Kbd>
-              </button>
-            </div>
-          ) : null}
-
-          {/* Selection Frame (1px outer dual-contrast hairline + 8 handles + move drag) */}
-          {hasValidSelection && selection ? (
-            <div
-              onPointerDown={handlePointerDownMove}
-              onDoubleClick={() => void commitSelection(defaultCommitAction)}
-              className="fixed"
-              style={{
-                left: `${selection.x - 1}px`,
-                top: `${selection.y - 1}px`,
-                width: `${selection.width + 2}px`,
-                height: `${selection.height + 2}px`,
-                border: "1px solid #ffffff",
-                boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.78)",
-                cursor: "move",
-              }}
-            >
-              {HANDLES.map((h) => (
-                <button
-                  key={h.id}
-                  type="button"
-                  aria-label={`Resize ${h.id}`}
-                  onPointerDown={(e) => handlePointerDownHandle(h.id, e)}
-                  className={`absolute size-2.5 rounded-[2px] border ${h.posClass}`}
-                  style={{
-                    backgroundColor: "#ffffff",
-                    borderColor: "rgba(0,0,0,0.8)",
-                    cursor: h.cursor,
-                  }}
-                />
-              ))}
-            </div>
-          ) : null}
-
-          {/* Dimension Pill (Solid Black Optical Pill) */}
-          {hasValidSelection && selection && pillPos ? (
-            <div
-              className="pointer-events-none fixed flex h-6 items-center gap-1.5 rounded-md px-2 font-mono text-xs font-medium whitespace-nowrap tabular-nums"
-              style={{
-                ...OPTICAL_PILL_STYLE,
-                left: `${pillPos.x}px`,
-                top: `${pillPos.y}px`,
-              }}
-            >
-              {snappedWindow ? (
-                <>
-                  <span className="max-w-[120px] truncate font-sans text-[11px]">
-                    {snappedWindow.appName || snappedWindow.title || "窗口"}
-                  </span>
-                  <span style={{ color: "#9a9aa2" }}>·</span>
-                </>
-              ) : null}
-              <span>
-                {selection.width} × {selection.height}
-              </span>
-              <span style={{ color: "#9a9aa2" }}>@{session.scaleFactor}x</span>
-            </div>
-          ) : null}
-
-          {/* Solid 1px Hairline Floating Capture Dock */}
-          {hasValidSelection && selection && dockPos ? (
-            <div
-              onPointerDown={(e) => e.stopPropagation()}
-              className="fixed flex h-10 max-w-[calc(100vw-24px)] items-center gap-1 overflow-hidden rounded-xl bg-popover p-1 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)] transition-opacity duration-150"
-              style={{
-                left: `${dockPos.x}px`,
-                top: `${dockPos.y}px`,
-                opacity: isDragging ? 0.25 : 1,
-                pointerEvents: isDragging ? "none" : "auto",
-              }}
-            >
-              {!isOcrMode ? (
-                <button
-                  type="button"
-                  onClick={() => void commitSelection("ocr")}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                >
-                  <ScanTextIcon className="size-3.5 shrink-0" />
-                  <span>OCR</span>
-                  <Kbd>O</Kbd>
-                </button>
-              ) : null}
-
-              <button
-                type="button"
-                onClick={() => void commitSelection("pin")}
-                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <PinIcon className="size-3.5 shrink-0" />
-                <span>贴图</span>
-                <Kbd>P</Kbd>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void commitSelection("studio")}
-                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <PencilIcon className="size-3.5 shrink-0" />
-                <span>精修</span>
-                <Kbd>E</Kbd>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void commitSelection("save")}
-                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <DownloadIcon className="size-3.5 shrink-0" />
-                <span>保存</span>
-              </button>
-
-              {isOcrMode ? (
-                <button
-                  type="button"
-                  onClick={() => void commitSelection("copy")}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                >
-                  <CopyIcon className="size-3.5 shrink-0" />
-                  <span>复制</span>
-                </button>
-              ) : null}
-
-              <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0" />
-
-              <button
-                type="button"
-                aria-label="取消捕获"
-                onClick={() => void window.desktop?.capture.cancel()}
-                className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <XIcon className="size-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void commitSelection(defaultCommitAction)}
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground shadow-[var(--shadow-btn-primary)] hover:opacity-90"
-              >
-                {isOcrMode ? (
-                  <>
                     <ScanTextIcon className="size-3.5 shrink-0" />
                     <span>OCR</span>
-                  </>
-                ) : (
-                  <>
+                    <Kbd>O</Kbd>
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  onClick={() => void commitSelection("pin")}
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <PinIcon className="size-3.5 shrink-0" />
+                  <span>贴图</span>
+                  <Kbd>P</Kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void commitSelection("studio")}
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <PencilIcon className="size-3.5 shrink-0" />
+                  <span>精修</span>
+                  <Kbd>E</Kbd>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void commitSelection("save")}
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <DownloadIcon className="size-3.5 shrink-0" />
+                  <span>保存</span>
+                </button>
+
+                {/* Single 32x32px icon-only Bridge-to-Recording trigger (right of Save, left of Separator/X) */}
+                <button
+                  type="button"
+                  title="录此区域"
+                  aria-label="录此区域"
+                  onClick={() => void handleBridgeFromScreenshot()}
+                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <span className="inline-flex size-4 items-center justify-center rounded-full border border-current">
+                    <span className="size-1.5 rounded-full bg-destructive" />
+                  </span>
+                </button>
+
+                {isOcrMode ? (
+                  <button
+                    type="button"
+                    onClick={() => void commitSelection("copy")}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
                     <CopyIcon className="size-3.5 shrink-0" />
                     <span>复制</span>
-                  </>
-                )}
-                <Kbd className="bg-primary-foreground/15 text-primary-foreground">⏎</Kbd>
-              </button>
-            </div>
-          ) : null}
+                  </button>
+                ) : null}
 
-          {/* 15x11 Real-Pixel Optical Loupe (Solid 1px Hairline) */}
-          <div
-            className="pointer-events-none fixed flex w-[132px] flex-col gap-1.5 rounded-xl bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-overlay)]"
-            style={{
-              left: `${loupePos.x}px`,
-              top: `${loupePos.y}px`,
-              display: showLoupe ? "flex" : "none",
-            }}
-          >
-            <div className="relative h-[88px] w-[120px] overflow-hidden rounded-lg border border-border">
-              <canvas
-                ref={loupeCanvasRef}
-                width={LOUPE_CANVAS_W}
-                height={LOUPE_CANVAS_H}
-                className="block h-[88px] w-[120px]"
-                style={{ imageRendering: "pixelated" }}
-              />
-              <span
-                className="pointer-events-none absolute"
-                style={{
-                  left: `${Math.floor(LOUPE_COLS / 2) * LOUPE_CELL}px`,
-                  top: `${Math.floor(LOUPE_ROWS / 2) * LOUPE_CELL}px`,
-                  width: `${LOUPE_CELL}px`,
-                  height: `${LOUPE_CELL}px`,
-                  border: "1px solid #ffffff",
-                  boxShadow: "0 0 0 1px #000000",
-                }}
-              />
-            </div>
+                <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0" />
 
-            <div className="flex flex-col gap-0.5 px-0.5 font-mono text-[10px] font-medium tabular-nums">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-muted-foreground">POS</span>
-                <span className="truncate">
-                  {Math.round(cursor.x)}, {Math.round(cursor.y)}
-                </span>
+                <button
+                  type="button"
+                  aria-label="取消捕获"
+                  onClick={() => void window.desktop?.capture.cancel()}
+                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  <XIcon className="size-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void commitSelection(defaultCommitAction)}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground shadow-[var(--shadow-btn-primary)] hover:opacity-90"
+                >
+                  {isOcrMode ? (
+                    <>
+                      <ScanTextIcon className="size-3.5 shrink-0" />
+                      <span>OCR</span>
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon className="size-3.5 shrink-0" />
+                      <span>复制</span>
+                    </>
+                  )}
+                  <Kbd className="bg-primary-foreground/15 text-primary-foreground">⏎</Kbd>
+                </button>
               </div>
-              <div className="flex items-center justify-between gap-1">
-                <span className="inline-flex min-w-0 items-center gap-1">
-                  <span
-                    className="size-2.5 shrink-0 rounded-[2px] border border-border"
-                    style={{ backgroundColor: sampledHex }}
-                  />
-                  <span className="truncate">{copiedHexFlash ? "已复制" : sampledHex}</span>
-                </span>
-                {copiedHexFlash ? (
-                  <CheckIcon className="size-3 shrink-0 text-positive" />
-                ) : (
-                  <Kbd>C</Kbd>
-                )}
+            ) : null}
+
+            {/* Pre-Record Dock (Motion Recording Mode, placed strictly via placeExternalHud) */}
+            {isMotionIntent && !isCountdown && hasValidSelection && selection && motionDockPos ? (
+              <PreRecordDock
+                left={motionDockPos.x}
+                top={motionDockPos.y}
+                viewportHeight={viewport.height}
+                isDragging={isDragging}
+                starting={startingRecording}
+                prefs={recordingPrefs}
+                audioDevices={audioDevices}
+                micTestActive={micTestActive}
+                micTestRms={micTestRms}
+                micTestError={micTestError}
+                openPopover={openPopover}
+                onOpenPopoverChange={handleOpenPopoverChange}
+                onUpdatePrefs={updateRecordingPrefs}
+                onToggleMicTest={() => void handleToggleMicTest()}
+                onBegin={() => void handleBeginRecording()}
+                onCancel={() =>
+                  void (session.bridgedFromFrozenStill
+                    ? handleRevertToScreenshot()
+                    : handleCancelMotion())
+                }
+                onMeasureSize={setPreRecordDockSize}
+              />
+            ) : null}
+
+            {/* 15x11 Real-Pixel Optical Loupe (Solid 1px Hairline) */}
+            <div
+              className="pointer-events-none fixed flex w-[132px] flex-col gap-1.5 rounded-xl bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-overlay)]"
+              style={{
+                left: `${loupePos.x}px`,
+                top: `${loupePos.y}px`,
+                display: showLoupe ? "flex" : "none",
+              }}
+            >
+              <div className="relative h-[88px] w-[120px] overflow-hidden rounded-lg border border-border">
+                <canvas
+                  ref={loupeCanvasRef}
+                  width={LOUPE_CANVAS_W}
+                  height={LOUPE_CANVAS_H}
+                  className="block h-[88px] w-[120px]"
+                  style={{ imageRendering: "pixelated" }}
+                />
+                <span
+                  className="pointer-events-none absolute"
+                  style={{
+                    left: `${Math.floor(LOUPE_COLS / 2) * LOUPE_CELL}px`,
+                    top: `${Math.floor(LOUPE_ROWS / 2) * LOUPE_CELL}px`,
+                    width: `${LOUPE_CELL}px`,
+                    height: `${LOUPE_CELL}px`,
+                    border: "1px solid #ffffff",
+                    boxShadow: "0 0 0 1px #000000",
+                  }}
+                />
+              </div>
+
+              <div className="flex flex-col gap-0.5 px-0.5 font-mono text-[10px] font-medium tabular-nums">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">POS</span>
+                  <span className="truncate">
+                    {Math.round(cursor.x)}, {Math.round(cursor.y)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="inline-flex min-w-0 items-center gap-1">
+                    <span
+                      className="size-2.5 shrink-0 rounded-[2px] border border-border"
+                      style={{ backgroundColor: sampledHex }}
+                    />
+                    <span className="truncate">{copiedHexFlash ? "已复制" : sampledHex}</span>
+                  </span>
+                  {copiedHexFlash ? (
+                    <CheckIcon className="size-3 shrink-0 text-positive" />
+                  ) : (
+                    <Kbd>C</Kbd>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
-        </>
-      ) : null}
-    </div>
+          </>
+        ) : null}
+      </div>
+    </MotionProvider>
   );
 }

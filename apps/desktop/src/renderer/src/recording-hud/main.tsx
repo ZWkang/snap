@@ -1,10 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "../styles.css";
-
-function RecordingHudPlaceholder() {
-  return <div className="h-screen w-screen" />;
-}
+import { RecordingHudApp } from "./RecordingHudApp";
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {
@@ -13,6 +10,6 @@ if (!rootElement) {
 
 createRoot(rootElement).render(
   <StrictMode>
-    <RecordingHudPlaceholder />
+    <RecordingHudApp />
   </StrictMode>,
 );

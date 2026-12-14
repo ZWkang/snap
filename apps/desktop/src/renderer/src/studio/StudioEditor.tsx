@@ -4,7 +4,9 @@ import {
   canRedo,
   canUndo,
   createDocumentHistory,
+  createVideoProjectDocument,
   findSensitiveRectsInOcrLines,
+  isVideoAsset,
   pushDocumentState,
   redoDocument,
   removeAnnotationNode,
@@ -19,6 +21,7 @@ import {
   type Rect,
   type RedactAnnotationNode,
   type SnapDocument,
+  type VideoProjectDocument,
 } from "@snap/core";
 import {
   Badge,
@@ -79,6 +82,11 @@ import {
   resolveExportScale,
   type ExportOptions,
 } from "./render-scene";
+import {
+  VideoStudioWorkspace,
+  type VideoStudioHandle,
+  type VideoStudioStateMeta,
+} from "./VideoStudioWorkspace";
 
 export interface StudioEditorHandle {
   readonly runAutoRedact: () => Promise<void>;
@@ -95,17 +103,21 @@ export interface StudioEditorHandle {
 
 export interface StudioEditorProps {
   readonly item: CaptureItemSummary;
-  readonly initialDocument: SnapDocument;
+  readonly initialDocument?: SnapDocument;
+  readonly initialVideoDocument?: VideoProjectDocument;
   readonly onDocumentSaved?: (item: CaptureItemSummary) => void;
+  readonly onOpenExtractedItem?: (item: CaptureItemSummary) => void;
   readonly onOpenCommandPalette: () => void;
   readonly onTriggerCapture?: (mode: "area" | "fullscreen" | "ocr") => void;
   readonly onPinCurrent?: (pngBytes: Uint8Array) => void | Promise<void>;
   readonly onRunOcr?: (mode: "smart" | "code") => void | Promise<void>;
   readonly externalCommandRef?: RefObject<StudioEditorHandle | null>;
+  readonly externalVideoCommandRef?: RefObject<VideoStudioHandle | null>;
   readonly onStateMetaChange?: (meta: {
     readonly framePreset: FramePresetId;
     readonly hasPendingRedactions: boolean;
   }) => void;
+  readonly onVideoStateMetaChange?: (meta: VideoStudioStateMeta) => void;
 }
 
 type ExportScaleOption = "1x" | "2x" | "ai-1568";
@@ -280,7 +292,48 @@ function loadImageSafe(
   });
 }
 
-export function StudioEditor({
+export function StudioEditor(props: StudioEditorProps) {
+  if (isVideoAsset(props.item)) {
+    const videoDoc =
+      props.initialVideoDocument ??
+      createVideoProjectDocument({
+        durationMs: props.item.durationMs ?? 0,
+        width: props.item.width,
+        height: props.item.height,
+        fps: props.item.fps ?? 30,
+        codec: props.item.codec ?? "h264",
+        hasSystemAudio: Boolean(props.item.hasSystemAudio),
+        hasMicAudio: Boolean(props.item.hasMicAudio),
+        byteSize: props.item.byteSize,
+        appName: props.item.appName,
+        windowTitle: props.item.windowTitle,
+      });
+
+    return (
+      <VideoStudioWorkspace
+        item={props.item}
+        initialDocument={videoDoc}
+        onDocumentSaved={props.onDocumentSaved}
+        onOpenExtractedItem={props.onOpenExtractedItem}
+        onOpenCommandPalette={props.onOpenCommandPalette}
+        externalCommandRef={props.externalVideoCommandRef}
+        onStateMetaChange={props.onVideoStateMetaChange}
+      />
+    );
+  }
+
+  if (!props.initialDocument) {
+    return null;
+  }
+
+  return <ImageStudioEditor {...props} initialDocument={props.initialDocument} />;
+}
+
+interface ImageStudioEditorProps extends StudioEditorProps {
+  readonly initialDocument: SnapDocument;
+}
+
+function ImageStudioEditor({
   item,
   initialDocument,
   onDocumentSaved,
@@ -289,7 +342,7 @@ export function StudioEditor({
   onRunOcr,
   externalCommandRef,
   onStateMetaChange,
-}: StudioEditorProps) {
+}: ImageStudioEditorProps) {
   const [history, setHistory] = useState<DocumentHistory>(() =>
     createDocumentHistory(initialDocument),
   );

@@ -1,3 +1,4 @@
+import { isGifAsset, isVideoAsset } from "@snap/core";
 import {
   Button,
   Empty,
@@ -6,15 +7,20 @@ import {
   EmptyMedia,
   EmptyTitle,
   Input,
+  Spinner,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
   cn,
 } from "@snap/design";
 import {
+  AlertTriangleIcon,
+  HardDriveIcon,
   ImagesIcon,
   LayersIcon,
+  PlayIcon,
   ScanTextIcon,
+  ScissorsIcon,
   SearchIcon,
   ShieldCheckIcon,
   StarIcon,
@@ -22,18 +28,30 @@ import {
   XIcon,
 } from "lucide-react";
 import { useMemo, useState } from "react";
-import type { CaptureItemSummary } from "../../../shared/ipc";
+import type {
+  CaptureItemSummary,
+  RecoverableRecordingInfo,
+  StorageQuotaStats,
+} from "../../../shared/ipc";
+import { formatByteSizeCompact, formatDurationClock } from "../lib/format-media";
 
-type FilterMode = "all" | "starred";
+type FilterMode = "all" | "image" | "video" | "starred";
 
 export interface LibrarySidebarProps {
   readonly items: readonly CaptureItemSummary[];
   readonly activeId: string | null;
   readonly searchQuery: string;
+  readonly storageStats?: StorageQuotaStats | null;
+  readonly pruningRecordings?: boolean;
+  readonly recoverableRecordings?: readonly RecoverableRecordingInfo[];
+  readonly recoveringId?: string | null;
   readonly onSearchChange: (query: string) => void;
   readonly onSelectItem: (itemId: string) => void;
   readonly onToggleStar: (itemId: string) => void;
   readonly onDeleteItem: (itemId: string) => void;
+  readonly onPruneRecordings?: () => void;
+  readonly onRecoverRecording?: (recoverableId: string) => void;
+  readonly onDiscardRecoverable?: (recoverableId: string) => void;
 }
 
 interface OcrSnippet {
@@ -41,6 +59,13 @@ interface OcrSnippet {
   readonly match: string;
   readonly after: string;
 }
+
+const FILTER_TABS: readonly { readonly id: FilterMode; readonly label: string }[] = [
+  { id: "all", label: "全部" },
+  { id: "image", label: "图片" },
+  { id: "video", label: "录屏" },
+  { id: "starred", label: "星标" },
+] as const;
 
 function formatCaptureTime(iso: string): string {
   const date = new Date(iso);
@@ -78,27 +103,57 @@ export function LibrarySidebar({
   items,
   activeId,
   searchQuery,
+  storageStats = null,
+  pruningRecordings = false,
+  recoverableRecordings = [],
+  recoveringId = null,
   onSearchChange,
   onSelectItem,
   onToggleStar,
   onDeleteItem,
+  onPruneRecordings,
+  onRecoverRecording,
+  onDiscardRecoverable,
 }: LibrarySidebarProps) {
   const [filter, setFilter] = useState<FilterMode>("all");
 
-  const starredCount = useMemo(
-    () => items.reduce((count, item) => (item.starred ? count + 1 : count), 0),
-    [items],
-  );
+  const counts = useMemo(() => {
+    let image = 0;
+    let video = 0;
+    let starred = 0;
+    for (const item of items) {
+      if (isVideoAsset(item)) {
+        video += 1;
+      } else {
+        image += 1;
+      }
+      if (item.starred) {
+        starred += 1;
+      }
+    }
+    return { all: items.length, image, video, starred };
+  }, [items]);
 
   const visibleItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return items.filter((item) => {
+      const video = isVideoAsset(item);
+      if (filter === "image" && video) return false;
+      if (filter === "video" && !video) return false;
       if (filter === "starred" && !item.starred) return false;
       if (!q) return true;
+      const gif = isGifAsset(item);
+      const formatTokens = gif
+        ? "gif 动图 录屏"
+        : video
+          ? "mp4 video 视频 录屏"
+          : "png image 图片 截图";
       const haystack = [
         item.ocrText ?? "",
         item.appName ?? "",
         item.windowTitle ?? "",
+        item.codec ?? "",
+        formatTokens,
         `${item.width}x${item.height}`,
         ...item.tags,
       ]
@@ -108,16 +163,67 @@ export function LibrarySidebar({
     });
   }, [items, filter, searchQuery]);
 
+  const firstRecoverable = recoverableRecordings[0] ?? null;
+  const quotaRatio =
+    storageStats && storageStats.recordingQuotaBytes > 0
+      ? storageStats.recordingBytes / storageStats.recordingQuotaBytes
+      : 0;
+  const quotaWarning = Boolean(storageStats?.diskLowWarning || quotaRatio >= 0.8);
+
   return (
     <aside className="flex w-56 shrink-0 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
-      {/* Search + Filter Header */}
+      {/* Cold-Start Non-Blocking Recoverable Recording Banner */}
+      {firstRecoverable ? (
+        <div className="flex shrink-0 flex-col gap-1.5 border-b border-sidebar-border bg-warning-soft/60 p-2">
+          <div className="flex items-start gap-1.5 text-[11px] leading-snug">
+            <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-warning" />
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="font-medium text-foreground">
+                检测到异常中断录屏
+                {recoverableRecordings.length > 1 ? ` (${recoverableRecordings.length})` : ""}
+              </span>
+              <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                {formatByteSizeCompact(firstRecoverable.byteSize)}
+                {firstRecoverable.estimatedDurationMs
+                  ? ` · ${formatDurationClock(firstRecoverable.estimatedDurationMs)}`
+                  : ""}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              disabled={recoveringId === firstRecoverable.id}
+              onClick={() => onRecoverRecording?.(firstRecoverable.id)}
+              className="h-5.5 flex-1 px-1.5 text-[11px]"
+            >
+              {recoveringId === firstRecoverable.id ? <Spinner className="size-2.5" /> : null}
+              <span>恢复入库</span>
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={recoveringId === firstRecoverable.id}
+              onClick={() => onDiscardRecoverable?.(firstRecoverable.id)}
+              className="h-5.5 px-2 text-[11px]"
+            >
+              丢弃
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Search + 4 Equal-Width Segmented Filters */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-sidebar-border p-2.5">
         <div className="relative flex min-w-0 items-center">
           <SearchIcon className="pointer-events-none absolute left-2.5 size-3.5 shrink-0 text-muted-foreground" />
           <Input
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="搜索 OCR 文字或应用..."
+            placeholder="搜索应用、文字或格式..."
             aria-label="搜索捕获库"
             className="h-7 bg-background pr-7 pl-7 text-xs"
           />
@@ -133,38 +239,42 @@ export function LibrarySidebar({
           ) : null}
         </div>
 
-        <div className="flex items-center gap-1 rounded-lg border border-sidebar-border bg-background/60 p-0.5">
-          <button
-            type="button"
-            onClick={() => setFilter("all")}
-            className={cn(
-              "inline-flex h-6 min-w-0 flex-1 shrink-0 items-center justify-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors",
-              filter === "all"
-                ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <span>全部</span>
-            <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-              {items.length}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilter("starred")}
-            className={cn(
-              "inline-flex h-6 min-w-0 flex-1 shrink-0 items-center justify-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors",
-              filter === "starred"
-                ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <StarIcon className="size-3 shrink-0" />
-            <span>星标</span>
-            <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-              {starredCount}
-            </span>
-          </button>
+        <div
+          role="tablist"
+          aria-label="素材类型筛选"
+          className="grid grid-cols-4 gap-0.5 rounded-lg border border-sidebar-border bg-background/60 p-0.5"
+        >
+          {FILTER_TABS.map((tab) => {
+            const active = filter === tab.id;
+            const count = counts[tab.id];
+            return (
+              <Tooltip key={tab.id}>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setFilter(tab.id)}
+                      className={cn(
+                        "inline-flex h-6 min-w-0 items-center justify-center rounded-md px-1 text-[11px] font-medium whitespace-nowrap transition-colors",
+                        active
+                          ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <span className="truncate">{tab.label}</span>
+                    </button>
+                  }
+                />
+                <TooltipContent>
+                  <span className="font-mono tabular-nums">
+                    {tab.label} ({count})
+                  </span>
+                </TooltipContent>
+              </Tooltip>
+            );
+          })}
         </div>
       </div>
 
@@ -178,22 +288,29 @@ export function LibrarySidebar({
               </EmptyMedia>
               <EmptyTitle className="text-xs">
                 {searchQuery.trim()
-                  ? "未找到匹配截图"
+                  ? "未找到匹配素材"
                   : filter === "starred"
-                    ? "暂无星标截图"
-                    : "捕获库为空"}
+                    ? "暂无星标素材"
+                    : filter === "video"
+                      ? "暂无录屏素材"
+                      : filter === "image"
+                        ? "暂无截屏素材"
+                        : "捕获库为空"}
               </EmptyTitle>
               <EmptyDescription className="text-[11px]">
                 {searchQuery.trim()
-                  ? "尝试更短的 OCR 关键词或切换过滤条件。"
-                  : "捕获后将自动归档为非破坏 .snap 工程。"}
+                  ? "尝试更短的关键词、应用名或格式（mp4/gif/png）。"
+                  : "按 ⌃⇧A 截屏或 ⌃⇧V 录屏后将自动归档。"}
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : (
           visibleItems.map((item) => {
             const selected = item.id === activeId;
+            const video = isVideoAsset(item);
+            const gif = isGifAsset(item);
             const ocrSnippet = extractOcrHitSnippet(item.ocrText, searchQuery);
+            const thumbSrc = video ? (item.posterUrl ?? item.imageUrl) : item.imageUrl;
 
             return (
               <div
@@ -213,14 +330,14 @@ export function LibrarySidebar({
                   {/* Non-cropped Thumbnail */}
                   <div className="relative flex h-20 w-full items-center justify-center overflow-hidden rounded-sm border bg-muted/40">
                     <img
-                      src={item.imageUrl}
+                      src={thumbSrc}
                       alt={`Capture ${item.width}x${item.height}`}
                       loading="lazy"
                       className="max-h-full max-w-full object-contain"
                     />
 
                     {/* Tiny status indicators (top-left) */}
-                    {item.burnedInRedactions || item.hasAnnotations ? (
+                    {item.burnedInRedactions || item.hasAnnotations || item.hasVideoEdits ? (
                       <div className="pointer-events-none absolute top-1 left-1 flex items-center gap-1">
                         {item.burnedInRedactions ? (
                           <span
@@ -238,7 +355,29 @@ export function LibrarySidebar({
                             <LayersIcon className="size-2.5" />
                           </span>
                         ) : null}
+                        {item.hasVideoEdits ? (
+                          <span
+                            title="包含裁剪编辑"
+                            className="inline-flex size-4 items-center justify-center rounded-sm border bg-popover text-foreground shadow-[var(--shadow-card)]"
+                          >
+                            <ScissorsIcon className="size-2.5" />
+                          </span>
+                        ) : null}
                       </div>
+                    ) : null}
+
+                    {/* 18px Optical Duration Badge for Video / GIF */}
+                    {video ? (
+                      <span className="pointer-events-none absolute right-1 bottom-1 inline-flex h-[18px] items-center gap-1 rounded-sm bg-optical-pill px-1.5 font-mono text-[10px] leading-none font-medium text-optical-pill-foreground tabular-nums">
+                        {gif ? (
+                          <span>GIF {formatDurationClock(item.durationMs ?? 0)}</span>
+                        ) : (
+                          <>
+                            <PlayIcon className="size-2.5 shrink-0 fill-current" />
+                            <span>{formatDurationClock(item.durationMs ?? 0)}</span>
+                          </>
+                        )}
+                      </span>
                     ) : null}
                   </div>
 
@@ -309,7 +448,7 @@ export function LibrarySidebar({
                         <Button
                           variant="ghost"
                           size="icon-xs"
-                          aria-label="删除截图"
+                          aria-label={video ? "删除录屏" : "删除截图"}
                           onClick={(e) => {
                             e.stopPropagation();
                             onDeleteItem(item.id);
@@ -327,6 +466,37 @@ export function LibrarySidebar({
             );
           })
         )}
+      </div>
+
+      {/* Bottom 28px Recording Disk Quota Bar */}
+      <div className="flex h-7 shrink-0 items-center justify-between gap-1.5 border-t border-sidebar-border bg-sidebar px-2.5">
+        <div
+          className={cn(
+            "flex min-w-0 items-center gap-1 font-mono text-[10.5px] tabular-nums",
+            quotaWarning ? "text-warning" : "text-muted-foreground",
+          )}
+          title={
+            storageStats
+              ? `非星标录屏保留 ${storageStats.recordingRetentionDays} 天或 ${formatByteSizeCompact(storageStats.recordingQuotaBytes)}`
+              : "录屏磁盘配额"
+          }
+        >
+          <HardDriveIcon className="size-3 shrink-0" />
+          <span className="min-w-0 truncate">
+            录屏 {formatByteSizeCompact(storageStats?.recordingBytes ?? 0)} /{" "}
+            {formatByteSizeCompact(storageStats?.recordingQuotaBytes ?? 2 * 1024 * 1024 * 1024)}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          disabled={pruningRecordings || !onPruneRecordings}
+          onClick={() => onPruneRecordings?.()}
+          className="inline-flex h-5 shrink-0 items-center gap-1 rounded-sm px-1.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-45"
+        >
+          {pruningRecordings ? <Spinner className="size-2.5" /> : null}
+          <span>清理</span>
+        </button>
       </div>
     </aside>
   );

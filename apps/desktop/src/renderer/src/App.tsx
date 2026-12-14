@@ -1,4 +1,11 @@
-import { WORKSPACE_NAME, type FramePresetId, type SnapDocument } from "@snap/core";
+import {
+  WORKSPACE_NAME,
+  isVideoAsset,
+  normalizeMediaKind,
+  type FramePresetId,
+  type SnapDocument,
+  type VideoProjectDocument,
+} from "@snap/core";
 import {
   Badge,
   Button,
@@ -40,22 +47,36 @@ import {
   SparklesIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import type { CaptureItemSummary, CapturePermissions } from "../../shared/ipc";
+import type {
+  CaptureItemSummary,
+  CapturePermissions,
+  RecoverableRecordingInfo,
+  StorageQuotaStats,
+} from "../../shared/ipc";
+import { formatByteSizeCompact } from "./lib/format-media";
 import { CommandPalette, type StudioCommandAction } from "./studio/CommandPalette";
 import { LibrarySidebar } from "./studio/LibrarySidebar";
 import { StudioEditor, type StudioEditorHandle } from "./studio/StudioEditor";
+import type { VideoStudioHandle, VideoStudioStateMeta } from "./studio/VideoStudioWorkspace";
 
-interface ActiveDocumentState {
-  readonly item: CaptureItemSummary;
-  readonly document: SnapDocument;
-}
+type ActiveWorkspaceState =
+  | {
+      readonly kind: "image";
+      readonly item: CaptureItemSummary;
+      readonly document: SnapDocument;
+    }
+  | {
+      readonly kind: "video";
+      readonly item: CaptureItemSummary;
+      readonly document: VideoProjectDocument;
+    };
 
 const WELCOME_SHORTCUTS: readonly { readonly label: string; readonly key: string }[] = [
-  { label: "区域 / 智能窗口捕获", key: "⌃⇧A" },
+  { label: "区域 / 智能窗口截屏", key: "⌃⇧A" },
+  { label: "区域 / 窗口录屏", key: "⌃⇧V" },
   { label: "框选离线 OCR 识字", key: "⌃⇧O" },
   { label: "全屏直复剪贴板", key: "⌃⇧F" },
   { label: "显隐所有置顶贴图", key: "⌃⇧H" },
-  { label: "切换贴图鼠标穿透", key: "⌃⇧T" },
   { label: "全局命令面板", key: "⌘K" },
 ] as const;
 
@@ -65,7 +86,7 @@ export function App() {
   const [items, setItems] = useState<readonly CaptureItemSummary[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [activeDoc, setActiveDoc] = useState<ActiveDocumentState | null>(null);
+  const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspaceState | null>(null);
   const [loadingDoc, setLoadingDoc] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -73,6 +94,12 @@ export function App() {
   const [permissionGuideOpen, setPermissionGuideOpen] = useState(false);
   const [permissionListening, setPermissionListening] = useState(false);
   const [permissionGuidePinned, setPermissionGuidePinned] = useState(false);
+  const [storageStats, setStorageStats] = useState<StorageQuotaStats | null>(null);
+  const [pruningRecordings, setPruningRecordings] = useState(false);
+  const [recoverableRecordings, setRecoverableRecordings] = useState<
+    readonly RecoverableRecordingInfo[]
+  >([]);
+  const [recoveringId, setRecoveringId] = useState<string | null>(null);
   const [studioMeta, setStudioMeta] = useState<{
     readonly framePreset: FramePresetId;
     readonly hasPendingRedactions: boolean;
@@ -80,30 +107,59 @@ export function App() {
     framePreset: "none",
     hasPendingRedactions: false,
   });
+  const [videoMeta, setVideoMeta] = useState<VideoStudioStateMeta>({
+    isMuted: false,
+    exportPreset: "mp4-original",
+    effectiveDurationMs: 0,
+    gifDisabled: false,
+    hasCutAnchor: false,
+  });
 
   const studioRef = useRef<StudioEditorHandle | null>(null);
+  const videoStudioRef = useRef<VideoStudioHandle | null>(null);
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
 
   const isElectron = Boolean(window.desktop);
   const versions = window.desktop?.versions;
 
-  const refreshLibrary = useCallback(async (queryOverride?: string) => {
-    if (!window.desktop) return;
-    const query = queryOverride ?? searchQueryRef.current;
-    const [perm, recent] = await Promise.all([
-      window.desktop.capture.getPermissions(),
-      window.desktop.studio.listRecent(query.trim() || undefined),
+  const refreshStorageAndRecovery = useCallback(async () => {
+    const desktop = window.desktop;
+    if (!desktop) return;
+    const [statsResult, recoverableResult] = await Promise.allSettled([
+      desktop.studio.getStorageStats(),
+      desktop.studio.listRecoverableRecordings(),
     ]);
-    setPermissions(perm);
-    setItems(recent);
-    setActiveId((prev) => {
-      if (prev && recent.some((entry) => entry.id === prev)) {
-        return prev;
-      }
-      return recent[0]?.id ?? null;
-    });
+    if (statsResult.status === "fulfilled") {
+      setStorageStats(statsResult.value);
+    }
+    if (recoverableResult.status === "fulfilled") {
+      setRecoverableRecordings(recoverableResult.value);
+    }
   }, []);
+
+  const refreshLibrary = useCallback(
+    async (queryOverride?: string) => {
+      if (!window.desktop) return;
+      const query = queryOverride ?? searchQueryRef.current;
+      const [perm, recent] = await Promise.all([
+        window.desktop.capture.getPermissions(),
+        window.desktop.studio.listRecent(query.trim() || undefined),
+      ]);
+      setPermissions(perm);
+      setItems(recent);
+      setActiveId((prev) => {
+        if (prev && recent.some((entry) => entry.id === prev)) {
+          return prev;
+        }
+        return recent[0]?.id ?? null;
+      });
+      void refreshStorageAndRecovery();
+    },
+    [refreshStorageAndRecovery],
+  );
 
   // Refresh library on search change
   useEffect(() => {
@@ -118,6 +174,7 @@ export function App() {
     const unsubCreated = desktop.studio.onCaptureCreated((item) => {
       setItems((prev) => [item, ...prev.filter((existing) => existing.id !== item.id)]);
       setActiveId(item.id);
+      void refreshStorageAndRecovery();
     });
 
     const unsubHistory = desktop.studio.onHistoryChanged(() => {
@@ -140,30 +197,70 @@ export function App() {
       unsubOpen();
       unsubPermission();
     };
-  }, [refreshLibrary]);
+  }, [refreshLibrary, refreshStorageAndRecovery]);
 
-  // Load full SnapDocument whenever activeId changes
+  // Load full SnapDocument (image) or VideoProjectDocument (video/gif) whenever activeId changes
   useEffect(() => {
     const desktop = window.desktop;
     if (!desktop || !activeId) {
-      setActiveDoc(null);
+      setActiveWorkspace(null);
       setLoadingDoc(false);
       return;
     }
 
     let cancelled = false;
     setLoadingDoc(true);
-    void desktop.studio
-      .getDocument(activeId)
-      .then((result) => {
+    const knownSummary = itemsRef.current.find((entry) => entry.id === activeId);
+    const preferVideo = knownSummary ? isVideoAsset(knownSummary) : false;
+
+    void (async () => {
+      try {
+        if (preferVideo) {
+          const videoRes = await desktop.studio.getVideoDocument(activeId);
+          if (cancelled) return;
+          if (videoRes) {
+            setActiveWorkspace({
+              kind: "video",
+              item: videoRes.item,
+              document: videoRes.document,
+            });
+            return;
+          }
+        }
+
+        const imageRes = await desktop.studio.getDocument(activeId);
         if (cancelled) return;
-        setActiveDoc(result);
-      })
-      .finally(() => {
+        if (imageRes && !isVideoAsset(imageRes.item)) {
+          setActiveWorkspace({
+            kind: "image",
+            item: imageRes.item,
+            document: imageRes.document,
+          });
+          return;
+        }
+
+        if (!preferVideo) {
+          const videoRes = await desktop.studio.getVideoDocument(activeId);
+          if (cancelled) return;
+          if (videoRes) {
+            setActiveWorkspace({
+              kind: "video",
+              item: videoRes.item,
+              document: videoRes.document,
+            });
+            return;
+          }
+        }
+
+        if (!cancelled) {
+          setActiveWorkspace(null);
+        }
+      } finally {
         if (!cancelled) {
           setLoadingDoc(false);
         }
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
@@ -172,7 +269,7 @@ export function App() {
 
   // Global ⌘K shortcut when no StudioEditor is currently mounted
   useEffect(() => {
-    if (activeDoc) return;
+    if (activeWorkspace) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -181,7 +278,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeDoc]);
+  }, [activeWorkspace]);
 
   const handleStartCapture = useCallback(
     async (mode: "area" | "fullscreen" | "ocr") => {
@@ -210,8 +307,27 @@ export function App() {
     [refreshLibrary],
   );
 
+  const handleStartRecording = useCallback(async (format: "mp4" | "gif" = "mp4") => {
+    if (!window.desktop) {
+      toast.error("请在 Electron 桌面端中启动录屏");
+      return;
+    }
+    setCapturing(true);
+    try {
+      const result = await window.desktop.recording.startSelection({ format });
+      if (result.needsPermission) {
+        void window.desktop.guide.open("intro");
+      } else if (!result.ok && result.error) {
+        toast.error(result.error);
+      }
+    } finally {
+      setCapturing(false);
+    }
+  }, []);
+
   const handleToggleStar = useCallback(async (itemId: string) => {
     if (!window.desktop) return;
+    const target = itemsRef.current.find((entry) => entry.id === itemId);
     const res = await window.desktop.studio.toggleStar(itemId);
     if (res.ok && res.starred !== undefined) {
       setItems((prev) =>
@@ -219,29 +335,113 @@ export function App() {
           entry.id === itemId ? { ...entry, starred: res.starred ?? entry.starred } : entry,
         ),
       );
-      toast.success(res.starred ? "已收藏（永久保留，不受 30 天清理）" : "已取消收藏");
+      const retentionCopy =
+        target && isVideoAsset(target)
+          ? "已收藏（永久保留，不受 7 天 / 2 GB 清理）"
+          : "已收藏（永久保留，不受 30 天清理）";
+      toast.success(res.starred ? retentionCopy : "已取消收藏");
     }
   }, []);
 
-  const handleDeleteItem = useCallback(async (itemId: string) => {
-    if (!window.desktop) return;
-    const res = await window.desktop.studio.deleteItem(itemId);
-    if (res.ok) {
-      setItems((prev) => {
-        const next = prev.filter((entry) => entry.id !== itemId);
-        setActiveId((curr) => (curr === itemId ? (next[0]?.id ?? null) : curr));
-        return next;
-      });
-      toast.success("已从本地历史库删除");
+  const handleDeleteItem = useCallback(
+    async (itemId: string) => {
+      if (!window.desktop) return;
+      const res = await window.desktop.studio.deleteItem(itemId);
+      if (res.ok) {
+        setItems((prev) => {
+          const next = prev.filter((entry) => entry.id !== itemId);
+          setActiveId((curr) => (curr === itemId ? (next[0]?.id ?? null) : curr));
+          return next;
+        });
+        void refreshStorageAndRecovery();
+        toast.success("已从本地历史库删除");
+      }
+    },
+    [refreshStorageAndRecovery],
+  );
+
+  const handlePruneRecordings = useCallback(async () => {
+    if (!window.desktop || pruningRecordings) return;
+    setPruningRecordings(true);
+    try {
+      const res = await window.desktop.studio.pruneRecordings();
+      if (res.ok) {
+        if (res.removedCount > 0) {
+          toast.success(
+            `已清理 ${res.removedCount} 条过期录屏，释放 ${formatByteSizeCompact(res.freedBytes)}`,
+          );
+        } else {
+          toast("当前无可清理的过期非星标录屏");
+        }
+        await refreshLibrary();
+      } else {
+        toast.error("清理录屏失败");
+      }
+    } finally {
+      setPruningRecordings(false);
     }
-  }, []);
+  }, [pruningRecordings, refreshLibrary]);
+
+  const handleRecoverRecording = useCallback(
+    async (recoverableId: string) => {
+      if (!window.desktop || recoveringId) return;
+      setRecoveringId(recoverableId);
+      try {
+        const res = await window.desktop.studio.recoverRecording(recoverableId);
+        const recoveredItem = res.item;
+        if (res.ok && recoveredItem) {
+          setItems((prev) => [
+            recoveredItem,
+            ...prev.filter((entry) => entry.id !== recoveredItem.id),
+          ]);
+          setActiveId(recoveredItem.id);
+          toast.success("已恢复异常中断录屏并入库");
+        } else {
+          toast.error(res.error ?? "恢复录屏失败，文件尾可能已损坏");
+        }
+        await refreshStorageAndRecovery();
+      } finally {
+        setRecoveringId(null);
+      }
+    },
+    [recoveringId, refreshStorageAndRecovery],
+  );
+
+  const handleDiscardRecoverable = useCallback(
+    async (recoverableId: string) => {
+      if (!window.desktop || recoveringId) return;
+      setRecoveringId(recoverableId);
+      try {
+        const res = await window.desktop.studio.discardRecoverableRecording(recoverableId);
+        if (res.ok) {
+          toast("已丢弃中断录屏缓存");
+        }
+        await refreshStorageAndRecovery();
+      } finally {
+        setRecoveringId(null);
+      }
+    },
+    [recoveringId, refreshStorageAndRecovery],
+  );
 
   const handleDocumentSaved = useCallback((updatedItem: CaptureItemSummary) => {
     setItems((prev) => prev.map((entry) => (entry.id === updatedItem.id ? updatedItem : entry)));
-    setActiveDoc((prev) =>
+    setActiveWorkspace((prev) =>
       prev && prev.item.id === updatedItem.id ? { ...prev, item: updatedItem } : prev,
     );
   }, []);
+
+  const handleOpenExtractedItem = useCallback(
+    (extractedItem: CaptureItemSummary) => {
+      setItems((prev) => [
+        extractedItem,
+        ...prev.filter((existing) => existing.id !== extractedItem.id),
+      ]);
+      setActiveId(extractedItem.id);
+      void refreshStorageAndRecovery();
+    },
+    [refreshStorageAndRecovery],
+  );
 
   const handleOpenPermissionGuide = useCallback(() => {
     if (window.desktop) {
@@ -254,9 +454,13 @@ export function App() {
   const handleExecuteCommand = useCallback(
     (action: StudioCommandAction) => {
       const studio = studioRef.current;
+      const videoStudio = videoStudioRef.current;
       switch (action.type) {
         case "capture":
           void handleStartCapture(action.mode);
+          break;
+        case "record":
+          void handleStartRecording(action.format);
           break;
         case "auto-redact":
           void studio?.runAutoRedact();
@@ -285,6 +489,36 @@ export function App() {
         case "save":
           void studio?.savePng();
           break;
+        case "video-toggle-play":
+          videoStudio?.togglePlay();
+          break;
+        case "video-trim-start":
+          videoStudio?.setTrimStartAtPlayhead();
+          break;
+        case "video-trim-end":
+          videoStudio?.setTrimEndAtPlayhead();
+          break;
+        case "video-toggle-cut":
+          videoStudio?.toggleCutAnchor();
+          break;
+        case "video-toggle-mute":
+          videoStudio?.toggleMute();
+          break;
+        case "video-extract-frame":
+          void videoStudio?.extractFrame(action.action);
+          break;
+        case "video-export":
+          void videoStudio?.exportWithPreset(action.preset, action.mode);
+          break;
+        case "video-copy-path":
+          void videoStudio?.copyVideoPath();
+          break;
+        case "video-quick-look":
+          void videoStudio?.openQuickLook();
+          break;
+        case "prune-recordings":
+          void handlePruneRecordings();
+          break;
         case "toggle-pins":
           void window.desktop?.pin.toggleAll();
           break;
@@ -296,12 +530,21 @@ export function App() {
           break;
       }
     },
-    [handleOpenPermissionGuide, handleStartCapture, resolved, setPreference],
+    [
+      handleOpenPermissionGuide,
+      handlePruneRecordings,
+      handleStartCapture,
+      handleStartRecording,
+      resolved,
+      setPreference,
+    ],
   );
 
   const needsScreenPermission =
     permissions && permissions.platform === "darwin" && permissions.screen !== "granted";
-  const showSidebar = sidebarOpen && (items.length > 0 || searchQuery.trim().length > 0);
+  const showSidebar =
+    sidebarOpen &&
+    (items.length > 0 || searchQuery.trim().length > 0 || recoverableRecordings.length > 0);
 
   const handlePermissionGuideOpenChange = useCallback((open: boolean) => {
     setPermissionGuideOpen(open);
@@ -502,7 +745,23 @@ export function App() {
                 <CrosshairIcon data-icon="inline-start" className="size-3.5" />
                 <span className="hidden min-[900px]:inline">区域捕获</span>
                 <span className="min-[900px]:hidden">捕获</span>
-                <Kbd className="border-white/25 bg-white/15 text-current">⌃⇧A</Kbd>
+                <Kbd className="border-primary-foreground/25 bg-primary-foreground/15 text-current">
+                  ⌃⇧A
+                </Kbd>
+              </Button>
+
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={capturing}
+                onClick={() => void handleStartRecording("mp4")}
+              >
+                <span
+                  className="size-1.5 shrink-0 rounded-full bg-destructive"
+                  aria-hidden="true"
+                />
+                <span>录屏</span>
+                <Kbd className="hidden min-[980px]:inline-flex">⌃⇧V</Kbd>
               </Button>
 
               <Button
@@ -575,24 +834,39 @@ export function App() {
                 items={items}
                 activeId={activeId}
                 searchQuery={searchQuery}
+                storageStats={storageStats}
+                pruningRecordings={pruningRecordings}
+                recoverableRecordings={recoverableRecordings}
+                recoveringId={recoveringId}
                 onSearchChange={setSearchQuery}
                 onSelectItem={setActiveId}
                 onToggleStar={(id) => void handleToggleStar(id)}
                 onDeleteItem={(id) => void handleDeleteItem(id)}
+                onPruneRecordings={() => void handlePruneRecordings()}
+                onRecoverRecording={(id) => void handleRecoverRecording(id)}
+                onDiscardRecoverable={(id) => void handleDiscardRecoverable(id)}
               />
             ) : null}
 
             <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-              {activeDoc ? (
+              {activeWorkspace ? (
                 <StudioEditor
-                  key={activeDoc.item.id}
-                  item={activeDoc.item}
-                  initialDocument={activeDoc.document}
+                  key={activeWorkspace.item.id}
+                  item={activeWorkspace.item}
+                  initialDocument={
+                    activeWorkspace.kind === "image" ? activeWorkspace.document : undefined
+                  }
+                  initialVideoDocument={
+                    activeWorkspace.kind === "video" ? activeWorkspace.document : undefined
+                  }
                   onDocumentSaved={handleDocumentSaved}
+                  onOpenExtractedItem={handleOpenExtractedItem}
                   onOpenCommandPalette={() => setCommandOpen(true)}
                   onTriggerCapture={(mode) => void handleStartCapture(mode)}
                   externalCommandRef={studioRef}
+                  externalVideoCommandRef={videoStudioRef}
                   onStateMetaChange={setStudioMeta}
+                  onVideoStateMetaChange={setVideoMeta}
                 />
               ) : loadingDoc ? (
                 <main
@@ -603,7 +877,7 @@ export function App() {
                   }}
                 >
                   <Loader2Icon className="size-4 animate-spin" />
-                  <span>正在载入矢量文档...</span>
+                  <span>正在载入素材工程...</span>
                 </main>
               ) : (
                 <>
@@ -633,7 +907,7 @@ export function App() {
                             <EmptyTitle className="text-sm">尚无捕获画面</EmptyTitle>
                             <EmptyDescription>
                               {isElectron
-                                ? "按 ⌃⇧A 冻屏捕获（支持 Tab 切窗口、R 像素标尺、C 取色、P 贴图、O 离线 OCR）。"
+                                ? "按 ⌃⇧A 冻屏截屏（Tab 切窗口 · R 标尺 · C 取色 · P 贴图 · O OCR），或按 ⌃⇧V 启动区域/窗口录屏。"
                                 : "当前处于浏览器预览模式，请通过 bun run desktop:dev 启动 Electron 桌面端。"}
                             </EmptyDescription>
                           </EmptyHeader>
@@ -679,9 +953,15 @@ export function App() {
           <CommandPalette
             open={commandOpen}
             onOpenChange={setCommandOpen}
-            hasActiveItem={Boolean(activeDoc)}
+            hasActiveItem={Boolean(activeWorkspace)}
+            activeMediaKind={
+              activeWorkspace ? normalizeMediaKind(activeWorkspace.item.mediaKind) : null
+            }
             hasRedactions={studioMeta.hasPendingRedactions}
             currentFramePreset={studioMeta.framePreset}
+            isVideoMuted={videoMeta.isMuted}
+            videoGifDisabled={videoMeta.gifDisabled}
+            hasCutAnchor={videoMeta.hasCutAnchor}
             resolvedTheme={resolved}
             onExecute={handleExecuteCommand}
           />
