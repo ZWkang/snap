@@ -1,0 +1,991 @@
+import AppKit
+import AVFoundation
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import XCTest
+@testable import SnapHelperCore
+
+final class SnapHelperTests: XCTestCase {
+  private var tempDir: URL!
+
+  override func setUpWithError() throws {
+    tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("snap-helper-tests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+  }
+
+  override func tearDownWithError() throws {
+    if let tempDir {
+      try? FileManager.default.removeItem(at: tempDir)
+    }
+  }
+
+  // MARK: - 1. ISO BMFF Scanner Tests (Normal, Truncated Tail, 64-bit largesize, Errors)
+
+  func testIsoBmffScannerNormalAndDamagedTail() throws {
+    let ftyp = makeBox(type: "ftyp", payload: Data(repeating: 0x11, count: 16))
+    let moov = makeBox(type: "moov", payload: Data(repeating: 0x22, count: 40))
+    let moof1 = makeBox(type: "moof", payload: Data(repeating: 0x33, count: 24))
+    let mdat1 = makeBox(type: "mdat", payload: Data(repeating: 0x44, count: 64))
+    let moof2 = makeBox(type: "moof", payload: Data(repeating: 0x55, count: 24))
+    let mdat2 = makeBox64(type: "mdat", payload: Data(repeating: 0x66, count: 80))
+
+    var validData = Data()
+    validData.append(ftyp)
+    validData.append(moov)
+    validData.append(moof1)
+    validData.append(mdat1)
+    validData.append(moof2)
+    validData.append(mdat2)
+
+    let validURL = tempDir.appendingPathComponent("valid-fmp4.mp4")
+    try validData.write(to: validURL)
+
+    let cleanScan = try IsoBmffScanner.scan(fileURL: validURL)
+    XCTAssertTrue(cleanScan.recoverable)
+    XCTAssertTrue(cleanScan.hasFtyp)
+    XCTAssertTrue(cleanScan.hasMoov)
+    XCTAssertEqual(cleanScan.completeFragmentCount, 2)
+    XCTAssertEqual(cleanScan.lastValidEnd, UInt64(validData.count))
+    XCTAssertEqual(cleanScan.truncatedTailBytes, 0)
+    XCTAssertTrue(cleanScan.boxes.last?.isExtended64 == true)
+
+    // Append a 3rd moof + truncated mdat (claims 1000 bytes, only 40 bytes present)
+    var damagedData = validData
+    damagedData.append(makeBox(type: "moof", payload: Data(repeating: 0x77, count: 20)))
+    var partialMdat = Data()
+    appendUInt32BE(&partialMdat, 1000)
+    partialMdat.append(contentsOf: "mdat".utf8)
+    partialMdat.append(Data(repeating: 0x88, count: 40))
+    damagedData.append(partialMdat)
+
+    let damagedURL = tempDir.appendingPathComponent("damaged-fmp4.mp4")
+    try damagedData.write(to: damagedURL)
+
+    let damagedScan = try IsoBmffScanner.scan(fileURL: damagedURL)
+    XCTAssertTrue(damagedScan.recoverable)
+    XCTAssertEqual(damagedScan.completeFragmentCount, 2)
+    XCTAssertEqual(damagedScan.lastValidEnd, UInt64(validData.count))
+    XCTAssertEqual(damagedScan.truncatedTailBytes, UInt64(damagedData.count - validData.count))
+  }
+
+  func testIsoBmffScannerUnrecoverableCases() throws {
+    // Case A: Crash before first complete fragment
+    var noFragData = Data()
+    noFragData.append(makeBox(type: "ftyp", payload: Data(repeating: 0x01, count: 16)))
+    noFragData.append(makeBox(type: "moov", payload: Data(repeating: 0x02, count: 24)))
+    noFragData.append(makeBox(type: "moof", payload: Data(repeating: 0x03, count: 16)))
+    // Truncated mdat
+    var partial = Data()
+    appendUInt32BE(&partial, 500)
+    partial.append(contentsOf: "mdat".utf8)
+    partial.append(Data(repeating: 0x04, count: 10))
+    noFragData.append(partial)
+
+    let noFragURL = tempDir.appendingPathComponent("no-frag.mp4")
+    try noFragData.write(to: noFragURL)
+    let noFragScan = try IsoBmffScanner.scan(fileURL: noFragURL)
+    XCTAssertFalse(noFragScan.recoverable)
+    XCTAssertEqual(noFragScan.reason, "no-complete-fragment")
+
+    // Case B: Missing moov
+    let missingMoovURL = tempDir.appendingPathComponent("missing-moov.mp4")
+    try makeBox(type: "ftyp", payload: Data(repeating: 0x01, count: 12)).write(to: missingMoovURL)
+    let missingMoovScan = try IsoBmffScanner.scan(fileURL: missingMoovURL)
+    XCTAssertFalse(missingMoovScan.recoverable)
+    XCTAssertEqual(missingMoovScan.reason, "missing-moov")
+
+    // Case C: Missing ftyp
+    let garbageURL = tempDir.appendingPathComponent("garbage.mp4")
+    try Data(repeating: 0xFF, count: 64).write(to: garbageURL)
+    let garbageScan = try IsoBmffScanner.scan(fileURL: garbageURL)
+    XCTAssertFalse(garbageScan.recoverable)
+    XCTAssertEqual(garbageScan.reason, "missing-ftyp")
+  }
+
+  // MARK: - 2. Geometry, Bitrate, and Kept-Segments Math Tests
+
+  func testEvenPhysicalSizeAlignment() {
+    let oddRetina = EncodingMath.evenPhysicalSize(logicalWidth: 301, logicalHeight: 201, scaleFactor: 2.0)
+    XCTAssertEqual(oddRetina.width % 2, 0)
+    XCTAssertEqual(oddRetina.height % 2, 0)
+    XCTAssertEqual(oddRetina, EvenSize(width: 602, height: 402))
+
+    let odd1x = EncodingMath.evenPhysicalSize(logicalWidth: 1921, logicalHeight: 1081, scaleFactor: 1.0)
+    XCTAssertEqual(odd1x.width % 2, 0)
+    XCTAssertEqual(odd1x.height % 2, 0)
+    XCTAssertLessThanOrEqual(odd1x.width, 3840)
+
+    let tiny = EncodingMath.evenPhysicalSize(logicalWidth: 3, logicalHeight: 5, scaleFactor: 1.0)
+    XCTAssertEqual(tiny, EvenSize(width: 16, height: 16))
+
+    let fiveK = EncodingMath.evenPhysicalSize(
+      logicalWidth: 2560,
+      logicalHeight: 1440,
+      scaleFactor: 2.0,
+      maxWidth: 3840,
+      maxHeight: 2160
+    )
+    XCTAssertEqual(fiveK, EvenSize(width: 3840, height: 2160))
+  }
+
+  func testAdaptiveAndPrBitrateCalculations() {
+    let small = EncodingMath.adaptiveVideoBitrate(width: 640, height: 480, fps: 30)
+    XCTAssertGreaterThanOrEqual(small, 2_000_000)
+    XCTAssertLessThanOrEqual(small, 14_000_000)
+
+    let hd30 = EncodingMath.adaptiveVideoBitrate(width: 1920, height: 1080, fps: 30)
+    let hd60 = EncodingMath.adaptiveVideoBitrate(width: 1920, height: 1080, fps: 60)
+    XCTAssertGreaterThan(hd60, hd30)
+    XCTAssertLessThanOrEqual(hd60, 14_000_000)
+
+    let uhd60 = EncodingMath.adaptiveVideoBitrate(width: 3840, height: 2160, fps: 60)
+    XCTAssertEqual(uhd60, 14_000_000)
+
+    let prPlan = EncodingMath.computePrBitratePlan(
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      durationSec: 60.0,
+      includeAudio: true
+    )
+    XCTAssertEqual(prPlan.targetBudgetBytes, 9_200_000)
+    let projectedBytes = Double(prPlan.videoBitrate + prPlan.audioBitrate) * 60.0 / 8.0
+    XCTAssertLessThanOrEqual(projectedBytes, Double(prPlan.targetBudgetBytes) + 1024.0)
+    XCTAssertEqual(prPlan.outputSize.width % 2, 0)
+    XCTAssertEqual(prPlan.outputSize.height % 2, 0)
+  }
+
+  func testComputeKeptSegmentsMergingAndClamping() {
+    let kept = EncodingMath.computeKeptSegments(
+      durationMs: 10_000,
+      trim: TimeRangeMs(startMs: 1_000, endMs: 9_000),
+      cutSegments: [
+        TimeRangeMs(id: "c2", startMs: 4_000, endMs: 6_000),
+        TimeRangeMs(id: "c1", startMs: 3_000, endMs: 4_500), // overlaps c2 -> merged [3000, 6000]
+        TimeRangeMs(id: "c3", startMs: 8_500, endMs: 12_000), // extends past trimEnd -> clamped [8500, 9000]
+      ]
+    )
+    XCTAssertEqual(kept.count, 2)
+    XCTAssertEqual(kept[0].startMs, 1_000, accuracy: 0.01)
+    XCTAssertEqual(kept[0].endMs, 3_000, accuracy: 0.01)
+    XCTAssertEqual(kept[1].startMs, 6_000, accuracy: 0.01)
+    XCTAssertEqual(kept[1].endMs, 8_500, accuracy: 0.01)
+
+    let empty = EncodingMath.computeKeptSegments(
+      durationMs: 5_000,
+      trim: TimeRangeMs(startMs: 1_000, endMs: 4_000),
+      cutSegments: [TimeRangeMs(startMs: 0, endMs: 5_000)]
+    )
+    XCTAssertTrue(empty.isEmpty)
+  }
+
+  // MARK: - 3. Pure Swift Differential GIF89a Encoder Tests
+
+  func testDifferentialGifEncodingStaticMergeDirtyRectAndImageIODecode() throws {
+    let width = 160
+    let height = 120
+
+    // Frame 0: colorful gradient background (> 256 unique RGB colors to exercise Median-Cut + LZW > 9 bits)
+    let baseFrame = makeGradientRGBA(width: width, height: height)
+    // Frame 1 & 2: identical static copies -> should merge into Frame 0
+    // Frame 3: change ONLY a 20x16 patch at (40, 30)
+    var deltaFrame = baseFrame
+    paintRect(
+      &deltaFrame,
+      canvasWidth: width,
+      left: 40,
+      top: 30,
+      rectW: 20,
+      rectH: 16,
+      r: 250,
+      g: 40,
+      b: 40
+    )
+
+    let output = try GifEncoder.encode(
+      width: width,
+      height: height,
+      frames: [
+        GifFrameInput(rgba: baseFrame, durationCs: 10),
+        GifFrameInput(rgba: baseFrame, durationCs: 10),
+        GifFrameInput(rgba: baseFrame, durationCs: 10),
+        GifFrameInput(rgba: deltaFrame, durationCs: 10),
+      ],
+      diffThreshold: 0
+    )
+
+    // Verify GIF89a header, NETSCAPE2.0 loop extension, and 0x3B trailer
+    XCTAssertEqual(String(data: output.data.prefix(6), encoding: .ascii), "GIF89a")
+    XCTAssertNotNil(output.data.range(of: Data("NETSCAPE2.0".utf8)))
+    XCTAssertEqual(output.data.last, 0x3B)
+
+    // Verify static merging and tight sub-frame dirty rect
+    XCTAssertEqual(output.stats.inputFrameCount, 4)
+    XCTAssertEqual(output.stats.emittedFrameCount, 2)
+    XCTAssertEqual(output.stats.mergedStaticFrames, 2)
+    XCTAssertEqual(output.stats.totalDurationCs, 40)
+    XCTAssertEqual(output.stats.dirtyRects.count, 2)
+    XCTAssertEqual(output.stats.dirtyRects[0], GifDirtyRect(left: 0, top: 0, width: width, height: height))
+    XCTAssertEqual(output.stats.dirtyRects[1], GifDirtyRect(left: 40, top: 30, width: 20, height: 16))
+
+    // Verify compact size compared to full-frame replacement
+    var fullChangeFrame = makeGradientRGBA(width: width, height: height, phaseShift: 80)
+    paintRect(&fullChangeFrame, canvasWidth: width, left: 0, top: 0, rectW: 10, rectH: 10, r: 0, g: 255, b: 0)
+    let fullChangeOutput = try GifEncoder.encode(
+      width: width,
+      height: height,
+      frames: [
+        GifFrameInput(rgba: baseFrame, durationCs: 10),
+        GifFrameInput(rgba: fullChangeFrame, durationCs: 10),
+      ],
+      diffThreshold: 0
+    )
+    XCTAssertLessThan(output.data.count, fullChangeOutput.data.count)
+
+    // Real Apple ImageIO decode validation (proves LZW bit-packing and headers are 100% compliant)
+    guard let imageSource = CGImageSourceCreateWithData(output.data as CFData, nil) else {
+      XCTFail("CGImageSource failed to open encoded GIF89a data")
+      return
+    }
+    XCTAssertEqual(CGImageSourceGetCount(imageSource), 2)
+    for idx in 0..<2 {
+      guard let decoded = CGImageSourceCreateImageAtIndex(imageSource, idx, nil) else {
+        XCTFail("CGImageSource failed to decode GIF frame \(idx)")
+        return
+      }
+      XCTAssertEqual(decoded.width, width)
+      XCTAssertEqual(decoded.height, height)
+    }
+  }
+
+  // MARK: - 4. Offline Real 1.5s 8-bit H.264 BT.709 + AAC MP4 End-to-End Loop
+
+  func testOfflineEndToEndMp4TranscodeExtractFrameAndRecover() async throws {
+    let sourceURL = tempDir.appendingPathComponent("synthetic-source-fmp4.mp4")
+    try await generateSyntheticFragmentedMp4(
+      at: sourceURL,
+      width: 320,
+      height: 180,
+      fps: 30,
+      durationSeconds: 1.5
+    )
+
+    // Verify generated fMP4 has valid ISO BMFF fragments + BT.709 H.264 + AAC tracks
+    let srcScan = try IsoBmffScanner.scan(fileURL: sourceURL)
+    XCTAssertTrue(srcScan.recoverable)
+    XCTAssertGreaterThanOrEqual(srcScan.completeFragmentCount, 2)
+
+    let srcAsset = AVURLAsset(url: sourceURL)
+    let srcVideoTracks = try await srcAsset.loadTracks(withMediaType: .video)
+    let srcAudioTracks = try await srcAsset.loadTracks(withMediaType: .audio)
+    XCTAssertEqual(srcVideoTracks.count, 1)
+    XCTAssertEqual(srcAudioTracks.count, 1)
+
+    // (A) Test extract-frame at 250ms (RED segment) & 1250ms (BLUE segment)
+    let redPngURL = tempDir.appendingPathComponent("frame-red.png")
+    let redFrameRes = try await ExtractFrameCommand.extractFrame(
+      videoPath: sourceURL.path,
+      timeMs: 250,
+      outputPngPath: redPngURL.path
+    )
+    XCTAssertTrue(redFrameRes.ok)
+    XCTAssertEqual(redFrameRes.width, 320)
+    XCTAssertEqual(redFrameRes.height, 180)
+    let redPixel = try sampleCenterRGB(pngURL: redPngURL)
+    XCTAssertGreaterThan(redPixel.r, 180)
+    XCTAssertLessThan(redPixel.g, 80)
+    XCTAssertLessThan(redPixel.b, 80)
+
+    let bluePngURL = tempDir.appendingPathComponent("frame-blue.png")
+    let blueFrameRes = try await ExtractFrameCommand.extractFrame(
+      videoPath: sourceURL.path,
+      timeMs: 1250,
+      outputPngPath: bluePngURL.path
+    )
+    XCTAssertTrue(blueFrameRes.ok)
+    let bluePixel = try sampleCenterRGB(pngURL: bluePngURL)
+    XCTAssertGreaterThan(bluePixel.b, 180)
+    XCTAssertLessThan(bluePixel.r, 80)
+
+    // (B) Test transcode: faststart-remux (no edits) -> verify moov before mdat
+    let faststartURL = tempDir.appendingPathComponent("faststart.mp4")
+    let faststartRes = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: sourceURL.path,
+        outputPath: faststartURL.path,
+        format: .faststartRemux
+      ),
+      onProgress: { _, _ in }
+    )
+    XCTAssertGreaterThan(faststartRes.sizeBytes, 0)
+    let fsScan = try IsoBmffScanner.scan(fileURL: faststartURL)
+    let moovIdx = fsScan.boxes.firstIndex(where: { $0.type == "moov" })
+    let mdatIdx = fsScan.boxes.firstIndex(where: { $0.type == "mdat" })
+    XCTAssertNotNil(moovIdx)
+    XCTAssertNotNil(mdatIdx)
+    if let moovIdx, let mdatIdx {
+      XCTAssertLessThan(moovIdx, mdatIdx, "Fast-start MP4 must place moov before mdat")
+    }
+
+    // (C) Test transcode: Trim [100ms, 1400ms] + Cut middle GREEN [450ms, 1050ms] + MuteAudio
+    // Remaining kept segments: [100..450ms] (350ms RED) + [1050..1400ms] (350ms BLUE) = ~700ms total
+    let editedURL = tempDir.appendingPathComponent("edited-trim-cut-mute.mp4")
+    let editedPosterURL = tempDir.appendingPathComponent("edited-poster.jpg")
+    let editedRes = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: sourceURL.path,
+        outputPath: editedURL.path,
+        posterPath: editedPosterURL.path,
+        format: .mp4Original,
+        trim: TimeRangeMs(startMs: 100, endMs: 1400),
+        cutSegments: [TimeRangeMs(id: "cut-green", startMs: 450, endMs: 1050)],
+        muteAudio: true
+      ),
+      onProgress: { _, _ in }
+    )
+    XCTAssertEqual(editedRes.width, 320)
+    XCTAssertEqual(editedRes.height, 180)
+    XCTAssertGreaterThan(editedRes.durationMs, 550)
+    XCTAssertLessThan(editedRes.durationMs, 850)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: editedPosterURL.path))
+
+    let editedAsset = AVURLAsset(url: editedURL)
+    let editedAudioTracks = try await editedAsset.loadTracks(withMediaType: .audio)
+    XCTAssertEqual(editedAudioTracks.count, 0, "muteAudio must remove audio tracks completely")
+
+    // Verify privacy cut physically removed GREEN segment: frame at 550ms in edited video must be BLUE!
+    let postCutPngURL = tempDir.appendingPathComponent("post-cut-550ms.png")
+    _ = try await ExtractFrameCommand.extractFrame(
+      videoPath: editedURL.path,
+      timeMs: 550,
+      outputPngPath: postCutPngURL.path
+    )
+    let postCutPixel = try sampleCenterRGB(pngURL: postCutPngURL)
+    XCTAssertGreaterThan(postCutPixel.b, 180, "Frame after cut must be BLUE, proving GREEN was physically excised")
+    XCTAssertLessThan(postCutPixel.g, 80)
+
+    // (D) Test transcode: mp4-pr-10mb with tight 512KB max budget
+    let prURL = tempDir.appendingPathComponent("pr-compressed.mp4")
+    let prRes = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: sourceURL.path,
+        outputPath: prURL.path,
+        format: .mp4Pr10mb,
+        prMaxBytes: 512_000
+      ),
+      onProgress: { _, _ in }
+    )
+    XCTAssertGreaterThan(prRes.sizeBytes, 0)
+    XCTAssertLessThan(prRes.sizeBytes, 512_000)
+
+    // (E) Test transcode: gif-compact
+    let gifURL = tempDir.appendingPathComponent("compact.gif")
+    let gifRes = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: sourceURL.path,
+        outputPath: gifURL.path,
+        format: .gifCompact,
+        gifMaxWidth: 240,
+        gifFps: 10
+      ),
+      onProgress: { _, _ in }
+    )
+    XCTAssertLessThanOrEqual(gifRes.width, 240)
+    XCTAssertGreaterThan(gifRes.sizeBytes, 100)
+    let gifData = try Data(contentsOf: gifURL)
+    XCTAssertEqual(String(data: gifData.prefix(6), encoding: .ascii), "GIF89a")
+    XCTAssertEqual(gifData.last, 0x3B)
+
+    // (F) Test recover: corrupt the tail of the real fragmented MP4 and recover cleanly!
+    let damagedURL = tempDir.appendingPathComponent("crashed-tail.mp4")
+    var corruptedBytes = try Data(contentsOf: sourceURL)
+    // Append an incomplete trailing (moof + half mdat) simulating mid-write crash
+    corruptedBytes.append(makeBox(type: "moof", payload: Data(repeating: 0xAA, count: 32)))
+    var brokenMdat = Data()
+    appendUInt32BE(&brokenMdat, 65536)
+    brokenMdat.append(contentsOf: "mdat".utf8)
+    brokenMdat.append(Data(repeating: 0xBB, count: 128))
+    corruptedBytes.append(brokenMdat)
+    try corruptedBytes.write(to: damagedURL)
+
+    let recoveredURL = tempDir.appendingPathComponent("recovered.mp4")
+    let recoveredPosterURL = tempDir.appendingPathComponent("recovered-poster.jpg")
+    let recoverRes = await RecoverCommand.recover(
+      damagedPath: damagedURL.path,
+      outputPath: recoveredURL.path,
+      posterPath: recoveredPosterURL.path
+    )
+    XCTAssertTrue(recoverRes.ok)
+    XCTAssertTrue(recoverRes.recovered, "Expected recovery to succeed, reason: \(recoverRes.reason ?? "nil")")
+    XCTAssertEqual(recoverRes.width, 320)
+    XCTAssertEqual(recoverRes.height, 180)
+    XCTAssertGreaterThan(recoverRes.durationMs ?? 0, 1000)
+    XCTAssertGreaterThan(recoverRes.sizeBytes ?? 0, 0)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: recoveredPosterURL.path))
+
+    let recScan = try IsoBmffScanner.scan(fileURL: recoveredURL)
+    let recMoovIdx = recScan.boxes.firstIndex(where: { $0.type == "moov" })
+    let recMdatIdx = recScan.boxes.firstIndex(where: { $0.type == "mdat" })
+    XCTAssertNotNil(recMoovIdx)
+    XCTAssertNotNil(recMdatIdx)
+    if let recMoovIdx, let recMdatIdx {
+      XCTAssertLessThan(recMoovIdx, recMdatIdx)
+    }
+  }
+
+  // MARK: - 5. Clipboard File, Command Models, & OrphanGuard Tests
+
+  func testClipboardFileWritesOnlyFileURLWithoutPlainText() throws {
+    let dummyFile = tempDir.appendingPathComponent("clip-test.mp4")
+    try Data("test-bytes".utf8).write(to: dummyFile)
+
+    let privatePasteboard = NSPasteboard(name: NSPasteboard.Name("com.snap.test.\(UUID().uuidString)"))
+    let result = try ClipboardFileCommand.writeFile(dummyFile.path, to: privatePasteboard)
+    XCTAssertTrue(result.ok)
+
+    let types = privatePasteboard.types ?? []
+    XCTAssertTrue(types.contains(.fileURL))
+    XCTAssertFalse(
+      types.contains(.string),
+      "clipboard-file must NEVER write public.utf8-plain-text to NSPasteboard"
+    )
+    XCTAssertFalse(
+      types.contains(NSPasteboard.PasteboardType("public.utf8-plain-text")),
+      "clipboard-file must NEVER write public.utf8-plain-text to NSPasteboard"
+    )
+  }
+
+  func testRecordCommandsAndConfigDecoding() throws {
+    let decoder = JSONDecoder()
+
+    let pause = try decoder.decode(RecordHelperCommand.self, from: Data(#"{"type":"pause"}"#.utf8))
+    XCTAssertEqual(pause, .pause)
+
+    let mic = try decoder.decode(RecordHelperCommand.self, from: Data(#"{"type":"set-mic-muted","muted":true}"#.utf8))
+    XCTAssertEqual(mic, .setMicMuted(true))
+
+    let sys = try decoder.decode(RecordHelperCommand.self, from: Data(#"{"type":"set-sys-audio-muted","muted":false}"#.utf8))
+    XCTAssertEqual(sys, .setSysAudioMuted(false))
+
+    let excl1 = try decoder.decode(RecordHelperCommand.self, from: Data(#"{"type":"update-exclusions","windowIds":[10,20]}"#.utf8))
+    XCTAssertEqual(excl1, .updateExclusions([10, 20]))
+
+    let excl2 = try decoder.decode(RecordHelperCommand.self, from: Data(#"{"cmd":"update-exclusions","excludeWindowIds":[30]}"#.utf8))
+    XCTAssertEqual(excl2, .updateExclusions([30]))
+
+    let cfgJson = """
+    {
+      "sessionId": "rec-1",
+      "outputPath": "/tmp/out.mp4",
+      "posterPath": "/tmp/poster.jpg",
+      "target": { "kind": "region", "displayId": 1, "localRect": { "x": 10, "y": 20, "width": 800, "height": 600 }, "scaleFactor": 2 },
+      "excludeWindowIds": [101, 202],
+      "fps": 60,
+      "captureSystemAudio": true,
+      "captureMicrophone": false,
+      "microphoneDeviceId": null,
+      "maxWidth": 3840,
+      "maxHeight": 2160
+    }
+    """
+    let cfg = try decoder.decode(RecordHelperConfig.self, from: Data(cfgJson.utf8))
+    XCTAssertEqual(cfg.sessionId, "rec-1")
+    XCTAssertEqual(cfg.fps, 60)
+    XCTAssertEqual(cfg.excludeWindowIds, [101, 202])
+  }
+
+  func testOrphanGuardTriggersExactlyOnceOnStdinEOF() {
+    final class Box: @unchecked Sendable {
+      private let lock = NSLock()
+      private var values: [String] = []
+      func append(_ v: String) {
+        lock.withLock { values.append(v) }
+      }
+      func snapshot() -> [String] {
+        lock.withLock { values }
+      }
+    }
+
+    let box = Box()
+    let guardObj = OrphanGuard(parentPid: 1) { reason in
+      box.append(reason)
+    }
+    guardObj.notifyStdinEOF()
+    guardObj.notifyStdinEOF()
+    XCTAssertEqual(box.snapshot(), ["stdin-eof"])
+  }
+
+  func testAudioMixerResamplesMixesAndHotMutes() throws {
+    let mixer = AudioMixer(enableSystem: true, enableMic: true) { _, _ in }
+
+    // Create 44.1kHz mono Float32 mic buffer (0.2 amplitude sine)
+    let micSample = try makePcmSampleBuffer(sampleRate: 44_100, channels: 1, frameCount: 2205, amplitude: 0.25)
+    // Create 48kHz stereo Float32 system buffer (0.3 amplitude sine)
+    let sysSample = try makePcmSampleBuffer(sampleRate: 48_000, channels: 2, frameCount: 2400, amplitude: 0.30)
+
+    mixer.ingest(sampleBuffer: micSample, source: .microphone)
+    mixer.ingest(sampleBuffer: sysSample, source: .system)
+
+    let levels = mixer.currentLevels()
+    XCTAssertGreaterThan(levels.micRms, 0.05)
+    XCTAssertGreaterThan(levels.sysRms, 0.05)
+
+    let drained = mixer.drainMixedSampleBuffers(upToElapsedSeconds: 0.04)
+    XCTAssertEqual(drained.count, 2) // 2 x 20ms chunks = 40ms
+    XCTAssertEqual(CMSampleBufferGetNumSamples(drained[0]), AudioMixer.chunkFrames)
+
+    mixer.setMicMuted(true)
+    let afterMute = mixer.currentLevels()
+    XCTAssertEqual(afterMute.micRms, 0.0, accuracy: 0.0001)
+    XCTAssertGreaterThan(afterMute.sysRms, 0.05)
+  }
+
+  func testVideoOnlySegmentedFmp4WorksCleanly() async throws {
+    let url = tempDir.appendingPathComponent("video-only-fmp4.mp4")
+    let sink = try FragmentedMp4FileSink(outputURL: url)
+    let writer = AVAssetWriter(contentType: .mpeg4Movie)
+    writer.outputFileTypeProfile = .mpeg4AppleHLS
+    writer.preferredOutputSegmentInterval = CMTime(seconds: 0.5, preferredTimescale: 600)
+    writer.initialSegmentStartTime = .zero
+    writer.delegate = sink
+
+    let videoInput = AVAssetWriterInput(
+      mediaType: .video,
+      outputSettings: EncodingMath.videoOutputSettings(width: 160, height: 120, fps: 30, bitrate: 2_000_000)
+    )
+    videoInput.expectsMediaDataInRealTime = false
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+      assetWriterInput: videoInput,
+      sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: 160,
+        kCVPixelBufferHeightKey as String: 120,
+      ]
+    )
+    writer.add(videoInput)
+    XCTAssertTrue(writer.startWriting())
+    writer.startSession(atSourceTime: .zero)
+
+    let pb = try makeSolidBGRA(width: 160, height: 120, b: 80, g: 160, r: 220)
+    for i in 0..<36 {
+      while !videoInput.isReadyForMoreMediaData {
+        try await Task.sleep(nanoseconds: 2_000_000)
+      }
+      XCTAssertTrue(adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(i), timescale: 30)))
+    }
+    videoInput.markAsFinished()
+    await writer.finishWriting()
+    sink.close()
+
+    XCTAssertEqual(writer.status, .completed, "Video-only writer error: \(writer.error?.localizedDescription ?? "none")")
+    let scan = try IsoBmffScanner.scan(fileURL: url)
+    XCTAssertTrue(scan.recoverable)
+    XCTAssertTrue(scan.hasFtyp)
+    XCTAssertTrue(scan.hasMoov)
+    XCTAssertGreaterThanOrEqual(scan.completeFragmentCount, 2)
+  }
+
+  private func makePcmSampleBuffer(
+    sampleRate: Double,
+    channels: Int,
+    frameCount: Int,
+    amplitude: Float
+  ) throws -> CMSampleBuffer {
+    var asbd = AudioStreamBasicDescription(
+      mSampleRate: sampleRate,
+      mFormatID: kAudioFormatLinearPCM,
+      mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+      mBytesPerPacket: UInt32(channels * 4),
+      mFramesPerPacket: 1,
+      mBytesPerFrame: UInt32(channels * 4),
+      mChannelsPerFrame: UInt32(channels),
+      mBitsPerChannel: 32,
+      mReserved: 0
+    )
+    var formatDesc: CMAudioFormatDescription?
+    CMAudioFormatDescriptionCreate(
+      allocator: kCFAllocatorDefault,
+      asbd: &asbd,
+      layoutSize: 0,
+      layout: nil,
+      magicCookieSize: 0,
+      magicCookie: nil,
+      extensions: nil,
+      formatDescriptionOut: &formatDesc
+    )
+    guard let desc = formatDesc else {
+      throw NSError(domain: "SnapHelperTests", code: 10)
+    }
+    var samples = [Float](repeating: 0, count: frameCount * channels)
+    for f in 0..<frameCount {
+      let v = Float(sin(2.0 * Double.pi * 440.0 * Double(f) / sampleRate)) * amplitude
+      for ch in 0..<channels {
+        samples[f * channels + ch] = v
+      }
+    }
+    let byteCount = samples.count * MemoryLayout<Float>.size
+    var block: CMBlockBuffer?
+    CMBlockBufferCreateWithMemoryBlock(
+      allocator: kCFAllocatorDefault,
+      memoryBlock: nil,
+      blockLength: byteCount,
+      blockAllocator: kCFAllocatorDefault,
+      customBlockSource: nil,
+      offsetToData: 0,
+      dataLength: byteCount,
+      flags: 0,
+      blockBufferOut: &block
+    )
+    guard let dataBuf = block else { throw NSError(domain: "SnapHelperTests", code: 11) }
+    samples.withUnsafeBytes { raw in
+      if let base = raw.baseAddress {
+        CMBlockBufferReplaceDataBytes(with: base, blockBuffer: dataBuf, offsetIntoDestination: 0, dataLength: byteCount)
+      }
+    }
+    var sbuf: CMSampleBuffer?
+    CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+      allocator: kCFAllocatorDefault,
+      dataBuffer: dataBuf,
+      formatDescription: desc,
+      sampleCount: frameCount,
+      presentationTimeStamp: .zero,
+      packetDescriptions: nil,
+      sampleBufferOut: &sbuf
+    )
+    guard let sampleBuffer = sbuf else { throw NSError(domain: "SnapHelperTests", code: 12) }
+    return sampleBuffer
+  }
+
+  // MARK: - Synthetic Test Asset Helpers
+
+  private func makeBox(type: String, payload: Data) -> Data {
+    var data = Data()
+    appendUInt32BE(&data, UInt32(8 + payload.count))
+    data.append(contentsOf: type.utf8.prefix(4))
+    data.append(payload)
+    return data
+  }
+
+  private func makeBox64(type: String, payload: Data) -> Data {
+    var data = Data()
+    appendUInt32BE(&data, 1)
+    data.append(contentsOf: type.utf8.prefix(4))
+    appendUInt64BE(&data, UInt64(16 + payload.count))
+    data.append(payload)
+    return data
+  }
+
+  private func appendUInt32BE(_ data: inout Data, _ val: UInt32) {
+    data.append(UInt8((val >> 24) & 0xFF))
+    data.append(UInt8((val >> 16) & 0xFF))
+    data.append(UInt8((val >> 8) & 0xFF))
+    data.append(UInt8(val & 0xFF))
+  }
+
+  private func appendUInt64BE(_ data: inout Data, _ val: UInt64) {
+    for shift in stride(from: 56, through: 0, by: -8) {
+      data.append(UInt8((val >> UInt64(shift)) & 0xFF))
+    }
+  }
+
+  private func makeGradientRGBA(width: Int, height: Int, phaseShift: Int = 0) -> [UInt8] {
+    var rgba = [UInt8](repeating: 255, count: width * height * 4)
+    for y in 0..<height {
+      for x in 0..<width {
+        let idx = (y * width + x) * 4
+        rgba[idx] = UInt8(((x * 255) / max(1, width - 1) + phaseShift) % 256)
+        rgba[idx + 1] = UInt8(((y * 255) / max(1, height - 1)) % 256)
+        rgba[idx + 2] = UInt8(((x + y) * 2 + phaseShift) % 256)
+        rgba[idx + 3] = 255
+      }
+    }
+    return rgba
+  }
+
+  private func paintRect(
+    _ rgba: inout [UInt8],
+    canvasWidth: Int,
+    left: Int,
+    top: Int,
+    rectW: Int,
+    rectH: Int,
+    r: UInt8,
+    g: UInt8,
+    b: UInt8
+  ) {
+    for y in top..<(top + rectH) {
+      for x in left..<(left + rectW) {
+        let idx = (y * canvasWidth + x) * 4
+        rgba[idx] = r
+        rgba[idx + 1] = g
+        rgba[idx + 2] = b
+        rgba[idx + 3] = 255
+      }
+    }
+  }
+
+  private func sampleCenterRGB(pngURL: URL) throws -> (r: Int, g: Int, b: Int) {
+    guard let src = CGImageSourceCreateWithURL(pngURL as CFURL, nil),
+          let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+    else {
+      throw NSError(domain: "SnapHelperTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to read PNG"])
+    }
+    let w = cgImg.width
+    let h = cgImg.height
+    var rgba = [UInt8](repeating: 0, count: w * h * 4)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+      data: &rgba,
+      width: w,
+      height: h,
+      bitsPerComponent: 8,
+      bytesPerRow: w * 4,
+      space: colorSpace,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+      throw NSError(domain: "SnapHelperTests", code: 2)
+    }
+    ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    let centerIdx = ((h / 2) * w + (w / 2)) * 4
+    return (Int(rgba[centerIdx]), Int(rgba[centerIdx + 1]), Int(rgba[centerIdx + 2]))
+  }
+
+  /// Generates a real offline fragmented MP4 (`ftyp + moov + (moof + mdat)+`, 8-bit H.264 High BT.709
+  /// + 48kHz Stereo AAC-LC) via `FragmentedMp4FileSink` with distinct color bands:
+  /// 0..0.5s RED, 0.5..1.0s GREEN, 1.0..1.5s BLUE.
+  private func generateSyntheticFragmentedMp4(
+    at url: URL,
+    width: Int,
+    height: Int,
+    fps: Int,
+    durationSeconds: Double
+  ) async throws {
+    let sink = try FragmentedMp4FileSink(outputURL: url)
+    let writer = AVAssetWriter(contentType: .mpeg4Movie)
+    writer.outputFileTypeProfile = .mpeg4AppleHLS
+    writer.preferredOutputSegmentInterval = CMTime(seconds: 0.5, preferredTimescale: 600)
+    writer.initialSegmentStartTime = .zero
+    writer.delegate = sink
+
+    let videoSettings = EncodingMath.videoOutputSettings(
+      width: width,
+      height: height,
+      fps: fps,
+      bitrate: 2_000_000
+    )
+    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+    videoInput.expectsMediaDataInRealTime = false
+
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+      assetWriterInput: videoInput,
+      sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: width,
+        kCVPixelBufferHeightKey as String: height,
+      ]
+    )
+
+    let audioInput = AVAssetWriterInput(
+      mediaType: .audio,
+      outputSettings: EncodingMath.audioOutputSettings(bitrate: 160_000)
+    )
+    audioInput.expectsMediaDataInRealTime = false
+
+    writer.add(videoInput)
+    writer.add(audioInput)
+    XCTAssertTrue(writer.startWriting())
+    writer.startSession(atSourceTime: .zero)
+
+    // Pre-build the 3 color pixel buffers (RED 0..0.5s, GREEN 0.5..1.0s, BLUE 1.0..1.5s)
+    let redPB = try makeSolidBGRA(width: width, height: height, b: 20, g: 20, r: 235)
+    let greenPB = try makeSolidBGRA(width: width, height: height, b: 20, g: 235, r: 20)
+    let bluePB = try makeSolidBGRA(width: width, height: height, b: 235, g: 20, r: 20)
+
+    // Write video and audio concurrently via requestMediaDataWhenReady so fragmented AVAssetWriter
+    // interleaves both tracks without ever stalling on one track waiting for the other!
+    let totalFrames = Int((durationSeconds * Double(fps)).rounded())
+    let sampleRate = 48_000
+    let chunkFrames = 960
+    let totalAudioFrames = Int(durationSeconds * Double(sampleRate))
+
+    var asbd = AudioStreamBasicDescription(
+      mSampleRate: Double(sampleRate),
+      mFormatID: kAudioFormatLinearPCM,
+      mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+      mBytesPerPacket: 8,
+      mFramesPerPacket: 1,
+      mBytesPerFrame: 8,
+      mChannelsPerFrame: 2,
+      mBitsPerChannel: 32,
+      mReserved: 0
+    )
+    var formatDesc: CMAudioFormatDescription?
+    CMAudioFormatDescriptionCreate(
+      allocator: kCFAllocatorDefault,
+      asbd: &asbd,
+      layoutSize: 0,
+      layout: nil,
+      magicCookieSize: 0,
+      magicCookie: nil,
+      extensions: nil,
+      formatDescriptionOut: &formatDesc
+    )
+    guard let audioDesc = formatDesc else {
+      XCTFail("Failed to create synthetic audio format description")
+      return
+    }
+
+    struct UncheckedBox<T>: @unchecked Sendable { let value: T }
+    let vInBox = UncheckedBox(value: videoInput)
+    let adaptorBox = UncheckedBox(value: adaptor)
+    let aInBox = UncheckedBox(value: audioInput)
+    let redBox = UncheckedBox(value: redPB)
+    let greenBox = UncheckedBox(value: greenPB)
+    let blueBox = UncheckedBox(value: bluePB)
+    let audioDescBox = UncheckedBox(value: audioDesc)
+
+    let group = DispatchGroup()
+    let vQueue = DispatchQueue(label: "com.snap.test.synth.video")
+    let aQueue = DispatchQueue(label: "com.snap.test.synth.audio")
+
+    var frameIdx = 0
+    var videoDone = false
+    group.enter()
+    videoInput.requestMediaDataWhenReady(on: vQueue) {
+      guard !videoDone else { return }
+      let vIn = vInBox.value
+      let ad = adaptorBox.value
+      while vIn.isReadyForMoreMediaData && frameIdx < totalFrames {
+        let tSec = Double(frameIdx) / Double(fps)
+        let pb: CVPixelBuffer
+        if tSec < 0.5 {
+          pb = redBox.value
+        } else if tSec < 1.0 {
+          pb = greenBox.value
+        } else {
+          pb = blueBox.value
+        }
+        let pts = CMTime(value: CMTimeValue(frameIdx), timescale: CMTimeScale(fps))
+        _ = ad.append(pb, withPresentationTime: pts)
+        frameIdx += 1
+      }
+      if frameIdx >= totalFrames {
+        videoDone = true
+        vIn.markAsFinished()
+        group.leave()
+      }
+    }
+
+    var writtenFrames = 0
+    var audioDone = false
+    group.enter()
+    audioInput.requestMediaDataWhenReady(on: aQueue) {
+      guard !audioDone else { return }
+      let aIn = aInBox.value
+      let desc = audioDescBox.value
+      while aIn.isReadyForMoreMediaData && writtenFrames < totalAudioFrames {
+        let count = min(chunkFrames, totalAudioFrames - writtenFrames)
+        var samples = [Float](repeating: 0, count: count * 2)
+        for i in 0..<count {
+          let phase = 2.0 * Double.pi * 440.0 * Double(writtenFrames + i) / Double(sampleRate)
+          let v = Float(sin(phase) * 0.25)
+          samples[i * 2] = v
+          samples[i * 2 + 1] = v
+        }
+        let byteCount = samples.count * MemoryLayout<Float>.size
+        var blockBuf: CMBlockBuffer?
+        CMBlockBufferCreateWithMemoryBlock(
+          allocator: kCFAllocatorDefault,
+          memoryBlock: nil,
+          blockLength: byteCount,
+          blockAllocator: kCFAllocatorDefault,
+          customBlockSource: nil,
+          offsetToData: 0,
+          dataLength: byteCount,
+          flags: 0,
+          blockBufferOut: &blockBuf
+        )
+        guard let block = blockBuf else { break }
+        samples.withUnsafeBytes { raw in
+          if let base = raw.baseAddress {
+            CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+          }
+        }
+        var sbuf: CMSampleBuffer?
+        let pts = CMTime(value: CMTimeValue(writtenFrames), timescale: CMTimeScale(sampleRate))
+        CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+          allocator: kCFAllocatorDefault,
+          dataBuffer: block,
+          formatDescription: desc,
+          sampleCount: count,
+          presentationTimeStamp: pts,
+          packetDescriptions: nil,
+          sampleBufferOut: &sbuf
+        )
+        if let sbuf {
+          _ = aIn.append(sbuf)
+        }
+        writtenFrames += count
+      }
+      if writtenFrames >= totalAudioFrames {
+        audioDone = true
+        aIn.markAsFinished()
+        group.leave()
+      }
+    }
+
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+        continuation.resume()
+      }
+    }
+
+    await writer.finishWriting()
+    sink.close()
+    XCTAssertEqual(writer.status, .completed, "Writer failed: \(writer.error?.localizedDescription ?? "none")")
+  }
+
+  private func makeSolidBGRA(
+    width: Int,
+    height: Int,
+    b: UInt8,
+    g: UInt8,
+    r: UInt8
+  ) throws -> CVPixelBuffer {
+    var pb: CVPixelBuffer?
+    let status = CVPixelBufferCreate(
+      kCFAllocatorDefault,
+      width,
+      height,
+      kCVPixelFormatType_32BGRA,
+      [
+        kCVPixelBufferCGImageCompatibilityKey: true,
+        kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+      ] as CFDictionary,
+      &pb
+    )
+    guard status == kCVReturnSuccess, let pixelBuffer = pb else {
+      throw NSError(domain: "SnapHelperTests", code: 3)
+    }
+    CVPixelBufferLockBaseAddress(pixelBuffer, [])
+    defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+    guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return pixelBuffer }
+    let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+    let ptr = base.assumingMemoryBound(to: UInt8.self)
+    for y in 0..<height {
+      let row = y * bytesPerRow
+      for x in 0..<width {
+        let p = row + x * 4
+        ptr[p] = b
+        ptr[p + 1] = g
+        ptr[p + 2] = r
+        ptr[p + 3] = 255
+      }
+    }
+    return pixelBuffer
+  }
+}

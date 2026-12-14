@@ -6,6 +6,8 @@
 node_modules/
 dist/
 out/
+apps/desktop/resources/bin/
+native/macos/SnapHelper/.build/
 
 # Environment & OS
 .env

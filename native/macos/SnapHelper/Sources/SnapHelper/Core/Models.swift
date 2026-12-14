@@ -1,0 +1,706 @@
+import Foundation
+
+// MARK: - Shared Geometry & I/O
+
+public struct RectPayload: Codable, Equatable, Sendable {
+  public let x: Double
+  public let y: Double
+  public let width: Double
+  public let height: Double
+
+  public init(x: Double, y: Double, width: Double, height: Double) {
+    self.x = x
+    self.y = y
+    self.width = width
+    self.height = height
+  }
+}
+
+public struct TimeRangeMs: Codable, Equatable, Sendable {
+  public let id: String?
+  public let startMs: Double
+  public let endMs: Double
+
+  public init(id: String? = nil, startMs: Double, endMs: Double) {
+    self.id = id
+    self.startMs = startMs
+    self.endMs = endMs
+  }
+}
+
+public final class ThreadSafeIO: @unchecked Sendable {
+  public static let shared = ThreadSafeIO()
+
+  private let stdoutLock = NSLock()
+  private let stderrLock = NSLock()
+  private let encoder: JSONEncoder
+
+  private init() {
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.withoutEscapingSlashes]
+    self.encoder = enc
+  }
+
+  public func writeStderr(_ message: String) {
+    stderrLock.lock()
+    defer { stderrLock.unlock() }
+    if let data = (message + "\n").data(using: .utf8) {
+      FileHandle.standardError.write(data)
+    }
+  }
+
+  public func emitJSON<T: Encodable>(_ value: T) throws {
+    stdoutLock.lock()
+    defer { stdoutLock.unlock() }
+    let data = try encoder.encode(value)
+    FileHandle.standardOutput.write(data)
+    fflush(stdout)
+  }
+
+  public func emitNDJSON<T: Encodable>(_ value: T) {
+    stdoutLock.lock()
+    defer { stdoutLock.unlock() }
+    do {
+      var data = try encoder.encode(value)
+      data.append(0x0A)
+      FileHandle.standardOutput.write(data)
+      fflush(stdout)
+    } catch {
+      writeStderr("Failed to encode NDJSON: \(error.localizedDescription)")
+    }
+  }
+}
+
+// MARK: - 1. Windows
+
+public struct WindowTargetPayload: Codable, Equatable, Sendable {
+  public let windowId: Int
+  public let appName: String
+  public let title: String
+  public let bounds: RectPayload
+
+  public init(windowId: Int, appName: String, title: String, bounds: RectPayload) {
+    self.windowId = windowId
+    self.appName = appName
+    self.title = title
+    self.bounds = bounds
+  }
+}
+
+// MARK: - 2. OCR
+
+public struct OcrLinePayload: Codable, Equatable, Sendable {
+  public let text: String
+  public let box: RectPayload
+  public let confidence: Double
+
+  public init(text: String, box: RectPayload, confidence: Double) {
+    self.text = text
+    self.box = box
+    self.confidence = confidence
+  }
+}
+
+public struct OcrResponsePayload: Codable, Equatable, Sendable {
+  public let lines: [OcrLinePayload]
+
+  public init(lines: [OcrLinePayload]) {
+    self.lines = lines
+  }
+}
+
+// MARK: - 3. Devices
+
+public struct AudioDevicePayload: Codable, Equatable, Sendable {
+  public let id: String
+  public let name: String
+  public let isDefault: Bool
+  public let isBuiltIn: Bool
+
+  public init(id: String, name: String, isDefault: Bool, isBuiltIn: Bool) {
+    self.id = id
+    self.name = name
+    self.isDefault = isDefault
+    self.isBuiltIn = isBuiltIn
+  }
+}
+
+public struct AudioDevicesResponsePayload: Codable, Equatable, Sendable {
+  public let inputs: [AudioDevicePayload]
+  public let outputs: [AudioDevicePayload]
+  public let echoRisk: Bool
+
+  public init(inputs: [AudioDevicePayload], outputs: [AudioDevicePayload], echoRisk: Bool) {
+    self.inputs = inputs
+    self.outputs = outputs
+    self.echoRisk = echoRisk
+  }
+}
+
+// MARK: - 4. Permissions
+
+public struct PermissionsResponsePayload: Codable, Equatable, Sendable {
+  public let screen: String
+  public let microphone: String
+  public let macOsVersion: String
+  public let supportsSystemAudio: Bool
+  public let supportsNativeMicrophone: Bool
+
+  public init(
+    screen: String,
+    microphone: String,
+    macOsVersion: String,
+    supportsSystemAudio: Bool,
+    supportsNativeMicrophone: Bool
+  ) {
+    self.screen = screen
+    self.microphone = microphone
+    self.macOsVersion = macOsVersion
+    self.supportsSystemAudio = supportsSystemAudio
+    self.supportsNativeMicrophone = supportsNativeMicrophone
+  }
+}
+
+// MARK: - 5. Clipboard File
+
+public struct ClipboardFileResponsePayload: Codable, Equatable, Sendable {
+  public let ok: Bool
+
+  public init(ok: Bool) {
+    self.ok = ok
+  }
+}
+
+// MARK: - 6. Record Config, Stdin Commands, Stdout Events
+
+public enum RecordTargetConfig: Codable, Equatable, Sendable {
+  case region(displayId: UInt32, localRect: RectPayload, scaleFactor: Double)
+  case fullscreen(displayId: UInt32, scaleFactor: Double)
+  case window(windowId: UInt32, displayId: UInt32?, scaleFactor: Double)
+
+  private enum CodingKeys: String, CodingKey {
+    case kind
+    case displayId
+    case localRect
+    case scaleFactor
+    case windowId
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let kind = try container.decode(String.self, forKey: .kind)
+    switch kind {
+    case "region":
+      let displayId = try container.decode(UInt32.self, forKey: .displayId)
+      let localRect = try container.decode(RectPayload.self, forKey: .localRect)
+      let scaleFactor = try container.decodeIfPresent(Double.self, forKey: .scaleFactor) ?? 2.0
+      self = .region(displayId: displayId, localRect: localRect, scaleFactor: scaleFactor)
+    case "fullscreen":
+      let displayId = try container.decode(UInt32.self, forKey: .displayId)
+      let scaleFactor = try container.decodeIfPresent(Double.self, forKey: .scaleFactor) ?? 2.0
+      self = .fullscreen(displayId: displayId, scaleFactor: scaleFactor)
+    case "window":
+      let windowId = try container.decode(UInt32.self, forKey: .windowId)
+      let displayId = try container.decodeIfPresent(UInt32.self, forKey: .displayId)
+      let scaleFactor = try container.decodeIfPresent(Double.self, forKey: .scaleFactor) ?? 2.0
+      self = .window(windowId: windowId, displayId: displayId, scaleFactor: scaleFactor)
+    default:
+      throw DecodingError.dataCorruptedError(
+        forKey: .kind,
+        in: container,
+        debugDescription: "Unknown record target kind: \(kind)"
+      )
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    switch self {
+    case let .region(displayId, localRect, scaleFactor):
+      try container.encode("region", forKey: .kind)
+      try container.encode(displayId, forKey: .displayId)
+      try container.encode(localRect, forKey: .localRect)
+      try container.encode(scaleFactor, forKey: .scaleFactor)
+    case let .fullscreen(displayId, scaleFactor):
+      try container.encode("fullscreen", forKey: .kind)
+      try container.encode(displayId, forKey: .displayId)
+      try container.encode(scaleFactor, forKey: .scaleFactor)
+    case let .window(windowId, displayId, scaleFactor):
+      try container.encode("window", forKey: .kind)
+      try container.encode(windowId, forKey: .windowId)
+      try container.encodeIfPresent(displayId, forKey: .displayId)
+      try container.encode(scaleFactor, forKey: .scaleFactor)
+    }
+  }
+}
+
+public struct RecordHelperConfig: Codable, Equatable, Sendable {
+  public let sessionId: String
+  public let outputPath: String
+  public let posterPath: String
+  public let target: RecordTargetConfig
+  public let excludeWindowIds: [UInt32]
+  public let fps: Int
+  public let captureSystemAudio: Bool
+  public let captureMicrophone: Bool
+  public let microphoneDeviceId: String?
+  public let maxWidth: Int
+  public let maxHeight: Int
+
+  private enum CodingKeys: String, CodingKey {
+    case sessionId
+    case outputPath
+    case posterPath
+    case target
+    case excludeWindowIds
+    case fps
+    case captureSystemAudio
+    case captureMicrophone
+    case microphoneDeviceId
+    case maxWidth
+    case maxHeight
+  }
+
+  public init(
+    sessionId: String,
+    outputPath: String,
+    posterPath: String,
+    target: RecordTargetConfig,
+    excludeWindowIds: [UInt32] = [],
+    fps: Int = 30,
+    captureSystemAudio: Bool = false,
+    captureMicrophone: Bool = false,
+    microphoneDeviceId: String? = nil,
+    maxWidth: Int = 3840,
+    maxHeight: Int = 2160
+  ) {
+    self.sessionId = sessionId
+    self.outputPath = outputPath
+    self.posterPath = posterPath
+    self.target = target
+    self.excludeWindowIds = excludeWindowIds
+    self.fps = fps == 60 ? 60 : 30
+    self.captureSystemAudio = captureSystemAudio
+    self.captureMicrophone = captureMicrophone
+    self.microphoneDeviceId = microphoneDeviceId
+    self.maxWidth = maxWidth
+    self.maxHeight = maxHeight
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.sessionId = try c.decode(String.self, forKey: .sessionId)
+    self.outputPath = try c.decode(String.self, forKey: .outputPath)
+    self.posterPath = try c.decode(String.self, forKey: .posterPath)
+    self.target = try c.decode(RecordTargetConfig.self, forKey: .target)
+    self.excludeWindowIds = try c.decodeIfPresent([UInt32].self, forKey: .excludeWindowIds) ?? []
+    let rawFps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 30
+    self.fps = rawFps >= 45 ? 60 : 30
+    self.captureSystemAudio = try c.decodeIfPresent(Bool.self, forKey: .captureSystemAudio) ?? false
+    self.captureMicrophone = try c.decodeIfPresent(Bool.self, forKey: .captureMicrophone) ?? false
+    self.microphoneDeviceId = try c.decodeIfPresent(String.self, forKey: .microphoneDeviceId)
+    self.maxWidth = try c.decodeIfPresent(Int.self, forKey: .maxWidth) ?? 3840
+    self.maxHeight = try c.decodeIfPresent(Int.self, forKey: .maxHeight) ?? 2160
+  }
+}
+
+public enum RecordHelperCommand: Decodable, Equatable, Sendable {
+  case pause
+  case resume
+  case setMicMuted(Bool)
+  case setSysAudioMuted(Bool)
+  case updateExclusions([UInt32])
+  case stop
+  case abort
+
+  private enum CodingKeys: String, CodingKey {
+    case type
+    case cmd
+    case muted
+    case windowIds
+    case excludeWindowIds
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let kind: String
+    if let t = try c.decodeIfPresent(String.self, forKey: .type) {
+      kind = t
+    } else if let cmd = try c.decodeIfPresent(String.self, forKey: .cmd) {
+      kind = cmd
+    } else {
+      throw DecodingError.keyNotFound(
+        CodingKeys.type,
+        DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Missing command type")
+      )
+    }
+
+    switch kind {
+    case "pause":
+      self = .pause
+    case "resume":
+      self = .resume
+    case "set-mic-muted":
+      let muted = try c.decode(Bool.self, forKey: .muted)
+      self = .setMicMuted(muted)
+    case "set-sys-audio-muted":
+      let muted = try c.decode(Bool.self, forKey: .muted)
+      self = .setSysAudioMuted(muted)
+    case "update-exclusions":
+      if let ids = try c.decodeIfPresent([UInt32].self, forKey: .windowIds) {
+        self = .updateExclusions(ids)
+      } else if let ids = try c.decodeIfPresent([UInt32].self, forKey: .excludeWindowIds) {
+        self = .updateExclusions(ids)
+      } else {
+        self = .updateExclusions([])
+      }
+    case "stop":
+      self = .stop
+    case "abort":
+      self = .abort
+    default:
+      throw DecodingError.dataCorruptedError(
+        forKey: .type,
+        in: c,
+        debugDescription: "Unknown record command: \(kind)"
+      )
+    }
+  }
+}
+
+public struct RecordEventPayload: Encodable, Sendable {
+  public let type: String
+  public let sessionId: String?
+  public let outputPath: String?
+  public let posterPath: String?
+  public let width: Int?
+  public let height: Int?
+  public let fps: Int?
+  public let codec: String?
+  public let hasSystemAudio: Bool?
+  public let hasMicAudio: Bool?
+  public let elapsedMs: Int?
+  public let durationMs: Int?
+  public let micRms: Double?
+  public let sysRms: Double?
+  public let bytesWritten: Int64?
+  public let sizeBytes: Int64?
+  public let windowId: UInt32?
+  public let code: String?
+  public let message: String?
+  public let aborted: Bool?
+
+  private init(
+    type: String,
+    sessionId: String? = nil,
+    outputPath: String? = nil,
+    posterPath: String? = nil,
+    width: Int? = nil,
+    height: Int? = nil,
+    fps: Int? = nil,
+    codec: String? = nil,
+    hasSystemAudio: Bool? = nil,
+    hasMicAudio: Bool? = nil,
+    elapsedMs: Int? = nil,
+    durationMs: Int? = nil,
+    micRms: Double? = nil,
+    sysRms: Double? = nil,
+    bytesWritten: Int64? = nil,
+    sizeBytes: Int64? = nil,
+    windowId: UInt32? = nil,
+    code: String? = nil,
+    message: String? = nil,
+    aborted: Bool? = nil
+  ) {
+    self.type = type
+    self.sessionId = sessionId
+    self.outputPath = outputPath
+    self.posterPath = posterPath
+    self.width = width
+    self.height = height
+    self.fps = fps
+    self.codec = codec
+    self.hasSystemAudio = hasSystemAudio
+    self.hasMicAudio = hasMicAudio
+    self.elapsedMs = elapsedMs
+    self.durationMs = durationMs
+    self.micRms = micRms
+    self.sysRms = sysRms
+    self.bytesWritten = bytesWritten
+    self.sizeBytes = sizeBytes
+    self.windowId = windowId
+    self.code = code
+    self.message = message
+    self.aborted = aborted
+  }
+
+  public static func started(
+    sessionId: String,
+    width: Int,
+    height: Int,
+    fps: Int,
+    codec: String = "h264",
+    hasSystemAudio: Bool,
+    hasMicAudio: Bool
+  ) -> RecordEventPayload {
+    RecordEventPayload(
+      type: "started",
+      sessionId: sessionId,
+      width: width,
+      height: height,
+      fps: fps,
+      codec: codec,
+      hasSystemAudio: hasSystemAudio,
+      hasMicAudio: hasMicAudio
+    )
+  }
+
+  public static func meter(
+    elapsedMs: Int,
+    micRms: Double,
+    sysRms: Double,
+    bytesWritten: Int64
+  ) -> RecordEventPayload {
+    RecordEventPayload(
+      type: "meter",
+      elapsedMs: max(0, elapsedMs),
+      micRms: clampFinite01(micRms),
+      sysRms: clampFinite01(sysRms),
+      bytesWritten: max(0, bytesWritten)
+    )
+  }
+
+  public static func paused(elapsedMs: Int) -> RecordEventPayload {
+    RecordEventPayload(type: "paused", elapsedMs: max(0, elapsedMs))
+  }
+
+  public static func resumed(elapsedMs: Int) -> RecordEventPayload {
+    RecordEventPayload(type: "resumed", elapsedMs: max(0, elapsedMs))
+  }
+
+  public static func spaceChanged() -> RecordEventPayload {
+    RecordEventPayload(type: "space-changed")
+  }
+
+  public static func audioWarning(code: String, message: String) -> RecordEventPayload {
+    RecordEventPayload(type: "audio-warning", code: code, message: message)
+  }
+
+  public static func targetClosed(windowId: UInt32) -> RecordEventPayload {
+    RecordEventPayload(type: "target-closed", windowId: windowId)
+  }
+
+  public static func permissionRevoked(message: String) -> RecordEventPayload {
+    RecordEventPayload(type: "permission-revoked", message: message)
+  }
+
+  public static func stopped(
+    sessionId: String,
+    outputPath: String,
+    posterPath: String,
+    durationMs: Int,
+    width: Int,
+    height: Int,
+    fps: Int,
+    codec: String = "h264",
+    sizeBytes: Int64,
+    hasSystemAudio: Bool,
+    hasMicAudio: Bool,
+    aborted: Bool
+  ) -> RecordEventPayload {
+    RecordEventPayload(
+      type: "stopped",
+      sessionId: sessionId,
+      outputPath: outputPath,
+      posterPath: posterPath,
+      width: width,
+      height: height,
+      fps: fps,
+      codec: codec,
+      hasSystemAudio: hasSystemAudio,
+      hasMicAudio: hasMicAudio,
+      durationMs: max(0, durationMs),
+      sizeBytes: max(0, sizeBytes),
+      aborted: aborted
+    )
+  }
+
+  public static func error(code: String, message: String) -> RecordEventPayload {
+    RecordEventPayload(type: "error", code: code, message: message)
+  }
+}
+
+// MARK: - 7. Recover
+
+public struct RecoverResponsePayload: Codable, Equatable, Sendable {
+  public let ok: Bool
+  public let recovered: Bool
+  public let durationMs: Int?
+  public let width: Int?
+  public let height: Int?
+  public let sizeBytes: Int64?
+  public let reason: String?
+
+  public init(
+    ok: Bool = true,
+    recovered: Bool,
+    durationMs: Int? = nil,
+    width: Int? = nil,
+    height: Int? = nil,
+    sizeBytes: Int64? = nil,
+    reason: String? = nil
+  ) {
+    self.ok = ok
+    self.recovered = recovered
+    self.durationMs = durationMs
+    self.width = width
+    self.height = height
+    self.sizeBytes = sizeBytes
+    self.reason = reason
+  }
+}
+
+// MARK: - 8. Transcode
+
+public enum TranscodeFormat: String, Codable, Equatable, Sendable {
+  case faststartRemux = "faststart-remux"
+  case mp4Original = "mp4-original"
+  case mp4Pr10mb = "mp4-pr-10mb"
+  case gifCompact = "gif-compact"
+}
+
+public struct TranscodeHelperConfig: Codable, Equatable, Sendable {
+  public let inputPath: String
+  public let outputPath: String
+  public let posterPath: String?
+  public let format: TranscodeFormat
+  public let trim: TimeRangeMs?
+  public let cutSegments: [TimeRangeMs]?
+  public let muteAudio: Bool?
+  public let gifMaxWidth: Int?
+  public let gifFps: Int?
+  public let prMaxBytes: Int?
+
+  public init(
+    inputPath: String,
+    outputPath: String,
+    posterPath: String? = nil,
+    format: TranscodeFormat,
+    trim: TimeRangeMs? = nil,
+    cutSegments: [TimeRangeMs]? = nil,
+    muteAudio: Bool? = nil,
+    gifMaxWidth: Int? = nil,
+    gifFps: Int? = nil,
+    prMaxBytes: Int? = nil
+  ) {
+    self.inputPath = inputPath
+    self.outputPath = outputPath
+    self.posterPath = posterPath
+    self.format = format
+    self.trim = trim
+    self.cutSegments = cutSegments
+    self.muteAudio = muteAudio
+    self.gifMaxWidth = gifMaxWidth
+    self.gifFps = gifFps
+    self.prMaxBytes = prMaxBytes
+  }
+}
+
+public struct TranscodeEventPayload: Encodable, Sendable {
+  public let type: String
+  public let progress: Double?
+  public let stage: String?
+  public let outputPath: String?
+  public let posterPath: String?
+  public let durationMs: Int?
+  public let width: Int?
+  public let height: Int?
+  public let sizeBytes: Int64?
+  public let format: String?
+  public let code: String?
+  public let message: String?
+
+  public static func progress(_ value: Double, stage: String) -> TranscodeEventPayload {
+    TranscodeEventPayload(
+      type: "progress",
+      progress: clampFinite01(value),
+      stage: stage,
+      outputPath: nil,
+      posterPath: nil,
+      durationMs: nil,
+      width: nil,
+      height: nil,
+      sizeBytes: nil,
+      format: nil,
+      code: nil,
+      message: nil
+    )
+  }
+
+  public static func done(
+    outputPath: String,
+    posterPath: String?,
+    durationMs: Int,
+    width: Int,
+    height: Int,
+    sizeBytes: Int64,
+    format: TranscodeFormat
+  ) -> TranscodeEventPayload {
+    TranscodeEventPayload(
+      type: "done",
+      progress: nil,
+      stage: nil,
+      outputPath: outputPath,
+      posterPath: posterPath,
+      durationMs: max(0, durationMs),
+      width: width,
+      height: height,
+      sizeBytes: max(0, sizeBytes),
+      format: format.rawValue,
+      code: nil,
+      message: nil
+    )
+  }
+
+  public static func error(code: String, message: String) -> TranscodeEventPayload {
+    TranscodeEventPayload(
+      type: "error",
+      progress: nil,
+      stage: nil,
+      outputPath: nil,
+      posterPath: nil,
+      durationMs: nil,
+      width: nil,
+      height: nil,
+      sizeBytes: nil,
+      format: nil,
+      code: code,
+      message: message
+    )
+  }
+}
+
+// MARK: - 9. Extract Frame
+
+public struct ExtractFrameResponsePayload: Codable, Equatable, Sendable {
+  public let ok: Bool
+  public let outputPath: String
+  public let width: Int
+  public let height: Int
+
+  public init(ok: Bool = true, outputPath: String, width: Int, height: Int) {
+    self.ok = ok
+    self.outputPath = outputPath
+    self.width = width
+    self.height = height
+  }
+}
+
+// MARK: - Numeric Clamping
+
+public func clampFinite01(_ value: Double) -> Double {
+  guard value.isFinite else { return 0.0 }
+  if value < 0.0 { return 0.0 }
+  if value > 1.0 { return 1.0 }
+  return value
+}
