@@ -58,6 +58,9 @@ export function RecordingHudApp() {
   const [toasts, setToasts] = useState<readonly ActiveToast[]>([]);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [localDiscardConfirmUntilMs, setLocalDiscardConfirmUntilMs] = useState<number | null>(null);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 436,
+  );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [clockAnchor, setClockAnchor] = useState<{
     readonly elapsedMs: number;
@@ -164,6 +167,15 @@ export function RecordingHudApp() {
     }, 200);
     return () => window.clearInterval(id);
   }, [needsClockTick]);
+
+  // Track BrowserWindow innerWidth to switch cleanly between fullscreen compact pill and full region bar
+  useEffect(() => {
+    const handleResize = () => {
+      setViewportWidth(window.innerWidth);
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
 
   // Close overflow menu on Escape
   useEffect(() => {
@@ -275,6 +287,8 @@ export function RecordingHudApp() {
   const isPaused = phase === "paused";
   const isArranging = phase === "arranging";
   const isFinalizing = phase === "finalizing";
+  const isFullscreenCompact =
+    snapshot.target?.kind === "fullscreen" || (viewportWidth > 80 && viewportWidth < 360);
 
   const displayElapsedMs = isRecording
     ? clockAnchor.elapsedMs + Math.max(0, nowMs - clockAnchor.atMs)
@@ -293,7 +307,7 @@ export function RecordingHudApp() {
   return (
     <MotionProvider>
       <TooltipProvider delay={250}>
-        <div className="fixed inset-0 flex flex-col items-end gap-1.5 overflow-hidden bg-transparent p-1.5 select-none">
+        <div className="fixed inset-0 flex flex-col items-end gap-1 overflow-hidden bg-transparent p-1 select-none">
           {/* Sub-state 1: Arranging Desktop Windows Panel */}
           {isArranging ? (
             <div className="flex h-8 max-w-full items-center gap-1.5 rounded-xl bg-popover px-2 text-xs text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
@@ -335,7 +349,7 @@ export function RecordingHudApp() {
             </div>
           ) : null}
 
-          {/* Sub-state 2: Recording / Paused Island (Collapsed vs Expanded) */}
+          {/* Sub-state 2: Recording / Paused Island (Collapsed vs Fullscreen Compact vs Region Full) */}
           {isRecording || isPaused ? (
             snapshot.hudCollapsed ? (
               <button
@@ -350,7 +364,7 @@ export function RecordingHudApp() {
                   if (lastDragTravelRef.current >= DRAG_MOVE_THRESHOLD_PX) return;
                   void window.desktop?.recording.hudSetCollapsed(false);
                 }}
-                className="inline-flex h-6 min-w-[44px] cursor-grab items-center justify-center gap-1 rounded-lg bg-popover px-1.5 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)] active:cursor-grabbing"
+                className="inline-flex h-6 min-w-[54px] cursor-grab items-center justify-center gap-1 rounded-lg bg-popover px-1.5 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)] active:cursor-grabbing"
               >
                 <span
                   className={cn(
@@ -363,203 +377,222 @@ export function RecordingHudApp() {
                 </span>
               </button>
             ) : (
-              <div className="flex max-w-full flex-col items-end gap-1.5">
-                <div className="flex h-[30px] max-w-full items-center gap-1 rounded-xl bg-popover px-1.5 text-xs text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
-                  {/* High-Frequency Safe Zone */}
-                  <div
-                    role="presentation"
-                    title="拖动控制栏"
-                    onPointerDown={handleDragPointerDown}
-                    onPointerMove={handleDragPointerMove}
-                    onPointerUp={handleDragPointerEnd}
-                    onPointerCancel={handleDragPointerEnd}
-                    className="inline-flex h-6 w-3.5 shrink-0 cursor-grab items-center justify-center text-muted-foreground hover:text-foreground active:cursor-grabbing"
-                  >
-                    <GripVerticalIcon className="size-3" />
-                  </div>
-
-                  <LiveBeacon
-                    active={isRecording}
-                    tone={isRecording ? "destructive" : "warning"}
-                    className="mx-0.5 size-2"
-                  />
-
-                  <span className="min-w-[38px] font-mono text-[11px] font-medium text-foreground tabular-nums">
-                    {formatDurationClock(displayElapsedMs)}
-                  </span>
-
-                  {/* Audio Hot-Toggle + 2px Level Micro-Dots */}
-                  {snapshot.audio.captureMicrophone ? (
-                    <button
-                      type="button"
-                      title={snapshot.audio.micMuted ? "取消麦克风静音" : "静音麦克风"}
-                      aria-label={snapshot.audio.micMuted ? "取消麦克风静音" : "静音麦克风"}
-                      aria-pressed={snapshot.audio.micMuted}
-                      onClick={() => void window.desktop?.recording.toggleMicMute()}
-                      className={cn(
-                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted",
-                        snapshot.audio.micMuted
-                          ? "text-destructive"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {snapshot.audio.micMuted ? (
-                        <MicOffIcon className="size-3 shrink-0" />
-                      ) : (
-                        <MicIcon className="size-3 shrink-0" />
-                      )}
-                      <AudioLevelDot
-                        level={meter?.micRms ?? 0}
-                        muted={snapshot.audio.micMuted || isPaused}
-                      />
-                    </button>
-                  ) : null}
-
-                  {snapshot.audio.captureSystemAudio ? (
-                    <button
-                      type="button"
-                      title={snapshot.audio.sysAudioMuted ? "取消系统音静音" : "静音系统音"}
-                      aria-label={snapshot.audio.sysAudioMuted ? "取消系统音静音" : "静音系统音"}
-                      aria-pressed={snapshot.audio.sysAudioMuted}
-                      onClick={() => void window.desktop?.recording.toggleSysAudioMute()}
-                      className={cn(
-                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted",
-                        snapshot.audio.sysAudioMuted
-                          ? "text-destructive"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {snapshot.audio.sysAudioMuted ? (
-                        <VolumeXIcon className="size-3 shrink-0" />
-                      ) : (
-                        <Volume2Icon className="size-3 shrink-0" />
-                      )}
-                      <AudioLevelDot
-                        level={meter?.sysRms ?? 0}
-                        muted={snapshot.audio.sysAudioMuted || isPaused}
-                      />
-                    </button>
-                  ) : null}
-
-                  {/* Single-Window Privacy Badge */}
-                  {snapshot.target?.kind === "window" ? (
-                    <span
-                      title={`仅录主窗：${snapshot.targetAppName ?? snapshot.target.appName ?? "单窗"}`}
-                      className="inline-flex h-5 max-w-[74px] shrink-0 items-center gap-1 rounded-sm bg-muted px-1 text-[10px] text-muted-foreground"
-                    >
-                      <AppWindowIcon className="size-2.5 shrink-0" />
-                      <span className="min-w-0 truncate">
-                        {snapshot.targetAppName || snapshot.target.appName || "单窗"}
-                      </span>
-                    </span>
-                  ) : null}
-
-                  <Separator orientation="vertical" className="mx-0.5 h-3.5 shrink-0" />
-
-                  <button
-                    type="button"
-                    title={isPaused ? "继续录制 (⌃⇧K)" : "暂停录制 (⌃⇧K)"}
-                    aria-label={isPaused ? "继续录制" : "暂停录制"}
-                    onClick={() =>
-                      void (isPaused
-                        ? window.desktop?.recording.resume()
-                        : window.desktop?.recording.pause())
-                    }
-                    className={cn(
-                      "inline-flex size-5.5 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted",
-                      isPaused ? "text-warning" : "text-foreground",
-                    )}
-                  >
-                    {isPaused ? (
-                      <PlayIcon className="size-3 fill-current" />
-                    ) : (
-                      <PauseIcon className="size-3 fill-current" />
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    title="停止录制并保存 (⌃⇧V)"
-                    aria-label="停止录制"
-                    onClick={() => void window.desktop?.recording.stop()}
-                    className="inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md bg-destructive/15 px-1.5 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/25"
-                  >
-                    <SquareIcon className="size-2.5 shrink-0 fill-current" />
-                    <span>停止</span>
-                  </button>
-
-                  {/* Strict Divider isolating Low-Frequency Destructive Actions */}
-                  <Separator orientation="vertical" className="mx-0.5 h-3.5 shrink-0" />
-
-                  <button
-                    type="button"
-                    title="折叠为边角计时标"
-                    aria-label="折叠控制栏"
-                    onClick={() => {
-                      setOverflowOpen(false);
-                      void window.desktop?.recording.hudSetCollapsed(true);
-                    }}
-                    className="inline-flex size-5.5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                  >
-                    <Minimize2Icon className="size-3" />
-                  </button>
-
-                  <button
-                    type="button"
-                    title="更多操作（重录 / 放弃）"
-                    aria-label="更多操作"
-                    aria-expanded={overflowOpen}
-                    onClick={() => setOverflowOpen((prev) => !prev)}
-                    className={cn(
-                      "inline-flex size-5.5 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted",
-                      overflowOpen || discardConfirmActive
-                        ? "bg-muted text-foreground"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    <MoreHorizontalIcon className="size-3.5" />
-                  </button>
+              <div
+                className={cn(
+                  "flex h-[30px] max-w-full items-center rounded-xl bg-popover text-xs text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]",
+                  isFullscreenCompact ? "gap-0.5 px-1.5" : "gap-1 px-1.5",
+                )}
+              >
+                {/* High-Frequency Safe Zone */}
+                <div
+                  role="presentation"
+                  title="拖动控制栏"
+                  onPointerDown={handleDragPointerDown}
+                  onPointerMove={handleDragPointerMove}
+                  onPointerUp={handleDragPointerEnd}
+                  onPointerCancel={handleDragPointerEnd}
+                  className="inline-flex h-6 w-3 shrink-0 cursor-grab items-center justify-center text-muted-foreground hover:text-foreground active:cursor-grabbing"
+                >
+                  <GripVerticalIcon className="size-3" />
                 </div>
 
-                {/* Inline Non-Clipping Overflow Micro-Menu (Restart / Discard) */}
+                <LiveBeacon
+                  active={isRecording}
+                  tone={isRecording ? "destructive" : "warning"}
+                  className="mx-0.5 size-2"
+                />
+
+                <span className="min-w-[36px] font-mono text-[11px] font-medium text-foreground tabular-nums">
+                  {formatDurationClock(displayElapsedMs)}
+                </span>
+
+                {/* Region / Window Mode: Audio 2px Level Micro-Dots + Single-Window Badge (hidden in compact fullscreen pill or inline overflow) */}
+                {!isFullscreenCompact && !overflowOpen ? (
+                  <>
+                    {snapshot.audio.captureMicrophone ? (
+                      <button
+                        type="button"
+                        title={snapshot.audio.micMuted ? "取消麦克风静音" : "静音麦克风"}
+                        aria-label={snapshot.audio.micMuted ? "取消麦克风静音" : "静音麦克风"}
+                        aria-pressed={snapshot.audio.micMuted}
+                        onClick={() => void window.desktop?.recording.toggleMicMute()}
+                        className={cn(
+                          "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted",
+                          snapshot.audio.micMuted
+                            ? "text-destructive"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {snapshot.audio.micMuted ? (
+                          <MicOffIcon className="size-3 shrink-0" />
+                        ) : (
+                          <MicIcon className="size-3 shrink-0" />
+                        )}
+                        <AudioLevelDot
+                          level={meter?.micRms ?? 0}
+                          muted={snapshot.audio.micMuted || isPaused}
+                        />
+                      </button>
+                    ) : null}
+
+                    {snapshot.audio.captureSystemAudio ? (
+                      <button
+                        type="button"
+                        title={snapshot.audio.sysAudioMuted ? "取消系统音静音" : "静音系统音"}
+                        aria-label={snapshot.audio.sysAudioMuted ? "取消系统音静音" : "静音系统音"}
+                        aria-pressed={snapshot.audio.sysAudioMuted}
+                        onClick={() => void window.desktop?.recording.toggleSysAudioMute()}
+                        className={cn(
+                          "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted",
+                          snapshot.audio.sysAudioMuted
+                            ? "text-destructive"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {snapshot.audio.sysAudioMuted ? (
+                          <VolumeXIcon className="size-3 shrink-0" />
+                        ) : (
+                          <Volume2Icon className="size-3 shrink-0" />
+                        )}
+                        <AudioLevelDot
+                          level={meter?.sysRms ?? 0}
+                          muted={snapshot.audio.sysAudioMuted || isPaused}
+                        />
+                      </button>
+                    ) : null}
+
+                    {snapshot.target?.kind === "window" ? (
+                      <span
+                        title={`仅录主窗：${snapshot.targetAppName ?? snapshot.target.appName ?? "单窗"}`}
+                        className="inline-flex h-5 max-w-[74px] shrink-0 items-center gap-1 rounded-sm bg-muted px-1 text-[10px] text-muted-foreground"
+                      >
+                        <AppWindowIcon className="size-2.5 shrink-0" />
+                        <span className="min-w-0 truncate">
+                          {snapshot.targetAppName || snapshot.target.appName || "单窗"}
+                        </span>
+                      </span>
+                    ) : null}
+                  </>
+                ) : null}
+
+                <Separator orientation="vertical" className="mx-0.5 h-3.5 shrink-0" />
+
+                {/* Same-row Inline Overflow Swapper (strictly zero vertical overflow inside 40-44px HUD window) */}
                 {overflowOpen ? (
-                  <div
-                    role="menu"
-                    aria-label="录屏次级操作"
-                    className="flex items-center gap-1 rounded-lg bg-popover p-1 text-xs text-popover-foreground shadow-[var(--shadow-overlay)]"
-                  >
+                  <div role="menu" aria-label="录屏次级操作" className="flex items-center gap-0.5">
                     <button
                       type="button"
                       role="menuitem"
+                      title="重新录制"
                       onClick={() => {
                         setOverflowOpen(false);
                         void window.desktop?.recording.restart();
                       }}
-                      className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+                      className="inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
                     >
                       <RotateCcwIcon className="size-3 shrink-0" />
                       <span>重录</span>
                     </button>
 
-                    <Separator orientation="vertical" className="h-3.5 shrink-0" />
-
                     <button
                       type="button"
                       role="menuitem"
+                      title="放弃录屏 (⌃⇧X)"
                       onClick={() => void handleDiscardClick()}
                       className={cn(
-                        "inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-colors",
+                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors",
                         discardConfirmActive
                           ? "bg-destructive text-destructive-foreground"
                           : "text-destructive hover:bg-destructive/15",
                       )}
                     >
                       <Trash2Icon className="size-3 shrink-0" />
-                      <span>{discardConfirmActive ? "确认放弃" : "放弃"}</span>
-                      <Kbd className="bg-current/10 text-current">⌃⇧X</Kbd>
+                      <span>{discardConfirmActive ? "确认" : "放弃"}</span>
+                      {!isFullscreenCompact ? (
+                        <Kbd className="bg-current/10 text-current">⌃⇧X</Kbd>
+                      ) : null}
+                    </button>
+
+                    <button
+                      type="button"
+                      title="返回主控制栏"
+                      aria-label="关闭次级操作"
+                      onClick={() => setOverflowOpen(false)}
+                      className="inline-flex size-5.5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <XIcon className="size-3" />
                     </button>
                   </div>
-                ) : null}
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      title={isPaused ? "继续录制 (⌃⇧K)" : "暂停录制 (⌃⇧K)"}
+                      aria-label={isPaused ? "继续录制" : "暂停录制"}
+                      onClick={() =>
+                        void (isPaused
+                          ? window.desktop?.recording.resume()
+                          : window.desktop?.recording.pause())
+                      }
+                      className={cn(
+                        "inline-flex size-5.5 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted",
+                        isPaused ? "text-warning" : "text-foreground",
+                      )}
+                    >
+                      {isPaused ? (
+                        <PlayIcon className="size-3 fill-current" />
+                      ) : (
+                        <PauseIcon className="size-3 fill-current" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      title="停止录制并保存 (⌃⇧V)"
+                      aria-label="停止录制"
+                      onClick={() => void window.desktop?.recording.stop()}
+                      className={cn(
+                        "inline-flex h-5.5 shrink-0 items-center justify-center rounded-md bg-destructive/15 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/25",
+                        isFullscreenCompact ? "w-5.5" : "gap-1 px-1.5",
+                      )}
+                    >
+                      <SquareIcon className="size-2.5 shrink-0 fill-current" />
+                      {!isFullscreenCompact ? <span>停止</span> : null}
+                    </button>
+
+                    {/* Strict Divider isolating Low-Frequency Destructive Actions */}
+                    <Separator orientation="vertical" className="mx-0.5 h-3.5 shrink-0" />
+
+                    <button
+                      type="button"
+                      title="折叠为边角计时标"
+                      aria-label="折叠控制栏"
+                      onClick={() => {
+                        setOverflowOpen(false);
+                        void window.desktop?.recording.hudSetCollapsed(true);
+                      }}
+                      className="inline-flex size-5.5 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <Minimize2Icon className="size-3" />
+                    </button>
+
+                    <button
+                      type="button"
+                      title="更多操作（重录 / 放弃）"
+                      aria-label="更多操作"
+                      aria-expanded={overflowOpen}
+                      onClick={() => setOverflowOpen(true)}
+                      className={cn(
+                        "inline-flex size-5.5 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted",
+                        discardConfirmActive
+                          ? "bg-muted text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <MoreHorizontalIcon className="size-3.5" />
+                    </button>
+                  </>
+                )}
               </div>
             )
           ) : null}

@@ -291,6 +291,11 @@ export function OverlayApp() {
   const pendingMoveRef = useRef<Point | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
   const micTestActiveRef = useRef(false);
+  const micTestStartingRef = useRef(false);
+  const micTestRevisionRef = useRef(0);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micAudioCtxRef = useRef<AudioContext | null>(null);
+  const micRafRef = useRef<number | null>(null);
   const startingRecordingRef = useRef(false);
   const prepareRevisionRef = useRef(0);
 
@@ -334,6 +339,41 @@ export function OverlayApp() {
   openPopoverRef.current = openPopover;
   const recordingStateRef = useRef<RecordingStateSnapshot | null>(null);
   recordingStateRef.current = recordingState;
+  const audioDevicesRef = useRef<AudioDevicesSnapshot | null>(null);
+  audioDevicesRef.current = audioDevices;
+
+  const teardownLocalMicProbe = useCallback(() => {
+    if (micRafRef.current !== null) {
+      cancelAnimationFrame(micRafRef.current);
+      micRafRef.current = null;
+    }
+    if (micStreamRef.current) {
+      for (const track of micStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      micStreamRef.current = null;
+    }
+    if (micAudioCtxRef.current) {
+      const ctx = micAudioCtxRef.current;
+      micAudioCtxRef.current = null;
+      void ctx.close().catch(() => {
+        // Ignore AudioContext close error if already closed
+      });
+    }
+    setMicTestRms(0);
+  }, []);
+
+  const stopMicTestIfActive = useCallback(() => {
+    micTestRevisionRef.current += 1;
+    teardownLocalMicProbe();
+    const wasRunning = micTestActiveRef.current || micTestStartingRef.current;
+    micTestStartingRef.current = false;
+    micTestActiveRef.current = false;
+    setMicTestActive(false);
+    if (wasRunning) {
+      void window.desktop?.recording.testMicStop();
+    }
+  }, [teardownLocalMicProbe]);
 
   const updateSelection = useCallback((next: Rect | null) => {
     selectionRef.current = next;
@@ -382,10 +422,7 @@ export function OverlayApp() {
       window.clearTimeout(copiedHexTimerRef.current);
       copiedHexTimerRef.current = null;
     }
-    if (micTestActiveRef.current) {
-      micTestActiveRef.current = false;
-      void window.desktop?.recording.testMicStop();
-    }
+    stopMicTestIfActive();
     startingRecordingRef.current = false;
     setIsDragging(false);
     setCursorInside(false);
@@ -416,7 +453,7 @@ export function OverlayApp() {
       canvas.width = 0;
       canvas.height = 0;
     }
-  }, [releaseActivePointerCapture]);
+  }, [releaseActivePointerCapture, stopMicTestIfActive]);
 
   const updateLoupeAt = useCallback((point: Point, currentSession: OverlayPreparePayload) => {
     const backing = backingCanvasRef.current;
@@ -489,10 +526,7 @@ export function OverlayApp() {
       void (async () => {
         const motionMode = payload.intent === "motion";
         try {
-          if (micTestActiveRef.current) {
-            micTestActiveRef.current = false;
-            void desktop.recording.testMicStop();
-          }
+          stopMicTestIfActive();
 
           const canvas = backingCanvasRef.current;
           if (motionMode || !payload.imageUrl) {
@@ -617,27 +651,29 @@ export function OverlayApp() {
               .then((state) => {
                 if (prepareRevisionRef.current !== prepareRev) return;
                 setRecordingState(state);
-                const pending = state.pendingSelection;
-                if (
-                  validInitSelection &&
-                  pending &&
-                  pending.kind === "window" &&
-                  pending.displayId === payload.displayId
-                ) {
-                  const matched = payload.windows.find((w) => w.windowId === pending.windowId);
-                  const restoredWindow: WindowSnapTarget = matched
-                    ? {
-                        ...matched,
-                        bounds: clampRectToBounds(matched.bounds, bounds),
-                      }
-                    : {
-                        windowId: pending.windowId,
-                        appName: pending.appName ?? state.targetAppName ?? "",
-                        title: pending.windowTitle ?? state.targetWindowTitle ?? "",
-                        bounds: validInitSelection,
-                      };
-                  setSnappedWindow(restoredWindow);
-                  setRecordingTargetKind("window");
+                const restoredTarget = state.target ?? state.pendingSelection;
+                if (restoredTarget && restoredTarget.displayId === payload.displayId) {
+                  if (restoredTarget.kind === "window" && validInitSelection) {
+                    const matched = payload.windows.find(
+                      (w) => w.windowId === restoredTarget.windowId,
+                    );
+                    const restoredWindow: WindowSnapTarget = matched
+                      ? {
+                          ...matched,
+                          bounds: clampRectToBounds(matched.bounds, bounds),
+                        }
+                      : {
+                          windowId: restoredTarget.windowId,
+                          appName: restoredTarget.appName ?? state.targetAppName ?? "",
+                          title: restoredTarget.windowTitle ?? state.targetWindowTitle ?? "",
+                          bounds: validInitSelection,
+                        };
+                    setSnappedWindow(restoredWindow);
+                    setRecordingTargetKind("window");
+                  } else if (restoredTarget.kind === "fullscreen") {
+                    setSnappedWindow(null);
+                    setRecordingTargetKind("fullscreen");
+                  }
                 }
               })
               .catch(() => {
@@ -674,16 +710,16 @@ export function OverlayApp() {
 
     const unsubRecState = desktop.recording.onStateChanged((snapshot) => {
       setRecordingState(snapshot);
-      const nextMicTest = Boolean(snapshot.micTestActive);
-      if (!nextMicTest && micTestActiveRef.current) {
+      if (snapshot.micTestActive === false && micTestActiveRef.current) {
+        micTestRevisionRef.current += 1;
+        teardownLocalMicProbe();
         micTestActiveRef.current = false;
         setMicTestActive(false);
-        setMicTestRms(0);
       }
     });
 
     const unsubMeter = desktop.recording.onMeter((meter) => {
-      if (micTestActiveRef.current) {
+      if (micTestActiveRef.current && !micStreamRef.current) {
         setMicTestRms(meter.micRms);
       }
     });
@@ -693,10 +729,7 @@ export function OverlayApp() {
       unsubReset();
       unsubRecState();
       unsubMeter();
-      if (micTestActiveRef.current) {
-        micTestActiveRef.current = false;
-        void desktop.recording.testMicStop();
-      }
+      stopMicTestIfActive();
       if (copiedHexTimerRef.current !== null) {
         window.clearTimeout(copiedHexTimerRef.current);
       }
@@ -707,7 +740,7 @@ export function OverlayApp() {
         cancelAnimationFrame(moveRafRef.current);
       }
     };
-  }, [resetOverlay]);
+  }, [resetOverlay, stopMicTestIfActive, teardownLocalMicProbe]);
 
   useEffect(() => {
     if (!session || !session.isFocusedDisplay || session.intent === "motion") return;
@@ -776,14 +809,6 @@ export function OverlayApp() {
     [session, snappedWindow],
   );
 
-  const stopMicTestIfActive = useCallback(() => {
-    if (!micTestActiveRef.current) return;
-    micTestActiveRef.current = false;
-    setMicTestActive(false);
-    setMicTestRms(0);
-    void window.desktop?.recording.testMicStop();
-  }, []);
-
   const updateRecordingPrefs = useCallback(
     (patch: Partial<RecordingPreferences>) => {
       if (patch.format === "gif") {
@@ -791,6 +816,8 @@ export function OverlayApp() {
         if (openPopoverRef.current === "mic") {
           setOpenPopover(null);
         }
+      } else if (patch.microphoneDeviceId !== undefined && micTestActiveRef.current) {
+        stopMicTestIfActive();
       }
       setRecordingPrefs((prev) => {
         const next = { ...prev, ...patch };
@@ -832,19 +859,150 @@ export function OverlayApp() {
   const handleToggleMicTest = useCallback(async () => {
     const desktop = window.desktop;
     if (!desktop) return;
-    if (micTestActiveRef.current) {
+    if (micTestActiveRef.current || micTestStartingRef.current) {
       stopMicTestIfActive();
       return;
     }
+
+    const rev = ++micTestRevisionRef.current;
+    micTestStartingRef.current = true;
     setMicTestError(null);
-    const res = await desktop.recording.testMicStart(recordingPrefsRef.current.microphoneDeviceId);
-    if (res.ok) {
-      micTestActiveRef.current = true;
-      setMicTestActive(true);
-    } else {
+    const selectedId = recordingPrefsRef.current.microphoneDeviceId;
+    const res = await desktop.recording.testMicStart(selectedId);
+    if (micTestRevisionRef.current !== rev) {
+      micTestStartingRef.current = false;
+      if (res.ok) {
+        void desktop.recording.testMicStop();
+      }
+      return;
+    }
+    if (!res.ok) {
+      micTestStartingRef.current = false;
       micTestActiveRef.current = false;
       setMicTestActive(false);
       setMicTestError(res.error ?? "麦克风测试启动失败，请检查麦克风权限。");
+      return;
+    }
+
+    micTestStartingRef.current = false;
+    micTestActiveRef.current = true;
+    setMicTestActive(true);
+
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices || typeof mediaDevices.getUserMedia !== "function") {
+      stopMicTestIfActive();
+      setMicTestError("当前运行环境不支持麦克风实时采样");
+      return;
+    }
+
+    try {
+      let matchedBrowserDeviceId: string | null = null;
+      if (selectedId && typeof mediaDevices.enumerateDevices === "function") {
+        const coreAudioName = audioDevicesRef.current?.inputs
+          .find((dev) => dev.id === selectedId)
+          ?.name.trim()
+          .toLowerCase();
+        if (coreAudioName) {
+          const browserDevices = await mediaDevices.enumerateDevices();
+          if (micTestRevisionRef.current !== rev) {
+            return;
+          }
+          const audioInputs = browserDevices.filter((dev) => dev.kind === "audioinput");
+          const exact = audioInputs.find((dev) => dev.label.trim().toLowerCase() === coreAudioName);
+          const partial =
+            exact ??
+            audioInputs.find((dev) => {
+              const label = dev.label.trim().toLowerCase();
+              return (
+                label.length > 0 && (label.includes(coreAudioName) || coreAudioName.includes(label))
+              );
+            });
+          if (partial && partial.deviceId) {
+            matchedBrowserDeviceId = partial.deviceId;
+          }
+        }
+      }
+
+      const audioConstraints: MediaTrackConstraints = matchedBrowserDeviceId
+        ? {
+            deviceId: { exact: matchedBrowserDeviceId },
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          }
+        : {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          };
+
+      let stream: MediaStream;
+      try {
+        stream = await mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
+      } catch (constraintError) {
+        if (
+          matchedBrowserDeviceId &&
+          constraintError instanceof DOMException &&
+          (constraintError.name === "OverconstrainedError" ||
+            constraintError.name === "NotFoundError")
+        ) {
+          stream = await mediaDevices.getUserMedia({ audio: true, video: false });
+        } else {
+          throw constraintError;
+        }
+      }
+
+      if (micTestRevisionRef.current !== rev) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+
+      const audioCtx = new AudioContext();
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume();
+      }
+      if (micTestRevisionRef.current !== rev) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        void audioCtx.close().catch(() => {
+          // Ignore AudioContext close error if already closed
+        });
+        return;
+      }
+      const source = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.6;
+      source.connect(analyser);
+
+      micStreamRef.current = stream;
+      micAudioCtxRef.current = audioCtx;
+
+      const samples = new Float32Array(analyser.fftSize);
+      const sampleLoop = () => {
+        if (micTestRevisionRef.current !== rev || !micAudioCtxRef.current) return;
+        analyser.getFloatTimeDomainData(samples);
+        let sumSquares = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const val = samples[i] ?? 0;
+          sumSquares += val * val;
+        }
+        const rms = Math.sqrt(sumSquares / Math.max(1, samples.length));
+        setMicTestRms(Math.min(1, rms * 3.2));
+        micRafRef.current = requestAnimationFrame(sampleLoop);
+      };
+      micRafRef.current = requestAnimationFrame(sampleLoop);
+    } catch (err) {
+      if (micTestRevisionRef.current !== rev) return;
+      stopMicTestIfActive();
+      const message =
+        err instanceof Error && err.message
+          ? `麦克风采样失败：${err.message}`
+          : "无法打开麦克风，请在系统设置中检查麦克风权限。";
+      setMicTestError(message);
     }
   }, [stopMicTestIfActive]);
 
