@@ -514,19 +514,7 @@ export class RecordingManager {
     }
 
     if (this.state.phase === "selecting") {
-      if (this.state.target) {
-        return this.begin({
-          target: this.state.target,
-          format: this.state.format,
-          fps: this.state.fps,
-          countdownSeconds: this.state.countdownSeconds,
-          audio: {
-            captureSystemAudio: this.state.audio.captureSystemAudio,
-            captureMicrophone: this.state.audio.captureMicrophone,
-            microphoneDeviceId: this.state.audio.microphoneDeviceId,
-          },
-        });
-      }
+      // Overlay owns the live selection geometry until the user confirms via Enter / Record button
       return { ok: true };
     }
 
@@ -638,15 +626,6 @@ export class RecordingManager {
           scaleFactor: request.scaleFactor,
         };
 
-    const bridged = await this.host.bridgeOverlayFromScreenshot(
-      request,
-      prefs,
-      this.state.lastSelection,
-    );
-    if (!bridged) {
-      return { ok: false, error: "当前没有可桥接的截屏选区" };
-    }
-
     this.dispatch({
       type: "START_SELECTION",
       sessionId: request.sessionId,
@@ -662,6 +641,18 @@ export class RecordingManager {
       },
       hudCollapsed: prefs.hudCollapsedByDefault,
     });
+
+    const bridged = await this.host.bridgeOverlayFromScreenshot(
+      request,
+      prefs,
+      this.state.lastSelection,
+    );
+    if (!bridged) {
+      this.dispatch({ type: "DISCARD" });
+      this.broadcastState();
+      return { ok: false, error: "当前没有可桥接的截屏选区" };
+    }
+
     this.broadcastState();
     return { ok: true };
   }
@@ -956,6 +947,17 @@ export class RecordingManager {
 
     if (nextState.phase === "countdown") {
       this.broadcastState();
+      await this.presentMotionOverlay(
+        nextSessionId,
+        nextState.target,
+        this.preferencesStore.get(),
+        false,
+      );
+      const current = this.getStateSnapshot();
+      if (current.phase !== "countdown" || current.sessionId !== nextSessionId) {
+        return { ok: true };
+      }
+      this.broadcastState();
       this.startCountdownLoop();
       return { ok: true };
     }
@@ -1053,10 +1055,7 @@ export class RecordingManager {
     return { ok: true, item };
   }
 
-  async exportVideo(
-    request: VideoExportRequest,
-    onProgress?: (progress: number, stage?: string) => void,
-  ): Promise<VideoExportResult> {
+  async exportVideo(request: VideoExportRequest): Promise<VideoExportResult> {
     const item = this.libraryStore.getItem(request.itemId);
     if (!item || !isVideoAsset(item)) {
       return { ok: false, error: "找不到可导出的视频资产" };
@@ -1144,7 +1143,6 @@ export class RecordingManager {
 
       unsub = job.onEvent((event) => {
         if (event.type === "progress") {
-          onProgress?.(event.progress, event.stage);
           this.host.broadcastExportProgress({
             jobId,
             itemId: request.itemId,
@@ -1264,30 +1262,12 @@ export class RecordingManager {
       },
     });
 
-    const result = await this.exportVideo(
-      {
-        itemId,
-        preset,
-        mode: "copy",
-        jobId,
-      },
-      (progress) => {
-        this.host.showPreviewChip({
-          item,
-          badgeText: label,
-          mediaKind: item.mediaKind ?? "video",
-          posterUrl: item.posterUrl,
-          mediaUrl: item.mediaUrl,
-          durationMs: item.durationMs,
-          finalizingJob: {
-            jobId,
-            label,
-            progress,
-            cancellable: true,
-          },
-        });
-      },
-    );
+    const result = await this.exportVideo({
+      itemId,
+      preset,
+      mode: "copy",
+      jobId,
+    });
 
     if (result.ok && result.item) {
       this.host.showPreviewChip({
@@ -2074,6 +2054,7 @@ export class RecordingManager {
       let sourceExportedPath: string | null = null;
 
       if (session.format === "gif") {
+        this.clearFinalizingChipTimer();
         const gifJobId = `final-gif-${session.sessionId}`;
         const gifJob = this.backend.startTranscode(
           {
@@ -2094,20 +2075,29 @@ export class RecordingManager {
           stopped.height,
           this.now(),
         );
+        this.host.showPreviewChip({
+          item: gifPlaceholder,
+          badgeText: "正在生成 GIF…",
+          mediaKind: "gif",
+          durationMs: stopped.durationMs,
+          finalizingJob: {
+            jobId: gifJobId,
+            label: "正在生成 GIF…",
+            progress: 0,
+            cancellable: true,
+          },
+        });
+
         const unsubGif = gifJob.onEvent((event) => {
           if (event.type === "progress") {
             this.finalizingProgress = event.progress;
-            this.host.showPreviewChip({
-              item: gifPlaceholder,
-              badgeText: "正在生成 GIF…",
-              mediaKind: "gif",
-              durationMs: stopped.durationMs,
-              finalizingJob: {
-                jobId: gifJobId,
-                label: "正在生成 GIF…",
-                progress: event.progress,
-                cancellable: true,
-              },
+            this.host.broadcastExportProgress({
+              jobId: gifJobId,
+              itemId: session.sessionId,
+              preset: "gif-compact",
+              progress: event.progress,
+              ...(event.stage ? { stage: event.stage } : {}),
+              status: "running",
             });
           }
         });

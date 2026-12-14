@@ -1066,6 +1066,139 @@ describe("RecordingManager full lifecycle & guards", () => {
     }
   });
 
+  it("dispatches START_SELECTION before bridgeOverlayFromScreenshot, rolls back on failure, re-shows overlay on restart countdown, and avoids stale target on Ctrl+Shift+V", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-fixes-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+
+      let snapshotDuringBridge: RecordingStateSnapshot | null = null;
+      let allowBridge = true;
+      let managerRef: RecordingManager | null = null;
+
+      const hostWithBridgeProbe: RecordingHost = {
+        ...hostCtx.host,
+        bridgeOverlayFromScreenshot: async () => {
+          snapshotDuringBridge = managerRef?.getStateSnapshot() ?? null;
+          if (!allowBridge) return false;
+          hostCtx.overlayVisible = true;
+          hostCtx.bridgedActive = true;
+          return true;
+        },
+      };
+
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 3 }),
+        host: hostWithBridgeProbe,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      managerRef = manager;
+      await manager.init();
+
+      // 1) Bridge with windowTarget: state is ALREADY selecting+window during bridgeOverlayFromScreenshot
+      const bridgeReq: BridgeFromScreenshotRequest = {
+        sessionId: "still-window-1",
+        displayId: 1,
+        selection: { x: 100, y: 100, width: 800, height: 600 },
+        scaleFactor: 2,
+        windowTarget: {
+          windowId: 888,
+          appName: "Terminal",
+          title: "zsh",
+          bounds: { x: 100, y: 100, width: 800, height: 600 },
+        },
+      };
+      assert.equal((await manager.bridgeFromScreenshot(bridgeReq)).ok, true);
+      assert.ok(snapshotDuringBridge !== null);
+      const probed = snapshotDuringBridge as RecordingStateSnapshot;
+      assert.equal(probed.phase, "selecting");
+      assert.equal(probed.bridgedFromFrozenStill, true);
+      assert.equal(probed.target?.kind, "window");
+
+      // 2) Pressing Ctrl+Shift+V while in selecting must NOT start recording with stale target
+      await manager.handleRecordHotkey();
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      assert.equal(backend.startedConfigs.length, 0);
+
+      // Cancel and verify bridge rollback to idle if bridgeOverlayFromScreenshot returns false
+      await manager.cancelSelection();
+      allowBridge = false;
+      const failedBridge = await manager.bridgeFromScreenshot(bridgeReq);
+      assert.equal(failedBridge.ok, false);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+
+      // 3) restart() with 3s countdown re-shows motion overlay and Escape returns to selecting cleanly
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 3,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      await manager.handleRecordHotkey(); // skip initial countdown -> recording
+      assert.equal(manager.getStateSnapshot().phase, "recording");
+      assert.equal(hostCtx.overlayVisible, false);
+
+      assert.equal((await manager.restart()).ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "countdown");
+      assert.equal(hostCtx.overlayVisible, true);
+      assert.equal(hostCtx.registeredShortcuts.has("Escape"), true);
+
+      hostCtx.registeredShortcuts.get("Escape")?.();
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      assert.equal(hostCtx.overlayVisible, true);
+      await manager.cancelSelection();
+
+      // 4) GIF finalizing clears 250ms timer and pushes progress via broadcastExportProgress (not repeated showPreviewChip)
+      backend.delayTranscode = true;
+      hostCtx.previewPayloads.length = 0;
+      hostCtx.exportProgressEvents.length = 0;
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "gif",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+
+      const stopPromise = manager.stop();
+      await waitForCondition(() => backend.transcodeControls !== null);
+      // Advance past 250ms finalizing delay — timer must have been cleared so cancellable:true stays intact
+      await clock.advance(400);
+      const countBeforeProgress = hostCtx.previewPayloads.length;
+      assert.equal(countBeforeProgress, 1);
+      assert.equal(hostCtx.previewPayloads[0]?.finalizingJob?.cancellable, true);
+
+      backend.transcodeControls?.emitProgress(0.4);
+      backend.transcodeControls?.emitProgress(0.8);
+      assert.equal(hostCtx.previewPayloads.length, countBeforeProgress);
+      assert.equal(hostCtx.exportProgressEvents.filter((e) => e.status === "running").length, 2);
+
+      await backend.transcodeControls?.resolveDone();
+      const stoppedGif = await stopPromise;
+      assert.equal(stoppedGif.ok, true);
+      assert.equal(stoppedGif.item?.mediaKind, "gif");
+      assert.ok(stoppedGif.item?.mediaUrl?.includes("/exported?v="));
+      assert.equal(hostCtx.previewPayloads.length, 2);
+      assert.equal(hostCtx.previewPayloads[1]?.finalizingJob, null);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   it("parses CGWindowID from getMediaSourceId() and validates helper NDJSON events strictly", () => {
     assert.equal(parseCgWindowIdFromMediaSourceId("window:42819:0"), 42819);
     assert.equal(parseCgWindowIdFromMediaSourceId("window:9001"), 9001);

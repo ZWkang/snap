@@ -300,12 +300,48 @@ describe("CaptureLibraryStore v2 (videos, refCount locks, independent LRU, stagi
       });
       assert.ok(recorded);
       assert.equal(recorded.item.mediaKind, "gif");
+      assert.ok(recorded.item.mediaUrl?.includes(`/item/${created.id}/exported?v=`));
       assert.equal(await store.resolveMediaFilePath(created.id, "exported"), recorded.exportedPath);
+      assert.ok(store.getVideoFilePath(created.id)?.endsWith("raw.mp4"));
+
+      // Subsequent metadata mutations (e.g. toggleStar) must keep GIF mediaUrl on /exported
+      const starredGif = await store.toggleStar(created.id);
+      assert.ok(starredGif?.mediaUrl?.includes(`/item/${created.id}/exported?v=`));
+
+      // Creating a GIF item directly with sourceExportedPath also resolves mediaUrl to /exported
+      const gifSrcFiles = await writeDummyVideoFiles(srcDir, "gif-direct", 512);
+      const gifExportedSrc = join(srcDir, "direct.gif");
+      await writeFile(gifExportedSrc, Buffer.from("GIF89aDIRECT"));
+      const directGif = await store.createVideoItem({
+        mediaKind: "gif",
+        sourceVideoPath: gifSrcFiles.videoPath,
+        sourcePosterPath: gifSrcFiles.posterPath,
+        sourceExportedPath: gifExportedSrc,
+        width: 640,
+        height: 360,
+        durationMs: 3_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      assert.ok(directGif.mediaUrl?.includes(`/item/${directGif.id}/exported?v=`));
+      assert.ok(store.getVideoFilePath(directGif.id)?.endsWith("raw.mp4"));
+
+      // Reloading a fresh store from disk preserves GIF /exported mediaUrl
+      const reloaded = new CaptureLibraryStore({ baseDir: workDir });
+      await reloaded.init();
+      assert.ok(
+        reloaded.getItem(created.id)?.mediaUrl?.includes(`/item/${created.id}/exported?v=`),
+      );
+      assert.ok(
+        reloaded.getItem(directGif.id)?.mediaUrl?.includes(`/item/${directGif.id}/exported?v=`),
+      );
 
       // Storage stats report exact breakdown
       const stats = await store.getStorageStats();
-      assert.equal(stats.recordingCount, 1);
-      assert.equal(stats.recordingBytes, 1024);
+      assert.equal(stats.recordingCount, 2);
+      assert.equal(stats.recordingBytes, 1024 + Buffer.from("GIF89aDIRECT").byteLength);
       assert.equal(stats.diskLowWarning, true);
 
       // Staging session management & active session filtering

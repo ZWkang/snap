@@ -158,15 +158,36 @@ function buildVideoUrl(id: string, updatedAt: string): string {
   return `${MEDIA_SCHEME}://item/${encodeURIComponent(id)}/video?v=${encodeURIComponent(updatedAt)}`;
 }
 
+function buildExportedUrl(id: string, updatedAt: string): string {
+  return `${MEDIA_SCHEME}://item/${encodeURIComponent(id)}/exported?v=${encodeURIComponent(updatedAt)}`;
+}
+
 function buildPosterUrl(id: string, updatedAt: string): string {
   return `${MEDIA_SCHEME}://item/${encodeURIComponent(id)}/poster?v=${encodeURIComponent(updatedAt)}`;
 }
 
-function applyItemUrls(item: CaptureItemSummary, updatedAt: string): CaptureItemSummary {
+function resolveVideoMediaUrl(
+  id: string,
+  updatedAt: string,
+  mediaKind: MediaKind,
+  exportedFileName?: string | null,
+): string {
+  const hasExportedGif =
+    mediaKind === "gif" &&
+    typeof exportedFileName === "string" &&
+    exportedFileName.toLowerCase().endsWith(".gif");
+  return hasExportedGif ? buildExportedUrl(id, updatedAt) : buildVideoUrl(id, updatedAt);
+}
+
+function applyItemUrls(
+  item: CaptureItemSummary,
+  updatedAt: string,
+  exportedFileName?: string | null,
+): CaptureItemSummary {
   const mediaKind = normalizeMediaKind(item.mediaKind);
   if (isVideoAsset(mediaKind)) {
     const posterUrl = buildPosterUrl(item.id, updatedAt);
-    const mediaUrl = buildVideoUrl(item.id, updatedAt);
+    const mediaUrl = resolveVideoMediaUrl(item.id, updatedAt, mediaKind, exportedFileName);
     return {
       ...item,
       mediaKind,
@@ -224,7 +245,10 @@ function computeHasAnnotations(document: SnapDocument): boolean {
   return document.nodeOrder.length > 0 || document.backdrop.preset !== "none";
 }
 
-function normalizeSummary(raw: unknown): CaptureItemSummary | null {
+function normalizeSummary(
+  raw: unknown,
+  exportedFileName?: string | null,
+): CaptureItemSummary | null {
   if (!isRecord(raw)) return null;
   if (typeof raw.id !== "string" || !isSafeItemId(raw.id)) return null;
   if (typeof raw.createdAt !== "string" || raw.createdAt.length === 0) return null;
@@ -269,7 +293,7 @@ function normalizeSummary(raw: unknown): CaptureItemSummary | null {
     mediaKind,
     ...(videoLike
       ? {
-          mediaUrl: buildVideoUrl(raw.id, updatedAt),
+          mediaUrl: resolveVideoMediaUrl(raw.id, updatedAt, mediaKind, exportedFileName),
           posterUrl: buildPosterUrl(raw.id, updatedAt),
           durationMs: isFiniteNumber(raw.durationMs) && raw.durationMs >= 0 ? raw.durationMs : 0,
           fps: isFinitePositiveNumber(raw.fps) ? raw.fps : 30,
@@ -325,7 +349,9 @@ function parseIndexEntries(raw: unknown): {
     if (isRecord(entry) && entry.mediaKind === undefined) {
       needsMigration = true;
     }
-    const normalized = normalizeSummary(entry);
+    const exportedName =
+      isRecord(entry) && typeof entry.id === "string" ? exportedVariants.get(entry.id) : undefined;
+    const normalized = normalizeSummary(entry, exportedName);
     if (!normalized) {
       hadInvalidEntries = true;
       continue;
@@ -631,17 +657,32 @@ export class CaptureLibraryStore implements MediaFileResolver {
           const requiredFile = isVideoAsset(mediaKind) ? "raw.mp4" : "rendered.png";
           const exists =
             (await pathExists(itemDir)) && (await pathExists(join(itemDir, requiredFile)));
-          return { item, exists };
+          let resolvedExportedName = exportedVariants.get(item.id);
+          if (
+            exists &&
+            mediaKind === "gif" &&
+            !resolvedExportedName &&
+            (await pathExists(join(itemDir, "exported.gif")))
+          ) {
+            resolvedExportedName = "exported.gif";
+          }
+          return { item, exists, resolvedExportedName };
         }),
       );
 
-      for (const { item, exists } of existenceChecks) {
+      for (const { item, exists, resolvedExportedName } of existenceChecks) {
         if (exists) {
-          this.items.set(item.id, item);
-          const exportedName = exportedVariants.get(item.id);
-          if (exportedName) {
-            this.exportedVariants.set(item.id, exportedName);
+          if (resolvedExportedName) {
+            this.exportedVariants.set(item.id, resolvedExportedName);
           }
+          const finalItem =
+            resolvedExportedName && !exportedVariants.has(item.id)
+              ? applyItemUrls(item, item.updatedAt, resolvedExportedName)
+              : item;
+          if (finalItem !== item) {
+            dirty = true;
+          }
+          this.items.set(item.id, finalItem);
         } else {
           dirty = true;
         }
@@ -775,7 +816,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(initialDoc, null, 2));
 
     const posterUrl = buildPosterUrl(id, nowIso);
-    const mediaUrl = buildVideoUrl(id, nowIso);
+    const mediaUrl = resolveVideoMediaUrl(id, nowIso, mediaKind, this.exportedVariants.get(id));
     const summary: CaptureItemSummary = {
       id,
       createdAt: nowIso,
@@ -1002,6 +1043,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
         hasVideoEdits: hasVideoEdits(normalizedDoc),
       },
       updatedAt,
+      this.exportedVariants.get(itemId),
     );
 
     this.items.set(itemId, updated);
@@ -1040,6 +1082,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
         savedPath: options.savedPath !== undefined ? options.savedPath : existing.savedPath,
       },
       updatedAt,
+      fileName,
     );
 
     this.items.set(itemId, updated);
@@ -1062,6 +1105,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
         ocrText,
       },
       updatedAt,
+      this.exportedVariants.get(itemId),
     );
 
     this.items.set(itemId, updated);
@@ -1080,6 +1124,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
         savedPath,
       },
       updatedAt,
+      this.exportedVariants.get(itemId),
     );
 
     this.items.set(itemId, updated);
@@ -1098,6 +1143,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
         starred: !existing.starred,
       },
       updatedAt,
+      this.exportedVariants.get(itemId),
     );
 
     this.items.set(itemId, updated);

@@ -9,12 +9,12 @@ import {
 } from "../../shared/ipc";
 import { getWindowCgWindowId } from "./window-id";
 
-const ARRANGING_HUD_SIZE: Size = { width: 320, height: 48 };
-const REGION_HUD_SIZE: Size = { width: 356, height: 48 };
-const FULLSCREEN_PILL_SIZE: Size = { width: 156, height: 36 };
-const COLLAPSED_PILL_SIZE: Size = { width: 52, height: 30 };
-const TOAST_MIN_WIDTH = 328;
-const TOAST_EXTRA_HEIGHT = 76;
+const ARRANGING_HUD_SIZE: Size = { width: 320, height: 44 };
+const REGION_HUD_SIZE: Size = { width: 436, height: 44 };
+const FULLSCREEN_PILL_SIZE: Size = { width: 216, height: 40 };
+const COLLAPSED_PILL_SIZE: Size = { width: 68, height: 34 };
+const TOAST_MIN_WIDTH = 340;
+const TOAST_EXTRA_HEIGHT = 84;
 const EDGE_MARGIN_PX = 12;
 const REGION_HUD_GAP_PX = 10;
 
@@ -96,6 +96,17 @@ function isLargeCoverage(targetRect: Rect | null, workArea: Rect): boolean {
   return clippedArea / area >= RECORDING_LIMITS.fullscreenAreaThreshold;
 }
 
+function needsPersistentBanner(snapshot: RecordingStateSnapshot | null, nowMs: number): boolean {
+  if (!snapshot) return false;
+  if (snapshot.phase !== "recording" && snapshot.phase !== "paused") {
+    return false;
+  }
+  if (snapshot.pauseReason === "space-changed") {
+    return true;
+  }
+  return snapshot.discardConfirmExpiresAtMs !== null && snapshot.discardConfirmExpiresAtMs > nowMs;
+}
+
 export class RecordingHudWindow {
   private window: BrowserWindow | null = null;
   private loaded = false;
@@ -114,7 +125,9 @@ export class RecordingHudWindow {
   };
   private userDragged = false;
   private activeToastTimer: ReturnType<typeof setTimeout> | null = null;
+  private discardBannerTimer: ReturnType<typeof setTimeout> | null = null;
   private hasActiveToast = false;
+  private hasPersistentBanner = false;
   private pendingState: RecordingStateSnapshot | null = null;
   private pendingToast: RecordingToastPayload | null = null;
 
@@ -212,6 +225,7 @@ export class RecordingHudWindow {
 
   pushState(snapshot: RecordingStateSnapshot): void {
     this.pendingState = snapshot;
+    this.syncPersistentBanner(snapshot);
     if (this.loaded && this.window && !this.window.isDestroyed()) {
       this.window.webContents.send(IPC_CHANNELS.recordingStateChanged, snapshot);
     }
@@ -361,23 +375,7 @@ export class RecordingHudWindow {
     }
 
     this.hasActiveToast = true;
-    const expandedWidth = Math.max(this.baseBounds.width, TOAST_MIN_WIDTH);
-    const expandedHeight = this.baseBounds.height + TOAST_EXTRA_HEIGHT;
-    const rightEdge = this.baseBounds.x + this.baseBounds.width;
-    const display = screen.getDisplayNearestPoint({
-      x: Math.round(this.baseBounds.x + this.baseBounds.width / 2),
-      y: Math.round(this.baseBounds.y + this.baseBounds.height / 2),
-    });
-    const workArea = display.workArea;
-    const minX = workArea.x + EDGE_MARGIN_PX;
-    const maxX = Math.max(minX, workArea.x + workArea.width - expandedWidth - EDGE_MARGIN_PX);
-    const minY = workArea.y + EDGE_MARGIN_PX;
-    const maxY = Math.max(minY, workArea.y + workArea.height - expandedHeight - EDGE_MARGIN_PX);
-
-    const x = Math.round(clamp(rightEdge - expandedWidth, minX, maxX));
-    const y = Math.round(clamp(this.baseBounds.y, minY, maxY));
-
-    this.applyFixedBounds({ x, y, width: expandedWidth, height: expandedHeight }, false);
+    this.applyFixedBounds(this.baseBounds, false);
 
     const safeDuration = Math.max(1_000, Math.min(10_000, Math.round(durationMs))) + 300;
     this.activeToastTimer = setTimeout(() => {
@@ -394,7 +392,67 @@ export class RecordingHudWindow {
       clearTimeout(this.activeToastTimer);
       this.activeToastTimer = null;
     }
+    if (this.discardBannerTimer !== null) {
+      clearTimeout(this.discardBannerTimer);
+      this.discardBannerTimer = null;
+    }
     this.hasActiveToast = false;
+    this.hasPersistentBanner = false;
+  }
+
+  private syncPersistentBanner(snapshot: RecordingStateSnapshot): void {
+    if (this.discardBannerTimer !== null) {
+      clearTimeout(this.discardBannerTimer);
+      this.discardBannerTimer = null;
+    }
+
+    const nowMs = Date.now();
+    const nextBanner = needsPersistentBanner(snapshot, nowMs);
+    if (
+      snapshot.discardConfirmExpiresAtMs !== null &&
+      snapshot.discardConfirmExpiresAtMs > nowMs &&
+      this.mode !== "hidden"
+    ) {
+      const remainingMs = Math.max(50, snapshot.discardConfirmExpiresAtMs - nowMs) + 150;
+      this.discardBannerTimer = setTimeout(() => {
+        this.discardBannerTimer = null;
+        if (this.mode === "hidden") return;
+        const stillNeedsBanner = needsPersistentBanner(this.pendingState, Date.now());
+        if (stillNeedsBanner !== this.hasPersistentBanner) {
+          this.hasPersistentBanner = stillNeedsBanner;
+          this.applyFixedBounds(this.baseBounds, false);
+        }
+      }, remainingMs);
+    }
+
+    if (nextBanner !== this.hasPersistentBanner) {
+      this.hasPersistentBanner = nextBanner;
+      if (this.mode !== "hidden") {
+        this.applyFixedBounds(this.baseBounds, false);
+      }
+    }
+  }
+
+  private computeExpandedBounds(base: Rect): Rect {
+    const expandedWidth = Math.max(base.width, TOAST_MIN_WIDTH);
+    const expandedHeight = base.height + TOAST_EXTRA_HEIGHT;
+    const rightEdge = base.x + base.width;
+    const display = screen.getDisplayNearestPoint({
+      x: Math.round(base.x + base.width / 2),
+      y: Math.round(base.y + base.height / 2),
+    });
+    const workArea = display.workArea;
+    const minX = workArea.x + EDGE_MARGIN_PX;
+    const maxX = Math.max(minX, workArea.x + workArea.width - expandedWidth - EDGE_MARGIN_PX);
+    const minY = workArea.y + EDGE_MARGIN_PX;
+    const maxY = Math.max(minY, workArea.y + workArea.height - expandedHeight - EDGE_MARGIN_PX);
+
+    return {
+      x: Math.round(clamp(rightEdge - expandedWidth, minX, maxX)),
+      y: Math.round(clamp(base.y, minY, maxY)),
+      width: expandedWidth,
+      height: expandedHeight,
+    };
   }
 
   private applyFixedBounds(bounds: Rect, updateBase: boolean): void {
@@ -402,14 +460,9 @@ export class RecordingHudWindow {
       this.baseBounds = bounds;
     }
     const targetBounds =
-      updateBase && this.hasActiveToast
-        ? {
-            x: bounds.x,
-            y: bounds.y,
-            width: Math.max(bounds.width, TOAST_MIN_WIDTH),
-            height: bounds.height + TOAST_EXTRA_HEIGHT,
-          }
-        : bounds;
+      this.hasActiveToast || this.hasPersistentBanner
+        ? this.computeExpandedBounds(this.baseBounds)
+        : this.baseBounds;
 
     const win = this.getOrCreateWindow(targetBounds);
     this.currentBounds = targetBounds;

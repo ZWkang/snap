@@ -1,7 +1,11 @@
 import { fileURLToPath } from "node:url";
 import { isVideoAsset, RECORDING_LIMITS } from "@snap/core";
 import { app, BrowserWindow, nativeImage, screen } from "electron";
-import { IPC_CHANNELS, type PreviewChipPayload } from "../shared/ipc";
+import {
+  IPC_CHANNELS,
+  type PreviewChipPayload,
+  type VideoExportProgressPayload,
+} from "../shared/ipc";
 import { createAppDragIcon } from "./icons";
 import { getWindowCgWindowId } from "./recording/window-id";
 
@@ -85,6 +89,12 @@ export class PreviewChipManager {
     this.pendingPayload = null;
     if (this.window && !this.window.isDestroyed()) {
       this.window.hide();
+    }
+  }
+
+  pushExportProgress(event: VideoExportProgressPayload): void {
+    if (this.loaded && this.window && !this.window.isDestroyed()) {
+      this.window.webContents.send(IPC_CHANNELS.studioExportProgress, event);
     }
   }
 

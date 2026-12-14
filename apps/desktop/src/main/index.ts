@@ -317,6 +317,7 @@ const recordingHost: RecordingHost = {
     broadcastToRecordingConsumers(IPC_CHANNELS.recordingToast, toast);
   },
   broadcastExportProgress: (event: VideoExportProgressPayload) => {
+    previewChipManager.pushExportProgress(event);
     if (studioWindow && !studioWindow.isDestroyed()) {
       studioWindow.webContents.send(IPC_CHANNELS.studioExportProgress, event);
     }
@@ -1357,6 +1358,16 @@ function registerIpcHandlers(): void {
         return;
       }
 
+      const item = libraryStore.getItem(itemId);
+      if (action === "copy-path") {
+        if (!item) return;
+        const targetPath = item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId));
+        if (targetPath) {
+          await clipboard.writeText(targetPath);
+        }
+        return;
+      }
+
       previewChipManager.dismiss();
 
       if (action === "studio") {
@@ -1365,16 +1376,6 @@ function registerIpcHandlers(): void {
       }
       if (action === "pin") {
         await createPinForItem(itemId);
-        return;
-      }
-
-      const item = libraryStore.getItem(itemId);
-      if (action === "copy-path") {
-        if (!item) return;
-        const targetPath = item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId));
-        if (targetPath) {
-          await clipboard.writeText(targetPath);
-        }
         return;
       }
       if (action === "reveal") {
