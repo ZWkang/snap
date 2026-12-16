@@ -219,26 +219,38 @@ export interface VideoMediaPathCandidates {
   readonly exportedLibraryPath?: string | null;
   readonly savedPath?: string | null;
   readonly primaryPath?: string | null;
+  readonly rawVideoPath?: string | null;
 }
 
 /**
  * Resolves the on-disk media file for a video/GIF item without ever falling back
- * to unredacted `raw.mp4` (`primaryPath`) when `variant === "exported"`.
+ * to unredacted `raw.mp4` (`rawVideoPath`) or stale older exports when `variant === "exported"`.
  */
 export async function resolveVideoMediaVariantPath(
   input: VideoMediaPathCandidates,
 ): Promise<string | null> {
   if (input.variant === "exported") {
-    const realPrimary =
-      typeof input.primaryPath === "string" && input.primaryPath.length > 0
-        ? await resolveRealOrAbsolutePath(input.primaryPath)
+    const rawCandidatePath =
+      input.rawVideoPath !== undefined
+        ? input.rawVideoPath
+        : typeof input.primaryPath === "string" && !input.primaryPath.toLowerCase().endsWith(".gif")
+          ? input.primaryPath
+          : null;
+    const realRaw =
+      typeof rawCandidatePath === "string" && rawCandidatePath.length > 0
+        ? await resolveRealOrAbsolutePath(rawCandidatePath)
         : null;
+
+    // When this session recorded a newer export path (`latestExportedPath`), treat it as
+    // authoritative so a moved/deleted Save-As file can never silently fall back to an older
+    // unredacted library/savedPath copy (e.g. after Save-As succeeded but library update failed).
+    const hasAuthoritativeLatest =
+      typeof input.latestExportedPath === "string" && input.latestExportedPath.length > 0;
+    const exportedCandidates = hasAuthoritativeLatest
+      ? [input.latestExportedPath]
+      : [input.exportedLibraryPath, input.savedPath];
+
     const seen = new Set<string>();
-    const exportedCandidates = [
-      input.latestExportedPath,
-      input.exportedLibraryPath,
-      input.savedPath,
-    ];
     for (const candidate of exportedCandidates) {
       if (typeof candidate !== "string" || candidate.length === 0 || candidate.includes("\0")) {
         continue;
@@ -250,11 +262,11 @@ export async function resolveVideoMediaVariantPath(
       if (!(await isExistingRegularFile(candidate))) {
         continue;
       }
-      if (realPrimary) {
+      if (realRaw) {
         const realCandidate = await resolveRealOrAbsolutePath(candidate);
         if (
           normalizeComparablePath(realCandidate, process.platform) ===
-          normalizeComparablePath(realPrimary, process.platform)
+          normalizeComparablePath(realRaw, process.platform)
         ) {
           continue;
         }
@@ -266,6 +278,10 @@ export async function resolveVideoMediaVariantPath(
 
   if (input.variant === "primary") {
     return resolveExistingRegularFile([input.primaryPath]);
+  }
+
+  if (typeof input.latestExportedPath === "string" && input.latestExportedPath.length > 0) {
+    return resolveExistingRegularFile([input.latestExportedPath]);
   }
 
   return resolveExistingRegularFile([input.savedPath, input.primaryPath]);

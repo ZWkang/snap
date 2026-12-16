@@ -116,6 +116,8 @@ export interface CreateVideoItemInput {
   readonly windowTitle?: string;
   readonly exportPreset?: VideoExportPreset;
   readonly recordingTarget?: RecordingTarget;
+  readonly starred?: boolean;
+  readonly autoStarIfOverQuota?: boolean;
 }
 
 export interface StagingSessionPaths {
@@ -1291,7 +1293,9 @@ export class CaptureLibraryStore implements MediaFileResolver {
       imageUrl: posterUrl,
       rawImageUrl: posterUrl,
       savedPath: input.savedPath ?? null,
-      starred: false,
+      starred: Boolean(
+        input.starred || (input.autoStarIfOverQuota && reportedByteSize > this.recordingMaxBytes),
+      ),
       hasAnnotations: false,
       burnedInRedactions: false,
       ...(input.appName ? { appName: input.appName } : {}),
@@ -1650,6 +1654,31 @@ export class CaptureLibraryStore implements MediaFileResolver {
         exportedPath: targetPath,
         byteSize,
       };
+    });
+  }
+
+  async invalidateExportedVariant(itemId: string): Promise<void> {
+    if (!isSafeItemId(itemId)) return;
+    await this.runWithItemLock(itemId, async () => {
+      const itemDir = this.getItemDir(itemId);
+      const recorded = this.exportedVariants.get(itemId);
+      this.exportedVariants.delete(itemId);
+      const candidates = new Set<string>(["exported.mp4", "exported.gif"]);
+      if (recorded && SAFE_EXPORTED_FILENAME_PATTERN.test(recorded)) {
+        candidates.add(recorded);
+      }
+      await Promise.all(
+        Array.from(candidates, (name) =>
+          rm(join(itemDir, name), { force: true }).catch(() => undefined),
+        ),
+      );
+      const existing = this.items.get(itemId);
+      if (existing && isVideoAsset(existing)) {
+        const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+        const updated = applyItemUrls({ ...existing, savedPath: null }, updatedAt, undefined);
+        this.items.set(itemId, updated);
+        await this.persistIndex().catch(() => undefined);
+      }
     });
   }
 

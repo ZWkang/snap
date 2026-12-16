@@ -35,6 +35,7 @@ import {
   type StudioWindowMode,
   type VideoExportProgressPayload,
   type VideoExportRequest,
+  type WindowSnapTarget,
 } from "../shared/ipc";
 
 function subscribeIpc<T>(channel: string, listener: (payload: T) => void): () => void {
@@ -121,8 +122,15 @@ const desktopApi: DesktopApi = {
     bridgeFromScreenshot: (request: BridgeFromScreenshotRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingBridgeFromScreenshot, request),
     revertToScreenshot: () => ipcRenderer.invoke(IPC_CHANNELS.recordingRevertToScreenshot),
-    enterArranging: (pendingSelection?: RecordingTarget | null) =>
-      ipcRenderer.invoke(IPC_CHANNELS.recordingEnterArranging, pendingSelection),
+    enterArranging: (
+      pendingSelection?: RecordingTarget | null,
+      downgradedFromWindow?: WindowSnapTarget | null,
+    ) =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.recordingEnterArranging,
+        pendingSelection,
+        downgradedFromWindow,
+      ),
     resumeFromArranging: () => ipcRenderer.invoke(IPC_CHANNELS.recordingResumeFromArranging),
     cancelArranging: () => ipcRenderer.invoke(IPC_CHANNELS.recordingCancelArranging),
     begin: (request: BeginRecordingRequest) =>

@@ -1942,4 +1942,70 @@ final class SnapHelperTests: XCTestCase {
     XCTAssertEqual(plan.outputSize.width % 2, 0)
     XCTAssertEqual(plan.outputSize.height % 2, 0)
   }
+
+  func testExtractFrameReportsActualTimeAndVfrLongFrameDuration() async throws {
+    let vfrURL = tempDir.appendingPathComponent("vfr-held-frame.mp4")
+    let writer = try AVAssetWriter(outputURL: vfrURL, fileType: .mp4)
+    let videoSettings = EncodingMath.videoOutputSettings(
+      width: 160,
+      height: 120,
+      fps: 30,
+      bitrate: 800_000
+    )
+    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+    videoInput.expectsMediaDataInRealTime = false
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+      assetWriterInput: videoInput,
+      sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: 160,
+        kCVPixelBufferHeightKey as String: 120,
+      ]
+    )
+    writer.add(videoInput)
+    XCTAssertTrue(writer.startWriting())
+    writer.startSession(atSourceTime: .zero)
+
+    let grayPB = try makeSolidBGRA(width: 160, height: 120, b: 64, g: 64, r: 64)
+    let whitePB = try makeSolidBGRA(width: 160, height: 120, b: 255, g: 255, r: 255)
+    let bluePB = try makeSolidBGRA(width: 160, height: 120, b: 220, g: 40, r: 20)
+    let schedule: [(Double, CVPixelBuffer)] = [
+      (0.000, grayPB),
+      (1.000, whitePB),
+      (1.520, bluePB),
+      (2.000, bluePB),
+    ]
+    for (sec, pb) in schedule {
+      while !videoInput.isReadyForMoreMediaData {
+        try await Task.sleep(nanoseconds: 5_000_000)
+      }
+      XCTAssertTrue(
+        adaptor.append(pb, withPresentationTime: CMTime(seconds: sec, preferredTimescale: 600))
+      )
+    }
+    videoInput.markAsFinished()
+    await writer.finishWriting()
+    XCTAssertEqual(writer.status, .completed)
+
+    let png1100 = tempDir.appendingPathComponent("vfr-1100.png")
+    let res1100 = try await ExtractFrameCommand.extractFrame(
+      videoPath: vfrURL.path,
+      timeMs: 1100,
+      outputPngPath: png1100.path
+    )
+    XCTAssertTrue(res1100.ok)
+    XCTAssertNotNil(res1100.actualTimeMs)
+    XCTAssertLessThanOrEqual(abs((res1100.actualTimeMs ?? 0) - 1000), 2)
+    XCTAssertGreaterThanOrEqual(res1100.actualFrameDurationMs ?? 0, 500)
+
+    let png1400 = tempDir.appendingPathComponent("vfr-1400.png")
+    let res1400 = try await ExtractFrameCommand.extractFrame(
+      videoPath: vfrURL.path,
+      timeMs: 1400,
+      outputPngPath: png1400.path
+    )
+    XCTAssertTrue(res1400.ok)
+    XCTAssertLessThanOrEqual(abs((res1400.actualTimeMs ?? 0) - 1000), 2)
+    XCTAssertGreaterThanOrEqual(res1400.actualFrameDurationMs ?? 0, 500)
+  }
 }

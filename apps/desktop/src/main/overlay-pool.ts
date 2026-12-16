@@ -69,7 +69,7 @@ export class OverlayPool {
     const topologyChanged = nextSignature !== this.lastDisplayTopologySignature;
     this.lastDisplayTopologySignature = nextSignature;
     this.syncDisplays();
-    if (topologyChanged && this.activeSessionId !== null) {
+    if (topologyChanged) {
       this.onActiveDisplayTopologyChanged?.();
     }
   };

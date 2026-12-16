@@ -264,8 +264,61 @@ describe("studio-window-helpers", () => {
           exportedLibraryPath: exportedPath,
           savedPath: rawPath,
           primaryPath: rawPath,
+          rawVideoPath: rawPath,
         }),
         exportedPath,
+      );
+
+      // P0-2A: If latestExportedPath was set (e.g. Save-As succeeded while library update failed)
+      // and then moved/deleted, MUST return null and NEVER fall back to stale exportedLibraryPath/savedPath
+      const staleSavedPath = join(workDir, "old-unredacted-export.mp4");
+      await writeFile(staleSavedPath, Buffer.alloc(64, 0x33));
+      assert.equal(
+        await resolveVideoMediaVariantPath({
+          variant: "exported",
+          latestExportedPath: join(workDir, "moved-redacted-export.mp4"),
+          exportedLibraryPath: exportedPath,
+          savedPath: staleSavedPath,
+          primaryPath: rawPath,
+          rawVideoPath: rawPath,
+        }),
+        null,
+      );
+      assert.equal(
+        await resolveVideoMediaVariantPath({
+          variant: undefined,
+          latestExportedPath: join(workDir, "moved-redacted-export.mp4"),
+          exportedLibraryPath: exportedPath,
+          savedPath: staleSavedPath,
+          primaryPath: rawPath,
+          rawVideoPath: rawPath,
+        }),
+        null,
+      );
+
+      // P0-2B: Exported GIF whose primaryPath IS exported.gif must NOT be skipped in favor of stale savedPath
+      const exportedGifPath = join(workDir, "exported.gif");
+      await writeFile(exportedGifPath, Buffer.from("GIF89a"));
+      assert.equal(
+        await resolveVideoMediaVariantPath({
+          variant: "exported",
+          latestExportedPath: null,
+          exportedLibraryPath: exportedGifPath,
+          savedPath: staleSavedPath,
+          primaryPath: exportedGifPath,
+          rawVideoPath: rawPath,
+        }),
+        exportedGifPath,
+      );
+      assert.equal(
+        await resolveVideoMediaVariantPath({
+          variant: "exported",
+          latestExportedPath: null,
+          exportedLibraryPath: exportedGifPath,
+          savedPath: staleSavedPath,
+          primaryPath: exportedGifPath,
+        }),
+        exportedGifPath,
       );
     } finally {
       await rm(workDir, { recursive: true, force: true });

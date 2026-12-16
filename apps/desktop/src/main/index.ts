@@ -946,11 +946,12 @@ async function resolveVideoItemMediaPath(
   item: CaptureItemSummary,
   variant: StudioMediaDragVariant | undefined,
 ): Promise<string | null> {
-  const [exportedLibraryPath, primaryPath] = await Promise.all([
+  const [exportedLibraryPath, primaryPath, rawVideoPath] = await Promise.all([
     variant === "exported"
       ? libraryStore.resolveMediaFilePath(itemId, "exported")
       : Promise.resolve(null),
     libraryStore.getPrimaryMediaFilePath(itemId),
+    libraryStore.resolveMediaFilePath(itemId, "raw"),
   ]);
   return resolveVideoMediaVariantPath({
     variant,
@@ -958,6 +959,7 @@ async function resolveVideoItemMediaPath(
     exportedLibraryPath,
     savedPath: item.savedPath,
     primaryPath,
+    rawVideoPath,
   });
 }
 
@@ -1595,8 +1597,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.recordingEnterArranging,
-    (_event, pendingSelection?: RecordingTarget | null) =>
-      recordingManager.enterArranging(pendingSelection),
+    (
+      _event,
+      pendingSelection?: RecordingTarget | null,
+      downgradedFromWindow?: WindowSnapTarget | null,
+    ) => recordingManager.enterArranging(pendingSelection, downgradedFromWindow),
   );
 
   ipcMain.handle(IPC_CHANNELS.recordingResumeFromArranging, () =>
@@ -1913,8 +1918,11 @@ function registerIpcHandlers(): void {
           return { ok: false };
         }
       }
-      if (item.hasVideoEdits) {
+      if (item.hasVideoEdits || recordingManager.getLatestExportedPath(itemId)) {
         const loaded = await recordingManager.getVideoDocument(itemId);
+        if (!item.hasVideoEdits && !loaded?.document) {
+          return { ok: false };
+        }
         const preset =
           loaded?.document.exportPreset ??
           (item.mediaKind === "gif" ? "gif-compact" : "mp4-original");
@@ -2472,7 +2480,13 @@ void app.whenReady().then(async () => {
         cancelActiveCapture(false);
       }
       const recPhase = recordingManager.getStateSnapshot().phase;
-      if (recPhase === "selecting" || recPhase === "countdown" || recPhase === "arranging") {
+      if (
+        recPhase === "selecting" ||
+        recPhase === "countdown" ||
+        recPhase === "arranging" ||
+        recPhase === "recording" ||
+        recPhase === "paused"
+      ) {
         void recordingManager.handleDisplayTopologyChanged();
       }
       recordingHudWindow.reclampToDisplays();

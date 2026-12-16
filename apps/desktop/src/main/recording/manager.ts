@@ -173,6 +173,11 @@ interface ActiveHelperSession {
   readonly target: RecordingTarget;
   readonly format: "mp4" | "gif";
   readonly handle: RecordingSessionHandle;
+  targetDisplaySnapshot: {
+    readonly id: number;
+    readonly bounds: Rect;
+    readonly scaleFactor: number;
+  } | null;
   unsubscribe: () => void;
   stopping: boolean;
   aborting: boolean;
@@ -369,13 +374,14 @@ export class RecordingManager {
   private readonly timelinePreviewCache = new Map<string, VideoTimelinePreview>();
   private readonly timelinePreviewInFlight = new Map<string, Promise<VideoTimelinePreview>>();
   private readonly latestExportedPaths = new Map<string, string>();
-  private bridgedDowngradedWindow: WindowSnapTarget | null = null;
+  private pendingDowngradedWindow: WindowSnapTarget | null = null;
   private beginInFlight = false;
   private selectionInFlight = false;
   private teardownInFlight = false;
   private pendingAbortPromise: Promise<void> | null = null;
   private launchGeneration = 0;
   private launchingGeneration: number | null = null;
+  private launchAbortController: AbortController | null = null;
   private disposed = false;
   private quitting = false;
   private retakeInFlight = false;
@@ -711,7 +717,7 @@ export class RecordingManager {
       }
 
       const sessionId = randomUUID();
-      this.bridgedDowngradedWindow = null;
+      this.pendingDowngradedWindow = null;
       this.dispatch({
         type: "START_SELECTION",
         sessionId,
@@ -818,7 +824,7 @@ export class RecordingManager {
 
       const downgradedFromWindow: WindowSnapTarget | null =
         !allowWindowTarget && request.windowTarget ? request.windowTarget : null;
-      this.bridgedDowngradedWindow = downgradedFromWindow;
+      this.pendingDowngradedWindow = downgradedFromWindow;
 
       this.dispatch({
         type: "START_SELECTION",
@@ -843,7 +849,7 @@ export class RecordingManager {
         downgradedFromWindow,
       );
       if (!bridged) {
-        this.bridgedDowngradedWindow = null;
+        this.pendingDowngradedWindow = null;
         if (this.currentPhase() === "selecting" && this.state.sessionId === request.sessionId) {
           this.dispatch({ type: "DISCARD" });
           this.broadcastState();
@@ -867,7 +873,7 @@ export class RecordingManager {
     if (!restored) {
       return { ok: false, error: "无法恢复原冻屏截屏帧" };
     }
-    this.bridgedDowngradedWindow = null;
+    this.pendingDowngradedWindow = null;
     this.dispatch({ type: "REVERT_TO_STILL" });
     this.broadcastState();
     return { ok: true };
@@ -875,7 +881,8 @@ export class RecordingManager {
 
   async cancelSelection(): Promise<void> {
     this.launchGeneration += 1;
-    this.bridgedDowngradedWindow = null;
+    this.abortPendingLaunch();
+    this.pendingDowngradedWindow = null;
     if (this.state.phase === "countdown") {
       this.cancelCountdown();
       return;
@@ -888,20 +895,26 @@ export class RecordingManager {
       return;
     }
     await this.testMicStop();
-    this.bridgedDowngradedWindow = null;
+    this.pendingDowngradedWindow = null;
     this.host.hideOverlay();
     this.host.releaseBridgedScreenshotFrames();
     this.dispatch({ type: "DISCARD" });
     this.broadcastState();
   }
 
-  async enterArranging(pendingSelection?: RecordingTarget | null): Promise<{ ok: boolean }> {
+  async enterArranging(
+    pendingSelection?: RecordingTarget | null,
+    downgradedFromWindow?: WindowSnapTarget | null,
+  ): Promise<{ ok: boolean }> {
     if (this.state.phase !== "selecting") {
       return { ok: false };
     }
     await this.testMicStop();
     if (pendingSelection !== undefined) {
       this.dispatch({ type: "UPDATE_TARGET", target: pendingSelection });
+    }
+    if (downgradedFromWindow !== undefined) {
+      this.pendingDowngradedWindow = downgradedFromWindow;
     }
     this.dispatch({ type: "ENTER_ARRANGING" });
     this.host.hideOverlay();
@@ -946,10 +959,11 @@ export class RecordingManager {
 
   async cancelArranging(): Promise<void> {
     this.launchGeneration += 1;
+    this.abortPendingLaunch();
     if (this.state.phase !== "arranging") {
       return;
     }
-    this.bridgedDowngradedWindow = null;
+    this.pendingDowngradedWindow = null;
     await this.testMicStop();
     this.host.hideHud();
     this.host.releaseBridgedScreenshotFrames();
@@ -1136,7 +1150,24 @@ export class RecordingManager {
       return { ok: false };
     }
     const phaseAfterSend = this.currentPhase();
+    const refreshActiveBorder = (): void => {
+      if (session.target.kind === "region") {
+        const liveDisplay = this.findDisplayForTarget(session.target);
+        if (liveDisplay) {
+          session.targetDisplaySnapshot = {
+            id: liveDisplay.id,
+            bounds: { ...liveDisplay.bounds },
+            scaleFactor: liveDisplay.scaleFactor,
+          };
+        }
+        const rect = this.resolveTargetGlobalRect(session.target, liveDisplay);
+        if (rect) {
+          this.host.showBorderWindow(rect, this.getStateSnapshot());
+        }
+      }
+    };
     if (phaseAfterSend === "recording") {
+      refreshActiveBorder();
       return { ok: true };
     }
     if (phaseAfterSend !== "paused") {
@@ -1144,6 +1175,7 @@ export class RecordingManager {
     }
     this.clearPauseGuardTimers();
     this.dispatch({ type: "RESUME" });
+    refreshActiveBorder();
     this.broadcastState();
     return { ok: true };
   }
@@ -1201,6 +1233,7 @@ export class RecordingManager {
       if (this.launchingGeneration !== null && this.launchingGeneration === this.launchGeneration) {
         this.launchGeneration += 1;
         this.launchingGeneration = null;
+        this.abortPendingLaunch();
         this.clearActiveRecordingTimers();
         this.unregisterDynamicShortcuts();
         this.host.hideBorderWindow();
@@ -1248,6 +1281,7 @@ export class RecordingManager {
       return { ok: false, error: "正在重置录屏会话，请稍候" };
     }
     const generation = ++this.launchGeneration;
+    this.abortPendingLaunch();
     const existing = this.activeSession;
     this.clearActiveRecordingTimers();
     this.unregisterDynamicShortcuts();
@@ -1365,6 +1399,7 @@ export class RecordingManager {
     }
 
     const generation = ++this.launchGeneration;
+    this.abortPendingLaunch();
     const session = this.activeSession;
     this.clearActiveRecordingTimers();
     this.unregisterDynamicShortcuts();
@@ -1407,10 +1442,141 @@ export class RecordingManager {
       this.broadcastState();
     } else if (this.state.phase === "arranging") {
       await this.cancelArranging();
+    } else if (this.state.phase === "recording" || this.state.phase === "paused") {
+      const session = this.activeSession;
+      if (!session) {
+        if (
+          this.launchingGeneration !== null &&
+          this.launchingGeneration === this.launchGeneration
+        ) {
+          this.launchGeneration += 1;
+          this.launchingGeneration = null;
+          this.abortPendingLaunch();
+          this.clearActiveRecordingTimers();
+          this.unregisterDynamicShortcuts();
+          this.host.hideBorderWindow();
+          this.host.hideHud();
+          this.dispatch({ type: "DISCARD" });
+          this.broadcastState();
+          this.emitToast({
+            id: "recording-display-topology-changed",
+            tone: "warning",
+            title: "检测到显示器配置变更",
+            detail: "已取消启动中的录屏，请重新开始",
+            durationMs: 4_000,
+          });
+        }
+        return;
+      }
+      if (session.stopping || session.aborting) {
+        return;
+      }
+      const target = session.target;
+      if (target.kind !== "region" && target.kind !== "fullscreen") {
+        return;
+      }
+
+      const nextDisplay = this.host.getDisplays().find((d) => d.id === target.displayId) ?? null;
+      const prevDisplay = session.targetDisplaySnapshot;
+
+      if (!nextDisplay) {
+        await this.stop();
+        this.emitToast({
+          id: "recording-display-topology-changed",
+          tone: "warning",
+          title: "目标显示器已断开，已自动停止录屏",
+          detail: "已保存当前已录制内容",
+          durationMs: 4_500,
+        });
+        return;
+      }
+
+      if (target.kind === "region") {
+        const { x, y, width, height } = target.localRect;
+        const outOfBounds =
+          x < -1 ||
+          y < -1 ||
+          x + width > nextDisplay.bounds.width + 1 ||
+          y + height > nextDisplay.bounds.height + 1;
+        if (outOfBounds) {
+          await this.stop();
+          this.emitToast({
+            id: "recording-display-topology-changed",
+            tone: "warning",
+            title: "屏幕分辨率变化导致选区越界，已自动停止录屏",
+            detail: "已避免跨屏误录并保存当前内容",
+            durationMs: 4_500,
+          });
+          return;
+        }
+      }
+
+      const scaleChanged =
+        prevDisplay !== null && nextDisplay.scaleFactor !== prevDisplay.scaleFactor;
+      const fullscreenSizeChanged =
+        target.kind === "fullscreen" &&
+        prevDisplay !== null &&
+        (nextDisplay.bounds.width !== prevDisplay.bounds.width ||
+          nextDisplay.bounds.height !== prevDisplay.bounds.height);
+      const originChanged =
+        prevDisplay !== null &&
+        (nextDisplay.bounds.x !== prevDisplay.bounds.x ||
+          nextDisplay.bounds.y !== prevDisplay.bounds.y);
+      const usesVirtualDesktopCapture =
+        this.backend.getCapabilities?.().supportsWindowCapture === false;
+
+      if (usesVirtualDesktopCapture && (scaleChanged || fullscreenSizeChanged)) {
+        await this.stop();
+        this.emitToast({
+          id: "recording-display-topology-changed",
+          tone: "warning",
+          title: "目标显示器分辨率或缩放变化，已自动停止录屏",
+          detail: "已避免画面错位并保存当前内容",
+          durationMs: 4_500,
+        });
+        return;
+      }
+
+      if (originChanged) {
+        session.targetDisplaySnapshot = {
+          id: nextDisplay.id,
+          bounds: { ...nextDisplay.bounds },
+          scaleFactor: nextDisplay.scaleFactor,
+        };
+        if (target.kind === "region") {
+          const updatedRect = this.resolveTargetGlobalRect(target, nextDisplay);
+          if (updatedRect) {
+            this.host.showBorderWindow(updatedRect, this.getStateSnapshot());
+          }
+        }
+        if (usesVirtualDesktopCapture && this.state.phase === "recording") {
+          const paused = await this.pause("user");
+          if (paused.ok) {
+            this.emitToast({
+              id: "recording-display-topology-changed",
+              tone: "warning",
+              title: "检测到显示器排列变化，已自动暂停录屏",
+              detail: "已停止旧坐标采集以避免跨屏误录，确认位置后可继续录制",
+              durationMs: 4_500,
+            });
+          } else if (this.activeSession === session && this.state.phase === "recording") {
+            await this.stop();
+            this.emitToast({
+              id: "recording-display-topology-changed",
+              tone: "warning",
+              title: "检测到显示器排列变化，已自动停止录屏",
+              detail: "已避免跨屏误录并保存当前内容",
+              durationMs: 4_500,
+            });
+          }
+        }
+      }
+      return;
     } else {
       return;
     }
     this.emitToast({
+      id: "recording-display-topology-changed",
       tone: "info",
       title: "检测到显示器配置变更",
       detail: "已取消当前选区，请重新框选录屏区域",
@@ -1872,6 +2038,9 @@ export class RecordingManager {
         cancelled = true;
         throw new Error("导出已取消");
       }
+      // Once atomic commit begins (renaming to userSavePath or moving into the library),
+      // unregister the job so concurrent cancelExport() honestly returns { ok: false }.
+      this.activeExportJobs.delete(jobId);
       let exportedSourcePath = doneEvent.outputPath;
       let renamedToUserSavePath = false;
       if (userSavePath !== null) {
@@ -1894,6 +2063,7 @@ export class RecordingManager {
             },
           );
         } catch (recordError) {
+          await this.libraryStore.invalidateExportedVariant(request.itemId).catch(() => undefined);
           const detail =
             recordError instanceof Error ? recordError.message : "请前往目标目录查看导出文件";
           exportWarning = `文件已保存，但更新历史库记录失败：${detail}`;
@@ -2448,6 +2618,7 @@ export class RecordingManager {
         hasSystemAudio: recoveredHasAudio,
         hasMicAudio: false,
         byteSize: res.sizeBytes,
+        autoStarIfOverQuota: true,
       });
 
       if (!this.libraryStore.getItem(item.id)) {
@@ -2523,6 +2694,8 @@ export class RecordingManager {
   dispose(): void {
     this.disposed = true;
     this.launchGeneration += 1;
+    this.abortPendingLaunch();
+    this.pendingDowngradedWindow = null;
     this.clearCountdownTimer();
     this.clearActiveRecordingTimers();
     this.clearFinalizingChipTimer();
@@ -2645,11 +2818,8 @@ export class RecordingManager {
       initialRecordingPrefs: prefs,
       lastRecordingSelection: this.state.lastSelection,
       bridgedFromFrozenStill,
-      ...(bridgedFromFrozenStill &&
-      this.bridgedDowngradedWindow &&
-      initialTarget &&
-      initialTarget.displayId === display.id
-        ? { initialDowngradedFromWindow: this.bridgedDowngradedWindow }
+      ...(this.pendingDowngradedWindow && initialTarget && initialTarget.displayId === display.id
+        ? { initialDowngradedFromWindow: this.pendingDowngradedWindow }
         : {}),
     }));
 
@@ -2765,7 +2935,7 @@ export class RecordingManager {
       return { ok: false, error: "未指定录屏目标" };
     }
 
-    this.bridgedDowngradedWindow = null;
+    this.pendingDowngradedWindow = null;
     this.host.hideOverlay();
     this.host.releaseBridgedScreenshotFrames();
 
@@ -2828,6 +2998,9 @@ export class RecordingManager {
     }
     this.host.showHudForRecording(snapshotBeforeStart, targetGlobalRect, workArea, true);
     this.launchingGeneration = generation;
+    this.abortPendingLaunch();
+    const launchController = new AbortController();
+    this.launchAbortController = launchController;
 
     const excludeWindowIds = this.host.collectExclusionWindowIds(prefs.excludePins);
     let staging: Awaited<ReturnType<typeof this.libraryStore.createStagingSession>> | null = null;
@@ -2857,7 +3030,12 @@ export class RecordingManager {
         maxHeight: RECORDING_LIMITS.maxVideoHeight,
       };
 
-      const handle = await this.backend.startRecording(helperConfig);
+      const handle = await this.backend.startRecording(helperConfig, {
+        signal: launchController.signal,
+      });
+      if (this.launchAbortController === launchController) {
+        this.launchAbortController = null;
+      }
       if (isLaunchCancelled()) {
         try {
           await handle.sendCommand({ type: "abort" });
@@ -2877,6 +3055,13 @@ export class RecordingManager {
         target: effectiveTarget,
         format: this.state.format,
         handle,
+        targetDisplaySnapshot: display
+          ? {
+              id: display.id,
+              bounds: { ...display.bounds },
+              scaleFactor: display.scaleFactor,
+            }
+          : null,
         unsubscribe: () => undefined,
         stopping: false,
         aborting: false,
@@ -2924,9 +3109,20 @@ export class RecordingManager {
       });
       return { ok: false, error: message };
     } finally {
+      if (this.launchAbortController === launchController) {
+        this.launchAbortController = null;
+      }
       if (this.launchingGeneration === generation) {
         this.launchingGeneration = null;
       }
+    }
+  }
+
+  private abortPendingLaunch(): void {
+    const controller = this.launchAbortController;
+    this.launchAbortController = null;
+    if (controller && !controller.signal.aborted) {
+      controller.abort();
     }
   }
 

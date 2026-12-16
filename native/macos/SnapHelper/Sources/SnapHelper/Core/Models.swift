@@ -915,19 +915,22 @@ public struct ExtractFrameResponsePayload: Codable, Equatable, Sendable {
   public let width: Int
   public let height: Int
   public let actualTimeMs: Int?
+  public let actualFrameDurationMs: Int?
 
   public init(
     ok: Bool = true,
     outputPath: String,
     width: Int,
     height: Int,
-    actualTimeMs: Int? = nil
+    actualTimeMs: Int? = nil,
+    actualFrameDurationMs: Int? = nil
   ) {
     self.ok = ok
     self.outputPath = outputPath
     self.width = width
     self.height = height
     self.actualTimeMs = actualTimeMs
+    self.actualFrameDurationMs = actualFrameDurationMs
   }
 }
 

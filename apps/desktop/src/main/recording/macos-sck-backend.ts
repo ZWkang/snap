@@ -25,6 +25,7 @@ import type {
   RecordingBackend,
   RecordingSessionHandle,
   RecoverHelperResult,
+  StartRecordingOptions,
   TranscodeHelperConfig,
   TranscodeHelperEvent,
   TranscodeHelperFormat,
@@ -458,10 +459,20 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
     };
   }
 
-  async startRecording(config: RecordHelperConfig): Promise<RecordingSessionHandle> {
+  async startRecording(
+    config: RecordHelperConfig,
+    options?: StartRecordingOptions,
+  ): Promise<RecordingSessionHandle> {
+    if (options?.signal?.aborted) {
+      throw new Error("录屏已取消");
+    }
     const binaryPath = this.requireBinaryPath();
     const configPath = join(tmpdir(), `snap-record-config-${randomUUID()}.json`);
     await writeFile(configPath, JSON.stringify(config), { encoding: "utf8", mode: 0o600 });
+    if (options?.signal?.aborted) {
+      await rm(configPath, { force: true }).catch(() => undefined);
+      throw new Error("录屏已取消");
+    }
 
     const spawnRecordingChild = () => {
       try {
@@ -837,6 +848,9 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       height: isFiniteNumber(raw.height) ? raw.height : 0,
       ...(isFiniteNumber(raw.actualTimeMs) && raw.actualTimeMs >= 0
         ? { actualTimeMs: Math.round(raw.actualTimeMs) }
+        : {}),
+      ...(isFiniteNumber(raw.actualFrameDurationMs) && raw.actualFrameDurationMs > 0
+        ? { actualFrameDurationMs: Math.round(raw.actualFrameDurationMs) }
         : {}),
       ...(typeof raw.error === "string" ? { error: raw.error } : {}),
     };

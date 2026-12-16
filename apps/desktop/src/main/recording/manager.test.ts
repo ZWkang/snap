@@ -37,6 +37,7 @@ import type {
   RecordingBackendCapabilities,
   RecordingSessionHandle,
   RecoverHelperResult,
+  StartRecordingOptions,
   TranscodeHelperConfig,
   TranscodeHelperEvent,
   TranscodeJobHandle,
@@ -252,7 +253,10 @@ class MockRecordingBackend implements RecordingBackend {
     };
   }
 
-  async startRecording(config: RecordHelperConfig): Promise<RecordingSessionHandle> {
+  async startRecording(
+    config: RecordHelperConfig,
+    _options?: StartRecordingOptions,
+  ): Promise<RecordingSessionHandle> {
     this.startedConfigs.push(config);
     const handle = new MockRecordingSessionHandle(config);
     handle.autoEmitStoppedOnStop = this.autoEmitStoppedOnStop;
@@ -2781,6 +2785,23 @@ describe("RecordingManager full lifecycle & guards", () => {
         tightStore.getItem(bigRes.item.id),
         "Recovered >quota video must NOT be self-evicted",
       );
+      assert.equal(
+        tightStore.getItem(bigRes.item.id)?.starred,
+        true,
+        "Recovered >quota video must be auto-starred so subsequent captures do not evict sole copy",
+      );
+      // Subsequent screenshot capture triggering pruneRetention() MUST NOT evict the >quota recovered video
+      await tightStore.createItem({
+        pngBuffer: Buffer.from("FAKEPNG"),
+        width: 100,
+        height: 100,
+        scaleFactor: 1,
+        savedPath: null,
+      });
+      assert.ok(
+        tightStore.getItem(bigRes.item.id),
+        "Recovered >quota video must survive subsequent screenshot retention prune",
+      );
 
       // 8) P1-B: Quarantine failure must STILL prevent duplicate recovery
       const failQuarStaging = await store.createStagingSession("quar-fail-1");
@@ -2819,6 +2840,7 @@ describe("RecordingManager full lifecycle & guards", () => {
       }
 
       // 9) P2-1: Arranging -> resumeFromArranging preserves initialDowngradedFromWindow warning
+      // for BOTH screenshot-bridged sessions AND direct recording window snaps
       const shownPayloads: Array<readonly OverlayPreparePayload[]> = [];
       hostCtx.host.showMotionOverlay = async (payloads) => {
         shownPayloads.push(payloads);
@@ -2841,14 +2863,31 @@ describe("RecordingManager full lifecycle & guards", () => {
       assert.deepEqual(shownPayloads.at(-1)?.[0]?.initialDowngradedFromWindow, windowTarget);
       await manager.discard(true);
 
-      // 10) P1-E: Stop clicked during startup before startRecording resolves cancels launch cleanly
+      // Direct (non-bridged) window snap -> enterArranging(target, windowTarget) -> resumeFromArranging
+      await manager.startSelection();
+      await manager.enterArranging(
+        {
+          kind: "region",
+          displayId: 1,
+          localRect: windowTarget.bounds,
+          scaleFactor: 1,
+        },
+        windowTarget,
+      );
+      await manager.resumeFromArranging();
+      assert.deepEqual(shownPayloads.at(-1)?.[0]?.initialDowngradedFromWindow, windowTarget);
+      await manager.discard(true);
+
+      // 10) P1-3: Stop clicked during startup aborts AbortSignal synchronously BEFORE startRecording resolves
       let resolveDelayedStart!: (handle: RecordingSessionHandle) => void;
       let notifyStartCalled!: () => void;
       const startCalled = new Promise<void>((resolve) => {
         notifyStartCalled = resolve;
       });
       const delayedHandleBox: { current: MockRecordingSessionHandle | null } = { current: null };
-      backend.startRecording = async (config) => {
+      let receivedSignal: AbortSignal | undefined;
+      backend.startRecording = async (config, options) => {
+        receivedSignal = options?.signal;
         delayedHandleBox.current = new MockRecordingSessionHandle(config);
         notifyStartCalled();
         return new Promise<RecordingSessionHandle>((resolve) => {
@@ -2870,13 +2909,157 @@ describe("RecordingManager full lifecycle & guards", () => {
         audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
       });
       await startCalled;
+      assert.equal(receivedSignal?.aborted, false);
       const earlyStop = await manager.stop();
       assert.equal(earlyStop.ok, false);
+      assert.equal(
+        receivedSignal?.aborted,
+        true,
+        "stop() during startup must abort startRecording signal synchronously",
+      );
       assert.equal(manager.getStateSnapshot().phase, "idle");
       assert.ok(delayedHandleBox.current);
       resolveDelayedStart(delayedHandleBox.current);
       await beginP;
       assert.equal(delayedHandleBox.current.killed, true);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+
+      // 11) P1-4: Once Save-As enters atomic commit (rename + recordExportedVariant), cancelExport returns { ok: false }
+      const commitTargetPath = join(workDir, "commit-target.mp4");
+      hostCtx.host.showSaveVideoDialog = async () => commitTargetPath;
+      backend.startTranscode = (config, jid) => ({
+        jobId: jid ?? "commit-job",
+        onEvent: () => () => undefined,
+        cancel: () => undefined,
+        done: (async () => {
+          await writeFile(config.outputPath, Buffer.from("COMMITTED-VIDEO"));
+          return {
+            type: "done" as const,
+            outputPath: config.outputPath,
+            durationMs: 2_000,
+            width: 640,
+            height: 360,
+            sizeBytes: 15,
+            format: config.format,
+          };
+        })(),
+      });
+      const origCommitRecord = store.recordExportedVariant.bind(store);
+      let cancelDuringCommitOk: boolean | null = null;
+      store.recordExportedVariant = async (id, srcPath, opts) => {
+        cancelDuringCommitOk = manager.cancelExport("commit-race-job").ok;
+        return origCommitRecord(id, srcPath, opts);
+      };
+      try {
+        const commitRes = await manager.exportVideo({
+          itemId: videoId,
+          preset: "mp4-original",
+          mode: "save",
+          jobId: "commit-race-job",
+        });
+        assert.equal(commitRes.ok, true);
+        assert.equal(
+          cancelDuringCommitOk,
+          false,
+          "cancelExport during atomic commit must honestly return { ok: false }",
+        );
+        assert.equal(await readFile(commitTargetPath, "utf8"), "COMMITTED-VIDEO");
+      } finally {
+        store.recordExportedVariant = origCommitRecord;
+      }
+
+      // 12) P1-5: Mid-recording display topology changes on virtual-desktop backend (Windows gdigrab)
+      // auto-pause on origin shift and auto-stop on out-of-bounds shrink / disconnect
+      let liveDisplays = [
+        {
+          id: 1,
+          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+          workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+          scaleFactor: 1,
+          isPrimary: true,
+        },
+      ];
+      hostCtx.host.getDisplays = () => liveDisplays;
+      const topologyHandles: MockRecordingSessionHandle[] = [];
+      backend.startRecording = async (config) => {
+        const h = new MockRecordingSessionHandle(config);
+        h.autoEmitStoppedOnStop = false;
+        topologyHandles.push(h);
+        return h;
+      };
+      await manager.startSelection();
+      const topoBegin = await manager.begin({
+        sessionId: manager.getStateSnapshot().sessionId ?? undefined,
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 1400, y: 100, width: 400, height: 300 },
+          scaleFactor: 1,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(topoBegin.ok, true);
+      const topoHandle = topologyHandles.at(-1)!;
+      topoHandle.emit({
+        type: "started",
+        sessionId: topoHandle.sessionId,
+        width: 400,
+        height: 300,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+
+      // (a) Origin shift (x: 0 -> 1920) -> auto-pauses immediately to stop gdigrab stale coords
+      liveDisplays = [
+        {
+          id: 1,
+          bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
+          workArea: { x: 1920, y: 0, width: 1920, height: 1040 },
+          scaleFactor: 1,
+          isPrimary: false,
+        },
+      ];
+      await manager.handleDisplayTopologyChanged();
+      assert.equal(manager.getStateSnapshot().phase, "paused");
+      assert.ok(topoHandle.commands.some((c) => c.type === "pause"));
+
+      // (b) Resolution shrink putting x=1400..1800 out of bounds (width: 1920 -> 1280) -> auto-stops cleanly
+      liveDisplays = [
+        {
+          id: 1,
+          bounds: { x: 1920, y: 0, width: 1280, height: 720 },
+          workArea: { x: 1920, y: 0, width: 1280, height: 680 },
+          scaleFactor: 1,
+          isPrimary: false,
+        },
+      ];
+      const stopPromise = manager.handleDisplayTopologyChanged();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(topoHandle.commands.some((c) => c.type === "stop"));
+      await writeFile(topoHandle.config.outputPath, Buffer.alloc(128, 0x33));
+      await writeFile(topoHandle.config.posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      topoHandle.emit({
+        type: "stopped",
+        sessionId: topoHandle.sessionId,
+        outputPath: topoHandle.config.outputPath,
+        posterPath: topoHandle.config.posterPath,
+        durationMs: 1_500,
+        width: 400,
+        height: 300,
+        fps: 30,
+        codec: "h264",
+        sizeBytes: 128,
+        hasSystemAudio: false,
+        hasMicAudio: false,
+        aborted: false,
+      });
+      topoHandle.finishProcess(0);
+      await stopPromise;
       assert.equal(manager.getStateSnapshot().phase, "idle");
     } finally {
       await rm(workDir, { recursive: true, force: true });

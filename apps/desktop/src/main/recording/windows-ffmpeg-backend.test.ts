@@ -12,12 +12,14 @@ import type { RecordHelperEvent } from "./backend";
 import { listFfmpegSearchPaths, resolveFfmpegBinaryPath } from "./ffmpeg-path";
 import {
   WINDOWS_RECORDING_PARTS_DIR,
+  WINDOWS_RECORDING_PARTS_META_FILE,
   WindowsFfmpegRecordingBackend,
   buildWindowsRecordArgs,
   buildWindowsTranscodeArgs,
   clampBoxBlurParamsForYuv420p,
   computePcm16RmsPeaks,
   computePr10MbEncodingPlan,
+  computeRecoverTimeoutMs,
   findLoopbackAudioDevice,
   parseDirectShowDevices,
   parseFfmpegProgressBlock,
@@ -1936,9 +1938,353 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         );
         assert.equal(emptyMidRecovered.ok, true);
         assert.equal(emptyMidRecovered.partial, true);
+
+        // 7) Round-5 P0-1: CFR fps + settb=AVTB must NEVER leak left-clip trailing 1000ms frame
+        // across non-aligned split boundaries (1001ms / 1016ms / 1017ms) when ONLY left clip is redacted
+        for (const splitMs of [1001, 1016, 1017]) {
+          const leftRedactedOut = join(workDir, `left-only-split-${splitMs}.mp4`);
+          await backend.startTranscode({
+            inputPath: white30,
+            outputPath: leftRedactedOut,
+            format: "mp4-original",
+            clips: [
+              { id: "lc1", sourceStartMs: 0, sourceEndMs: splitMs, speed: 1, mute: false },
+              { id: "lc2", sourceStartMs: splitMs, sourceEndMs: 2000, speed: 1, mute: false },
+            ],
+            effects: [
+              {
+                id: "left-r1",
+                clipId: "lc1",
+                kind: "redact",
+                sourceStartMs: 0,
+                sourceEndMs: splitMs,
+                enabled: true,
+                origin: "manual",
+                rect: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+                mode: "solid",
+                intensity: 12,
+              },
+            ],
+          }).done;
+
+          const leftGray = execFileSync(
+            LOCAL_FFMPEG!,
+            [
+              "-hide_banner",
+              "-loglevel",
+              "error",
+              "-i",
+              leftRedactedOut,
+              "-f",
+              "rawvideo",
+              "-pix_fmt",
+              "gray",
+              "pipe:1",
+            ],
+            { maxBuffer: 16 * 1024 * 1024 },
+          );
+          const frameBytes = 160 * 120;
+          const center30 = leftGray[30 * frameBytes + 60 * 160 + 80] ?? 255;
+          const center31 = leftGray[31 * frameBytes + 60 * 160 + 80] ?? 0;
+          assert.ok(
+            center30 < 20,
+            `Left-clip-only split@${splitMs}ms leaked 1000ms frame 30 (luma=${center30})`,
+          );
+          assert.ok(
+            center31 > 200,
+            `Left-clip-only split@${splitMs}ms unexpectedly masked unredacted frame 31 (luma=${center31})`,
+          );
+        }
+
+        // 8) Round-5 P1-1B: Clean moof-boundary truncation (6s -> 2s valid fMP4) with parts-meta.json
+        // MUST return partial: true so raw staging is quarantined instead of deleted
+        const moofDir = join(workDir, "moof-trunc-session");
+        const moofParts = join(moofDir, WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(moofParts, { recursive: true });
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=blue:s=160x120:r=30:d=2",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          "-movflags",
+          "+frag_keyframe+empty_moov+default_base_moof",
+          join(moofParts, "part-000.mp4"),
+        ]);
+        await writeFile(
+          join(moofParts, WINDOWS_RECORDING_PARTS_META_FILE),
+          JSON.stringify({
+            expectedSegmentCount: 1,
+            expectedDurationMs: 6_000,
+          }),
+          "utf8",
+        );
+        const moofRecovered = await backend.recoverRecording(
+          join(moofDir, "raw.mp4"),
+          join(moofDir, "rec-moof.mp4"),
+          join(moofDir, "rec-moof.jpg"),
+        );
+        assert.equal(moofRecovered.ok, true);
+        assert.equal(moofRecovered.partial, true);
+
+        // Also abnormalStop: true with matching duration still forces partial: true
+        await writeFile(
+          join(moofParts, WINDOWS_RECORDING_PARTS_META_FILE),
+          JSON.stringify({
+            expectedSegmentCount: 1,
+            expectedDurationMs: 2_000,
+            abnormalStop: true,
+          }),
+          "utf8",
+        );
+        const abnormalRecovered = await backend.recoverRecording(
+          join(moofDir, "raw.mp4"),
+          join(moofDir, "rec-abn.mp4"),
+          join(moofDir, "rec-abn.jpg"),
+        );
+        assert.equal(abnormalRecovered.ok, true);
+        assert.equal(abnormalRecovered.partial, true);
       } finally {
         await rm(workDir, { recursive: true, force: true });
       }
     },
   );
+
+  it("handles Round-5 P1 races: synchronous stopActiveSegment exit, startRecording AbortSignal, single-segment validation, and dynamic recovery timeouts", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-win-r5-races-"));
+    try {
+      // 1) P1-2: Child already has exitCode === 0 before pause -> activeStopPromise MUST clear so 2nd pause sends q\n
+      const spawnedChildren: MockChildHandle[] = [];
+      const backend1 = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        resolveCaptureGeometry: async () => ({
+          logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+        }),
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          spawnedChildren.push(mock);
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=5\nout_time_us=100000\ntotal_size=4096\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+
+      const session = await backend1.startRecording({
+        sessionId: "sync-stop-test",
+        outputPath: join(workDir, "sync-stop", "raw.mp4"),
+        posterPath: join(workDir, "sync-stop", "poster.jpg"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 640, height: 360 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      assert.equal(spawnedChildren.length, 1);
+      // Simulate process already exited cleanly before close event fires
+      (spawnedChildren[0]!.child as { exitCode: number | null }).exitCode = 0;
+      await session.sendCommand({ type: "pause" });
+      await session.sendCommand({ type: "resume" });
+      assert.equal(spawnedChildren.length, 2);
+      const secondChild = spawnedChildren[1]!;
+      const secondPauseP = session.sendCommand({ type: "pause" });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(
+        secondChild.stdinWrites.some((w) => w.includes("q")),
+        "Second pause must write 'q' to new ffmpeg child instead of returning stale activeStopPromise",
+      );
+      secondChild.emitClose(0);
+      await secondPauseP;
+      session.kill();
+
+      // 2) P1-3: startRecording AbortSignal prevents spawning when aborted during geometry resolution
+      let spawnCountBeforeAbort = 0;
+      let releaseGeometry!: () => void;
+      const geometryGate = new Promise<void>((resolve) => {
+        releaseGeometry = resolve;
+      });
+      const backend2 = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        resolveCaptureGeometry: async () => {
+          await geometryGate;
+          return {
+            logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+            physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          };
+        },
+        spawnProcess: (() => {
+          spawnCountBeforeAbort += 1;
+          return createMockChild().child;
+        }) as unknown as typeof spawn,
+      });
+
+      const preSpawnController = new AbortController();
+      const preSpawnP = backend2.startRecording(
+        {
+          sessionId: "abort-pre-spawn",
+          outputPath: join(workDir, "abort-pre", "raw.mp4"),
+          posterPath: join(workDir, "abort-pre", "poster.jpg"),
+          target: {
+            kind: "region",
+            displayId: 1,
+            localRect: { x: 0, y: 0, width: 640, height: 360 },
+            scaleFactor: 1,
+          },
+          excludeWindowIds: [],
+          fps: 30,
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+          maxWidth: 1920,
+          maxHeight: 1080,
+        },
+        { signal: preSpawnController.signal },
+      );
+      preSpawnController.abort();
+      releaseGeometry();
+      await assert.rejects(preSpawnP, /已取消/);
+      assert.equal(spawnCountBeforeAbort, 0);
+
+      // Mid-startup abort after spawn (before first frame) immediately SIGKILLs child
+      const midStartupChildren: MockChildHandle[] = [];
+      const backend3 = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        resolveCaptureGeometry: async () => ({
+          logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+        }),
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          midStartupChildren.push(mock);
+          queueMicrotask(() => mock.emitSpawn());
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const midController = new AbortController();
+      const midP = backend3.startRecording(
+        {
+          sessionId: "abort-mid-spawn",
+          outputPath: join(workDir, "abort-mid", "raw.mp4"),
+          posterPath: join(workDir, "abort-mid", "poster.jpg"),
+          target: {
+            kind: "region",
+            displayId: 1,
+            localRect: { x: 0, y: 0, width: 640, height: 360 },
+            scaleFactor: 1,
+          },
+          excludeWindowIds: [],
+          fps: 30,
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+          maxWidth: 1920,
+          maxHeight: 1080,
+        },
+        { signal: midController.signal },
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(midStartupChildren.length, 1);
+      midController.abort();
+      await assert.rejects(midP, /已取消/);
+      assert.equal(midStartupChildren[0]!.child.signalCode, "SIGKILL");
+
+      // 3) P1-1A: Single healthy segment whose direct copy AND re-encode both drop frames MUST fail recovery
+      const singleDir = join(workDir, "single-trunc");
+      const singleParts = join(singleDir, WINDOWS_RECORDING_PARTS_DIR);
+      await mkdir(singleParts, { recursive: true });
+      const part0 = join(singleParts, "part-000.mp4");
+      const recOut = join(singleDir, "recovered.mp4");
+      await writeFile(part0, Buffer.alloc(1024, 0xaa));
+
+      const recordedTimeouts: number[] = [];
+      let copyAttempts = 0;
+      let reencAttempts = 0;
+      const backend4 = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        execCommand: async (binary, args, timeoutMs) => {
+          recordedTimeouts.push(timeoutMs);
+          if (binary === "/fake/ffprobe.exe") {
+            const target = args.at(-1) ?? "";
+            const isOutput = target === recOut;
+            return {
+              stdout: JSON.stringify({
+                format: { duration: isOutput ? "2.0" : "6.0", size: "1024" },
+                streams: [
+                  {
+                    codec_type: "video",
+                    codec_name: "h264",
+                    width: 640,
+                    height: 360,
+                    avg_frame_rate: "30/1",
+                    nb_read_packets: isOutput ? "60" : "180",
+                  },
+                ],
+              }),
+              stderr: "",
+              exitCode: 0,
+            };
+          }
+          if (args.includes("-f") && args.includes("null")) {
+            return { stdout: "", stderr: "", exitCode: 0 };
+          }
+          const outArg = args.at(-1) ?? "";
+          if (outArg === recOut) {
+            if (args.includes("copy")) copyAttempts += 1;
+            if (args.includes("libx264")) reencAttempts += 1;
+            await writeFile(recOut, Buffer.alloc(512, 0xbb));
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        },
+      });
+      const truncRes = await backend4.recoverRecording(
+        join(singleDir, "raw.mp4"),
+        recOut,
+        join(singleDir, "poster.jpg"),
+      );
+      assert.equal(truncRes.ok, false);
+      assert.equal(truncRes.recovered, false);
+      assert.equal(copyAttempts, 1, "Must NOT blindly retry unvalidated -c copy on single segment");
+      assert.equal(reencAttempts, 1, "Must fall back to validated re-encode");
+
+      // 4) P1-6: Dynamic recovery timeouts scale above 90s for large files / long durations
+      assert.equal(computeRecoverTimeoutMs(0, 0), 90_000);
+      assert.equal(computeRecoverTimeoutMs(1_000, 1024), 90_500);
+      assert.ok(computeRecoverTimeoutMs(1_800_000, 0) > 90_000);
+      assert.ok(computeRecoverTimeoutMs(undefined, 1024 * 1024 * 1024) > 90_000);
+      assert.ok(computeRecoverTimeoutMs(100_000_000, 100 * 1024 * 1024 * 1024) <= 30 * 60_000);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1220,8 +1220,8 @@ export function OverlayApp() {
     stopMicTestIfActive();
     setOpenPopover(null);
     const pendingTarget = buildCurrentRecordingTarget(selectionRef.current);
-    await window.desktop?.recording.enterArranging(pendingTarget);
-  }, [buildCurrentRecordingTarget, stopMicTestIfActive]);
+    await window.desktop?.recording.enterArranging(pendingTarget, downgradedFromWindow);
+  }, [buildCurrentRecordingTarget, downgradedFromWindow, stopMicTestIfActive]);
 
   const handleCancelMotion = useCallback(async () => {
     stopMicTestIfActive();
