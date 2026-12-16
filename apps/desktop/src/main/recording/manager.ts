@@ -178,6 +178,7 @@ interface ActiveHelperSession {
     readonly bounds: Rect;
     readonly scaleFactor: number;
   } | null;
+  topologyRevision: number;
   unsubscribe: () => void;
   stopping: boolean;
   aborting: boolean;
@@ -371,6 +372,11 @@ export class RecordingManager {
   private readonly quarantinedStagingIds = new Set<string>();
   private readonly activeExportJobs = new Map<string, TranscodeJobHandle>();
   private readonly cancelledExportJobIds = new Set<string>();
+  private nextExportSeq = 0;
+  private readonly itemLatestExportSeq = new Map<string, number>();
+  private readonly itemCommittedExportSeq = new Map<string, number>();
+  private readonly itemExportCommitChains = new Map<string, Promise<void>>();
+  private readonly activeItemExportJobIds = new Map<string, string>();
   private readonly timelinePreviewCache = new Map<string, VideoTimelinePreview>();
   private readonly timelinePreviewInFlight = new Map<string, Promise<VideoTimelinePreview>>();
   private readonly latestExportedPaths = new Map<string, string>();
@@ -1138,6 +1144,7 @@ export class RecordingManager {
     if (this.state.phase !== "paused" || !session || session.pauseResumeInFlight) {
       return { ok: false };
     }
+    const revBeforeResume = session.topologyRevision;
     session.pauseResumeInFlight = true;
     try {
       await session.handle.sendCommand({ type: "resume" });
@@ -1149,6 +1156,77 @@ export class RecordingManager {
     if (this.disposed || this.activeSession !== session) {
       return { ok: false };
     }
+
+    const usesVirtualDesktopCapture =
+      this.backend.getCapabilities?.().supportsWindowCapture === false;
+    // If display topology changed while resume() was spawning the new capture segment,
+    // immediately abort/pause the newly spawned segment so stale virtual-desktop coordinates
+    // can never keep capturing across displays.
+    if (session.topologyRevision !== revBeforeResume) {
+      const target = session.target;
+      const liveDisplay =
+        target.kind === "region" || target.kind === "fullscreen"
+          ? (this.host.getDisplays().find((d) => d.id === target.displayId) ?? null)
+          : null;
+      const outOfBounds =
+        target.kind === "region" &&
+        liveDisplay !== null &&
+        (target.localRect.x < -1 ||
+          target.localRect.y < -1 ||
+          target.localRect.x + target.localRect.width > liveDisplay.bounds.width + 1 ||
+          target.localRect.y + target.localRect.height > liveDisplay.bounds.height + 1);
+      if (
+        (target.kind === "region" || target.kind === "fullscreen") &&
+        (!liveDisplay || outOfBounds)
+      ) {
+        const stopRes = await this.stop();
+        this.emitToast({
+          id: "recording-display-topology-changed",
+          tone: stopRes.ok ? "warning" : "error",
+          title: !liveDisplay
+            ? "目标显示器已断开，已自动停止录屏"
+            : "屏幕分辨率变化导致选区越界，已自动停止录屏",
+          detail: stopRes.ok
+            ? "已避免跨屏误录并保存当前内容"
+            : (stopRes.error ?? "录屏封装未完成，原始分段已保留供恢复"),
+          durationMs: 4_500,
+        });
+        return { ok: false };
+      }
+      if (usesVirtualDesktopCapture) {
+        session.pauseResumeInFlight = true;
+        try {
+          await session.handle.sendCommand({ type: "pause" });
+          session.pauseResumeInFlight = false;
+          if (this.currentPhase() === "recording") {
+            this.dispatch({ type: "PAUSE", reason: "user", nowMs: this.now() });
+            this.startPauseGuardTimers();
+            this.broadcastState();
+          }
+          this.emitToast({
+            id: "recording-display-topology-changed",
+            tone: "warning",
+            title: "检测到显示器排列变化，已自动暂停录屏",
+            detail: "已停止旧坐标采集以避免跨屏误录，确认位置后可继续录制",
+            durationMs: 4_500,
+          });
+        } catch {
+          session.pauseResumeInFlight = false;
+          const stopRes = await this.stop();
+          this.emitToast({
+            id: "recording-display-topology-changed",
+            tone: stopRes.ok ? "warning" : "error",
+            title: "检测到显示器排列变化，已自动停止录屏",
+            detail: stopRes.ok
+              ? "已避免跨屏误录并保存当前内容"
+              : (stopRes.error ?? "录屏封装未完成，原始分段已保留供恢复"),
+            durationMs: 4_500,
+          });
+        }
+        return { ok: false };
+      }
+    }
+
     const phaseAfterSend = this.currentPhase();
     const refreshActiveBorder = (): void => {
       if (session.target.kind === "region") {
@@ -1480,12 +1558,15 @@ export class RecordingManager {
       const prevDisplay = session.targetDisplaySnapshot;
 
       if (!nextDisplay) {
-        await this.stop();
+        session.topologyRevision += 1;
+        const stopRes = await this.stop();
         this.emitToast({
           id: "recording-display-topology-changed",
-          tone: "warning",
+          tone: stopRes.ok ? "warning" : "error",
           title: "目标显示器已断开，已自动停止录屏",
-          detail: "已保存当前已录制内容",
+          detail: stopRes.ok
+            ? "已保存当前已录制内容"
+            : (stopRes.error ?? "录屏封装未完成，原始分段已保留供恢复"),
           durationMs: 4_500,
         });
         return;
@@ -1499,12 +1580,15 @@ export class RecordingManager {
           x + width > nextDisplay.bounds.width + 1 ||
           y + height > nextDisplay.bounds.height + 1;
         if (outOfBounds) {
-          await this.stop();
+          session.topologyRevision += 1;
+          const stopRes = await this.stop();
           this.emitToast({
             id: "recording-display-topology-changed",
-            tone: "warning",
+            tone: stopRes.ok ? "warning" : "error",
             title: "屏幕分辨率变化导致选区越界，已自动停止录屏",
-            detail: "已避免跨屏误录并保存当前内容",
+            detail: stopRes.ok
+              ? "已避免跨屏误录并保存当前内容"
+              : (stopRes.error ?? "录屏封装未完成，原始分段已保留供恢复"),
             durationMs: 4_500,
           });
           return;
@@ -1526,18 +1610,22 @@ export class RecordingManager {
         this.backend.getCapabilities?.().supportsWindowCapture === false;
 
       if (usesVirtualDesktopCapture && (scaleChanged || fullscreenSizeChanged)) {
-        await this.stop();
+        session.topologyRevision += 1;
+        const stopRes = await this.stop();
         this.emitToast({
           id: "recording-display-topology-changed",
-          tone: "warning",
+          tone: stopRes.ok ? "warning" : "error",
           title: "目标显示器分辨率或缩放变化，已自动停止录屏",
-          detail: "已避免画面错位并保存当前内容",
+          detail: stopRes.ok
+            ? "已避免画面错位并保存当前内容"
+            : (stopRes.error ?? "录屏封装未完成，原始分段已保留供恢复"),
           durationMs: 4_500,
         });
         return;
       }
 
       if (originChanged) {
+        session.topologyRevision += 1;
         session.targetDisplaySnapshot = {
           id: nextDisplay.id,
           bounds: { ...nextDisplay.bounds },
@@ -1549,25 +1637,39 @@ export class RecordingManager {
             this.host.showBorderWindow(updatedRect, this.getStateSnapshot());
           }
         }
-        if (usesVirtualDesktopCapture && this.state.phase === "recording") {
-          const paused = await this.pause("user");
-          if (paused.ok) {
+        if (usesVirtualDesktopCapture) {
+          if (this.state.phase === "paused" && session.pauseResumeInFlight) {
+            // Abort any in-flight resume() segment spawn started with stale pre-shift coordinates.
+            void session.handle.sendCommand({ type: "pause" }).catch(() => undefined);
             this.emitToast({
               id: "recording-display-topology-changed",
               tone: "warning",
-              title: "检测到显示器排列变化，已自动暂停录屏",
-              detail: "已停止旧坐标采集以避免跨屏误录，确认位置后可继续录制",
+              title: "检测到显示器排列变化，已保持暂停状态",
+              detail: "已中止旧坐标恢复以避免跨屏误录，确认位置后可重新继续",
               durationMs: 4_500,
             });
-          } else if (this.activeSession === session && this.state.phase === "recording") {
-            await this.stop();
-            this.emitToast({
-              id: "recording-display-topology-changed",
-              tone: "warning",
-              title: "检测到显示器排列变化，已自动停止录屏",
-              detail: "已避免跨屏误录并保存当前内容",
-              durationMs: 4_500,
-            });
+          } else if (this.state.phase === "recording") {
+            const paused = await this.pause("user");
+            if (paused.ok) {
+              this.emitToast({
+                id: "recording-display-topology-changed",
+                tone: "warning",
+                title: "检测到显示器排列变化，已自动暂停录屏",
+                detail: "已停止旧坐标采集以避免跨屏误录，确认位置后可继续录制",
+                durationMs: 4_500,
+              });
+            } else if (this.activeSession === session && this.state.phase === "recording") {
+              const stopRes = await this.stop();
+              this.emitToast({
+                id: "recording-display-topology-changed",
+                tone: stopRes.ok ? "warning" : "error",
+                title: "检测到显示器排列变化，已自动停止录屏",
+                detail: stopRes.ok
+                  ? "已避免跨屏误录并保存当前内容"
+                  : (stopRes.error ?? "录屏封装未完成，原始分段已保留供恢复"),
+                durationMs: 4_500,
+              });
+            }
           }
         }
       }
@@ -1905,6 +2007,22 @@ export class RecordingManager {
     return { ok: true, item };
   }
 
+  private runItemExportCommit<T>(itemId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.itemExportCommitChains.get(itemId) ?? Promise.resolve();
+    const resultPromise = prev.then(fn, fn);
+    const tail = resultPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.itemExportCommitChains.set(itemId, tail);
+    void tail.finally(() => {
+      if (this.itemExportCommitChains.get(itemId) === tail) {
+        this.itemExportCommitChains.delete(itemId);
+      }
+    });
+    return resultPromise;
+  }
+
   async exportVideo(request: VideoExportRequest): Promise<VideoExportResult> {
     const item = this.libraryStore.getItem(request.itemId);
     if (!item || !isVideoAsset(item)) {
@@ -1918,6 +2036,10 @@ export class RecordingManager {
     if (!videoPath) {
       return { ok: false, error: "视频源文件不存在" };
     }
+
+    const exportSeq = ++this.nextExportSeq;
+    const isSuperseded = (): boolean =>
+      (this.itemLatestExportSeq.get(request.itemId) ?? 0) > exportSeq;
 
     this.libraryStore.acquireItemRef(request.itemId);
     let userSavePath: string | null = null;
@@ -1963,6 +2085,20 @@ export class RecordingManager {
       if (this.activeExportJobs.has(jobId)) {
         return { ok: false, jobId, error: "该导出任务已在进行中" };
       }
+      // If a newer export for this item already started while we awaited saveVideoDocument or
+      // the Save-As dialog, abort immediately so stale pre-edit snapshots can never overwrite it.
+      if (isSuperseded()) {
+        return { ok: false, jobId, cancelled: true };
+      }
+      // Supersede any older in-flight export on the same item so an older unredacted export
+      // finishing late can never overwrite latestExportedPaths or library exported.* variants.
+      this.itemLatestExportSeq.set(request.itemId, exportSeq);
+      const previousItemJobId = this.activeItemExportJobIds.get(request.itemId);
+      if (previousItemJobId && previousItemJobId !== jobId) {
+        this.cancelExport(previousItemJobId);
+      }
+      this.activeItemExportJobIds.set(request.itemId, jobId);
+
       tempOutputPath = userSavePath
         ? join(dirname(userSavePath), `.${basename(userSavePath)}.snap-tmp-${jobId}.${extension}`)
         : join(tmpdir(), `snap-export-${item.id}-${jobId}.${extension}`);
@@ -2034,51 +2170,93 @@ export class RecordingManager {
       });
 
       const doneEvent = await job.done;
-      if (cancelled || this.cancelledExportJobIds.has(jobId)) {
+      if (cancelled || this.cancelledExportJobIds.has(jobId) || isSuperseded()) {
         cancelled = true;
         throw new Error("导出已取消");
       }
-      // Once atomic commit begins (renaming to userSavePath or moving into the library),
-      // unregister the job so concurrent cancelExport() honestly returns { ok: false }.
-      this.activeExportJobs.delete(jobId);
-      let exportedSourcePath = doneEvent.outputPath;
-      let renamedToUserSavePath = false;
-      if (userSavePath !== null) {
-        await rename(doneEvent.outputPath, userSavePath);
-        exportedSourcePath = userSavePath;
-        renamedToUserSavePath = true;
-      }
 
-      let recorded: Awaited<ReturnType<typeof this.libraryStore.recordExportedVariant>> = null;
-      let exportWarning: string | undefined;
-      if (renamedToUserSavePath) {
-        try {
+      // Serialize per-item commit (rename + library update + latestExportedPaths) so concurrent
+      // exports for the same item can never interleave or overwrite a newer export's share path
+      // or library variant with an older unredacted output.
+      const commitOutcome = await this.runItemExportCommit(request.itemId, async () => {
+        if (cancelled || this.cancelledExportJobIds.has(jobId) || isSuperseded()) {
+          cancelled = true;
+          throw new Error("导出已取消");
+        }
+        // Once atomic commit begins (renaming to userSavePath or moving into the library),
+        // unregister the job so concurrent cancelExport() honestly returns { ok: false }.
+        this.activeExportJobs.delete(jobId);
+        let exportedSourcePath = doneEvent.outputPath;
+        let renamedToUserSavePath = false;
+        if (userSavePath !== null) {
+          await rename(doneEvent.outputPath, userSavePath);
+          exportedSourcePath = userSavePath;
+          renamedToUserSavePath = true;
+        }
+
+        if (isSuperseded()) {
+          if (!renamedToUserSavePath && tempOutputPath) {
+            await rm(tempOutputPath, { force: true }).catch(() => undefined);
+          }
+          cancelled = true;
+          throw new Error("导出已被更新的导出任务替代");
+        }
+
+        let recorded: Awaited<ReturnType<typeof this.libraryStore.recordExportedVariant>> = null;
+        let refreshedItem: CaptureItemSummary | undefined;
+        let exportWarning: string | undefined;
+        if (renamedToUserSavePath) {
+          try {
+            recorded = await this.libraryStore.recordExportedVariant(
+              request.itemId,
+              exportedSourcePath,
+              {
+                mediaKind: extension === "gif" ? "gif" : "video",
+                savedPath: userSavePath ?? undefined,
+                moveSource: false,
+              },
+            );
+          } catch (recordError) {
+            const newerAlreadyCommitted =
+              (this.itemCommittedExportSeq.get(request.itemId) ?? 0) > exportSeq;
+            if (!newerAlreadyCommitted) {
+              await this.libraryStore
+                .invalidateExportedVariant(request.itemId, {
+                  preservePaths: userSavePath ? [userSavePath] : [],
+                })
+                .catch(() => undefined);
+              refreshedItem = this.libraryStore.getItem(request.itemId) ?? undefined;
+            }
+            const detail =
+              recordError instanceof Error ? recordError.message : "请前往目标目录查看导出文件";
+            exportWarning = `文件已保存，但更新历史库记录失败：${detail}`;
+          }
+        } else {
           recorded = await this.libraryStore.recordExportedVariant(
             request.itemId,
             exportedSourcePath,
             {
               mediaKind: extension === "gif" ? "gif" : "video",
-              savedPath: userSavePath ?? undefined,
-              moveSource: false,
+              savedPath: undefined,
+              moveSource: true,
             },
           );
-        } catch (recordError) {
-          await this.libraryStore.invalidateExportedVariant(request.itemId).catch(() => undefined);
-          const detail =
-            recordError instanceof Error ? recordError.message : "请前往目标目录查看导出文件";
-          exportWarning = `文件已保存，但更新历史库记录失败：${detail}`;
         }
-      } else {
-        recorded = await this.libraryStore.recordExportedVariant(
-          request.itemId,
-          exportedSourcePath,
-          {
-            mediaKind: extension === "gif" ? "gif" : "video",
-            savedPath: undefined,
-            moveSource: true,
-          },
-        );
-      }
+
+        if (isSuperseded()) {
+          cancelled = true;
+          throw new Error("导出已被更新的导出任务替代");
+        }
+
+        const finalOutputPath = userSavePath ?? recorded?.exportedPath ?? doneEvent.outputPath;
+        if (finalOutputPath && (recorded || renamedToUserSavePath)) {
+          this.latestExportedPaths.set(request.itemId, finalOutputPath);
+          this.itemCommittedExportSeq.set(request.itemId, exportSeq);
+        }
+        return { recorded, refreshedItem, exportWarning, finalOutputPath };
+      });
+
+      const { recorded, refreshedItem, exportWarning, finalOutputPath } = commitOutcome;
 
       if (!recorded && userSavePath === null) {
         await rm(tempOutputPath, { force: true }).catch(() => undefined);
@@ -2094,10 +2272,6 @@ export class RecordingManager {
         return { ok: false, jobId, error: errorMessage };
       }
 
-      const finalOutputPath = userSavePath ?? recorded?.exportedPath ?? doneEvent.outputPath;
-      if (finalOutputPath && (recorded || renamedToUserSavePath)) {
-        this.latestExportedPaths.set(request.itemId, finalOutputPath);
-      }
       let copiedToClipboard: boolean | undefined;
       let clipboardError: string | undefined;
       if (request.mode === "copy") {
@@ -2128,10 +2302,11 @@ export class RecordingManager {
       });
       this.host.notifyHistoryChanged();
 
+      const returnedItem = recorded?.item ?? refreshedItem;
       return {
         ok: true,
         jobId,
-        ...(recorded ? { item: recorded.item } : {}),
+        ...(returnedItem ? { item: returnedItem } : {}),
         outputPath: finalOutputPath,
         byteSize: doneEvent.sizeBytes,
         ...(copiedToClipboard !== undefined ? { copiedToClipboard } : {}),
@@ -2167,6 +2342,9 @@ export class RecordingManager {
       if (jobId) {
         this.activeExportJobs.delete(jobId);
         this.cancelledExportJobIds.delete(jobId);
+        if (this.activeItemExportJobIds.get(request.itemId) === jobId) {
+          this.activeItemExportJobIds.delete(request.itemId);
+        }
       }
       this.libraryStore.releaseItemRef(request.itemId);
     }
@@ -2322,6 +2500,28 @@ export class RecordingManager {
             ? Math.max(frameDurationMs, extracted.actualFrameDurationMs) + 1
             : frameDurationMs + 1;
         pushPending(collectRedactionsForTime(activeDoc, extracted.actualTimeMs, actualLeadMs, 1));
+      }
+
+      // Fail closed if the backend could not determine the actual display duration of this
+      // decoded frame (e.g. AVAssetReader demux failure on a VFR clip) while uncovered active
+      // redactions still exist at or after the decoded frame's timestamp.
+      const anchorFrameMs = extracted.actualTimeMs ?? timeMs;
+      const hasUncoveredFutureRedaction =
+        activeDoc !== null &&
+        (extracted.actualFrameDurationMs === undefined || extracted.actualFrameDurationMs <= 0) &&
+        activeDoc.effects.some(
+          (effect) =>
+            effect.enabled &&
+            effect.kind === "redact" &&
+            !appliedIds.has(effect.id) &&
+            !pendingIds.has(effect.id) &&
+            (extracted.actualTimeMs === undefined || effect.sourceEndMs >= anchorFrameMs),
+        );
+      if (hasUncoveredFutureRedaction) {
+        return {
+          ok: false,
+          error: "无法确认当前视频帧的精确持续时长，为防止隐私遮罩遗漏，请先导出成片后再抽帧",
+        };
       }
 
       let pngBuffer: Buffer = await readFile(extracted.outputPath);
@@ -2790,6 +2990,14 @@ export class RecordingManager {
       displays[0]!;
 
     const allWindows = await this.host.listWindows();
+    const livePhase = this.currentPhase();
+    if (
+      this.disposed ||
+      (livePhase !== "selecting" && livePhase !== "countdown") ||
+      this.state.sessionId !== sessionId
+    ) {
+      return;
+    }
     const initialSelection = this.extractOverlayInitialSelection(initialTarget);
 
     const payloads: OverlayPreparePayload[] = displays.map((display) => ({
@@ -3062,6 +3270,7 @@ export class RecordingManager {
               scaleFactor: display.scaleFactor,
             }
           : null,
+        topologyRevision: 0,
         unsubscribe: () => undefined,
         stopping: false,
         aborting: false,

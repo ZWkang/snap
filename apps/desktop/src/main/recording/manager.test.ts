@@ -3061,6 +3061,364 @@ describe("RecordingManager full lifecycle & guards", () => {
       topoHandle.finishProcess(0);
       await stopPromise;
       assert.equal(manager.getStateSnapshot().phase, "idle");
+
+      // 13) Round-6 P0-2: Concurrent exports on same item — older slow unredacted Export A
+      // CANNOT overwrite newer redacted Save-As B in latestExportedPaths even if A finishes last
+      const stalePathA = join(workDir, "concurrent-unredacted-A.mp4");
+      const redactedPathB = join(workDir, "concurrent-redacted-B.mp4");
+      let dialogIdx = 0;
+      hostCtx.host.showSaveVideoDialog = async () => {
+        dialogIdx += 1;
+        return dialogIdx === 1 ? stalePathA : redactedPathB;
+      };
+      let releaseSlowA!: () => void;
+      let notifyAStarted!: () => void;
+      const aStarted = new Promise<void>((resolve) => {
+        notifyAStarted = resolve;
+      });
+      backend.startTranscode = (config, jid) => {
+        if (jid === "concurrent-A") {
+          notifyAStarted();
+          return {
+            jobId: jid,
+            onEvent: () => () => undefined,
+            cancel: () => undefined,
+            done: new Promise((resolve) => {
+              releaseSlowA = async () => {
+                await writeFile(config.outputPath, Buffer.from("OLD-UNREDACTED-A"));
+                resolve({
+                  type: "done",
+                  outputPath: config.outputPath,
+                  durationMs: 2_000,
+                  width: 640,
+                  height: 360,
+                  sizeBytes: 16,
+                  format: config.format,
+                });
+              };
+            }),
+          };
+        }
+        return {
+          jobId: jid ?? "concurrent-B",
+          onEvent: () => () => undefined,
+          cancel: () => undefined,
+          done: (async () => {
+            await writeFile(config.outputPath, Buffer.from("NEW-REDACTED-B"));
+            return {
+              type: "done" as const,
+              outputPath: config.outputPath,
+              durationMs: 2_000,
+              width: 640,
+              height: 360,
+              sizeBytes: 14,
+              format: config.format,
+            };
+          })(),
+        };
+      };
+      const exportAP = manager.exportVideo({
+        itemId: videoId,
+        preset: "mp4-original",
+        mode: "save",
+        jobId: "concurrent-A",
+      });
+      await aStarted;
+      const exportBRes = await manager.exportVideo({
+        itemId: videoId,
+        preset: "mp4-original",
+        mode: "save",
+        jobId: "concurrent-B",
+      });
+      assert.equal(exportBRes.ok, true);
+      assert.equal(manager.getLatestExportedPath(videoId), redactedPathB);
+      releaseSlowA();
+      const exportARes = await exportAP;
+      assert.equal(exportARes.ok, false);
+      assert.equal(manager.getLatestExportedPath(videoId), redactedPathB);
+
+      // 13b) Concurrent export where A is paused at Save-As dialog while B commits — A MUST NOT overwrite B
+      let resolveDelayedDialog!: (p: string | null) => void;
+      let dialogCallCount = 0;
+      const staleDialogPath = join(workDir, "stale-dialog-A.mp4");
+      const newerSavePath = join(workDir, "newer-dialog-B.mp4");
+      hostCtx.host.showSaveVideoDialog = async () => {
+        dialogCallCount += 1;
+        if (dialogCallCount === 1) {
+          return new Promise<string | null>((resolve) => {
+            resolveDelayedDialog = resolve;
+          });
+        }
+        return newerSavePath;
+      };
+      const staleDialogExportP = manager.exportVideo({
+        itemId: videoId,
+        preset: "mp4-original",
+        mode: "save",
+        jobId: "dialog-stale-A",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      const newerDialogRes = await manager.exportVideo({
+        itemId: videoId,
+        preset: "mp4-original",
+        mode: "save",
+        jobId: "dialog-newer-B",
+      });
+      assert.equal(newerDialogRes.ok, true);
+      assert.equal(manager.getLatestExportedPath(videoId), newerSavePath);
+      resolveDelayedDialog(staleDialogPath);
+      const staleDialogRes = await staleDialogExportP;
+      assert.equal(staleDialogRes.ok, false);
+      assert.equal(staleDialogRes.cancelled, true);
+      assert.equal(manager.getLatestExportedPath(videoId), newerSavePath);
+
+      // 14) Round-6 P1: Save-As directly over items/<id>/exported.mp4 with persistIndex failure
+      // MUST NOT delete the newly saved target file
+      const libExportedPath = store.getExportedTargetPath(videoId, ".mp4")!;
+      hostCtx.host.showSaveVideoDialog = async () => libExportedPath;
+      const origRecordSelf = store.recordExportedVariant.bind(store);
+      store.recordExportedVariant = async () => {
+        throw new Error("ENOSPC");
+      };
+      try {
+        const selfSaveRes = await manager.exportVideo({
+          itemId: videoId,
+          preset: "mp4-original",
+          mode: "save",
+          jobId: "save-over-lib-exported",
+        });
+        assert.equal(selfSaveRes.ok, true);
+        assert.equal(await readFile(libExportedPath, "utf8"), "NEW-REDACTED-B");
+      } finally {
+        store.recordExportedVariant = origRecordSelf;
+      }
+
+      // 15) Round-6 P1: Persisted .exported-invalidated blocks rediscovery across restarts & demotes GIF -> video
+      const gifItem = await store
+        .createVideoItem({
+          mediaKind: "gif",
+          sourceVideoPath: join(workDir, "gif-src.mp4"),
+          sourceExportedPath: join(workDir, "gif-src.gif"),
+          moveSource: false,
+          width: 320,
+          height: 180,
+          durationMs: 1_000,
+          fps: 15,
+          codec: "h264",
+          hasSystemAudio: false,
+          hasMicAudio: false,
+        })
+        .catch(async () => {
+          const rawG = join(workDir, "gif-src.mp4");
+          const expG = join(workDir, "gif-src.gif");
+          await writeFile(rawG, Buffer.alloc(64, 0x11));
+          await writeFile(expG, Buffer.from("GIF89a"));
+          return store.createVideoItem({
+            mediaKind: "gif",
+            sourceVideoPath: rawG,
+            sourceExportedPath: expG,
+            moveSource: false,
+            width: 320,
+            height: 180,
+            durationMs: 1_000,
+            fps: 15,
+            codec: "h264",
+            hasSystemAudio: false,
+            hasMicAudio: false,
+          });
+        });
+      // Externally deleting exported.gif MUST NOT fall back to audio-bearing raw.mp4 in getPrimaryMediaFilePath
+      const gifExternalPath = store.getExportedTargetPath(gifItem.id, ".gif")!;
+      await rm(gifExternalPath, { force: true });
+      assert.equal(await store.getPrimaryMediaFilePath(gifItem.id), null);
+
+      await store.invalidateExportedVariant(gifItem.id);
+      assert.equal(store.getItem(gifItem.id)?.mediaKind, "video");
+      // Simulate locked stale exported.gif left on disk across restart
+      await writeFile(gifExternalPath, Buffer.from("GIF89a-STALE"));
+      const restartedStore = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await restartedStore.init();
+      assert.equal(await restartedStore.resolveMediaFilePath(gifItem.id, "exported"), null);
+      assert.equal(restartedStore.getItem(gifItem.id)?.mediaKind, "video");
+
+      // 16) Round-6 P1: Corrupted index.json rebuild preserves >quota recovered video (starred)
+      await writeFile(join(workDir, "tight-quota", "index.json"), "{corrupt-json", "utf8");
+      const rebuiltTightStore = new CaptureLibraryStore({
+        baseDir: join(workDir, "tight-quota"),
+        now: () => clock.nowMs,
+        recordingMaxBytes: 512,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await rebuiltTightStore.init();
+      assert.ok(
+        rebuiltTightStore.getItem(bigRes.item.id),
+        "Over-quota recovered video must survive index.json corruption rebuild",
+      );
+      assert.equal(rebuiltTightStore.getItem(bigRes.item.id)?.starred, true);
+
+      // 17) Round-6 P1: Missing actualFrameDurationMs with uncovered future redaction MUST fail closed
+      backend.extractFrame = async (_vp, _ms, outPng) => {
+        await writeFile(outPng, Buffer.from("FAKEPNG"));
+        return {
+          ok: true,
+          outputPath: outPng,
+          width: 640,
+          height: 360,
+          actualTimeMs: 1000,
+          // actualFrameDurationMs intentionally omitted (e.g. AVAssetReader failure)
+          redactionsApplied: true,
+        };
+      };
+      const failClosedFrame = await manager.extractVideoFrame(videoId, 979, { action: "copy" });
+      assert.equal(failClosedFrame.ok, false);
+      assert.ok(failClosedFrame.error?.includes("持续时长"));
+
+      // 18) Round-6 P1 + P2-3 + P2-4:
+      // (a) Origin shift during in-flight resume() aborts/re-pauses so recording NEVER runs on stale coords
+      // (b) Display disconnect with failed stop does NOT toast "已保存"
+      // (c) Cancelled resumeFromArranging during async listWindows does NOT re-show overlay
+      liveDisplays = [
+        {
+          id: 1,
+          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+          workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+          scaleFactor: 1,
+          isPrimary: true,
+        },
+      ];
+      let releaseResumeCmd!: () => void;
+      let notifyResumeEntered!: () => void;
+      const resumeEntered = new Promise<void>((resolve) => {
+        notifyResumeEntered = resolve;
+      });
+      backend.startRecording = async (config) => {
+        const h = new MockRecordingSessionHandle(config);
+        h.autoEmitStoppedOnStop = false;
+        const origSend = h.sendCommand.bind(h);
+        h.sendCommand = async (cmd) => {
+          if (cmd.type === "resume") {
+            h.commands.push(cmd);
+            notifyResumeEntered();
+            await new Promise<void>((resolve) => {
+              releaseResumeCmd = resolve;
+            });
+            h.emit({ type: "resumed", elapsedMs: 1_000 });
+            return;
+          }
+          return origSend(cmd);
+        };
+        topologyHandles.push(h);
+        return h;
+      };
+      await manager.startSelection();
+      await manager.begin({
+        sessionId: manager.getStateSnapshot().sessionId ?? undefined,
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 100, y: 100, width: 400, height: 300 },
+          scaleFactor: 1,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      const rHandle = topologyHandles.at(-1)!;
+      rHandle.emit({
+        type: "started",
+        sessionId: rHandle.sessionId,
+        width: 400,
+        height: 300,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      await manager.pause("user");
+      const midResumeP = manager.resume();
+      await resumeEntered;
+      // Display origin shifts while resume() is in flight
+      liveDisplays = [
+        {
+          id: 1,
+          bounds: { x: 1920, y: 0, width: 1920, height: 1080 },
+          workArea: { x: 1920, y: 0, width: 1920, height: 1040 },
+          scaleFactor: 1,
+          isPrimary: false,
+        },
+      ];
+      await manager.handleDisplayTopologyChanged();
+      releaseResumeCmd();
+      const midResumeRes = await midResumeP;
+      assert.equal(midResumeRes.ok, false);
+      assert.equal(manager.getStateSnapshot().phase, "paused");
+
+      // Display disconnects and stop fails -> error toast must NOT claim saved
+      liveDisplays = [];
+      hostCtx.toasts.length = 0;
+      const failStopTopoP = manager.handleDisplayTopologyChanged();
+      await new Promise((r) => setTimeout(r, 10));
+      rHandle.emit({ type: "error", code: "finalize_failed", message: "disk full" });
+      rHandle.finishProcess(1);
+      await failStopTopoP;
+      const lastTopoToast = hostCtx.toasts.at(-1);
+      assert.equal(lastTopoToast?.tone, "error");
+      assert.equal(lastTopoToast?.detail?.includes("已保存"), false);
+
+      // P2-4: Cancelled resumeFromArranging while listWindows is pending must NOT re-show overlay
+      liveDisplays = [
+        {
+          id: 1,
+          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+          workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+          scaleFactor: 1,
+          isPrimary: true,
+        },
+      ];
+      await manager.startSelection();
+      await manager.enterArranging({
+        kind: "region",
+        displayId: 1,
+        localRect: { x: 50, y: 50, width: 300, height: 200 },
+        scaleFactor: 1,
+      });
+      let releaseListWin!: () => void;
+      let listWinStarted!: () => void;
+      const listWinGate = new Promise<void>((resolve) => {
+        listWinStarted = resolve;
+      });
+      const origListWin = hostCtx.host.listWindows;
+      hostCtx.host.listWindows = async () => {
+        listWinStarted();
+        await new Promise<void>((resolve) => {
+          releaseListWin = resolve;
+        });
+        return [];
+      };
+      let overlayShownAfterCancel = false;
+      hostCtx.host.showMotionOverlay = async () => {
+        overlayShownAfterCancel = true;
+      };
+      try {
+        const resumeArrangeP = manager.resumeFromArranging();
+        await listWinGate;
+        await manager.handleDisplayTopologyChanged();
+        assert.equal(manager.getStateSnapshot().phase, "idle");
+        releaseListWin();
+        await resumeArrangeP;
+        assert.equal(
+          overlayShownAfterCancel,
+          false,
+          "Cancelled selection must NOT re-show overlay after async listWindows completes",
+        );
+      } finally {
+        hostCtx.host.listWindows = origListWin;
+      }
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

@@ -11,6 +11,7 @@ import { CaptureLibraryStore } from "../storage";
 import type { RecordHelperEvent } from "./backend";
 import { listFfmpegSearchPaths, resolveFfmpegBinaryPath } from "./ffmpeg-path";
 import {
+  WINDOWS_RECORDING_PARTS_ABNORMAL_FILE,
   WINDOWS_RECORDING_PARTS_DIR,
   WINDOWS_RECORDING_PARTS_META_FILE,
   WindowsFfmpegRecordingBackend,
@@ -2053,6 +2054,220 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         );
         assert.equal(abnormalRecovered.ok, true);
         assert.equal(abnormalRecovered.partial, true);
+
+        // 9) Round-6 P0-1: VFR source frame at 1016.667ms (WHITE, held to 1066.667ms) crossing
+        // left-only redacted split seams at 1017ms / 1021ms / 1033ms MUST NOT leak into right clip,
+        // including when other clips in the same timeline overlap in source time.
+        const vfrCrossSrc = join(workDir, "vfr-cross-split.mp4");
+        const ptsExpr =
+          "eq(N,0)*0+eq(N,1)*90000+eq(N,2)*91500+eq(N,3)*96000+eq(N,4)*135000+eq(N,5)*180000";
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=0x404040:s=160x120:r=1:d=6",
+          "-vf",
+          `drawbox=x=0:y=0:w=160:h=120:color=white:t=fill:enable='eq(n,2)',settb=1/90000,setpts='${ptsExpr}'`,
+          "-fps_mode",
+          "passthrough",
+          "-enc_time_base",
+          "1/90000",
+          "-video_track_timescale",
+          "90000",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          vfrCrossSrc,
+        ]);
+        for (const splitMs of [1017, 1021, 1033]) {
+          for (const includeOverlap of [false, true]) {
+            const vfrCrossOut = join(
+              workDir,
+              `vfr-cross-${splitMs}${includeOverlap ? "-overlap" : ""}.mp4`,
+            );
+            await backend.startTranscode({
+              inputPath: vfrCrossSrc,
+              outputPath: vfrCrossOut,
+              format: "mp4-original",
+              clips: [
+                { id: "vlc1", sourceStartMs: 0, sourceEndMs: splitMs, speed: 1, mute: false },
+                { id: "vlc2", sourceStartMs: splitMs, sourceEndMs: 2000, speed: 1, mute: false },
+                ...(includeOverlap
+                  ? [
+                      {
+                        id: "vlc3",
+                        sourceStartMs: 1500,
+                        sourceEndMs: 2000,
+                        speed: 1 as const,
+                        mute: false,
+                      },
+                    ]
+                  : []),
+              ],
+              effects: [
+                {
+                  id: "vfr-left-r1",
+                  clipId: "vlc1",
+                  kind: "redact",
+                  sourceStartMs: 0,
+                  sourceEndMs: splitMs,
+                  enabled: true,
+                  origin: "manual",
+                  rect: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+                  mode: "solid",
+                  intensity: 12,
+                },
+              ],
+            }).done;
+
+            const crossGray = execFileSync(
+              LOCAL_FFMPEG!,
+              [
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                vfrCrossOut,
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "pipe:1",
+              ],
+              { maxBuffer: 16 * 1024 * 1024 },
+            );
+            const fBytes = 160 * 120;
+            const luma30 = crossGray[30 * fBytes + 60 * 160 + 80] ?? 255;
+            const luma31 = crossGray[31 * fBytes + 60 * 160 + 80] ?? 255;
+            assert.ok(
+              luma30 < 20,
+              `VFR split@${splitMs}ms (overlap=${includeOverlap}) frame 30 must be redacted (got ${luma30})`,
+            );
+            assert.ok(
+              luma31 < 20,
+              `VFR split@${splitMs}ms (overlap=${includeOverlap}) leaked sensitive 1016.667ms white frame into right clip frame 31 (luma=${luma31})`,
+            );
+          }
+        }
+
+        // 10) Round-6 P1-1B: 22s -> 20s clean moof truncation MUST still return partial: true
+        const moof22Dir = join(workDir, "moof-22-20");
+        const moof22Parts = join(moof22Dir, WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(moof22Parts, { recursive: true });
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=green:s=160x120:r=15:d=20",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          "-movflags",
+          "+frag_keyframe+empty_moov+default_base_moof",
+          join(moof22Parts, "part-000.mp4"),
+        ]);
+        await writeFile(
+          join(moof22Parts, WINDOWS_RECORDING_PARTS_META_FILE),
+          JSON.stringify({ expectedSegmentCount: 1, expectedDurationMs: 22_000 }),
+          "utf8",
+        );
+        const moof22Res = await backend.recoverRecording(
+          join(moof22Dir, "raw.mp4"),
+          join(moof22Dir, "rec-22.mp4"),
+          join(moof22Dir, "rec-22.jpg"),
+        );
+        assert.equal(moof22Res.ok, true);
+        assert.equal(moof22Res.partial, true);
+
+        // 11) Round-6 P1-1B: Pausing after 6s recorded when part-000 on disk is truncated to 2s
+        // MUST reject normal stop finalize and preserve win-parts/ instead of deleting it
+        const truncStopDir = join(workDir, "pause-trunc-stop");
+        const truncStopParts = join(truncStopDir, WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(truncStopParts, { recursive: true });
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=red:s=160x120:r=15:d=2",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          "-movflags",
+          "+frag_keyframe+empty_moov+default_base_moof",
+          join(truncStopParts, "part-000.mp4"),
+        ]);
+        const truncStopChildren: MockChildHandle[] = [];
+        const truncStopBackend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: LOCAL_FFMPEG!,
+          ffprobePath: LOCAL_FFPROBE!,
+          searchOptions: { isExecutable: () => true },
+          resolveCaptureGeometry: async () => ({
+            logicalRect: { x: 0, y: 0, width: 160, height: 120 },
+            physicalRect: { x: 0, y: 0, width: 160, height: 120 },
+          }),
+          spawnProcess: (() => {
+            const mock = createMockChild();
+            truncStopChildren.push(mock);
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              mock.emitProgress("frame=180\nout_time_us=6000000\nprogress=continue\n");
+            });
+            return mock.child;
+          }) as unknown as typeof spawn,
+        });
+        const truncStopHandle = await truncStopBackend.startRecording({
+          sessionId: "pause-trunc-stop",
+          outputPath: join(truncStopDir, "raw.mp4"),
+          posterPath: join(truncStopDir, "poster.jpg"),
+          target: {
+            kind: "region",
+            displayId: 1,
+            localRect: { x: 0, y: 0, width: 160, height: 120 },
+            scaleFactor: 1,
+          },
+          excludeWindowIds: [],
+          fps: 30,
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+          maxWidth: 1920,
+          maxHeight: 1080,
+        });
+        const truncStopEvents: RecordHelperEvent[] = [];
+        truncStopHandle.onEvent((ev) => truncStopEvents.push(ev));
+        const pauseP = truncStopHandle.sendCommand({ type: "pause" });
+        await new Promise((r) => setTimeout(r, 15));
+        truncStopChildren[0]!.emitClose(0);
+        await pauseP;
+        await truncStopHandle.sendCommand({ type: "stop" });
+        assert.ok(
+          truncStopEvents.some((ev) => ev.type === "error" && ev.code === "segment_incomplete"),
+          "Normal stop must reject a paused segment truncated from 6s to 2s",
+        );
+        assert.equal(existsSync(join(truncStopParts, "part-000.mp4")), true);
+        assert.equal(existsSync(join(truncStopParts, WINDOWS_RECORDING_PARTS_ABNORMAL_FILE)), true);
       } finally {
         await rm(workDir, { recursive: true, force: true });
       }
@@ -2283,6 +2498,239 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       assert.ok(computeRecoverTimeoutMs(1_800_000, 0) > 90_000);
       assert.ok(computeRecoverTimeoutMs(undefined, 1024 * 1024 * 1024) > 90_000);
       assert.ok(computeRecoverTimeoutMs(100_000_000, 100 * 1024 * 1024 * 1024) <= 30 * 60_000);
+
+      // 5) Round-6 P1-1A: Single-segment re-encode losing even 1 packet (180 -> 179) OR missing
+      // packet count MUST be rejected instead of accepted as recovered
+      for (const badPackets of ["179", undefined] as const) {
+        const dropDir = join(workDir, `drop-${badPackets ?? "undef"}`);
+        const dropParts = join(dropDir, WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(dropParts, { recursive: true });
+        await writeFile(join(dropParts, "part-000.mp4"), Buffer.alloc(1024, 0xaa));
+        const dropOut = join(dropDir, "recovered.mp4");
+        const dropBackend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: "/fake/ffmpeg.exe",
+          ffprobePath: "/fake/ffprobe.exe",
+          searchOptions: { isExecutable: () => true },
+          execCommand: async (binary, args) => {
+            if (binary === "/fake/ffprobe.exe") {
+              const target = args.at(-1) ?? "";
+              const isOutput = target === dropOut;
+              return {
+                stdout: JSON.stringify({
+                  format: { duration: "6.0", size: "1024" },
+                  streams: [
+                    {
+                      codec_type: "video",
+                      codec_name: "h264",
+                      width: 640,
+                      height: 360,
+                      avg_frame_rate: "30/1",
+                      ...(isOutput
+                        ? badPackets !== undefined
+                          ? { nb_read_packets: badPackets }
+                          : {}
+                        : { nb_read_packets: "180" }),
+                    },
+                  ],
+                }),
+                stderr: "",
+                exitCode: 0,
+              };
+            }
+            if (args.includes("-f") && args.includes("null")) {
+              return { stdout: "", stderr: "", exitCode: 0 };
+            }
+            if (args.at(-1) === dropOut) {
+              await writeFile(dropOut, Buffer.alloc(512, 0xbb));
+            }
+            return { stdout: "", stderr: "", exitCode: 0 };
+          },
+        });
+        const dropRes = await dropBackend.recoverRecording(
+          join(dropDir, "raw.mp4"),
+          dropOut,
+          join(dropDir, "poster.jpg"),
+        );
+        assert.equal(
+          dropRes.recovered,
+          false,
+          `Single-segment recovery must reject output with packets=${String(badPackets)}`,
+        );
+      }
+
+      // 6) Round-6 P1: Stale child delayed close(0) after pause + resume MUST NOT kill new session
+      const lateCloseChildren: MockChildHandle[] = [];
+      const lateCloseBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        resolveCaptureGeometry: async () => ({
+          logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+        }),
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          lateCloseChildren.push(mock);
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=5\nout_time_us=100000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const lateSession = await lateCloseBackend.startRecording({
+        sessionId: "late-close-test",
+        outputPath: join(workDir, "late-close", "raw.mp4"),
+        posterPath: join(workDir, "late-close", "poster.jpg"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 640, height: 360 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      const lateEvents: RecordHelperEvent[] = [];
+      lateSession.onEvent((ev) => lateEvents.push(ev));
+      (lateCloseChildren[0]!.child as { exitCode: number | null }).exitCode = 0;
+      await lateSession.sendCommand({ type: "pause" });
+      await lateSession.sendCommand({ type: "resume" });
+      // Delayed close from segment 0 arrives while segment 1 is actively recording!
+      lateCloseChildren[0]!.emitClose(0);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(
+        lateEvents.some((ev) => ev.type === "error"),
+        false,
+        "Delayed close from stopped segment 0 must NOT emit ffmpeg_unexpected_exit",
+      );
+      assert.equal(lateCloseChildren[1]!.child.signalCode, null);
+      lateSession.kill();
+      assert.equal(
+        existsSync(
+          join(
+            workDir,
+            "late-close",
+            WINDOWS_RECORDING_PARTS_DIR,
+            WINDOWS_RECORDING_PARTS_ABNORMAL_FILE,
+          ),
+        ),
+        true,
+        "kill() must persist monotonic parts-abnormal.json",
+      );
+
+      // 7) Round-6 P1: Stop/pause during resume() before 2nd segment first frame MUST abort immediately
+      const resumeAbortChildren: MockChildHandle[] = [];
+      const resumeAbortBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        startupTimeoutMs: 5_000,
+        searchOptions: { isExecutable: () => true },
+        resolveCaptureGeometry: async () => ({
+          logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+        }),
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          const idx = resumeAbortChildren.length;
+          resumeAbortChildren.push(mock);
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            if (idx === 0) {
+              mock.emitProgress("frame=5\nout_time_us=100000\nprogress=continue\n");
+            }
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const resumeAbortSession = await resumeAbortBackend.startRecording({
+        sessionId: "resume-abort-test",
+        outputPath: join(workDir, "resume-abort", "raw.mp4"),
+        posterPath: join(workDir, "resume-abort", "poster.jpg"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 640, height: 360 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      const firstPauseP = resumeAbortSession.sendCommand({ type: "pause" });
+      await new Promise((r) => setTimeout(r, 15));
+      resumeAbortChildren[0]!.emitClose(0);
+      await firstPauseP;
+
+      const t0 = Date.now();
+      const pendingResumeP = resumeAbortSession.sendCommand({ type: "resume" });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(resumeAbortChildren.length, 2);
+      const abortP = resumeAbortSession.sendCommand({ type: "abort" });
+      await assert.rejects(pendingResumeP, /已取消/);
+      await abortP;
+      assert.equal(resumeAbortChildren[1]!.child.signalCode, "SIGKILL");
+      assert.ok(Date.now() - t0 < 1_000, "Abort during resume startup must NOT wait 5s timeout");
+
+      // 8) Round-6 P2-1: Damaged segment whose probeMedia succeeded (1h, 20MiB) but verifyMediaDecode failed
+      // MUST preserve known durationMs so recovery timeout scales to 30m (1_800_000ms), NOT 100s
+      const dmgDir = join(workDir, "damaged-long-timeout");
+      const dmgParts = join(dmgDir, WINDOWS_RECORDING_PARTS_DIR);
+      await mkdir(dmgParts, { recursive: true });
+      await writeFile(join(dmgParts, "part-000.mp4"), Buffer.alloc(1024, 0xaa));
+      const dmgTimeouts: number[] = [];
+      const dmgBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        execCommand: async (binary, args, timeoutMs) => {
+          if (binary === "/fake/ffprobe.exe") {
+            return {
+              stdout: JSON.stringify({
+                format: { duration: "3600.0", size: String(20 * 1024 * 1024) },
+                streams: [
+                  {
+                    codec_type: "video",
+                    codec_name: "h264",
+                    width: 640,
+                    height: 360,
+                    avg_frame_rate: "30/1",
+                    nb_read_packets: "108000",
+                  },
+                ],
+              }),
+              stderr: "",
+              exitCode: 0,
+            };
+          }
+          if (args.includes("-err_detect")) {
+            dmgTimeouts.push(timeoutMs);
+          }
+          return { stdout: "", stderr: "decode error", exitCode: 1 };
+        },
+      });
+      await dmgBackend.recoverRecording(
+        join(dmgDir, "raw.mp4"),
+        join(dmgDir, "out.mp4"),
+        join(dmgDir, "poster.jpg"),
+      );
+      assert.ok(
+        dmgTimeouts.length >= 1 && dmgTimeouts.every((t) => t >= 1_800_000),
+        `Expected damaged 1h segment salvage timeout >= 1_800_000ms, got ${JSON.stringify(dmgTimeouts)}`,
+      );
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

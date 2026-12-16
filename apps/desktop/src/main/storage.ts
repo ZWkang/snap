@@ -6,6 +6,7 @@ import {
   open,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -13,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { extname, join, resolve as resolvePath } from "node:path";
 import {
   EMPTY_VIDEO_TELEMETRY,
   RECORDING_LIMITS,
@@ -45,6 +46,7 @@ import type {
   RecoverableRecordingInfo,
   StorageQuotaStats,
 } from "../shared/ipc";
+import { normalizeComparablePath } from "../shared/platform";
 import { MEDIA_SCHEME, type MediaFileResolver, type MediaVariant } from "./protocol-core";
 
 const DEFAULT_MAX_AGE_DAYS = 30;
@@ -52,6 +54,8 @@ const DEFAULT_MAX_ITEMS = 500;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const SAFE_ITEM_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const SAFE_EXPORTED_FILENAME_PATTERN = /^exported\.(mp4|gif|mov|webm)$/i;
+const EXPORTED_INVALIDATED_MARKER = ".exported-invalidated";
+const PROTECTED_STARRED_MARKER = ".protected-starred";
 
 interface LibraryIndexFileV2 {
   readonly version: 2;
@@ -776,12 +780,41 @@ async function writeFileAtomic(targetPath: string, data: Buffer | string): Promi
   }
 }
 
+async function resolveComparableFilePath(filePath: string): Promise<string> {
+  const real = await realpath(filePath).catch(() => resolvePath(filePath));
+  return normalizeComparablePath(real, process.platform);
+}
+
+type ExportedInvalidationState =
+  | { readonly invalidated: false }
+  | { readonly invalidated: true; readonly preservedName: string | null };
+
+async function readExportedInvalidationState(itemDir: string): Promise<ExportedInvalidationState> {
+  let raw: string;
+  try {
+    raw = await readFile(join(itemDir, EXPORTED_INVALIDATED_MARKER), "utf8");
+  } catch {
+    return { invalidated: false };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("preserve:")) {
+    const candidate = trimmed.slice("preserve:".length).trim();
+    if (SAFE_EXPORTED_FILENAME_PATTERN.test(candidate)) {
+      return { invalidated: true, preservedName: candidate };
+    }
+  }
+  return { invalidated: true, preservedName: null };
+}
+
 async function moveOrCopyFile(
   sourcePath: string,
   targetPath: string,
   moveSource: boolean,
 ): Promise<void> {
-  if (sourcePath === targetPath) {
+  if (
+    sourcePath === targetPath ||
+    (await resolveComparableFilePath(sourcePath)) === (await resolveComparableFilePath(targetPath))
+  ) {
     return;
   }
   if (moveSource) {
@@ -953,13 +986,24 @@ export class CaptureLibraryStore implements MediaFileResolver {
             // Reconstruct summary from media file metadata when video.json is absent.
           }
           let exportedName: string | null = null;
-          for (const candidate of ["exported.gif", "exported.mp4"]) {
-            if (await pathExists(join(itemDir, candidate))) {
-              exportedName = candidate;
-              break;
+          const invalidation = await readExportedInvalidationState(itemDir);
+          if (!invalidation.invalidated) {
+            for (const candidate of ["exported.gif", "exported.mp4"]) {
+              if (await pathExists(join(itemDir, candidate))) {
+                exportedName = candidate;
+                break;
+              }
             }
+          } else if (
+            invalidation.preservedName &&
+            (await pathExists(join(itemDir, invalidation.preservedName)))
+          ) {
+            exportedName = invalidation.preservedName;
           }
           const mediaKind: MediaKind = exportedName === "exported.gif" ? "gif" : "video";
+          const isProtectedStarred =
+            stats.size > this.recordingMaxBytes ||
+            (await pathExists(join(itemDir, PROTECTED_STARRED_MARKER)));
           const mtimeIso = stats.mtime.toISOString();
           const summary = applyItemUrls(
             {
@@ -971,7 +1015,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
               scaleFactor: 1,
               byteSize: stats.size,
               savedPath: null,
-              starred: false,
+              starred: isProtectedStarred,
               tags: [],
               imageUrl: "",
               rawImageUrl: "",
@@ -1016,6 +1060,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
           }
           const createdAt = doc?.createdAt ?? stats.mtime.toISOString();
           const updatedAt = stats.mtime.toISOString();
+          const isProtectedStarred = await pathExists(join(itemDir, PROTECTED_STARRED_MARKER));
           const summary = applyItemUrls(
             {
               id: entry,
@@ -1026,7 +1071,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
               scaleFactor: doc?.source.scaleFactor ?? 1,
               byteSize: stats.size,
               savedPath: null,
-              starred: false,
+              starred: isProtectedStarred,
               tags: [],
               imageUrl: "",
               rawImageUrl: "",
@@ -1088,28 +1133,50 @@ export class CaptureLibraryStore implements MediaFileResolver {
             const requiredFile = isVideoAsset(mediaKind) ? "raw.mp4" : "rendered.png";
             const exists =
               (await pathExists(itemDir)) && (await pathExists(join(itemDir, requiredFile)));
-            let resolvedExportedName = exportedVariants.get(item.id);
+            const invalidation = exists
+              ? await readExportedInvalidationState(itemDir)
+              : ({ invalidated: false } as const);
+            let resolvedExportedName = invalidation.invalidated
+              ? (invalidation.preservedName ?? undefined)
+              : exportedVariants.get(item.id);
             if (
               exists &&
+              resolvedExportedName &&
+              !(await pathExists(join(itemDir, resolvedExportedName)))
+            ) {
+              resolvedExportedName = undefined;
+            }
+            if (
+              exists &&
+              !invalidation.invalidated &&
               mediaKind === "gif" &&
               !resolvedExportedName &&
               (await pathExists(join(itemDir, "exported.gif")))
             ) {
               resolvedExportedName = "exported.gif";
             }
-            return { item, exists, resolvedExportedName };
+            const demoteMissingGif =
+              exists &&
+              mediaKind === "gif" &&
+              !(
+                resolvedExportedName &&
+                resolvedExportedName.toLowerCase().endsWith(".gif") &&
+                (await pathExists(join(itemDir, resolvedExportedName)))
+              );
+            return { item, exists, resolvedExportedName, demoteMissingGif };
           }),
         );
 
-        for (const { item, exists, resolvedExportedName } of existenceChecks) {
+        for (const { item, exists, resolvedExportedName, demoteMissingGif } of existenceChecks) {
           if (exists) {
             if (resolvedExportedName) {
               this.exportedVariants.set(item.id, resolvedExportedName);
             }
+            const baseItem = demoteMissingGif ? { ...item, mediaKind: "video" as const } : item;
             let finalItem =
-              resolvedExportedName && !exportedVariants.has(item.id)
-                ? applyItemUrls(item, item.updatedAt, resolvedExportedName)
-                : item;
+              demoteMissingGif || (resolvedExportedName && !exportedVariants.has(item.id))
+                ? applyItemUrls(baseItem, item.updatedAt, resolvedExportedName)
+                : baseItem;
             if (!isVideoAsset(finalItem)) {
               const healed = await this.healImageLogicalDimensions(finalItem);
               if (healed !== finalItem) {
@@ -1118,6 +1185,12 @@ export class CaptureLibraryStore implements MediaFileResolver {
             }
             if (finalItem !== item) {
               dirty = true;
+            }
+            if (finalItem.starred) {
+              const starMarker = join(this.getItemDir(item.id), PROTECTED_STARRED_MARKER);
+              if (!(await pathExists(starMarker))) {
+                await writeFile(starMarker, "", "utf8").catch(() => undefined);
+              }
             }
             this.items.set(item.id, finalItem);
           } else {
@@ -1280,6 +1353,13 @@ export class CaptureLibraryStore implements MediaFileResolver {
 
     await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(initialDoc, null, 2));
 
+    const isStarred = Boolean(
+      input.starred || (input.autoStarIfOverQuota && reportedByteSize > this.recordingMaxBytes),
+    );
+    if (isStarred) {
+      await writeFile(join(itemDir, PROTECTED_STARRED_MARKER), "", "utf8").catch(() => undefined);
+    }
+
     const posterUrl = buildPosterUrl(id, nowIso);
     const mediaUrl = resolveVideoMediaUrl(id, nowIso, mediaKind, this.exportedVariants.get(id));
     const summary: CaptureItemSummary = {
@@ -1293,9 +1373,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
       imageUrl: posterUrl,
       rawImageUrl: posterUrl,
       savedPath: input.savedPath ?? null,
-      starred: Boolean(
-        input.starred || (input.autoStarIfOverQuota && reportedByteSize > this.recordingMaxBytes),
-      ),
+      starred: isStarred,
       hasAnnotations: false,
       burnedInRedactions: false,
       ...(input.appName ? { appName: input.appName } : {}),
@@ -1630,9 +1708,17 @@ export class CaptureLibraryStore implements MediaFileResolver {
       const targetPath = join(itemDir, fileName);
 
       await moveOrCopyFile(sourcePath, targetPath, options.moveSource ?? false);
+      // Clean up any stale sibling exported.* variant (e.g. old exported.gif when exporting .mp4)
+      for (const sibling of ["exported.mp4", "exported.gif"]) {
+        if (sibling !== fileName) {
+          await rm(join(itemDir, sibling), { force: true }).catch(() => undefined);
+        }
+      }
+      await rm(join(itemDir, EXPORTED_INVALIDATED_MARKER), { force: true }).catch(() => undefined);
       const fileStats = await stat(targetPath);
       const byteSize = fileStats.size;
 
+      const prevExported = this.exportedVariants.get(itemId);
       this.exportedVariants.set(itemId, fileName);
 
       const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
@@ -1648,7 +1734,17 @@ export class CaptureLibraryStore implements MediaFileResolver {
       );
 
       this.items.set(itemId, updated);
-      await this.persistIndex();
+      try {
+        await this.persistIndex();
+      } catch (persistError) {
+        this.items.set(itemId, existing);
+        if (prevExported !== undefined) {
+          this.exportedVariants.set(itemId, prevExported);
+        } else {
+          this.exportedVariants.delete(itemId);
+        }
+        throw persistError;
+      }
       return {
         item: updated,
         exportedPath: targetPath,
@@ -1657,25 +1753,84 @@ export class CaptureLibraryStore implements MediaFileResolver {
     });
   }
 
-  async invalidateExportedVariant(itemId: string): Promise<void> {
+  async invalidateExportedVariant(
+    itemId: string,
+    options: { readonly preservePaths?: readonly string[] } = {},
+  ): Promise<void> {
     if (!isSafeItemId(itemId)) return;
     await this.runWithItemLock(itemId, async () => {
       const itemDir = this.getItemDir(itemId);
       const recorded = this.exportedVariants.get(itemId);
-      this.exportedVariants.delete(itemId);
+      const preservedSet = new Set<string>();
+      for (const preservePath of options.preservePaths ?? []) {
+        if (typeof preservePath === "string" && preservePath.length > 0) {
+          preservedSet.add(await resolveComparableFilePath(preservePath));
+        }
+      }
+
       const candidates = new Set<string>(["exported.mp4", "exported.gif"]);
       if (recorded && SAFE_EXPORTED_FILENAME_PATTERN.test(recorded)) {
         candidates.add(recorded);
       }
-      await Promise.all(
-        Array.from(candidates, (name) =>
-          rm(join(itemDir, name), { force: true }).catch(() => undefined),
-        ),
-      );
+
+      let preservedFileName: string | null = null;
+      let anyStaleRemains = false;
+      for (const name of candidates) {
+        const candidatePath = join(itemDir, name);
+        const comparableCandidate = await resolveComparableFilePath(candidatePath);
+        if (preservedSet.has(comparableCandidate)) {
+          preservedFileName = name;
+          continue;
+        }
+        await rm(candidatePath, { force: true }).catch(() => undefined);
+        if (await pathExists(candidatePath)) {
+          anyStaleRemains = true;
+        }
+      }
+
       const existing = this.items.get(itemId);
+      if (preservedFileName) {
+        if (anyStaleRemains) {
+          await writeFile(
+            join(itemDir, EXPORTED_INVALIDATED_MARKER),
+            `preserve:${preservedFileName}`,
+            "utf8",
+          ).catch(() => undefined);
+        } else {
+          await rm(join(itemDir, EXPORTED_INVALIDATED_MARKER), { force: true }).catch(
+            () => undefined,
+          );
+        }
+        this.exportedVariants.set(itemId, preservedFileName);
+        if (existing && isVideoAsset(existing)) {
+          const nextMediaKind = preservedFileName.toLowerCase().endsWith(".gif") ? "gif" : "video";
+          const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+          const updated = applyItemUrls(
+            { ...existing, mediaKind: nextMediaKind, savedPath: join(itemDir, preservedFileName) },
+            updatedAt,
+            preservedFileName,
+          );
+          this.items.set(itemId, updated);
+          await this.persistIndex().catch(() => undefined);
+        }
+        return;
+      }
+
+      this.exportedVariants.delete(itemId);
+      // Persist an explicit invalidation marker on disk so even if deleting a locked exported.*
+      // file fails (EBUSY) or index.json cannot be written (ENOSPC), restarts will never
+      // rediscover stale unredacted exports.
+      await writeFile(join(itemDir, EXPORTED_INVALIDATED_MARKER), "", "utf8").catch(
+        () => undefined,
+      );
       if (existing && isVideoAsset(existing)) {
         const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
-        const updated = applyItemUrls({ ...existing, savedPath: null }, updatedAt, undefined);
+        const nextMediaKind = existing.mediaKind === "gif" ? "video" : existing.mediaKind;
+        const updated = applyItemUrls(
+          { ...existing, mediaKind: nextMediaKind, savedPath: null },
+          updatedAt,
+          undefined,
+        );
         this.items.set(itemId, updated);
         await this.persistIndex().catch(() => undefined);
       }
@@ -1743,6 +1898,12 @@ export class CaptureLibraryStore implements MediaFileResolver {
       );
 
       this.items.set(itemId, updated);
+      const markerPath = join(this.getItemDir(itemId), PROTECTED_STARRED_MARKER);
+      if (updated.starred) {
+        await writeFile(markerPath, "", "utf8").catch(() => undefined);
+      } else {
+        await rm(markerPath, { force: true }).catch(() => undefined);
+      }
       await this.persistIndex();
       return updated;
     });
@@ -1846,9 +2007,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     }
     if (mediaKind === "gif") {
       const exported = await this.resolveExportedFilePath(itemId);
-      if (exported && exported.endsWith(".gif")) {
-        return exported;
-      }
+      return exported && exported.toLowerCase().endsWith(".gif") ? exported : null;
     }
     return join(this.getItemDir(itemId), "raw.mp4");
   }
@@ -1884,6 +2043,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
 
   private async resolveExportedFilePath(itemId: string): Promise<string | null> {
     const itemDir = this.getItemDir(itemId);
+    const invalidation = await readExportedInvalidationState(itemDir);
+    if (invalidation.invalidated) {
+      if (invalidation.preservedName) {
+        const preservedPath = join(itemDir, invalidation.preservedName);
+        if (await pathExists(preservedPath)) {
+          return preservedPath;
+        }
+      }
+      return null;
+    }
     const recorded = this.exportedVariants.get(itemId);
     if (recorded && SAFE_EXPORTED_FILENAME_PATTERN.test(recorded)) {
       const candidate = join(itemDir, recorded);
