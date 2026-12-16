@@ -9,6 +9,7 @@ import {
   Badge,
   CommandDialog,
   CommandEmpty,
+  CommandFooter,
   CommandGroup,
   CommandInput,
   CommandItem,
@@ -20,6 +21,7 @@ import {
 import {
   BotIcon,
   CameraIcon,
+  CheckIcon,
   Code2Icon,
   CopyIcon,
   CrosshairIcon,
@@ -53,6 +55,7 @@ import {
   VolumeXIcon,
   XIcon,
 } from "lucide-react";
+import { useEffect, useState } from "react";
 import type { StudioWindowMode } from "../../../shared/ipc";
 
 export type StudioCommandAction =
@@ -110,6 +113,29 @@ export interface CommandPaletteProps {
   readonly onExecute: (action: StudioCommandAction) => void;
 }
 
+function CommandLabel({ title, hint }: { readonly title: string; readonly hint?: string }) {
+  return (
+    <span className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
+      <span className="max-w-full shrink-0 truncate">{title}</span>
+      {hint ? (
+        <span className="min-w-0 truncate text-xs text-muted-foreground/80">{hint}</span>
+      ) : null}
+    </span>
+  );
+}
+
+function ActivePresetTag() {
+  return (
+    <Badge
+      variant="signal"
+      className="ml-auto shrink-0 gap-1 px-1.5 text-[11px] font-medium group-data-[selected=true]/command-item:bg-popover group-data-[selected=true]/command-item:ring-1 group-data-[selected=true]/command-item:ring-border"
+    >
+      <CheckIcon className="size-3" />
+      当前
+    </Badge>
+  );
+}
+
 export function CommandPalette({
   open,
   onOpenChange,
@@ -125,9 +151,17 @@ export function CommandPalette({
   resolvedTheme = "dark",
   onExecute,
 }: CommandPaletteProps) {
+  const [query, setQuery] = useState("");
   const isVideoContext = Boolean(hasActiveItem && isVideoAsset(activeMediaKind));
 
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+    }
+  }, [open]);
+
   function runAction(action: StudioCommandAction) {
+    setQuery("");
     onOpenChange(false);
     onExecute(action);
   }
@@ -138,26 +172,24 @@ export function CommandPalette({
       onOpenChange={onOpenChange}
       title="命令面板"
       description="搜索截屏、录屏、裁剪、脱敏、OCR 与导出命令"
-      className="border bg-popover shadow-[var(--shadow-overlay)]"
     >
       <CommandInput
-        placeholder={
-          isVideoContext
-            ? "搜索命令：录屏、裁剪、静音、抽帧、PR 压缩、GIF…"
-            : "搜索命令：截屏、录屏、脱敏、OCR、包装、复制给 AI…"
-        }
+        value={query}
+        onValueChange={setQuery}
+        onClear={() => setQuery("")}
+        placeholder={isVideoContext ? "搜索视频剪辑、导出或全局命令…" : "搜索命令、工具或导出…"}
       />
-      <CommandList className="max-h-96">
-        <CommandEmpty className="py-8 text-xs text-muted-foreground">未找到匹配的命令</CommandEmpty>
+      <CommandList>
+        <CommandEmpty>未找到匹配的命令</CommandEmpty>
 
-        <CommandGroup heading="捕获 (Capture)">
+        <CommandGroup heading="捕获">
           <CommandItem
             value="capture-area 区域冻屏捕获 area screenshot"
             onSelect={() => runAction({ type: "capture", mode: "area" })}
           >
-            <CrosshairIcon className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">区域冻屏捕获</span>
-            <CommandShortcut className="shrink-0">
+            <CrosshairIcon />
+            <CommandLabel title="区域冻屏捕获" />
+            <CommandShortcut>
               <Kbd>⌃⇧A</Kbd>
             </CommandShortcut>
           </CommandItem>
@@ -165,9 +197,9 @@ export function CommandPalette({
             value="capture-record-video 区域窗口录屏 screen recording mp4 video"
             onSelect={() => runAction({ type: "record", format: "mp4" })}
           >
-            <VideoIcon className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">区域/窗口录屏</span>
-            <CommandShortcut className="shrink-0">
+            <VideoIcon />
+            <CommandLabel title="区域 / 窗口录屏" />
+            <CommandShortcut>
               <Kbd>⌃⇧V</Kbd>
             </CommandShortcut>
           </CommandItem>
@@ -175,23 +207,23 @@ export function CommandPalette({
             value="capture-record-gif 录制 GIF 动图 record gif animation"
             onSelect={() => runAction({ type: "record", format: "gif" })}
           >
-            <FilmIcon className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">录制 GIF 动图</span>
+            <FilmIcon />
+            <CommandLabel title="录制 GIF 动图" />
           </CommandItem>
           <CommandItem
             value="capture-retake-last 同选区重录 重新录制 retake last recording"
             onSelect={() => runAction({ type: "record-retake-last" })}
           >
-            <RotateCcwIcon className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">同选区重录（沿用上次窗口/区域）</span>
+            <RotateCcwIcon />
+            <CommandLabel title="同选区重录" hint="沿用上次区域" />
           </CommandItem>
           <CommandItem
             value="capture-fullscreen 全屏捕获 fullscreen"
             onSelect={() => runAction({ type: "capture", mode: "fullscreen" })}
           >
-            <Maximize2Icon className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">全屏捕获并复制</span>
-            <CommandShortcut className="shrink-0">
+            <Maximize2Icon />
+            <CommandLabel title="全屏捕获并复制" />
+            <CommandShortcut>
               <Kbd>⌃⇧F</Kbd>
             </CommandShortcut>
           </CommandItem>
@@ -199,9 +231,9 @@ export function CommandPalette({
             value="capture-ocr 框选文字识别 ocr capture"
             onSelect={() => runAction({ type: "capture", mode: "ocr" })}
           >
-            <ScanTextIcon className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">框选屏幕提取文字 (OCR)</span>
-            <CommandShortcut className="shrink-0">
+            <ScanTextIcon />
+            <CommandLabel title="框选屏幕识字" hint="OCR" />
+            <CommandShortcut>
               <Kbd>⌃⇧O</Kbd>
             </CommandShortcut>
           </CommandItem>
@@ -211,14 +243,14 @@ export function CommandPalette({
 
         {isVideoContext ? (
           <>
-            <CommandGroup heading="视频轻剪辑 (Video Edit)">
+            <CommandGroup heading="视频剪辑">
               <CommandItem
                 value="video-play-pause 播放 暂停 play pause space"
                 onSelect={() => runAction({ type: "video-toggle-play" })}
               >
-                <PlayIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">播放 / 暂停</span>
-                <CommandShortcut className="shrink-0">
+                <PlayIcon />
+                <CommandLabel title="播放 / 暂停" />
+                <CommandShortcut>
                   <Kbd>Space</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -226,9 +258,9 @@ export function CommandPalette({
                 value="video-trim-start 设为裁剪起点 trim in"
                 onSelect={() => runAction({ type: "video-trim-start" })}
               >
-                <SkipBackIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">将当前播放头设为裁剪起点</span>
-                <CommandShortcut className="shrink-0">
+                <SkipBackIcon />
+                <CommandLabel title="设为裁剪起点" hint="当前播放头" />
+                <CommandShortcut>
                   <Kbd>I</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -236,9 +268,9 @@ export function CommandPalette({
                 value="video-trim-end 设为裁剪终点 trim out"
                 onSelect={() => runAction({ type: "video-trim-end" })}
               >
-                <SkipForwardIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">将当前播放头设为裁剪终点</span>
-                <CommandShortcut className="shrink-0">
+                <SkipForwardIcon />
+                <CommandLabel title="设为裁剪终点" hint="当前播放头" />
+                <CommandShortcut>
                   <Kbd>O</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -246,11 +278,9 @@ export function CommandPalette({
                 value="video-cut 中段删减 切除片段 cut segment"
                 onSelect={() => runAction({ type: "video-toggle-cut" })}
               >
-                <ScissorsIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">
-                  {hasCutAnchor ? "完成标记中段删减区间" : "开始标记中段删减区间"}
-                </span>
-                <CommandShortcut className="shrink-0">
+                <ScissorsIcon />
+                <CommandLabel title={hasCutAnchor ? "完成中段删减标记" : "开始中段删减标记"} />
+                <CommandShortcut>
                   <Kbd>C</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -258,9 +288,9 @@ export function CommandPalette({
                 value="video-add-zoom 添加镜头缩放 局部放大 zoom"
                 onSelect={() => runAction({ type: "video-add-effect", kind: "zoom" })}
               >
-                <Maximize2Icon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">在播放头添加镜头缩放段</span>
-                <CommandShortcut className="shrink-0">
+                <Maximize2Icon />
+                <CommandLabel title="添加镜头缩放" hint="当前播放头" />
+                <CommandShortcut>
                   <Kbd>Z</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -268,9 +298,9 @@ export function CommandPalette({
                 value="video-add-redact 动态隐私遮罩 模糊 马赛克 redact blur"
                 onSelect={() => runAction({ type: "video-add-effect", kind: "redact" })}
               >
-                <EyeOffIcon className="size-4 shrink-0 text-warning" />
-                <span className="min-w-0 flex-1 truncate">添加动态隐私遮罩（模糊/马赛克）</span>
-                <CommandShortcut className="shrink-0">
+                <EyeOffIcon className="text-warning" />
+                <CommandLabel title="添加动态隐私遮罩" hint="模糊 / 马赛克" />
+                <CommandShortcut>
                   <Kbd>R</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -278,27 +308,22 @@ export function CommandPalette({
                 value="video-preset-raw 切换纯净原画 raw reset"
                 onSelect={() => runAction({ type: "video-apply-preset", preset: "raw" })}
               >
-                <RotateCcwIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">一键切换为纯净原画（保留矢量光标）</span>
+                <RotateCcwIcon />
+                <CommandLabel title="切换为纯净原画" hint="保留矢量光标" />
               </CommandItem>
               <CommandItem
                 disabled={!hasVideoAudio}
                 value="video-mute 静音 原声 toggle mute audio"
                 onSelect={() => runAction({ type: "video-toggle-mute" })}
               >
-                {isVideoMuted || !hasVideoAudio ? (
-                  <VolumeXIcon className="size-4 shrink-0" />
-                ) : (
-                  <Volume2Icon className="size-4 shrink-0" />
-                )}
-                <span className="min-w-0 flex-1 truncate">
-                  {!hasVideoAudio
-                    ? "静音导出（无音频轨道）"
-                    : isVideoMuted
-                      ? "恢复视频原声音轨"
-                      : "一键静音（导出移除音轨）"}
-                </span>
-                <CommandShortcut className="shrink-0">
+                {isVideoMuted || !hasVideoAudio ? <VolumeXIcon /> : <Volume2Icon />}
+                <CommandLabel
+                  title={
+                    !hasVideoAudio ? "静音导出" : isVideoMuted ? "恢复视频原声音轨" : "一键静音导出"
+                  }
+                  hint={!hasVideoAudio ? "无音频轨道" : isVideoMuted ? undefined : "移除音轨"}
+                />
+                <CommandShortcut>
                   <Kbd>M</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -306,44 +331,44 @@ export function CommandPalette({
                 value="video-extract-studio 抽帧为截图 标注 extract frame studio"
                 onSelect={() => runAction({ type: "video-extract-frame", action: "studio" })}
               >
-                <CameraIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">抽帧为截图并在 Studio 打开标注</span>
+                <CameraIcon />
+                <CommandLabel title="抽帧为截图并编辑" />
               </CommandItem>
               <CommandItem
                 value="video-extract-pin 抽帧 贴图 extract frame pin"
                 onSelect={() => runAction({ type: "video-extract-frame", action: "pin" })}
               >
-                <PinIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">抽取当前帧钉为悬浮贴图</span>
+                <PinIcon />
+                <CommandLabel title="抽帧钉为悬浮贴图" />
               </CommandItem>
               <CommandItem
                 value="video-extract-copy 抽帧 复制图像 extract frame copy"
                 onSelect={() => runAction({ type: "video-extract-frame", action: "copy" })}
               >
-                <CopyIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">抽取当前帧图像至剪贴板</span>
+                <CopyIcon />
+                <CommandLabel title="抽帧并复制图像" />
               </CommandItem>
               <CommandItem
                 value="video-quicklook quicklook 原生预览 preview"
                 onSelect={() => runAction({ type: "video-quick-look" })}
               >
-                <EyeIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">使用 macOS QuickLook 预览</span>
+                <EyeIcon />
+                <CommandLabel title="QuickLook 预览" hint="macOS" />
               </CommandItem>
             </CommandGroup>
 
             <CommandSeparator />
 
-            <CommandGroup heading="视频导出与交付 (Video Export)">
+            <CommandGroup heading="视频导出">
               <CommandItem
                 value="video-export-original 导出 mp4 原画 保存 save"
                 onSelect={() =>
                   runAction({ type: "video-export", preset: "mp4-original", mode: "save" })
                 }
               >
-                <DownloadIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">导出 MP4 原画并保存</span>
-                <CommandShortcut className="shrink-0">
+                <DownloadIcon />
+                <CommandLabel title="导出 MP4 原画" hint="保存至磁盘" />
+                <CommandShortcut>
                   <Kbd>⌘S</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -353,8 +378,8 @@ export function CommandPalette({
                   runAction({ type: "video-export", preset: "mp4-pr-10mb", mode: "copy" })
                 }
               >
-                <Minimize2Icon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">导出 PR 压缩 (&lt;10MB) 并复制文件</span>
+                <Minimize2Icon />
+                <CommandLabel title="导出 PR 压缩版" hint="<10MB 并复制" />
               </CommandItem>
               <CommandItem
                 disabled={videoGifDisabled}
@@ -363,10 +388,8 @@ export function CommandPalette({
                   runAction({ type: "video-export", preset: "gif-compact", mode: "copy" })
                 }
               >
-                <FilmIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">
-                  导出 GIF (≤720px · 10fps) 并复制文件
-                </span>
+                <FilmIcon />
+                <CommandLabel title="导出 GIF 动图" hint="≤720px · 10fps" />
                 {videoGifDisabled ? (
                   <Badge variant="warning" className="ml-auto shrink-0 font-mono text-[10px]">
                     超 30s
@@ -377,9 +400,9 @@ export function CommandPalette({
                 value="video-export-copy 导出并复制文件 copy file clipboard"
                 onSelect={() => runAction({ type: "video-export", mode: "copy" })}
               >
-                <CopyIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">导出并复制文件至剪贴板</span>
-                <CommandShortcut className="shrink-0">
+                <CopyIcon />
+                <CommandLabel title="导出并复制文件" />
+                <CommandShortcut>
                   <Kbd>⌘C</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -387,29 +410,29 @@ export function CommandPalette({
                 value="video-copy-path 复制视频路径 copy local path"
                 onSelect={() => runAction({ type: "video-copy-path" })}
               >
-                <Link2Icon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">复制视频本地路径</span>
+                <Link2Icon />
+                <CommandLabel title="复制本地文件路径" />
               </CommandItem>
               <CommandItem
                 value="video-reveal-finder 在 Finder 中显示 reveal in finder local file"
                 onSelect={() => runAction({ type: "video-reveal-in-finder" })}
               >
-                <FolderOpenIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">在 Finder 中显示</span>
+                <FolderOpenIcon />
+                <CommandLabel title="在 Finder 中显示" />
               </CommandItem>
             </CommandGroup>
           </>
         ) : (
           <>
-            <CommandGroup heading="隐私与 OCR (Privacy & OCR)">
+            <CommandGroup heading="隐私与 OCR">
               <CommandItem
                 disabled={!hasActiveItem}
                 value="auto-redact 自动脱敏扫描 privacy api key token"
                 onSelect={() => runAction({ type: "auto-redact" })}
               >
-                <ShieldAlertIcon className="size-4 shrink-0 text-warning" />
-                <span className="min-w-0 flex-1 truncate">自动脱敏扫描（密钥 / Token / 邮箱）</span>
-                <CommandShortcut className="shrink-0">
+                <ShieldAlertIcon className="text-warning" />
+                <CommandLabel title="自动脱敏扫描" hint="密钥 / Token / 邮箱" />
+                <CommandShortcut>
                   <Kbd>⌘⇧X</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -418,10 +441,10 @@ export function CommandPalette({
                 value="burn-in 彻底烧录脱敏像素 irreversible redact"
                 onSelect={() => runAction({ type: "burn-in" })}
               >
-                <FlameIcon className="size-4 shrink-0 text-destructive" />
-                <span className="min-w-0 flex-1 truncate">彻底烧录脱敏像素（不可逆）</span>
+                <FlameIcon className="text-destructive" />
+                <CommandLabel title="烧录脱敏像素" hint="原始像素不可恢复" />
                 {hasRedactions ? (
-                  <Badge variant="warning" className="ml-auto shrink-0 font-mono text-[10px]">
+                  <Badge variant="warning" className="ml-auto shrink-0 text-[11px]">
                     待烧录
                   </Badge>
                 ) : null}
@@ -431,87 +454,71 @@ export function CommandPalette({
                 value="ocr-smart 智能文字识别 smart ocr text"
                 onSelect={() => runAction({ type: "ocr", mode: "smart" })}
               >
-                <ScanTextIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">智能 OCR 提取文字并复制</span>
+                <ScanTextIcon />
+                <CommandLabel title="智能 OCR 识字并复制" />
               </CommandItem>
               <CommandItem
                 disabled={!hasActiveItem}
                 value="ocr-code 代码块识别 code block ocr"
                 onSelect={() => runAction({ type: "ocr", mode: "code" })}
               >
-                <Code2Icon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">代码块 OCR 提取（保留缩进与符号）</span>
+                <Code2Icon />
+                <CommandLabel title="代码块 OCR 识字" hint="保留缩进与符号" />
               </CommandItem>
             </CommandGroup>
 
             <CommandSeparator />
 
-            <CommandGroup heading="展示包装 (Frame & Polish)">
+            <CommandGroup heading="展示包装">
               <CommandItem
                 disabled={!hasActiveItem}
                 value="frame-pr-compact 包装 PR Compact dark neutral"
                 onSelect={() => runAction({ type: "frame", preset: "pr-compact" })}
               >
-                <FrameIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">PR Compact（紧凑暗色衬底）</span>
-                {currentFramePreset === "pr-compact" ? (
-                  <Badge variant="secondary" className="ml-auto shrink-0 font-mono text-[10px]">
-                    当前
-                  </Badge>
-                ) : null}
+                <FrameIcon />
+                <CommandLabel title="PR Compact" hint="紧凑暗色衬底" />
+                {currentFramePreset === "pr-compact" ? <ActivePresetTag /> : null}
               </CommandItem>
               <CommandItem
                 disabled={!hasActiveItem}
                 value="frame-presentation-16-9 演示 16:9 presentation backdrop"
                 onSelect={() => runAction({ type: "frame", preset: "presentation-16-9" })}
               >
-                <LayersIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">Presentation 16:9（演示画幅）</span>
-                {currentFramePreset === "presentation-16-9" ? (
-                  <Badge variant="secondary" className="ml-auto shrink-0 font-mono text-[10px]">
-                    当前
-                  </Badge>
-                ) : null}
+                <LayersIcon />
+                <CommandLabel title="Presentation 16:9" hint="演示画幅" />
+                {currentFramePreset === "presentation-16-9" ? <ActivePresetTag /> : null}
               </CommandItem>
               <CommandItem
                 disabled={!hasActiveItem}
                 value="frame-light-card 浅色卡片 light card"
                 onSelect={() => runAction({ type: "frame", preset: "light-card" })}
               >
-                <SquareIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">Light Card（浅色文档卡片）</span>
-                {currentFramePreset === "light-card" ? (
-                  <Badge variant="secondary" className="ml-auto shrink-0 font-mono text-[10px]">
-                    当前
-                  </Badge>
-                ) : null}
+                <SquareIcon />
+                <CommandLabel title="Light Card" hint="浅色文档卡片" />
+                {currentFramePreset === "light-card" ? <ActivePresetTag /> : null}
               </CommandItem>
               <CommandItem
                 disabled={!hasActiveItem}
                 value="frame-none 移除包装 remove frame raw"
                 onSelect={() => runAction({ type: "frame", preset: "none" })}
               >
-                <EyeOffIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">移除外框包装（原始画幅）</span>
-                {currentFramePreset === "none" ? (
-                  <Badge variant="secondary" className="ml-auto shrink-0 font-mono text-[10px]">
-                    当前
-                  </Badge>
-                ) : null}
+                <EyeOffIcon />
+                <CommandLabel title="移除外框包装" hint="原始画幅" />
+                {currentFramePreset === "none" ? <ActivePresetTag /> : null}
               </CommandItem>
             </CommandGroup>
 
             <CommandSeparator />
 
-            <CommandGroup heading="导出与 Agent 交接 (Export & Agent Handoff)">
+            <CommandGroup heading="导出与分享">
               <CommandItem
                 disabled={!hasActiveItem}
                 value="export-copy 复制图片 copy image clipboard"
                 onSelect={() => runAction({ type: "copy" })}
               >
-                <CopyIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">复制合成图像至剪贴板</span>
-                <CommandShortcut className="shrink-0">
+                <CopyIcon />
+                <CommandLabel title="复制合成图像" />
+                <CommandShortcut>
                   <Kbd>⌘C</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -520,9 +527,9 @@ export function CommandPalette({
                 value="export-copy-ai 复制给 AI copy for ai 1568 agent token"
                 onSelect={() => runAction({ type: "copy-ai" })}
               >
-                <BotIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">复制给 AI（≤1568px 视觉优化）</span>
-                <CommandShortcut className="shrink-0">
+                <BotIcon />
+                <CommandLabel title="复制给 AI" hint="≤1568px 视觉优化" />
+                <CommandShortcut>
                   <Kbd>⌘⇧C</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -531,9 +538,9 @@ export function CommandPalette({
                 value="export-copy-markdown 复制路径 markdown path agent"
                 onSelect={() => runAction({ type: "copy-markdown" })}
               >
-                <FileCode2Icon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">复制本地路径 / Markdown 引用</span>
-                <CommandShortcut className="shrink-0">
+                <FileCode2Icon />
+                <CommandLabel title="复制路径 / Markdown 引用" />
+                <CommandShortcut>
                   <Kbd>⌘⌥C</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -542,9 +549,9 @@ export function CommandPalette({
                 value="export-pin 贴图置顶 pin to screen float"
                 onSelect={() => runAction({ type: "pin" })}
               >
-                <PinIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">钉为置顶悬浮贴图</span>
-                <CommandShortcut className="shrink-0">
+                <PinIcon />
+                <CommandLabel title="钉为悬浮贴图" />
+                <CommandShortcut>
                   <Kbd>⌘P</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -553,9 +560,9 @@ export function CommandPalette({
                 value="export-save 保存 png save export file"
                 onSelect={() => runAction({ type: "save" })}
               >
-                <DownloadIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">保存 PNG 至磁盘</span>
-                <CommandShortcut className="shrink-0">
+                <DownloadIcon />
+                <CommandLabel title="保存 PNG 至磁盘" />
+                <CommandShortcut>
                   <Kbd>⌘S</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -565,23 +572,23 @@ export function CommandPalette({
 
         <CommandSeparator />
 
-        <CommandGroup heading="工作区与存储 (Workspace & Storage)">
+        <CommandGroup heading="工作区与存储">
           {windowMode === "review" ? (
             <>
               <CommandItem
                 value="window-expand-standard 展开标准 Studio 主窗 expand standard window"
                 onSelect={() => runAction({ type: "window-expand-standard" })}
               >
-                <Maximize2Icon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">展开标准 Studio 主窗</span>
+                <Maximize2Icon />
+                <CommandLabel title="展开标准 Studio 主窗" />
               </CommandItem>
               <CommandItem
                 value="window-dismiss-review 收起检视浮窗 隐藏浮窗 dismiss review window"
                 onSelect={() => runAction({ type: "window-dismiss-review" })}
               >
-                <XIcon className="size-4 shrink-0" />
-                <span className="min-w-0 flex-1 truncate">收起检视浮窗</span>
-                <CommandShortcut className="shrink-0">
+                <XIcon />
+                <CommandLabel title="收起检视浮窗" />
+                <CommandShortcut>
                   <Kbd>Esc</Kbd>
                 </CommandShortcut>
               </CommandItem>
@@ -591,16 +598,16 @@ export function CommandPalette({
             value="storage-prune 清理过期录屏 释放磁盘空间 prune recordings quota"
             onSelect={() => runAction({ type: "prune-recordings" })}
           >
-            <HardDriveIcon className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">清理过期录屏释放磁盘空间</span>
+            <HardDriveIcon />
+            <CommandLabel title="清理过期录屏" hint="释放磁盘空间" />
           </CommandItem>
           <CommandItem
             value="workspace-toggle-pins 隐藏显示全部贴图 toggle all pins"
             onSelect={() => runAction({ type: "toggle-pins" })}
           >
-            <PinIcon className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">切换全部悬浮贴图显隐</span>
-            <CommandShortcut className="shrink-0">
+            <PinIcon />
+            <CommandLabel title="切换全部贴图显隐" />
+            <CommandShortcut>
               <Kbd>⌃⇧H</Kbd>
             </CommandShortcut>
           </CommandItem>
@@ -608,24 +615,36 @@ export function CommandPalette({
             value="workspace-permission 权限引导 录屏权限 permission guide onboarding macos screen recording"
             onSelect={() => runAction({ type: "open-permission-guide" })}
           >
-            <ShieldCheckIcon className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">macOS 屏幕录制权限引导</span>
+            <ShieldCheckIcon />
+            <CommandLabel title="屏幕录制权限引导" hint="macOS" />
           </CommandItem>
           <CommandItem
             value="workspace-toggle-theme 切换深浅外观 switch theme dark light"
             onSelect={() => runAction({ type: "toggle-theme" })}
           >
-            {resolvedTheme === "dark" ? (
-              <SunIcon className="size-4 shrink-0" />
-            ) : (
-              <MoonIcon className="size-4 shrink-0" />
-            )}
-            <span className="min-w-0 flex-1 truncate">
-              {resolvedTheme === "dark" ? "切换为浅色外观 (Light)" : "切换为纯黑外观 (Dark #000)"}
-            </span>
+            {resolvedTheme === "dark" ? <SunIcon /> : <MoonIcon />}
+            <CommandLabel title={resolvedTheme === "dark" ? "切换为浅色外观" : "切换为纯黑外观"} />
           </CommandItem>
         </CommandGroup>
       </CommandList>
+
+      <CommandFooter>
+        <span>{isVideoContext ? "视频剪辑" : hasActiveItem ? "图片编辑" : "全局命令"}</span>
+        <div className="flex items-center gap-3">
+          <span className="flex items-center gap-1">
+            <Kbd className="h-4 border border-border/80 bg-popover px-1 text-[10px]">↑↓</Kbd>
+            移动
+          </span>
+          <span className="flex items-center gap-1">
+            <Kbd className="h-4 border border-border/80 bg-popover px-1 text-[10px]">↵</Kbd>
+            执行
+          </span>
+          <span className="flex items-center gap-1">
+            <Kbd className="h-4 border border-border/80 bg-popover px-1 text-[10px]">Esc</Kbd>
+            关闭
+          </span>
+        </div>
+      </CommandFooter>
     </CommandDialog>
   );
 }
