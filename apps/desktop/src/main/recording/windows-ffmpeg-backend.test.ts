@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, type ChildProcess, type spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -2925,17 +2925,13 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       assert.equal(dmgDropRes.recovered, false);
 
       // 11) Round-7 P1-5: Unreadable parts-abnormal.json (non-ENOENT) MUST fail closed as partial: true
+      // Use a directory at parts-abnormal.json (EISDIR on readFile) instead of chmod(0o000) for Windows NTFS portability.
       const unreadAbnDir = join(workDir, "unreadable-abnormal");
       const unreadAbnParts = join(unreadAbnDir, WINDOWS_RECORDING_PARTS_DIR);
       await mkdir(unreadAbnParts, { recursive: true });
       await writeFile(join(unreadAbnParts, "part-000.mp4"), Buffer.alloc(1024, 0x55));
       const abnFilePath = join(unreadAbnParts, WINDOWS_RECORDING_PARTS_ABNORMAL_FILE);
-      await writeFile(
-        abnFilePath,
-        JSON.stringify({ expectedSegmentCount: 1, expectedDurationMs: 2000, abnormalStop: true }),
-        "utf8",
-      );
-      await chmod(abnFilePath, 0o000);
+      await mkdir(abnFilePath, { recursive: true });
       try {
         const unreadBackend = new WindowsFfmpegRecordingBackend({
           platform: "win32",
@@ -2977,7 +2973,7 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         assert.equal(unreadRes.ok, true);
         assert.equal(unreadRes.partial, true);
       } finally {
-        await chmod(abnFilePath, 0o644).catch(() => undefined);
+        await rm(abnFilePath, { recursive: true, force: true }).catch(() => undefined);
       }
 
       // 12) Round-7 P1-6: If child.kill() returns false during resume abort, pause MUST reject AND
@@ -3186,10 +3182,31 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         assert.equal(dRes.recovered, false, `Damaged salvage ${variant} must NOT pass`);
       }
 
-      // 14) Round-8 P1-6: Corrupt parts-meta.json ("{" or "{}") MUST fail closed as partial: true
-      for (const [label, rawJson] of [
-        ["truncated", "{"],
-        ["empty-obj", "{}"],
+      // 14) Round-8 P1-6 & Round-9 P1-8: Corrupt or schema-invalid parts-meta.json MUST fail closed as partial: true
+      for (const [label, rawJson, expectedPartial] of [
+        ["truncated", "{", true],
+        ["empty-obj", "{}", true],
+        [
+          "string-duration",
+          JSON.stringify({ expectedSegmentCount: 1, expectedDurationMs: "12000" }),
+          true,
+        ],
+        ["missing-duration", JSON.stringify({ expectedSegmentCount: 1 }), true],
+        ["zero-duration", JSON.stringify({ expectedSegmentCount: 1, expectedDurationMs: 0 }), true],
+        [
+          "bad-abnormal-type",
+          JSON.stringify({
+            expectedSegmentCount: 1,
+            expectedDurationMs: 2000,
+            abnormalStop: "yes",
+          }),
+          true,
+        ],
+        [
+          "valid-meta",
+          JSON.stringify({ expectedSegmentCount: 1, expectedDurationMs: 2000 }),
+          false,
+        ],
       ] as const) {
         const cDir = join(workDir, `corrupt-meta-${label}`);
         const cParts = join(cDir, WINDOWS_RECORDING_PARTS_DIR);
@@ -3236,10 +3253,263 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         assert.equal(cRes.ok, true);
         assert.equal(
           cRes.partial,
-          true,
-          `Corrupt parts-meta.json (${label}) must return partial: true`,
+          expectedPartial,
+          `parts-meta.json (${label}) partial expectation mismatch`,
         );
       }
+
+      // 15) Round-9 P1-2: Synchronous error replay inside onEvent() calling handle.kill() MUST NOT recurse
+      const syncErrDir = join(workDir, "sync-startup-err");
+      await mkdir(syncErrDir, { recursive: true });
+      const syncErrBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=1\nout_time_us=33000\nprogress=continue\n");
+            // Same-turn immediate crash after first frame -> error enters bufferedEvents
+            mock.emitClose(1);
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const syncErrHandle = await syncErrBackend.startRecording({
+        sessionId: "r9-sync-err",
+        outputPath: join(syncErrDir, "raw.mp4"),
+        posterPath: join(syncErrDir, "poster.jpg"),
+        telemetryPath: join(syncErrDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      const syncErrEvents: RecordHelperEvent[] = [];
+      syncErrHandle.onEvent((ev) => {
+        syncErrEvents.push(ev);
+        if (ev.type === "error") {
+          // Simulates RecordingManager calling kill() synchronously before unsubscribe is assigned
+          syncErrHandle.kill();
+          syncErrHandle.kill();
+        }
+      });
+      assert.equal(
+        syncErrEvents.filter((e) => e.type === "error").length,
+        1,
+        "kill() inside synchronous startup error replay MUST NOT recurse or emit duplicate errors",
+      );
+
+      // 16) Round-9 P1-3: Normal capture timeout with persistent kill()===false MUST fail pause/abort/stop cleanly
+      for (const action of ["pause", "abort", "stop"] as const) {
+        const capDir = join(workDir, `unkillable-${action}`);
+        await mkdir(capDir, { recursive: true });
+        const capBackend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: "/fake/ffmpeg.exe",
+          ffprobePath: "/fake/ffprobe.exe",
+          searchOptions: { isExecutable: () => true },
+          gracefulStopTimeoutMs: 40,
+          spawnProcess: (() => {
+            const mock = createMockChild();
+            // Ignore q\n on stdin AND fail every kill() without emitting close
+            mock.child.kill = () => false;
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              mock.emitProgress("frame=3\nout_time_us=100000\nprogress=continue\n");
+            });
+            return mock.child;
+          }) as unknown as typeof spawn,
+        });
+        const capHandle = await capBackend.startRecording({
+          sessionId: `r9-unkillable-${action}`,
+          outputPath: join(capDir, "raw.mp4"),
+          posterPath: join(capDir, "poster.jpg"),
+          telemetryPath: join(capDir, "telemetry.jsonl"),
+          target: {
+            kind: "region",
+            displayId: 1,
+            localRect: { x: 0, y: 0, width: 320, height: 240 },
+            scaleFactor: 1,
+          },
+          excludeWindowIds: [],
+          fps: 30,
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+          maxWidth: 1920,
+          maxHeight: 1080,
+        });
+        const capEvents: RecordHelperEvent[] = [];
+        capHandle.onEvent((ev) => capEvents.push(ev));
+
+        await assert.rejects(
+          capHandle.sendCommand({ type: action }),
+          /无法终止/,
+          `Unkillable active child must reject ${action}`,
+        );
+        assert.equal(
+          capEvents.some((e) => e.type === "paused"),
+          false,
+          `${action} must NOT emit paused on unkillable child`,
+        );
+        assert.equal(
+          capEvents.some((e) => e.type === "stopped"),
+          false,
+          `${action} must NOT emit stopped on unkillable child`,
+        );
+        assert.equal(
+          existsSync(join(capDir, WINDOWS_RECORDING_PARTS_DIR)),
+          true,
+          `${action} must preserve win-parts/ when child cannot be terminated`,
+        );
+        if (action === "abort" || action === "stop") {
+          assert.ok(
+            capEvents.some((e) => e.type === "error" && e.code === "segment_kill_failed"),
+            `${action} must emit segment_kill_failed (not SIGKILL)`,
+          );
+          const capExit = await capHandle.waitForExit();
+          assert.equal(capExit.code, 1);
+          assert.equal(capExit.signal, null);
+        } else {
+          capHandle.kill();
+        }
+      }
+
+      // 17) Round-9 P2-2: handle.kill() whose 3rd attempt (retryUnterminatedChildren) succeeds MUST report SIGKILL
+      const retryDir = join(workDir, "kill-retry-ok");
+      await mkdir(retryDir, { recursive: true });
+      let retryKillAttempts = 0;
+      const retryBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          const origKill = mock.child.kill.bind(mock.child);
+          mock.child.kill = ((signal?: NodeJS.Signals | number) => {
+            retryKillAttempts += 1;
+            if (retryKillAttempts <= 2) {
+              return false;
+            }
+            return origKill(signal);
+          }) as ChildProcess["kill"];
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const retryHandle = await retryBackend.startRecording({
+        sessionId: "r9-kill-retry",
+        outputPath: join(retryDir, "raw.mp4"),
+        posterPath: join(retryDir, "poster.jpg"),
+        telemetryPath: join(retryDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      const retryEvents: RecordHelperEvent[] = [];
+      retryHandle.onEvent((ev) => retryEvents.push(ev));
+      retryHandle.kill();
+      const retryExit = await retryHandle.waitForExit();
+      assert.equal(retryKillAttempts, 3);
+      assert.equal(retryExit.code, null);
+      assert.equal(retryExit.signal, "SIGKILL");
+      assert.ok(retryEvents.some((e) => e.type === "error" && e.code === "killed"));
+      assert.equal(
+        retryEvents.some((e) => e.type === "error" && e.code === "kill_failed"),
+        false,
+      );
+
+      // 18) Round-9 P1-3b: Resume startup timeout with kill()===false tracks unterminated child so
+      // subsequent resume/pause/stop/abort refuses to proceed while the timed-out child is alive
+      const resumeTimeoutDir = join(workDir, "resume-timeout-unkillable");
+      await mkdir(resumeTimeoutDir, { recursive: true });
+      let rtSpawnCount = 0;
+      const rtBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        startupTimeoutMs: 50,
+        spawnProcess: (() => {
+          rtSpawnCount += 1;
+          const mock = createMockChild();
+          if (rtSpawnCount === 1) {
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+            });
+            mock.child.stdin?.on("data", (chunk: Buffer) => {
+              if (chunk.toString("utf8").includes("q")) {
+                queueMicrotask(() => mock.emitClose(0));
+              }
+            });
+          } else {
+            // 2nd segment hangs on startup without progress AND resists SIGKILL
+            mock.child.kill = () => false;
+            queueMicrotask(() => {
+              mock.emitSpawn();
+            });
+          }
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const rtHandle = await rtBackend.startRecording({
+        sessionId: "r9-resume-timeout",
+        outputPath: join(resumeTimeoutDir, "raw.mp4"),
+        posterPath: join(resumeTimeoutDir, "poster.jpg"),
+        telemetryPath: join(resumeTimeoutDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      await rtHandle.sendCommand({ type: "pause" });
+      await assert.rejects(rtHandle.sendCommand({ type: "resume" }), /超时|强制终止/);
+      await assert.rejects(rtHandle.sendCommand({ type: "resume" }), /无法终止/);
+      assert.equal(
+        rtSpawnCount,
+        2,
+        "Second resume MUST NOT spawn another process while child 2 is alive",
+      );
+      await assert.rejects(rtHandle.sendCommand({ type: "abort" }), /无法终止/);
+      const rtExit = await rtHandle.waitForExit();
+      assert.equal(rtExit.code, 1);
+      assert.equal(existsSync(join(resumeTimeoutDir, WINDOWS_RECORDING_PARTS_DIR)), true);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

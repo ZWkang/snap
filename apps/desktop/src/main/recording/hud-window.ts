@@ -103,6 +103,7 @@ function needsPersistentBanner(snapshot: RecordingStateSnapshot | null, nowMs: n
 export class RecordingHudWindow {
   private window: BrowserWindow | null = null;
   private loaded = false;
+  private rendererSubscribed = false;
   private mode: HudDisplayMode = "hidden";
   private baseBounds: Rect = {
     x: 0,
@@ -340,8 +341,6 @@ export class RecordingHudWindow {
   pushToast(toast: RecordingToastPayload): void {
     const durationMs = toast.durationMs ?? 3_200;
     const safeDuration = Math.max(1_000, Math.min(10_000, Math.round(durationMs))) + 300;
-    this.pendingToast = toast;
-    this.pendingToastExpiresAtMs = Date.now() + safeDuration;
     if (this.mode === "hidden" || this.mode === "toast-only") {
       const workAreas = getAllDisplayWorkAreas();
       const targetWorkArea = workAreas[0] ?? { x: 0, y: 0, width: 1440, height: 900 };
@@ -364,24 +363,32 @@ export class RecordingHudWindow {
     } else if (this.window && !this.window.isDestroyed()) {
       this.expandForToast(durationMs);
     }
-    if (this.loaded && this.window && !this.window.isDestroyed()) {
+    if (this.rendererSubscribed && this.window && !this.window.isDestroyed()) {
+      this.pendingToast = null;
+      this.pendingToastExpiresAtMs = 0;
       this.window.webContents.send(IPC_CHANNELS.recordingToast, toast);
+    } else {
+      this.pendingToast = toast;
+      this.pendingToastExpiresAtMs = Date.now() + safeDuration;
     }
   }
 
   /**
-   * Replays an unexpired pending toast once the HUD renderer subscribes (via `recording:get-state`)
-   * so cold-start `did-finish-load` racing ahead of React's `useEffect` never drops a notification.
+   * Marks the HUD renderer as subscribed (called on `recording:get-state`) and replays any
+   * unexpired pending toast exactly once, preventing both cold-start drops and duplicate sends.
    */
   flushPendingToast(sender?: Electron.WebContents): void {
-    if (!this.pendingToast || Date.now() > this.pendingToastExpiresAtMs) {
-      this.pendingToast = null;
-      this.pendingToastExpiresAtMs = 0;
-      return;
-    }
     if (!this.window || this.window.isDestroyed()) return;
     if (sender && sender !== this.window.webContents) return;
-    this.window.webContents.send(IPC_CHANNELS.recordingToast, this.pendingToast);
+    this.rendererSubscribed = true;
+    const toast = this.pendingToast;
+    const expiresAt = this.pendingToastExpiresAtMs;
+    this.pendingToast = null;
+    this.pendingToastExpiresAtMs = 0;
+    if (!toast || Date.now() > expiresAt) {
+      return;
+    }
+    this.window.webContents.send(IPC_CHANNELS.recordingToast, toast);
   }
 
   hide(): void {
@@ -425,7 +432,9 @@ export class RecordingHudWindow {
     this.clearToastExpansion();
     this.pendingState = null;
     this.pendingToast = null;
+    this.pendingToastExpiresAtMs = 0;
     this.loaded = false;
+    this.rendererSubscribed = false;
     if (this.window && !this.window.isDestroyed()) {
       this.window.destroy();
     }
@@ -660,7 +669,15 @@ export class RecordingHudWindow {
     applyHudWindowBehavior(win);
 
     this.loaded = false;
+    this.rendererSubscribed = false;
     this.window = win;
+
+    win.webContents.on("did-start-loading", () => {
+      if (this.window === win) {
+        this.loaded = false;
+        this.rendererSubscribed = false;
+      }
+    });
 
     win.webContents.once("did-finish-load", () => {
       if (win.isDestroyed() || this.window !== win) return;
@@ -668,15 +685,13 @@ export class RecordingHudWindow {
       if (this.pendingState) {
         win.webContents.send(IPC_CHANNELS.recordingStateChanged, this.pendingState);
       }
-      if (this.pendingToast) {
-        win.webContents.send(IPC_CHANNELS.recordingToast, this.pendingToast);
-      }
     });
 
     win.webContents.on("render-process-gone", () => {
       if (this.window === win) {
         this.window = null;
         this.loaded = false;
+        this.rendererSubscribed = false;
         this.mode = "hidden";
       }
       if (!win.isDestroyed()) {
@@ -688,6 +703,7 @@ export class RecordingHudWindow {
       if (this.window === win) {
         this.window = null;
         this.loaded = false;
+        this.rendererSubscribed = false;
         this.mode = "hidden";
       }
     });

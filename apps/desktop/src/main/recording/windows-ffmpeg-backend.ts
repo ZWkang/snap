@@ -69,6 +69,7 @@ export interface WindowsFfmpegRecordingBackendOptions {
   readonly ffprobePath?: string | null;
   readonly searchOptions?: FfmpegSearchOptions;
   readonly startupTimeoutMs?: number;
+  readonly gracefulStopTimeoutMs?: number;
   readonly resolveCaptureGeometry?: (
     target: RecordHelperTarget,
   ) => Promise<ResolvedWindowsCaptureGeometry | null>;
@@ -1175,26 +1176,35 @@ export interface WindowsPartsMeta {
 
 function parsePartsMetaJson(raw: string): WindowsPartsMeta | null {
   try {
-    const parsed = JSON.parse(raw) as Partial<WindowsPartsMeta>;
-    if (!parsed || typeof parsed !== "object") return null;
-    const expectedSegmentCount =
-      typeof parsed.expectedSegmentCount === "number" &&
-      Number.isFinite(parsed.expectedSegmentCount) &&
-      parsed.expectedSegmentCount >= 0
-        ? Math.floor(parsed.expectedSegmentCount)
-        : 0;
-    const expectedDurationMs =
-      typeof parsed.expectedDurationMs === "number" &&
-      Number.isFinite(parsed.expectedDurationMs) &&
-      parsed.expectedDurationMs >= 0
-        ? Math.round(parsed.expectedDurationMs)
-        : 0;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    if (
+      typeof rec.expectedSegmentCount !== "number" ||
+      !Number.isInteger(rec.expectedSegmentCount) ||
+      rec.expectedSegmentCount < 0
+    ) {
+      return null;
+    }
+    if (
+      typeof rec.expectedDurationMs !== "number" ||
+      !Number.isFinite(rec.expectedDurationMs) ||
+      rec.expectedDurationMs < 0
+    ) {
+      return null;
+    }
+    if (rec.abnormalStop !== undefined && typeof rec.abnormalStop !== "boolean") {
+      return null;
+    }
+    if (rec.stopErrorDetail !== undefined && typeof rec.stopErrorDetail !== "string") {
+      return null;
+    }
     return {
-      expectedSegmentCount,
-      expectedDurationMs,
-      ...(parsed.abnormalStop === true ? { abnormalStop: true } : {}),
-      ...(typeof parsed.stopErrorDetail === "string" && parsed.stopErrorDetail.length > 0
-        ? { stopErrorDetail: parsed.stopErrorDetail }
+      expectedSegmentCount: rec.expectedSegmentCount,
+      expectedDurationMs: Math.round(rec.expectedDurationMs),
+      ...(rec.abnormalStop === true ? { abnormalStop: true } : {}),
+      ...(typeof rec.stopErrorDetail === "string" && rec.stopErrorDetail.length > 0
+        ? { stopErrorDetail: rec.stopErrorDetail }
         : {}),
     };
   } catch {
@@ -1239,7 +1249,8 @@ async function readWindowsPartsMeta(partsDir: string): Promise<WindowsPartsMeta 
     progressRes.status === "error" ||
     (progressRes.status === "ok" &&
       (progressMeta === null ||
-        (progressMeta.expectedSegmentCount <= 0 && !progressMeta.abnormalStop)));
+        (!progressMeta.abnormalStop &&
+          (progressMeta.expectedSegmentCount <= 0 || progressMeta.expectedDurationMs <= 0))));
   if (!progressMeta && !abnormalMeta && !hasAbnormalFile && !progressCorruptOrUnreadable) {
     return null;
   }
@@ -1335,6 +1346,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
   private readonly getCursorScreenPoint?: () => { readonly x: number; readonly y: number };
   private readonly runPowerShell?: PowerShellRunner;
   private readonly startupTimeoutMs: number;
+  private readonly gracefulStopTimeoutMs: number;
   private readonly spawnProcess: typeof spawn;
   private readonly execCommand: (
     binary: string,
@@ -1348,6 +1360,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     this.explicitFfprobePath = options.ffprobePath ?? null;
     this.searchOptions = options.searchOptions ?? {};
     this.startupTimeoutMs = Math.max(50, options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS);
+    this.gracefulStopTimeoutMs = Math.max(
+      20,
+      options.gracefulStopTimeoutMs ?? GRACEFUL_STOP_TIMEOUT_MS,
+    );
     this.resolveCaptureGeometry = options.resolveCaptureGeometry;
     this.getCursorScreenPoint = options.getCursorScreenPoint;
     this.runPowerShell = options.runPowerShell;
@@ -1754,6 +1770,8 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     let stoppingSegment = false;
     let finished = false;
     let killed = false;
+    let killInProgress = false;
+    let killEventEmitted = false;
     let startedEmitted = false;
     let activeStopPromise: Promise<void> | null = null;
     let finalizePromise: Promise<void> | null = null;
@@ -2006,17 +2024,19 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           if (activeChildEntry === childEntry) {
             activeChildEntry = null;
           }
-          tryKillChild(child);
+          const killedOnAbort = tryKillChild(child);
           if (cleanupPartsDirOnAbort) {
             killed = true;
             finished = true;
-            void rm(partsDir, { recursive: true, force: true }).catch(() => undefined);
-          } else {
+            if (killedOnAbort) {
+              void rm(partsDir, { recursive: true, force: true }).catch(() => undefined);
+            }
+          } else if (killedOnAbort) {
             // Resume startup aborted before first frame: remove only the unconfirmed part file
             // and keep earlier segments + session state intact so stop/pause can proceed immediately.
             void rm(partPath, { force: true }).catch(() => undefined);
           }
-          rejectSpawn(new Error("录屏已取消"));
+          rejectSpawn(new Error(killedOnAbort ? "录屏已取消" : "无法终止已取消的录屏子进程"));
         };
         const cleanupStartupAbortListener = (): void => {
           startupSignal?.removeEventListener("abort", onStartupAbort);
@@ -2158,13 +2178,17 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             if (activeChildEntry === childEntry) {
               activeChildEntry = null;
             }
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // Ignore kill failure
+            const killedOnTimeout = tryKillChild(child);
+            if (killedOnTimeout) {
+              void rm(partPath, { force: true }).catch(() => undefined);
             }
-            void rm(partPath, { force: true }).catch(() => undefined);
-            rejectSpawn(new Error(stderrTail.trim() || "ffmpeg 启动超时，未收到录屏画面进度"));
+            rejectSpawn(
+              new Error(
+                killedOnTimeout
+                  ? stderrTail.trim() || "ffmpeg 启动超时，未收到录屏画面进度"
+                  : "ffmpeg 启动超时且无法强制终止录屏子进程",
+              ),
+            );
           }, this.startupTimeoutMs);
         });
 
@@ -2223,6 +2247,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                 code: number | null,
                 signal: NodeJS.Signals | null,
                 forceKilled = false,
+                killFailed = false,
               ): void => {
                 if (settled) return;
                 settled = true;
@@ -2232,28 +2257,54 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   escalationTimer = null;
                 }
                 if (
+                  killFailed ||
                   forceKilled ||
                   (code !== null && code !== 0) ||
                   (signal !== null && signal !== "SIGINT")
                 ) {
                   hadSegmentStopError = true;
-                  segmentStopErrorDetail = forceKilled
-                    ? "录屏分段封尾超时被强制中止，已保留全部原始分段供恢复"
-                    : `录屏分段封尾异常退出 (code=${code ?? -1}, signal=${signal ?? "none"})，已保留全部原始分段供恢复`;
+                  segmentStopErrorDetail = killFailed
+                    ? "无法强制终止录屏子进程，已保留全部原始分段供恢复"
+                    : forceKilled
+                      ? "录屏分段封尾超时被强制中止，已保留全部原始分段供恢复"
+                      : `录屏分段封尾异常退出 (code=${code ?? -1}, signal=${signal ?? "none"})，已保留全部原始分段供恢复`;
                 }
                 resolveStop();
               };
+              const escalationDelayMs = Math.min(500, this.gracefulStopTimeoutMs);
               const killTimer = setTimeout(() => {
-                try {
-                  child.kill("SIGKILL");
-                } catch {
-                  // Ignore kill failure
-                }
-                escalationTimer = setTimeout(() => finish(null, "SIGKILL", true), 500);
-              }, GRACEFUL_STOP_TIMEOUT_MS);
+                tryKillChild(child);
+                escalationTimer = setTimeout(() => {
+                  if (child.exitCode === null && child.signalCode === null) {
+                    if (!tryKillChild(child)) {
+                      finish(null, null, false, true);
+                      return;
+                    }
+                  }
+                  finish(null, "SIGKILL", true, false);
+                }, escalationDelayMs);
+              }, this.gracefulStopTimeoutMs);
 
-              child.once("close", (code, signal) => finish(code, signal, false));
-              child.once("error", () => finish(1, null, false));
+              child.once("close", (code, signal) => finish(code, signal, false, false));
+              child.once("error", () => finish(1, null, false, false));
+
+              const sendFallbackInterrupt = (): void => {
+                if (child.exitCode !== null || child.signalCode !== null) {
+                  finish(child.exitCode, child.signalCode, false, false);
+                  return;
+                }
+                let sent = false;
+                try {
+                  sent = child.kill("SIGINT");
+                } catch {
+                  sent = false;
+                }
+                if (!sent && child.exitCode === null && child.signalCode === null) {
+                  if (!tryKillChild(child)) {
+                    finish(null, null, false, true);
+                  }
+                }
+              };
 
               const stdin = child.stdin;
               if (stdin && !stdin.destroyed && !stdin.writableEnded) {
@@ -2268,18 +2319,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                     }
                   });
                 } catch {
-                  try {
-                    child.kill("SIGINT");
-                  } catch {
-                    finish(1, null, false);
-                  }
+                  sendFallbackInterrupt();
                 }
               } else {
-                try {
-                  child.kill("SIGINT");
-                } catch {
-                  finish(1, null, false);
-                }
+                sendFallbackInterrupt();
               }
             });
           } else if (
@@ -2314,7 +2357,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     try {
       await spawnSegment(activeGeometry, abortSignal, { cleanupPartsDirOnAbort: true });
     } catch (error) {
-      if (abortSignal?.aborted) {
+      if (abortSignal?.aborted && retryUnterminatedChildren()) {
         await rm(partsDir, { recursive: true, force: true }).catch(() => undefined);
       }
       throw error;
@@ -2332,6 +2375,16 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
 
         if (killed) {
           return;
+        }
+
+        if (!retryUnterminatedChildren()) {
+          const detail = aborted
+            ? "无法终止录屏子进程，已保留暂存目录"
+            : "无法终止录屏子进程，已中止封装并保留原始分段供恢复";
+          await persistPartsMeta({ abnormalStop: true, stopErrorDetail: detail });
+          emit({ type: "error", code: "segment_kill_failed", message: detail });
+          resolveExitOnce({ code: 1, signal: null });
+          throw new Error(detail);
         }
 
         const tempFinalPath = join(outputDir, "raw.finalizing.mp4");
@@ -2679,6 +2732,11 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             }
             if (finished || paused) return;
             await stopActiveSegment();
+            if (!retryUnterminatedChildren()) {
+              const detail = "无法终止当前录屏分段子进程，请停止或放弃录屏";
+              await persistPartsMeta({ abnormalStop: true, stopErrorDetail: detail });
+              throw new Error(detail);
+            }
             if (finished) return;
             paused = true;
             emit({ type: "paused", elapsedMs: segmentBaseMs });
@@ -2694,6 +2752,9 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   throw new Error("录屏已取消");
                 }
                 return;
+              }
+              if (!retryUnterminatedChildren()) {
+                throw new Error("无法终止旧录屏子进程，无法继续录制");
               }
               const nextGeometry = await resolveGeometry(config.target);
               if (resumeAbort.signal.aborted || finished) {
@@ -2730,25 +2791,41 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       },
       waitForExit: () => exitPromise,
       kill(): void {
-        killed = true;
-        finished = true;
-        pendingResumeAbortController?.abort();
-        stopTelemetryPolling();
-        persistPartsMetaSync(true, "录屏进程被强制终止");
-        let activeKilled = true;
-        if (activeChildEntry) {
-          activeChildEntry.stoppedByUs = true;
-          activeKilled = tryKillChild(activeChildEntry.child);
-          activeChildEntry = null;
+        if (killInProgress) {
+          return;
         }
-        const allKilled = retryUnterminatedChildren() && activeKilled;
-        if (allKilled) {
-          emit({ type: "error", code: "killed", message: "录屏进程被强制终止" });
-          // Preserve win-parts/ on force kill so crash recovery can salvage recorded segments.
-          resolveExitOnce({ code: null, signal: "SIGKILL" });
-        } else {
-          emit({ type: "error", code: "kill_failed", message: "无法强制终止录屏子进程" });
-          resolveExitOnce({ code: 1, signal: null });
+        killInProgress = true;
+        try {
+          const alreadyExited = exitResolved;
+          killed = true;
+          finished = true;
+          pendingResumeAbortController?.abort();
+          stopTelemetryPolling();
+          if (activeChildEntry) {
+            activeChildEntry.stoppedByUs = true;
+            tryKillChild(activeChildEntry.child);
+            activeChildEntry = null;
+          }
+          const allKilled = retryUnterminatedChildren();
+          if (!alreadyExited) {
+            persistPartsMetaSync(true, allKilled ? "录屏进程被强制终止" : "无法强制终止录屏子进程");
+          }
+          if (killEventEmitted) {
+            return;
+          }
+          killEventEmitted = true;
+          if (allKilled) {
+            if (!alreadyExited) {
+              emit({ type: "error", code: "killed", message: "录屏进程被强制终止" });
+            }
+            // Preserve win-parts/ on force kill so crash recovery can salvage recorded segments.
+            resolveExitOnce({ code: null, signal: "SIGKILL" });
+          } else {
+            emit({ type: "error", code: "kill_failed", message: "无法强制终止录屏子进程" });
+            resolveExitOnce({ code: 1, signal: null });
+          }
+        } finally {
+          killInProgress = false;
         }
       },
     };

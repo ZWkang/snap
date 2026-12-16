@@ -37,6 +37,7 @@ export class OverlayPool {
   private readonly slots = new Map<number, OverlaySlot>();
   private readonly pendingReady = new Map<string, (outcome: OverlayPrepareOutcome) => void>();
   private activeSessionId: string | null = null;
+  private activeIntent: "still" | "motion" | null = null;
   private prepareGeneration = 0;
   private savedStillState: SavedStillOverlayState | null = null;
   private lastDisplayTopologySignature = "";
@@ -130,6 +131,22 @@ export class OverlayPool {
     return this.activeSessionId;
   }
 
+  getActiveIntent(): "still" | "motion" | null {
+    return this.activeIntent;
+  }
+
+  hideMotionOverlay(expectedSessionId: string | null | undefined): boolean {
+    if (
+      !expectedSessionId ||
+      this.activeIntent !== "motion" ||
+      this.activeSessionId !== expectedSessionId
+    ) {
+      return false;
+    }
+    this.hideAll();
+    return true;
+  }
+
   clearSelectionsExcept(sessionId: string, activeDisplayId: number): void {
     if (!sessionId || this.activeSessionId !== sessionId) {
       return;
@@ -178,7 +195,7 @@ export class OverlayPool {
     downgradedFromWindow?: WindowSnapTarget | null,
   ): Promise<boolean> {
     const saved = this.savedStillState;
-    if (!saved || saved.payloads.length === 0) {
+    if (!saved || saved.payloads.length === 0 || saved.sessionId !== request.sessionId) {
       return false;
     }
 
@@ -395,9 +412,9 @@ export class OverlayPool {
     const generation = ++this.prepareGeneration;
     this.flushPendingReady("已切换选区");
     const sessionId = payloads[0]?.sessionId ?? null;
-    this.activeSessionId = sessionId;
-
     const isMotion = payloads[0]?.intent === "motion";
+    this.activeSessionId = sessionId;
+    this.activeIntent = sessionId ? (isMotion ? "motion" : "still") : null;
     const readyTimeoutMs = isMotion ? MOTION_READY_TIMEOUT_MS : STILL_READY_TIMEOUT_MS;
     const outcomes = new Map<number, OverlayPrepareOutcome>();
 
@@ -516,6 +533,7 @@ export class OverlayPool {
   hideAll(): void {
     this.prepareGeneration += 1;
     this.activeSessionId = null;
+    this.activeIntent = null;
     this.flushPendingReady("已取消");
     for (const slot of this.slots.values()) {
       if (slot.window.isDestroyed()) continue;
@@ -529,6 +547,7 @@ export class OverlayPool {
     this.disposed = true;
     this.prepareGeneration += 1;
     this.activeSessionId = null;
+    this.activeIntent = null;
     this.savedStillState = null;
     this.flushPendingReady("已销毁");
     screen.removeListener("display-added", this.handleDisplayChange);

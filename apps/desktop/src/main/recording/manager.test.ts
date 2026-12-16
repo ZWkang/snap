@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -3602,14 +3602,15 @@ describe("RecordingManager full lifecycle & guards", () => {
       assert.equal(restartedGifPreserved.getItem(v7.id)?.mediaKind, "gif");
       assert.equal(await restartedGifPreserved.getPrimaryMediaFilePath(v7.id), v7GifPath);
 
-      // Unreadable .exported-invalidated fails closed (never exposes stale exported.*)
+      // Unreadable .exported-invalidated fails closed (never exposes stale exported.*).
+      // Use a directory at the marker path (EISDIR) for cross-platform Windows NTFS portability.
       const invMarkerPath = join(dirname(v7GifPath), ".exported-invalidated");
-      await writeFile(invMarkerPath, "", "utf8");
-      await chmod(invMarkerPath, 0o000);
+      await rm(invMarkerPath, { recursive: true, force: true });
+      await mkdir(invMarkerPath, { recursive: true });
       try {
         assert.equal(await restartedGifPreserved.resolveMediaFilePath(v7.id, "exported"), null);
       } finally {
-        await chmod(invMarkerPath, 0o644).catch(() => undefined);
+        await rm(invMarkerPath, { recursive: true, force: true });
       }
 
       // Locked stale exported.gif behind committed exported.mp4 is pinned via preserve:exported.mp4
@@ -3777,8 +3778,9 @@ describe("RecordingManager full lifecycle & guards", () => {
       await r8Restarted.init();
       assert.equal(r8Restarted.getItem(r8Item.id)?.savedPath, r8Mp4Path);
 
-      // P1-2: Transient unreadable preserve:exported.gif during init() fails closed without permanently
-      // demoting mediaKind or wiping index, and recovers once readable in the same process
+      // P1-2 & Round-9 P1-7 / P2-4: Transient unreadable .exported-invalidated during init() fails
+      // closed without demoting mediaKind or losing GIF mapping on subsequent toggleStar() writes,
+      // and uses a cross-platform directory lock (EISDIR) instead of chmod(0o000).
       const r8GifPath = r8Restarted.getExportedTargetPath(r8Item.id, ".gif")!;
       const r8MarkerPath = join(dirname(r8GifPath), ".exported-invalidated");
       await r8Restarted.recordExportedVariant(r8Item.id, r8GifFile, {
@@ -3786,8 +3788,8 @@ describe("RecordingManager full lifecycle & guards", () => {
         savedPath: r8GifPath,
         moveSource: false,
       });
-      await writeFile(r8MarkerPath, "preserve:exported.gif", "utf8");
-      await chmod(r8MarkerPath, 0o000);
+      await rm(r8MarkerPath, { recursive: true, force: true });
+      await mkdir(r8MarkerPath, { recursive: true });
       const r8Transient = new CaptureLibraryStore({
         baseDir: r8Dir,
         now: () => clock.nowMs,
@@ -3798,14 +3800,69 @@ describe("RecordingManager full lifecycle & guards", () => {
         assert.equal(r8Transient.getItem(r8Item.id)?.mediaKind, "gif");
         assert.equal(await r8Transient.getPrimaryMediaFilePath(r8Item.id), null);
         assert.equal(await r8Transient.resolveMediaFilePath(r8Item.id, "exported"), null);
+        // Writing via toggleStar while marker is unreadable MUST keep mediaKind=gif and /exported URL
+        const starredWhileLocked = await r8Transient.toggleStar(r8Item.id);
+        assert.equal(starredWhileLocked?.starred, true);
+        assert.equal(starredWhileLocked?.mediaKind, "gif");
+        assert.ok(
+          starredWhileLocked?.mediaUrl?.includes("/exported?"),
+          `Expected GIF mediaUrl to stay on /exported during transient marker lock, got ${starredWhileLocked?.mediaUrl}`,
+        );
       } finally {
-        await chmod(r8MarkerPath, 0o644);
+        await rm(r8MarkerPath, { recursive: true, force: true });
+        await writeFile(r8MarkerPath, "preserve:exported.gif", "utf8");
       }
       assert.equal(await r8Transient.getPrimaryMediaFilePath(r8Item.id), r8GifPath);
       assert.equal(await r8Transient.resolveMediaFilePath(r8Item.id, "exported"), r8GifPath);
+      assert.ok(r8Transient.getItem(r8Item.id)?.mediaUrl?.includes("/exported?"));
 
-      // P1-1: If removing/updating stale .exported-invalidated fails, recordExportedVariant MUST throw
-      await rm(r8MarkerPath, { force: true });
+      // Round-9 P1-7b: Corrupt index.json rebuild during unreadable GIF marker preserves mediaKind=gif
+      await rm(r8MarkerPath, { recursive: true, force: true });
+      await mkdir(r8MarkerPath, { recursive: true });
+      await writeFile(join(r8Dir, "index.json"), "{corrupt", "utf8");
+      const r9RebuiltUnread = new CaptureLibraryStore({
+        baseDir: r8Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      try {
+        await r9RebuiltUnread.init();
+        assert.equal(r9RebuiltUnread.getItem(r8Item.id)?.mediaKind, "gif");
+        assert.equal(await r9RebuiltUnread.getPrimaryMediaFilePath(r8Item.id), null);
+        assert.equal(await r9RebuiltUnread.resolveMediaFilePath(r8Item.id, "exported"), null);
+      } finally {
+        await rm(r8MarkerPath, { recursive: true, force: true });
+      }
+      assert.equal(await r9RebuiltUnread.getPrimaryMediaFilePath(r8Item.id), r8GifPath);
+
+      // P1-1 & Round-9 P1-6: If removing/updating stale .exported-invalidated fails, recordExportedVariant
+      // MUST throw AND atomically roll back BOTH overwritten same-format target bytes AND old sibling files!
+      await rm(r8MarkerPath, { recursive: true, force: true });
+      await mkdir(join(r8MarkerPath, "non-empty-lock"), { recursive: true });
+      try {
+        // Cross-format export (GIF -> MP4) fails marker rm -> old exported.gif MUST be restored!
+        await assert.rejects(
+          r8Transient.recordExportedVariant(r8Item.id, r8NewCopy, {
+            mediaKind: "video",
+            moveSource: false,
+          }),
+        );
+        assert.equal(await readFile(r8GifPath, "utf8"), "GIF89a-R8");
+        assert.equal(
+          (await readdir(dirname(r8GifPath))).some((name) => name === "exported.mp4"),
+          false,
+          "Rolled-back cross-format target exported.mp4 must not linger on disk",
+        );
+      } finally {
+        await rm(r8MarkerPath, { recursive: true, force: true });
+      }
+      // Same-format export (MP4 -> MP4) fails marker rm -> old exported.mp4 bytes MUST be restored!
+      await r8Transient.recordExportedVariant(r8Item.id, r8ExtOld, {
+        mediaKind: "video",
+        savedPath: r8ExtOld,
+        moveSource: false,
+      });
+      assert.equal(await readFile(r8Mp4Path, "utf8"), "R8-OLD-EXTERNAL");
       await mkdir(join(r8MarkerPath, "non-empty-lock"), { recursive: true });
       try {
         await assert.rejects(
@@ -3814,9 +3871,255 @@ describe("RecordingManager full lifecycle & guards", () => {
             moveSource: false,
           }),
         );
+        assert.equal(
+          await readFile(r8Mp4Path, "utf8"),
+          "R8-OLD-EXTERNAL",
+          "Same-format rollback on marker removal failure MUST restore old exported.mp4 bytes",
+        );
       } finally {
         await rm(r8MarkerPath, { recursive: true, force: true });
       }
+
+      // Round-9 P1-5: Old preserve:exported.mp4 survives marker write failure (EPERM/EISDIR) while
+      // invalidateExportedVariant persists invalidatedExports in index.json -> restart MUST NOT
+      // resurrect old unredacted exported.mp4!
+      const r9P15Dir = join(workDir, "r9-p1-5");
+      const r9P15Store = new CaptureLibraryStore({
+        baseDir: r9P15Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await r9P15Store.init();
+      const r9P15Item = await r9P15Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: r8Raw,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const r9P15Mp4Path = r9P15Store.getExportedTargetPath(r9P15Item.id, ".mp4")!;
+      const r9P15MarkerPath = join(dirname(r9P15Mp4Path), ".exported-invalidated");
+      await r9P15Store.recordExportedVariant(r9P15Item.id, r8ExtOld, {
+        mediaKind: "video",
+        savedPath: r9P15Mp4Path,
+        moveSource: false,
+      });
+      // Legacy unversioned preserve:exported.mp4 marker on disk
+      await writeFile(r9P15MarkerPath, "preserve:exported.mp4", "utf8");
+      // Simulate invalidateExportedVariant persisting index.json while old preserve marker & stale MP4
+      // survive (e.g. marker write EPERM and MP4 delete EBUSY on Windows):
+      await r9P15Store.invalidateExportedVariant(r9P15Item.id, {
+        preservePaths: [join(workDir, "external-redacted.gif")],
+      });
+      // Restore the stale locked files on disk as if rm(exported.mp4) got EBUSY and writeFile(marker) got EPERM
+      await writeFile(r9P15Mp4Path, Buffer.from("OLD-UNREDACTED-MP4"));
+      await writeFile(r9P15MarkerPath, "preserve:exported.mp4", "utf8");
+      assert.equal(await r9P15Store.resolveMediaFilePath(r9P15Item.id, "exported"), null);
+      const r9P15Restarted = new CaptureLibraryStore({
+        baseDir: r9P15Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await r9P15Restarted.init();
+      assert.equal(r9P15Restarted.getItem(r9P15Item.id)?.savedPath, null);
+      assert.equal(await r9P15Restarted.resolveMediaFilePath(r9P15Item.id, "exported"), null);
+      assert.equal(
+        await r9P15Restarted.getPrimaryMediaFilePath(r9P15Item.id),
+        join(dirname(r9P15Mp4Path), "raw.mp4"),
+      );
+
+      // Double failure in invalidateExportedVariant (marker fails AND persistIndex fails with stale marker)
+      // MUST throw instead of silently swallowing
+      const r9P15Internal = r9P15Restarted as unknown as { persistIndex: () => Promise<void> };
+      const origP15Persist = r9P15Internal.persistIndex.bind(r9P15Restarted);
+      await rm(r9P15MarkerPath, { recursive: true, force: true });
+      await mkdir(join(r9P15MarkerPath, "lock"), { recursive: true });
+      r9P15Internal.persistIndex = async () => {
+        throw new Error("ENOSPC");
+      };
+      try {
+        await assert.rejects(
+          r9P15Restarted.invalidateExportedVariant(r9P15Item.id, {
+            preservePaths: [join(workDir, "external-redacted.gif")],
+          }),
+        );
+      } finally {
+        r9P15Internal.persistIndex = origP15Persist;
+        await rm(r9P15MarkerPath, { recursive: true, force: true });
+      }
+
+      // Check no .tmp or .bak files leaked in r8 item directory after rollbacks (P2-1)
+      assert.equal(
+        (await readdir(dirname(r8Mp4Path))).some(
+          (name) => name.endsWith(".tmp") || name.endsWith(".bak"),
+        ),
+        false,
+        "Rolled-back recordExportedVariant must not leave .tmp or .bak files behind",
+      );
+
+      // Round-9 P1-4: abortHelperSession MUST NOT swallow kill failures or allow restart() to spawn a 2nd process
+      const abortFailBackend = new MockRecordingBackend();
+      let spawnedForAbortFail = 0;
+      abortFailBackend.startRecording = async (cfg) => {
+        spawnedForAbortFail += 1;
+        const h = new MockRecordingSessionHandle(cfg);
+        abortFailBackend.lastSession = h;
+        if (spawnedForAbortFail <= 2) {
+          h.sendCommand = async (cmd) => {
+            h.commands.push(cmd);
+            if (cmd.type === "abort") {
+              h.emit({
+                type: "error",
+                code: "segment_kill_failed",
+                message: "无法终止旧坐标录屏子进程",
+              });
+              h.finishProcess(1);
+              throw new Error("无法终止旧坐标录屏子进程");
+            }
+          };
+          h.kill = () => {
+            h.killed = true;
+            h.emit({
+              type: "error",
+              code: "kill_failed",
+              message: "无法强制终止录屏子进程",
+            });
+          };
+        }
+        return h;
+      };
+      const abortFailHost = createMockHost();
+      const abortFailManager = new RecordingManager({
+        backend: abortFailBackend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: abortFailHost.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await abortFailManager.startSelection();
+      const afSid = abortFailManager.getStateSnapshot().sessionId!;
+      await abortFailManager.begin({
+        sessionId: afSid,
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 10, y: 10, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      await writeFile(abortFailBackend.lastSession!.config.outputPath, Buffer.alloc(64, 0x33));
+      const restartFailRes = await abortFailManager.restart();
+      assert.equal(
+        restartFailRes.ok,
+        false,
+        "restart() MUST fail when abort cannot kill live child",
+      );
+      assert.equal(
+        spawnedForAbortFail,
+        1,
+        "restart() MUST NOT spawn a second live capture process",
+      );
+      assert.equal(abortFailManager.getStateSnapshot().phase, "failed");
+      assert.ok(
+        (await store.listRecoverableStagingDirs()).some((d) =>
+          abortFailBackend.lastSession!.config.outputPath.includes(d.id),
+        ),
+        "restart() failure MUST preserve staging directory",
+      );
+
+      // Same for discard(true)
+      await abortFailManager.startSelection();
+      const afSid2 = abortFailManager.getStateSnapshot().sessionId!;
+      await abortFailManager.begin({
+        sessionId: afSid2,
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 10, y: 10, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      const discardFailRes = await abortFailManager.discard(true);
+      assert.equal(
+        discardFailRes.ok,
+        false,
+        "discard(true) MUST fail when abort cannot kill live child",
+      );
+      assert.equal(abortFailManager.getStateSnapshot().phase, "failed");
+      abortFailManager.dispose();
+
+      // Round-9 P1-2 (Manager level): synchronous startup error replay calling handle.kill() synchronously
+      // MUST emit exactly 1 error toast (never recurse!)
+      const syncReplayBackend = new MockRecordingBackend();
+      let syncKillCount = 0;
+      syncReplayBackend.startRecording = async (cfg) => {
+        const h = new MockRecordingSessionHandle(cfg);
+        const origOnEvent = h.onEvent.bind(h);
+        const origKill = h.kill.bind(h);
+        h.kill = () => {
+          syncKillCount += 1;
+          // Re-emit synchronous error inside kill() like Windows backend previously did
+          h.emit({ type: "error", code: "killed", message: "录屏进程被强制终止" });
+          origKill();
+        };
+        h.onEvent = (listener) => {
+          const unsub = origOnEvent(listener);
+          // Synchronously replay startup crash BEFORE onEvent returns (session.unsubscribe still no-op)
+          listener({
+            type: "error",
+            code: "ffmpeg_unexpected_exit",
+            message: "sync startup crash",
+          });
+          return unsub;
+        };
+        return h;
+      };
+      const syncReplayHost = createMockHost();
+      const syncReplayManager = new RecordingManager({
+        backend: syncReplayBackend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: syncReplayHost.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await syncReplayManager.startSelection();
+      const srSid = syncReplayManager.getStateSnapshot().sessionId!;
+      const srRes = await syncReplayManager.begin({
+        sessionId: srSid,
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 10, y: 10, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(srRes.ok, false);
+      assert.equal(syncKillCount, 1, "handle.kill() MUST execute exactly once without recursion");
+      assert.equal(
+        syncReplayHost.toasts.filter((t) => t.tone === "error").length,
+        1,
+        "Synchronous startup error replay MUST emit exactly 1 error toast",
+      );
+      syncReplayManager.dispose();
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

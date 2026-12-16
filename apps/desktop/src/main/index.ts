@@ -340,13 +340,9 @@ const recordingHost: RecordingHost = {
   requestMicrophoneAccess: requestMacMicrophoneAccess,
   showMotionOverlay: (payloads, focusedDisplayId) =>
     overlayPool.prepareAndShow(payloads, focusedDisplayId),
-  hideOverlay: () => {
-    if (
-      sessionState.phase === "idle" ||
-      recordingManager.getStateSnapshot().bridgedFromFrozenStill
-    ) {
-      overlayPool.hideAll();
-    }
+  hideOverlay: (expectedSessionId?: string) => {
+    const ownerSessionId = expectedSessionId ?? recordingManager.getStateSnapshot().sessionId;
+    overlayPool.hideMotionOverlay(ownerSessionId);
   },
   bridgeOverlayFromScreenshot: async (
     request: BridgeFromScreenshotRequest,
