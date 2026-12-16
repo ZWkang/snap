@@ -15,11 +15,11 @@ import {
   isDiscardConfirmationActive,
   isGifAsset,
   isVideoAsset,
+  migrateVideoDocumentToV2,
   normalizeMediaKind,
   placeExternalHud,
   pushHistoryState,
   redoHistory,
-  removeCutSegment,
   requiresDiscardConfirmation,
   resetHistory,
   setVideoExportPreset,
@@ -221,11 +221,19 @@ describe("@snap/core recording & generic history contracts", () => {
       hasMicAudio: false,
     };
 
-    test("creates clean v1 document and tracks trim, overlapping cut merges, mute, and kept segments", () => {
+    test("creates clean v2 document, migrates v1 losslessly, and tracks trim, cuts, mute, and kept segments", () => {
       let doc = createVideoProjectDocument(baseSource);
-      expect(doc.version).toBe(1);
-      expect(doc.trim).toEqual({ startMs: 0, endMs: 10_000 });
-      expect(doc.cutSegments).toEqual([]);
+      expect(doc.version).toBe(2);
+      expect(doc.clips).toEqual([
+        {
+          id: "clip-1",
+          sourceStartMs: 0,
+          sourceEndMs: 10_000,
+          speed: 1,
+          mute: false,
+          transitionIn: "none",
+        },
+      ]);
       expect(doc.audio.mute).toBe(false);
       expect(doc.exportPreset).toBe("mp4-original");
       expect(hasVideoEdits(doc)).toBe(false);
@@ -237,32 +245,41 @@ describe("@snap/core recording & generic history contracts", () => {
 
       // Trim clamping & inverted inputs
       doc = setVideoTrim(doc, { startMs: 9000, endMs: 1000 });
-      expect(doc.trim).toEqual({ startMs: 1000, endMs: 9000 });
+      expect(computeKeptSegments(doc)).toEqual([{ startMs: 1000, endMs: 9000 }]);
       expect(hasVideoEdits(doc)).toBe(true);
 
-      // Overlapping & adjacent cut segments merge cleanly
+      // Overlapping & adjacent cut segments carve clips cleanly
       doc = addCutSegment(doc, { startMs: 3000, endMs: 4500 });
       doc = addCutSegment(doc, { startMs: 4000, endMs: 5500 });
       doc = addCutSegment(doc, { startMs: 5500, endMs: 6000 });
       doc = addCutSegment(doc, { startMs: 500, endMs: 1500 });
-      expect(doc.cutSegments).toEqual([
-        { startMs: 500, endMs: 1500 },
-        { startMs: 3000, endMs: 6000 },
-      ]);
 
-      // Kept segments clip cuts against trim [1000, 9000]
       expect(computeKeptSegments(doc)).toEqual([
         { startMs: 1500, endMs: 3000 },
         { startMs: 6000, endMs: 9000 },
       ]);
       expect(computeEffectiveDurationMs(doc)).toBe(4500);
 
-      // Remove cut segment by index and by range
-      doc = removeCutSegment(doc, 0);
-      expect(doc.cutSegments).toEqual([{ startMs: 3000, endMs: 6000 }]);
-      doc = removeCutSegment(doc, { startMs: 3000, endMs: 6000 });
-      expect(doc.cutSegments).toEqual([]);
-      expect(computeEffectiveDurationMs(doc)).toBe(8000);
+      // Legacy v1 document with overlapping cuts migrates losslessly to identical v2 clips
+      const migrated = migrateVideoDocumentToV2({
+        version: 1,
+        source: baseSource,
+        trim: { startMs: 1000, endMs: 9000 },
+        cutSegments: [
+          { startMs: 3000, endMs: 4500 },
+          { startMs: 4000, endMs: 5500 },
+          { startMs: 5500, endMs: 6000 },
+          { startMs: 500, endMs: 1500 },
+        ],
+        audio: { mute: false },
+        exportPreset: "mp4-pr-10mb",
+      });
+      expect(migrated.version).toBe(2);
+      expect(computeKeptSegments(migrated)).toEqual([
+        { startMs: 1500, endMs: 3000 },
+        { startMs: 6000, endMs: 9000 },
+      ]);
+      expect(computeEffectiveDurationMs(migrated)).toBe(4500);
 
       // Mute toggle
       let muteOnly = createVideoProjectDocument(baseSource);

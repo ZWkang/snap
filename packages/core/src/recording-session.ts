@@ -1,4 +1,5 @@
 import type { Rect } from "./geometry";
+import type { FramePresetId } from "./scene";
 
 export type RecordingPhase =
   | "idle"
@@ -55,6 +56,24 @@ export interface RecordingAudioConfig {
   readonly sysAudioMuted: boolean;
 }
 
+export type RecordingDefaultEffectsPreset = "demo-pro" | "clean-frame" | "raw";
+
+export interface RecordingDefaultEffectsConfig {
+  readonly preset: RecordingDefaultEffectsPreset;
+  readonly backdropPreset: FramePresetId;
+  readonly cursorEnhanced: boolean;
+  readonly clickRipple: boolean;
+  readonly autoZoom: boolean;
+}
+
+export const DEFAULT_RECORDING_EFFECTS: RecordingDefaultEffectsConfig = {
+  preset: "demo-pro",
+  backdropPreset: "pr-compact",
+  cursorEnhanced: true,
+  clickRipple: true,
+  autoZoom: true,
+};
+
 export interface RecordingPreferences {
   readonly format: RecordingFormat;
   readonly fps: RecordingFps;
@@ -65,6 +84,7 @@ export interface RecordingPreferences {
   readonly excludePins: boolean;
   readonly autoPauseOnSpaceChange: boolean;
   readonly hudCollapsedByDefault: boolean;
+  readonly defaultEffects: RecordingDefaultEffectsConfig;
 }
 
 export const DEFAULT_RECORDING_PREFERENCES: RecordingPreferences = {
@@ -77,6 +97,7 @@ export const DEFAULT_RECORDING_PREFERENCES: RecordingPreferences = {
   excludePins: true,
   autoPauseOnSpaceChange: true,
   hudCollapsedByDefault: false,
+  defaultEffects: DEFAULT_RECORDING_EFFECTS,
 };
 
 export const RECORDING_LIMITS = {

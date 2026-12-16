@@ -5,6 +5,7 @@ import {
   type FramePresetId,
   type SnapDocument,
   type VideoProjectDocument,
+  type VideoTelemetryData,
 } from "@snap/core";
 import {
   Badge,
@@ -80,6 +81,7 @@ type ActiveWorkspaceState =
       readonly kind: "video";
       readonly item: CaptureItemSummary;
       readonly document: VideoProjectDocument;
+      readonly telemetry?: VideoTelemetryData;
     };
 
 const DEFAULT_STUDIO_META: {
@@ -101,7 +103,9 @@ const DEFAULT_VIDEO_META: VideoStudioStateMeta = {
 
 function hasOpenMenuOrDialog(): boolean {
   if (typeof document === "undefined") return false;
-  const nodes = document.querySelectorAll('[role="menu"], [role="dialog"]');
+  const nodes = document.querySelectorAll(
+    '[role="menu"], [role="dialog"], [data-slot="popover-content"]',
+  );
   for (const node of nodes) {
     if (node instanceof HTMLElement && !node.hidden && !node.hasAttribute("data-closed")) {
       return true;
@@ -325,6 +329,7 @@ export function App() {
               kind: "video",
               item: videoRes.item,
               document: videoRes.document,
+              ...(videoRes.telemetry ? { telemetry: videoRes.telemetry } : {}),
             });
             return;
           }
@@ -349,6 +354,7 @@ export function App() {
               kind: "video",
               item: videoRes.item,
               document: videoRes.document,
+              ...(videoRes.telemetry ? { telemetry: videoRes.telemetry } : {}),
             });
             return;
           }
@@ -660,6 +666,12 @@ export function App() {
           break;
         case "video-toggle-cut":
           videoStudio?.toggleCutAnchor();
+          break;
+        case "video-add-effect":
+          videoStudio?.addEffectAtPlayhead?.(action.kind);
+          break;
+        case "video-apply-preset":
+          videoStudio?.applyEffectPreset?.(action.preset);
           break;
         case "video-toggle-mute":
           videoStudio?.toggleMute();
@@ -1066,7 +1078,7 @@ export function App() {
 
               {useReviewChrome ? (
                 <>
-                  {activeImageItem ? (
+                  {activeWorkspace ? (
                     <Separator orientation="vertical" className="mx-0.5 h-4" />
                   ) : null}
                   <Button
@@ -1187,6 +1199,9 @@ export function App() {
                   initialVideoDocument={
                     activeWorkspace.kind === "video" ? activeWorkspace.document : undefined
                   }
+                  initialVideoTelemetry={
+                    activeWorkspace.kind === "video" ? activeWorkspace.telemetry : undefined
+                  }
                   onDocumentSaved={handleDocumentSaved}
                   onOpenExtractedItem={handleOpenExtractedItem}
                   onOpenCommandPalette={() => setCommandOpen((open) => !open)}
@@ -1215,7 +1230,7 @@ export function App() {
               ) : (
                 <>
                   <main
-                    className="flex min-w-0 flex-1 flex-col items-center overflow-y-auto px-6 py-4"
+                    className="flex min-w-0 flex-1 flex-col items-center overflow-x-hidden overflow-y-auto px-6 py-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                     style={{
                       backgroundImage: "radial-gradient(var(--dot-grid) 1px, transparent 1px)",
                       backgroundSize: "16px 16px",

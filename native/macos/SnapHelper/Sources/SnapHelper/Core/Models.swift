@@ -2,6 +2,16 @@ import Foundation
 
 // MARK: - Shared Geometry & I/O
 
+public struct PointPayload: Codable, Equatable, Sendable {
+  public let x: Double
+  public let y: Double
+
+  public init(x: Double, y: Double) {
+    self.x = x
+    self.y = y
+  }
+}
+
 public struct RectPayload: Codable, Equatable, Sendable {
   public let x: Double
   public let y: Double
@@ -246,6 +256,8 @@ public struct RecordHelperConfig: Codable, Equatable, Sendable {
   public let microphoneDeviceId: String?
   public let maxWidth: Int
   public let maxHeight: Int
+  public let telemetryPath: String?
+  public let hideSystemCursor: Bool?
 
   private enum CodingKeys: String, CodingKey {
     case sessionId
@@ -259,6 +271,8 @@ public struct RecordHelperConfig: Codable, Equatable, Sendable {
     case microphoneDeviceId
     case maxWidth
     case maxHeight
+    case telemetryPath
+    case hideSystemCursor
   }
 
   public init(
@@ -272,7 +286,9 @@ public struct RecordHelperConfig: Codable, Equatable, Sendable {
     captureMicrophone: Bool = false,
     microphoneDeviceId: String? = nil,
     maxWidth: Int = 3840,
-    maxHeight: Int = 2160
+    maxHeight: Int = 2160,
+    telemetryPath: String? = nil,
+    hideSystemCursor: Bool? = nil
   ) {
     self.sessionId = sessionId
     self.outputPath = outputPath
@@ -285,6 +301,8 @@ public struct RecordHelperConfig: Codable, Equatable, Sendable {
     self.microphoneDeviceId = microphoneDeviceId
     self.maxWidth = maxWidth
     self.maxHeight = maxHeight
+    self.telemetryPath = telemetryPath
+    self.hideSystemCursor = hideSystemCursor
   }
 
   public init(from decoder: Decoder) throws {
@@ -301,6 +319,8 @@ public struct RecordHelperConfig: Codable, Equatable, Sendable {
     self.microphoneDeviceId = try c.decodeIfPresent(String.self, forKey: .microphoneDeviceId)
     self.maxWidth = try c.decodeIfPresent(Int.self, forKey: .maxWidth) ?? 3840
     self.maxHeight = try c.decodeIfPresent(Int.self, forKey: .maxHeight) ?? 2160
+    self.telemetryPath = try c.decodeIfPresent(String.self, forKey: .telemetryPath)
+    self.hideSystemCursor = try c.decodeIfPresent(Bool.self, forKey: .hideSystemCursor)
   }
 }
 
@@ -310,6 +330,7 @@ public enum RecordHelperCommand: Decodable, Equatable, Sendable {
   case setMicMuted(Bool)
   case setSysAudioMuted(Bool)
   case updateExclusions([UInt32])
+  case markHighlight
   case stop
   case abort
 
@@ -354,6 +375,8 @@ public enum RecordHelperCommand: Decodable, Equatable, Sendable {
       } else {
         self = .updateExclusions([])
       }
+    case "mark-highlight":
+      self = .markHighlight
     case "stop":
       self = .stop
     case "abort":
@@ -373,6 +396,7 @@ public struct RecordEventPayload: Encodable, Sendable {
   public let sessionId: String?
   public let outputPath: String?
   public let posterPath: String?
+  public let telemetryPath: String?
   public let width: Int?
   public let height: Int?
   public let fps: Int?
@@ -395,6 +419,7 @@ public struct RecordEventPayload: Encodable, Sendable {
     sessionId: String? = nil,
     outputPath: String? = nil,
     posterPath: String? = nil,
+    telemetryPath: String? = nil,
     width: Int? = nil,
     height: Int? = nil,
     fps: Int? = nil,
@@ -416,6 +441,7 @@ public struct RecordEventPayload: Encodable, Sendable {
     self.sessionId = sessionId
     self.outputPath = outputPath
     self.posterPath = posterPath
+    self.telemetryPath = telemetryPath
     self.width = width
     self.height = height
     self.fps = fps
@@ -498,6 +524,7 @@ public struct RecordEventPayload: Encodable, Sendable {
     sessionId: String,
     outputPath: String,
     posterPath: String,
+    telemetryPath: String? = nil,
     durationMs: Int,
     width: Int,
     height: Int,
@@ -513,6 +540,7 @@ public struct RecordEventPayload: Encodable, Sendable {
       sessionId: sessionId,
       outputPath: outputPath,
       posterPath: posterPath,
+      telemetryPath: telemetryPath,
       width: width,
       height: height,
       fps: fps,
@@ -569,6 +597,189 @@ public enum TranscodeFormat: String, Codable, Equatable, Sendable {
   case gifCompact = "gif-compact"
 }
 
+public struct TranscodeClipSpec: Codable, Equatable, Sendable {
+  public let id: String
+  public let sourceStartMs: Double
+  public let sourceEndMs: Double
+  public let speed: Double
+  public let mute: Bool
+  public let transitionIn: String?
+
+  public init(
+    id: String,
+    sourceStartMs: Double,
+    sourceEndMs: Double,
+    speed: Double = 1.0,
+    mute: Bool = false,
+    transitionIn: String? = nil
+  ) {
+    self.id = id
+    self.sourceStartMs = sourceStartMs
+    self.sourceEndMs = sourceEndMs
+    self.speed = speed
+    self.mute = mute
+    self.transitionIn = transitionIn
+  }
+}
+
+public struct TranscodeBackdropSpec: Codable, Equatable, Sendable {
+  public let preset: String
+  public let padding: Double
+  public let outerRadius: Double
+  public let innerRadius: Double
+  public let background: String
+  public let shadow: Bool
+
+  public init(
+    preset: String = "none",
+    padding: Double = 0,
+    outerRadius: Double = 0,
+    innerRadius: Double = 0,
+    background: String = "transparent",
+    shadow: Bool = false
+  ) {
+    self.preset = preset
+    self.padding = padding
+    self.outerRadius = outerRadius
+    self.innerRadius = innerRadius
+    self.background = background
+    self.shadow = shadow
+  }
+}
+
+public struct TranscodeCursorSpec: Codable, Equatable, Sendable {
+  public let mode: String
+  public let scale: Double
+  public let smoothing: String
+  public let clickRipple: String
+  public let autoHideIdleMs: Double
+
+  public init(
+    mode: String = "hidden",
+    scale: Double = 1.0,
+    smoothing: String = "none",
+    clickRipple: String = "none",
+    autoHideIdleMs: Double = 0
+  ) {
+    self.mode = mode
+    self.scale = scale
+    self.smoothing = smoothing
+    self.clickRipple = clickRipple
+    self.autoHideIdleMs = autoHideIdleMs
+  }
+}
+
+public struct TranscodeGlobalEffectsSpec: Codable, Equatable, Sendable {
+  public let preset: String
+  public let backdrop: TranscodeBackdropSpec
+  public let aspectRatio: String
+  public let cursor: TranscodeCursorSpec
+
+  public init(
+    preset: String = "raw",
+    backdrop: TranscodeBackdropSpec = TranscodeBackdropSpec(),
+    aspectRatio: String = "auto",
+    cursor: TranscodeCursorSpec = TranscodeCursorSpec()
+  ) {
+    self.preset = preset
+    self.backdrop = backdrop
+    self.aspectRatio = aspectRatio
+    self.cursor = cursor
+  }
+}
+
+public struct TranscodeAnnotationPayload: Codable, Equatable, Sendable {
+  public let id: String?
+  public let type: String
+  public let ink: String?
+  public let strokeWidth: Double?
+  public let halo: Bool?
+  public let rect: RectPayload?
+  public let radius: Double?
+  public let fillOpacity: Double?
+  public let start: PointPayload?
+  public let end: PointPayload?
+  public let curveOffset: Double?
+  public let points: [PointPayload]?
+  public let highlighter: Bool?
+  public let position: PointPayload?
+  public let text: String?
+  public let fontSize: Double?
+  public let fontFamily: String?
+  public let withPill: Bool?
+  public let stepNumber: Int?
+}
+
+public struct TranscodeEffectSpec: Codable, Equatable, Sendable {
+  public let id: String
+  public let kind: String
+  public let clipId: String
+  public let sourceStartMs: Double
+  public let sourceEndMs: Double
+  public let enabled: Bool
+  public let origin: String?
+  // Zoom
+  public let scale: Double?
+  public let focusMode: String?
+  public let anchor: PointPayload?
+  public let enterMs: Double?
+  public let exitMs: Double?
+  public let easing: String?
+  // Redact / Spotlight
+  public let rect: RectPayload?
+  public let mode: String?
+  public let intensity: Double?
+  public let dimOpacity: Double?
+  public let radius: Double?
+  public let fadeMs: Double?
+  // Callout
+  public let annotation: TranscodeAnnotationPayload?
+
+  public init(
+    id: String,
+    kind: String,
+    clipId: String,
+    sourceStartMs: Double,
+    sourceEndMs: Double,
+    enabled: Bool = true,
+    origin: String? = "manual",
+    scale: Double? = nil,
+    focusMode: String? = nil,
+    anchor: PointPayload? = nil,
+    enterMs: Double? = nil,
+    exitMs: Double? = nil,
+    easing: String? = nil,
+    rect: RectPayload? = nil,
+    mode: String? = nil,
+    intensity: Double? = nil,
+    dimOpacity: Double? = nil,
+    radius: Double? = nil,
+    fadeMs: Double? = nil,
+    annotation: TranscodeAnnotationPayload? = nil
+  ) {
+    self.id = id
+    self.kind = kind
+    self.clipId = clipId
+    self.sourceStartMs = sourceStartMs
+    self.sourceEndMs = sourceEndMs
+    self.enabled = enabled
+    self.origin = origin
+    self.scale = scale
+    self.focusMode = focusMode
+    self.anchor = anchor
+    self.enterMs = enterMs
+    self.exitMs = exitMs
+    self.easing = easing
+    self.rect = rect
+    self.mode = mode
+    self.intensity = intensity
+    self.dimOpacity = dimOpacity
+    self.radius = radius
+    self.fadeMs = fadeMs
+    self.annotation = annotation
+  }
+}
+
 public struct TranscodeHelperConfig: Codable, Equatable, Sendable {
   public let inputPath: String
   public let outputPath: String
@@ -580,6 +791,10 @@ public struct TranscodeHelperConfig: Codable, Equatable, Sendable {
   public let gifMaxWidth: Int?
   public let gifFps: Int?
   public let prMaxBytes: Int?
+  public let clips: [TranscodeClipSpec]?
+  public let globalEffects: TranscodeGlobalEffectsSpec?
+  public let effects: [TranscodeEffectSpec]?
+  public let telemetryPath: String?
 
   public init(
     inputPath: String,
@@ -591,7 +806,11 @@ public struct TranscodeHelperConfig: Codable, Equatable, Sendable {
     muteAudio: Bool? = nil,
     gifMaxWidth: Int? = nil,
     gifFps: Int? = nil,
-    prMaxBytes: Int? = nil
+    prMaxBytes: Int? = nil,
+    clips: [TranscodeClipSpec]? = nil,
+    globalEffects: TranscodeGlobalEffectsSpec? = nil,
+    effects: [TranscodeEffectSpec]? = nil,
+    telemetryPath: String? = nil
   ) {
     self.inputPath = inputPath
     self.outputPath = outputPath
@@ -603,6 +822,10 @@ public struct TranscodeHelperConfig: Codable, Equatable, Sendable {
     self.gifMaxWidth = gifMaxWidth
     self.gifFps = gifFps
     self.prMaxBytes = prMaxBytes
+    self.clips = clips
+    self.globalEffects = globalEffects
+    self.effects = effects
+    self.telemetryPath = telemetryPath
   }
 }
 

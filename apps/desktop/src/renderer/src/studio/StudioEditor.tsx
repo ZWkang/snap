@@ -22,6 +22,7 @@ import {
   type RedactAnnotationNode,
   type SnapDocument,
   type VideoProjectDocument,
+  type VideoTelemetryData,
 } from "@snap/core";
 import {
   Badge,
@@ -113,6 +114,7 @@ export interface StudioEditorProps {
   readonly item: CaptureItemSummary;
   readonly initialDocument?: SnapDocument;
   readonly initialVideoDocument?: VideoProjectDocument;
+  readonly initialVideoTelemetry?: VideoTelemetryData;
   readonly onDocumentSaved?: (item: CaptureItemSummary) => void;
   readonly onOpenExtractedItem?: (item: CaptureItemSummary) => void;
   readonly onOpenCommandPalette: () => void;
@@ -346,11 +348,13 @@ export function StudioEditor(props: StudioEditorProps) {
       <VideoStudioWorkspace
         item={props.item}
         initialDocument={videoDoc}
+        initialTelemetry={props.initialVideoTelemetry}
         onDocumentSaved={props.onDocumentSaved}
         onOpenExtractedItem={props.onOpenExtractedItem}
         onOpenCommandPalette={props.onOpenCommandPalette}
         externalCommandRef={props.externalVideoCommandRef}
         onStateMetaChange={props.onVideoStateMetaChange}
+        headerSlots={props.headerSlots}
       />
     );
   }
@@ -456,6 +460,7 @@ function ImageStudioEditor({
     setRunningOcr(false);
     setSaveTick(0);
     setSaving(false);
+    setZoom(100);
     setExportScale(item.scaleFactor >= 2 ? "2x" : "1x");
     if (initialDocument.backdrop.preset !== "none") {
       setLastFramePreset(initialDocument.backdrop.preset);
@@ -993,7 +998,7 @@ function ImageStudioEditor({
         }
         if (key === "-") {
           event.preventDefault();
-          setZoom((z) => Math.max(50, z - 25));
+          setZoom((z) => Math.max(25, z - 25));
           return;
         }
         if (key === "0") {
@@ -1704,31 +1709,33 @@ function ImageStudioEditor({
 
         {/* Full-Height Unobstructed Dot-Grid Canvas Viewport */}
         <div
-          className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-auto p-6"
+          className="relative flex min-h-0 min-w-0 flex-1 overflow-auto p-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           style={{
             backgroundImage: "radial-gradient(var(--dot-grid) 1px, transparent 1px)",
             backgroundSize: "16px 16px",
           }}
         >
           {loadedImage ? (
-            <AnnotationCanvas
-              image={loadedImage}
-              document={doc}
-              activeTool={activeTool}
-              activeInk={activeInk}
-              strokeWidth={strokeWidth}
-              haloEnabled={haloEnabled}
-              redactMode={redactMode}
-              zoom={zoom}
-              selectedNodeId={selectedNodeId}
-              privacyCandidates={privacyCandidates}
-              onSelectNode={setSelectedNodeId}
-              onCommitDocument={commitDocument}
-              onDismissCandidate={handleDismissCandidate}
-              onApplyCandidate={handleApplyCandidate}
-            />
+            <div className="m-auto shrink-0">
+              <AnnotationCanvas
+                image={loadedImage}
+                document={doc}
+                activeTool={activeTool}
+                activeInk={activeInk}
+                strokeWidth={strokeWidth}
+                haloEnabled={haloEnabled}
+                redactMode={redactMode}
+                zoom={zoom}
+                selectedNodeId={selectedNodeId}
+                privacyCandidates={privacyCandidates}
+                onSelectNode={setSelectedNodeId}
+                onCommitDocument={commitDocument}
+                onDismissCandidate={handleDismissCandidate}
+                onApplyCandidate={handleApplyCandidate}
+              />
+            </div>
           ) : (
-            <div className="flex items-center gap-2 rounded-lg border bg-card px-3 py-2 text-xs text-muted-foreground shadow-[var(--shadow-card)]">
+            <div className="m-auto flex items-center gap-2 rounded-lg border bg-card px-3 py-2 text-xs text-muted-foreground shadow-[var(--shadow-card)]">
               <Loader2Icon className="size-3.5 animate-spin" />
               <span>正在载入高清画布…</span>
             </div>
@@ -1744,7 +1751,7 @@ function ImageStudioEditor({
             <button
               type="button"
               aria-label="缩小画布"
-              onClick={() => setZoom((z) => Math.max(50, z - 25))}
+              onClick={() => setZoom((z) => Math.max(25, z - 25))}
               className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
             >
               <MinusIcon className="size-3" />

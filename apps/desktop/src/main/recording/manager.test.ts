@@ -569,6 +569,9 @@ describe("RecordingManager full lifecycle & guards", () => {
       assert.equal(hostCtx.hudMode, "recording");
       assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.pauseResume), true);
       assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.discard), true);
+      assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.markHighlight), true);
+      assert.equal(backend.startedConfigs[0]?.hideSystemCursor, true);
+      assert.ok(backend.startedConfigs[0]?.telemetryPath?.endsWith("telemetry.jsonl"));
       assert.deepEqual(backend.startedConfigs[0]?.excludeWindowIds, [101, 102, 201]);
 
       backend.lastSession?.emit({
@@ -587,15 +590,33 @@ describe("RecordingManager full lifecycle & guards", () => {
       await manager.handleRecordHotkey();
       assert.equal(manager.getStateSnapshot().phase, "recording");
 
-      // After >=600ms -> Ctrl+Shift+V stops, finalizes, copies NSURL, and shows PreviewChip
+      // After >=600ms -> Ctrl+Shift+V stops, finalizes v2 demo-pro project, does NOT auto-copy raw.mp4 (on-demand export)
       await clock.advance(300);
       await manager.handleRecordHotkey();
       assert.equal(manager.getStateSnapshot().phase, "idle");
       assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.pauseResume), false);
       assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.discard), false);
+      assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.markHighlight), false);
       assert.equal(hostCtx.createdItems.length, 1);
+      assert.equal(backend.copiedFiles.length, 0);
+      assert.equal(hostCtx.previewPayloads.at(-1)?.badgeText, "已存 · 打开编辑或 ⌘C 导出");
+
+      const createdId = hostCtx.createdItems[0]!.id;
+      const loadedDoc = await manager.getVideoDocument(createdId);
+      assert.ok(loadedDoc);
+      assert.equal(loadedDoc.document.version, 2);
+      assert.equal(loadedDoc.document.globalEffects.preset, "demo-pro");
+      assert.equal(loadedDoc.document.globalEffects.backdrop.preset, "pr-compact");
+      assert.equal(loadedDoc.document.source.cursorHiddenInRaw, true);
+
+      // On-demand export with copy writes composited file to clipboard
+      const exportRes = await manager.exportVideo({
+        itemId: createdId,
+        preset: "mp4-original",
+        mode: "copy",
+      });
+      assert.equal(exportRes.ok, true);
       assert.equal(backend.copiedFiles.length, 1);
-      assert.equal(hostCtx.previewPayloads.at(-1)?.badgeText, "已存 · 可粘贴/拖出");
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
@@ -973,10 +994,13 @@ describe("RecordingManager full lifecycle & guards", () => {
       assert.equal(store.getItemRefCount(savedVideo.id), 0);
       assert.ok(hostCtx.exportProgressEvents.some((e) => e.status === "done"));
 
-      // 3) Frame extraction creates image capture item and opens in Studio / Pin
+      // 3) Frame extraction creates image capture item with logical Retina dimensions and opens in Studio / Pin
       const extracted = await manager.extractVideoFrame(savedVideo.id, 1200, { action: "pin" });
       assert.equal(extracted.ok, true);
       assert.equal(extracted.item?.mediaKind, "image");
+      assert.equal(extracted.item?.scaleFactor, 2);
+      assert.equal(extracted.item?.width, 640);
+      assert.equal(extracted.item?.height, 360);
       assert.equal(hostCtx.pinnedItems.length, 1);
 
       // 4) QuickLook invokes host with primary media path

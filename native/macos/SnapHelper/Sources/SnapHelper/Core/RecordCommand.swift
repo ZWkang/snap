@@ -340,8 +340,10 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   private var streamConfig: SCStreamConfiguration?
   private var targetDisplayId: CGDirectDisplayID?
   private var targetDisplayBounds: CGRect?
+  private var captureQuartzBounds: CGRect = .zero
   private var targetDisplayVisibleWindows: Set<UInt32>?
   private var lockedOutputSize = EvenSize(width: 1280, height: 720)
+  private var telemetryRecorder: TelemetryRecorder?
 
   private var writer: AVAssetWriter?
   private var segmentSink: FragmentedMp4FileSink?
@@ -438,6 +440,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     let scConfig = SCStreamConfiguration()
     let outputSize: EvenSize
     var resolvedDisplayId: CGDirectDisplayID? = nil
+    var initialCaptureBounds: CGRect = .zero
 
     switch config.target {
     case let .region(displayId, localRect, scaleFactor):
@@ -445,6 +448,13 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
         throw RecordCommandError.displayNotFound(displayId)
       }
       resolvedDisplayId = display.displayID
+      let db = CGDisplayBounds(display.displayID)
+      initialCaptureBounds = CGRect(
+        x: db.origin.x + localRect.x,
+        y: db.origin.y + localRect.y,
+        width: localRect.width,
+        height: localRect.height
+      )
       let excluded = content.windows.filter { initialExclusions.ids.contains($0.windowID) }
       filter = SCContentFilter(display: display, excludingWindows: excluded)
       scConfig.sourceRect = CGRect(
@@ -466,6 +476,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
         throw RecordCommandError.displayNotFound(displayId)
       }
       resolvedDisplayId = display.displayID
+      initialCaptureBounds = CGDisplayBounds(display.displayID)
       let excluded = content.windows.filter { initialExclusions.ids.contains($0.windowID) }
       filter = SCContentFilter(display: display, excludingWindows: excluded)
       scConfig.sourceRect = CGRect(
@@ -486,6 +497,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       guard let scWindow = content.windows.first(where: { $0.windowID == windowId }) else {
         throw RecordCommandError.windowNotFound(windowId)
       }
+      initialCaptureBounds = scWindow.frame
       filter = SCContentFilter(desktopIndependentWindow: scWindow)
       let effectiveScale: Double
       if #available(macOS 14.0, *) {
@@ -511,7 +523,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     scConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(config.fps))
     scConfig.pixelFormat = kCVPixelFormatType_32BGRA
     scConfig.colorSpaceName = CGColorSpace.sRGB
-    scConfig.showsCursor = true
+    scConfig.showsCursor = !(config.hideSystemCursor ?? false)
     scConfig.queueDepth = 5
 
     // Audio configuration (macOS 15+ native SCK mic; macOS 13-14 AVCaptureSession mic fallback)
@@ -596,6 +608,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     stateLock.withLock {
       self.targetDisplayId = resolvedDisplayId
       self.targetDisplayBounds = resolvedDisplayBounds
+      self.captureQuartzBounds = initialCaptureBounds
       self.targetDisplayVisibleWindows = initialVisibleWindows
       self.lockedOutputSize = outputSize
       self.hasSystemAudioActive = wantSystemAudio
@@ -609,6 +622,30 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
 
     if let legacyMic = legacyMicSession {
       legacyMic.startRunning()
+    }
+
+    if let telemetryPath = config.telemetryPath, !telemetryPath.isEmpty {
+      let recorder = TelemetryRecorder(
+        outputPath: telemetryPath,
+        elapsedMsProvider: { [weak self] in
+          guard let self else { return nil }
+          let now = CFAbsoluteTimeGetCurrent()
+          return self.stateLock.withLock {
+            guard self.isRunning, !self.timeline.isPaused, !self.isFinishing,
+                  self.timeline.firstFrameHostTime != nil
+            else {
+              return nil
+            }
+            return Int((self.timeline.currentElapsedSeconds(nowHost: now) * 1000.0).rounded())
+          }
+        },
+        captureRectProvider: { [weak self] in
+          guard let self else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+          return self.stateLock.withLock { self.captureQuartzBounds }
+        }
+      )
+      self.telemetryRecorder = recorder
+      recorder.start()
     }
 
     let needsExclusionCatchup: Bool = stateLock.withLock {
@@ -1023,6 +1060,16 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
 
     let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(windowId)) as? [[String: Any]]
     let stillExists = (list?.isEmpty == false)
+    if let first = list?.first,
+       let boundsDict = first[kCGWindowBounds as String] as? NSDictionary,
+       let liveBounds = CGRect(dictionaryRepresentation: boundsDict),
+       liveBounds.width >= 1,
+       liveBounds.height >= 1
+    {
+      stateLock.withLock {
+        self.captureQuartzBounds = liveBounds
+      }
+    }
     if !stillExists {
       ThreadSafeIO.shared.emitNDJSON(RecordEventPayload.targetClosed(windowId: windowId))
       Task {
@@ -1161,6 +1208,8 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
           await self.applyLatestExclusionsIfNeeded()
         }
       }
+    case .markHighlight:
+      telemetryRecorder?.recordHighlightMark()
     case .stop:
       Task {
         await self.finalizeRecording(aborted: false, emitStoppedEvent: true)
@@ -1403,6 +1452,9 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     segmentSink?.close()
     segmentSink = nil
 
+    telemetryRecorder?.stop(deleteFile: aborted)
+    telemetryRecorder = nil
+
     if aborted {
       try? FileManager.default.removeItem(atPath: config.outputPath)
       try? FileManager.default.removeItem(atPath: config.posterPath)
@@ -1452,12 +1504,20 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       }
     }
 
+    let finalTelemetryPath: String? = {
+      guard let p = config.telemetryPath, !p.isEmpty, FileManager.default.fileExists(atPath: p) else {
+        return nil
+      }
+      return p
+    }()
+
     if emitStoppedEvent {
       ThreadSafeIO.shared.emitNDJSON(
         RecordEventPayload.stopped(
           sessionId: config.sessionId,
           outputPath: config.outputPath,
           posterPath: config.posterPath,
+          telemetryPath: finalTelemetryPath,
           durationMs: actualDurationMs,
           width: outSize.width,
           height: outSize.height,

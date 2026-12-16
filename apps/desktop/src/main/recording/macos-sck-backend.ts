@@ -261,6 +261,9 @@ export function parseRecordHelperEvent(raw: unknown): RecordHelperEvent | null {
         sessionId: raw.sessionId,
         outputPath: raw.outputPath,
         posterPath: raw.posterPath,
+        ...(typeof raw.telemetryPath === "string" && raw.telemetryPath.length > 0
+          ? { telemetryPath: raw.telemetryPath }
+          : {}),
         durationMs: raw.durationMs,
         width: raw.width,
         height: raw.height,

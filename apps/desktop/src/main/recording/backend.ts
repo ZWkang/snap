@@ -1,4 +1,11 @@
-import type { RecordingFps, Rect, VideoTrimRange } from "@snap/core";
+import type {
+  RecordingFps,
+  Rect,
+  VideoClip,
+  VideoEffectBlock,
+  VideoGlobalEffects,
+  VideoTrimRange,
+} from "@snap/core";
 import type {
   AudioDeviceInfo,
   AudioDevicesSnapshot,
@@ -41,6 +48,8 @@ export interface RecordHelperConfig {
   readonly microphoneDeviceId: string | null;
   readonly maxWidth: number;
   readonly maxHeight: number;
+  readonly telemetryPath?: string;
+  readonly hideSystemCursor?: boolean;
 }
 
 export type RecordHelperCommand =
@@ -49,6 +58,7 @@ export type RecordHelperCommand =
   | { readonly type: "set-mic-muted"; readonly muted: boolean }
   | { readonly type: "set-sys-audio-muted"; readonly muted: boolean }
   | { readonly type: "update-exclusions"; readonly windowIds: readonly number[] }
+  | { readonly type: "mark-highlight" }
   | { readonly type: "stop" }
   | { readonly type: "abort" };
 
@@ -99,6 +109,7 @@ export type RecordHelperEvent =
       readonly sessionId: string;
       readonly outputPath: string;
       readonly posterPath: string;
+      readonly telemetryPath?: string;
       readonly durationMs: number;
       readonly width: number;
       readonly height: number;
@@ -136,6 +147,10 @@ export interface TranscodeHelperConfig {
   readonly gifMaxWidth?: number;
   readonly gifFps?: number;
   readonly prMaxBytes?: number;
+  readonly clips?: readonly VideoClip[];
+  readonly globalEffects?: VideoGlobalEffects;
+  readonly effects?: readonly VideoEffectBlock[];
+  readonly telemetryPath?: string;
 }
 
 export type TranscodeHelperEvent =

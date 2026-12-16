@@ -2,8 +2,13 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
+  DEFAULT_RECORDING_EFFECTS,
   DEFAULT_RECORDING_PREFERENCES,
+  FRAME_PRESETS,
+  type FramePresetId,
   type RecordingCountdownSeconds,
+  type RecordingDefaultEffectsConfig,
+  type RecordingDefaultEffectsPreset,
   type RecordingFormat,
   type RecordingFps,
   type RecordingPreferences,
@@ -26,6 +31,35 @@ function normalizeCountdown(
   fallback: RecordingCountdownSeconds,
 ): RecordingCountdownSeconds {
   return value === 0 || value === 3 ? value : fallback;
+}
+
+function normalizeEffectsPreset(
+  value: unknown,
+  fallback: RecordingDefaultEffectsPreset,
+): RecordingDefaultEffectsPreset {
+  return value === "demo-pro" || value === "clean-frame" || value === "raw" ? value : fallback;
+}
+
+function normalizeBackdropPreset(value: unknown, fallback: FramePresetId): FramePresetId {
+  return typeof value === "string" && value in FRAME_PRESETS ? (value as FramePresetId) : fallback;
+}
+
+function normalizeDefaultEffects(
+  raw: unknown,
+  fallback: RecordingDefaultEffectsConfig = DEFAULT_RECORDING_EFFECTS,
+): RecordingDefaultEffectsConfig {
+  if (!isRecord(raw)) {
+    return fallback;
+  }
+  const preset = normalizeEffectsPreset(raw.preset, fallback.preset);
+  return {
+    preset,
+    backdropPreset: normalizeBackdropPreset(raw.backdropPreset, fallback.backdropPreset),
+    cursorEnhanced:
+      typeof raw.cursorEnhanced === "boolean" ? raw.cursorEnhanced : fallback.cursorEnhanced,
+    clickRipple: typeof raw.clickRipple === "boolean" ? raw.clickRipple : fallback.clickRipple,
+    autoZoom: typeof raw.autoZoom === "boolean" ? raw.autoZoom : fallback.autoZoom,
+  };
 }
 
 export function normalizeRecordingPreferences(
@@ -62,6 +96,10 @@ export function normalizeRecordingPreferences(
       typeof raw.hudCollapsedByDefault === "boolean"
         ? raw.hudCollapsedByDefault
         : base.hudCollapsedByDefault,
+    defaultEffects: normalizeDefaultEffects(
+      raw.defaultEffects,
+      base.defaultEffects ?? DEFAULT_RECORDING_EFFECTS,
+    ),
   };
 }
 

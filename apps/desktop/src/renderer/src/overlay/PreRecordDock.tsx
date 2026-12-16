@@ -1,8 +1,12 @@
-import type {
-  RecordingCountdownSeconds,
-  RecordingFormat,
-  RecordingFps,
-  RecordingPreferences,
+import {
+  DEFAULT_RECORDING_EFFECTS,
+  type FramePresetId,
+  type RecordingCountdownSeconds,
+  type RecordingDefaultEffectsConfig,
+  type RecordingDefaultEffectsPreset,
+  type RecordingFormat,
+  type RecordingFps,
+  type RecordingPreferences,
 } from "@snap/core";
 import { AudioLevelMeter, Kbd, Separator, cn } from "@snap/design";
 import {
@@ -12,6 +16,7 @@ import {
   MicIcon,
   MicOffIcon,
   SlidersHorizontalIcon,
+  SparklesIcon,
   Volume2Icon,
   VolumeXIcon,
   XIcon,
@@ -19,7 +24,30 @@ import {
 import { useEffect, useRef } from "react";
 import type { AudioDevicesSnapshot } from "../../../shared/ipc";
 
-export type PreRecordPopoverKind = "mic" | "advanced" | null;
+export type PreRecordPopoverKind = "mic" | "effects" | "advanced" | null;
+
+const EFFECTS_PRESET_ITEMS: readonly {
+  readonly id: RecordingDefaultEffectsPreset;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly hint: string;
+}[] = [
+  { id: "demo-pro", label: "演示增强", shortLabel: "增强", hint: "画框 · 平滑光标 · 点击缩放" },
+  {
+    id: "clean-frame",
+    label: "简洁画框",
+    shortLabel: "画框",
+    hint: "画框 · 平滑光标 · 不自动缩放",
+  },
+  { id: "raw", label: "纯净原画", shortLabel: "原画", hint: "无画框 · 原始坐标矢量光标" },
+] as const;
+
+const BACKDROP_QUICK_ITEMS: readonly { readonly id: FramePresetId; readonly label: string }[] = [
+  { id: "pr-compact", label: "深灰紧凑" },
+  { id: "presentation-16-9", label: "16:9 演示" },
+  { id: "light-card", label: "浅色卡片" },
+  { id: "none", label: "无画框" },
+] as const;
 
 export interface PreRecordDockProps {
   readonly left: number;
@@ -98,6 +126,51 @@ export function PreRecordDock({
   function setCountdown(countdownSeconds: RecordingCountdownSeconds) {
     if (prefs.countdownSeconds === countdownSeconds) return;
     onUpdatePrefs({ countdownSeconds });
+  }
+
+  const defaultEffects: RecordingDefaultEffectsConfig =
+    prefs.defaultEffects ?? DEFAULT_RECORDING_EFFECTS;
+  const activeEffectMeta =
+    EFFECTS_PRESET_ITEMS.find((item) => item.id === defaultEffects.preset) ??
+    EFFECTS_PRESET_ITEMS[0]!;
+
+  function updateDefaultEffects(patch: Partial<RecordingDefaultEffectsConfig>) {
+    onUpdatePrefs({
+      defaultEffects: {
+        ...defaultEffects,
+        ...patch,
+      },
+    });
+  }
+
+  function selectEffectsPreset(preset: RecordingDefaultEffectsPreset) {
+    if (preset === "demo-pro") {
+      updateDefaultEffects({
+        preset: "demo-pro",
+        backdropPreset:
+          defaultEffects.backdropPreset === "none" ? "pr-compact" : defaultEffects.backdropPreset,
+        cursorEnhanced: true,
+        clickRipple: true,
+        autoZoom: true,
+      });
+    } else if (preset === "clean-frame") {
+      updateDefaultEffects({
+        preset: "clean-frame",
+        backdropPreset:
+          defaultEffects.backdropPreset === "none" ? "pr-compact" : defaultEffects.backdropPreset,
+        cursorEnhanced: true,
+        clickRipple: true,
+        autoZoom: false,
+      });
+    } else {
+      updateDefaultEffects({
+        preset: "raw",
+        backdropPreset: "none",
+        cursorEnhanced: false,
+        clickRipple: false,
+        autoZoom: false,
+      });
+    }
   }
 
   return (
@@ -221,7 +294,7 @@ export function PreRecordDock({
               </span>
             </div>
 
-            <div className="flex max-h-36 flex-col gap-0.5 overflow-y-auto">
+            <div className="flex max-h-36 flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               <button
                 type="button"
                 onClick={() => onUpdatePrefs({ microphoneDeviceId: null })}
@@ -317,6 +390,153 @@ export function PreRecordDock({
           {isGif ? "GIF 无声" : "无声录制"}
         </span>
       ) : null}
+
+      {/* Post-Record Base Effects Preset Popover */}
+      <div className="relative flex shrink-0 items-center">
+        <button
+          type="button"
+          aria-expanded={openPopover === "effects"}
+          title={`录后自动特效：${activeEffectMeta.label}（${activeEffectMeta.hint}）`}
+          onClick={() => onOpenPopoverChange(openPopover === "effects" ? null : "effects")}
+          className={cn(
+            "inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors",
+            openPopover === "effects"
+              ? "border-border bg-secondary text-foreground"
+              : defaultEffects.preset !== "raw"
+                ? "border-border/60 bg-muted/60 text-foreground hover:bg-muted"
+                : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
+          )}
+        >
+          <SparklesIcon className="size-3.5 shrink-0" />
+          <span>{activeEffectMeta.shortLabel}</span>
+          <ChevronDownIcon className="size-3 shrink-0" />
+        </button>
+
+        {openPopover === "effects" ? (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className={cn(
+              "absolute right-0 z-40 flex w-64 flex-col gap-2.5 rounded-xl bg-popover p-2.5 text-xs text-popover-foreground whitespace-normal shadow-[var(--shadow-overlay)]",
+              openAbove ? "bottom-full mb-2" : "top-full mt-2",
+            )}
+          >
+            <div className="flex flex-col gap-1">
+              <span className="font-medium text-foreground">录后基础特效</span>
+              <div
+                role="radiogroup"
+                aria-label="录后基础特效预设"
+                className="grid grid-cols-3 gap-1 rounded-lg border border-border bg-muted p-0.5"
+              >
+                {EFFECTS_PRESET_ITEMS.map((item) => {
+                  const active = defaultEffects.preset === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => selectEffectsPreset(item.id)}
+                      className={cn(
+                        "h-6 rounded-md text-[11px] font-medium transition-colors",
+                        active
+                          ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <span className="text-[10px] text-muted-foreground">{activeEffectMeta.hint}</span>
+            </div>
+
+            {defaultEffects.preset !== "raw" ? (
+              <>
+                <div className="flex flex-col gap-1">
+                  <span className="font-medium text-foreground">展示画框</span>
+                  <div className="grid grid-cols-2 gap-1">
+                    {BACKDROP_QUICK_ITEMS.map((frame) => {
+                      const active = defaultEffects.backdropPreset === frame.id;
+                      return (
+                        <button
+                          key={frame.id}
+                          type="button"
+                          onClick={() => updateDefaultEffects({ backdropPreset: frame.id })}
+                          className={cn(
+                            "h-6 rounded-md border px-2 text-[11px] font-medium transition-colors",
+                            active
+                              ? "border-foreground/30 bg-secondary text-foreground"
+                              : "border-border bg-card/50 text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {frame.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5 border-t border-border pt-2">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={defaultEffects.cursorEnhanced}
+                    onClick={() =>
+                      updateDefaultEffects({
+                        cursorEnhanced: !defaultEffects.cursorEnhanced,
+                        clickRipple: !defaultEffects.cursorEnhanced,
+                      })
+                    }
+                    className="flex items-center justify-between gap-2 rounded-md px-1 py-0.5 text-left hover:bg-muted"
+                  >
+                    <span className="text-[11px] text-foreground">光标平滑与点击波纹</span>
+                    <span
+                      className={cn(
+                        "inline-flex size-4 items-center justify-center rounded border",
+                        defaultEffects.cursorEnhanced
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-border bg-muted text-transparent",
+                      )}
+                    >
+                      <CheckIcon className="size-3" />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={defaultEffects.autoZoom}
+                    onClick={() =>
+                      updateDefaultEffects({
+                        autoZoom: !defaultEffects.autoZoom,
+                        preset: !defaultEffects.autoZoom ? "demo-pro" : "clean-frame",
+                      })
+                    }
+                    className="flex items-center justify-between gap-2 rounded-md px-1 py-0.5 text-left hover:bg-muted"
+                  >
+                    <span className="text-[11px] text-foreground">点击自动聚焦缩放</span>
+                    <span
+                      className={cn(
+                        "inline-flex size-4 items-center justify-center rounded border",
+                        defaultEffects.autoZoom
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-border bg-muted text-transparent",
+                      )}
+                    >
+                      <CheckIcon className="size-3" />
+                    </span>
+                  </button>
+                </div>
+              </>
+            ) : null}
+
+            <span className="text-[10px] leading-relaxed text-muted-foreground">
+              录制期无损保存原片与光标轨迹，停录后可随时微调或一键还原。
+            </span>
+          </div>
+        ) : null}
+      </div>
 
       {/* Advanced Popover (30/60fps · 0s/3s countdown) */}
       <div className="relative flex shrink-0 items-center">

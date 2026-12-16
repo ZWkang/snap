@@ -1,0 +1,556 @@
+import type { VideoCursorEffects, VideoCursorSmoothing, ZoomEffectBlock } from "./video-doc";
+
+export type TelemetryCursorShape = "arrow" | "ibeam" | "pointer";
+export type TelemetryMouseButton = "left" | "right";
+
+export interface VideoTelemetryCursorSample {
+  readonly tMs: number;
+  readonly x: number;
+  readonly y: number;
+  readonly shape: TelemetryCursorShape;
+  readonly inside: boolean;
+}
+
+export interface VideoTelemetryClick {
+  readonly tMs: number;
+  readonly x: number;
+  readonly y: number;
+  readonly button: TelemetryMouseButton;
+}
+
+export interface VideoTelemetryMark {
+  readonly tMs: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface VideoTelemetryData {
+  readonly version: 1;
+  readonly cursorSamples: readonly VideoTelemetryCursorSample[];
+  readonly clicks: readonly VideoTelemetryClick[];
+  readonly marks: readonly VideoTelemetryMark[];
+}
+
+export const EMPTY_VIDEO_TELEMETRY: VideoTelemetryData = {
+  version: 1,
+  cursorSamples: [],
+  clicks: [],
+  marks: [],
+};
+
+export const CURSOR_SPRING_OMEGA: Readonly<Record<VideoCursorSmoothing, number>> = {
+  none: 0,
+  gentle: 13.5,
+  snappy: 22.0,
+};
+
+export const CLICK_RIPPLE_DURATION_MS = 280;
+export const CURSOR_IDLE_FADE_MS = 250;
+
+export const AUTO_ZOOM_DEFAULTS = {
+  clusterGapMs: 1800,
+  clusterMaxDist: 0.25,
+  defaultScale: 1.6,
+  markScale: 1.85,
+  enterMs: 350,
+  exitMs: 420,
+  minHoldMs: 1200,
+  leadInMs: 220,
+  tailOutMs: 950,
+  minBlockDurationMs: 500,
+  minGapMs: 200,
+  highFreqWindowMs: 5000,
+  highFreqMaxClicks: 8,
+} as const;
+
+export interface SmoothedCursorSample {
+  readonly tMs: number;
+  readonly x: number;
+  readonly y: number;
+  readonly shape: TelemetryCursorShape;
+  readonly inside: boolean;
+  readonly lastActiveMs: number;
+}
+
+export interface ActiveClickRipple {
+  readonly x: number;
+  readonly y: number;
+  readonly button: TelemetryMouseButton;
+  readonly progress: number;
+}
+
+export interface EvaluatedCursorState {
+  readonly visible: boolean;
+  readonly x: number;
+  readonly y: number;
+  readonly shape: TelemetryCursorShape;
+  readonly alpha: number;
+  readonly scale: number;
+  readonly ripples: readonly ActiveClickRipple[];
+}
+
+function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  if (max < min) return min;
+  return Math.min(Math.max(value, min), max);
+}
+
+function normalizeShape(raw: unknown): TelemetryCursorShape {
+  if (raw === "ibeam" || raw === "pointer") {
+    return raw;
+  }
+  return "arrow";
+}
+
+function normalizeButton(raw: unknown): TelemetryMouseButton {
+  return raw === "right" ? "right" : "left";
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * Parses append-only `telemetry.jsonl` emitted by SnapHelper.
+ * Malformed or truncated trailing lines (e.g. from crash recovery) are safely ignored.
+ */
+export function parseVideoTelemetryJsonl(
+  jsonl: string,
+  maxDurationMs?: number,
+): VideoTelemetryData {
+  if (!jsonl || typeof jsonl !== "string") {
+    return EMPTY_VIDEO_TELEMETRY;
+  }
+
+  const maxMs =
+    typeof maxDurationMs === "number" && Number.isFinite(maxDurationMs) && maxDurationMs >= 0
+      ? Math.round(maxDurationMs)
+      : null;
+
+  const cursorSamples: VideoTelemetryCursorSample[] = [];
+  const clicks: VideoTelemetryClick[] = [];
+  const marks: VideoTelemetryMark[] = [];
+
+  const lines = jsonl.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    const rec = parsed as Record<string, unknown>;
+    const rawT = rec.t ?? rec.tMs;
+    if (!isFiniteNumber(rawT) || rawT < 0) continue;
+    const tMs = Math.round(rawT);
+    if (maxMs !== null && tMs > maxMs) continue;
+
+    const kind = rec.k ?? rec.kind;
+    if (!isFiniteNumber(rec.x) || !isFiniteNumber(rec.y)) continue;
+    const x = clamp(rec.x, -0.25, 1.25);
+    const y = clamp(rec.y, -0.25, 1.25);
+
+    if (kind === "c" || kind === "cursor") {
+      const inside = typeof rec.in === "boolean" ? rec.in : rec.inside !== false;
+      cursorSamples.push({
+        tMs,
+        x: clamp(x, 0, 1),
+        y: clamp(y, 0, 1),
+        shape: normalizeShape(rec.s ?? rec.shape),
+        inside,
+      });
+    } else if (kind === "click") {
+      clicks.push({
+        tMs,
+        x: clamp(x, 0, 1),
+        y: clamp(y, 0, 1),
+        button: normalizeButton(rec.b ?? rec.button),
+      });
+    } else if (kind === "mark") {
+      marks.push({
+        tMs,
+        x: clamp(x, 0, 1),
+        y: clamp(y, 0, 1),
+      });
+    }
+  }
+
+  cursorSamples.sort((a, b) => a.tMs - b.tMs);
+  clicks.sort((a, b) => a.tMs - b.tMs);
+  marks.sort((a, b) => a.tMs - b.tMs);
+
+  return {
+    version: 1,
+    cursorSamples,
+    clicks,
+    marks,
+  };
+}
+
+export function serializeVideoTelemetryJsonl(data: VideoTelemetryData): string {
+  type EventRow = { readonly t: number; readonly line: string };
+  const rows: EventRow[] = [];
+
+  for (const sample of data.cursorSamples) {
+    rows.push({
+      t: sample.tMs,
+      line: JSON.stringify({
+        t: Math.round(sample.tMs),
+        k: "c",
+        x: Number(sample.x.toFixed(5)),
+        y: Number(sample.y.toFixed(5)),
+        s: sample.shape,
+        in: sample.inside,
+      }),
+    });
+  }
+
+  for (const click of data.clicks) {
+    rows.push({
+      t: click.tMs,
+      line: JSON.stringify({
+        t: Math.round(click.tMs),
+        k: "click",
+        x: Number(click.x.toFixed(5)),
+        y: Number(click.y.toFixed(5)),
+        b: click.button,
+      }),
+    });
+  }
+
+  for (const mark of data.marks) {
+    rows.push({
+      t: mark.tMs,
+      line: JSON.stringify({
+        t: Math.round(mark.tMs),
+        k: "mark",
+        x: Number(mark.x.toFixed(5)),
+        y: Number(mark.y.toFixed(5)),
+      }),
+    });
+  }
+
+  rows.sort((a, b) => a.t - b.t);
+  return rows.length > 0 ? `${rows.map((r) => r.line).join("\n")}\n` : "";
+}
+
+export function truncateVideoTelemetry(
+  data: VideoTelemetryData,
+  maxDurationMs: number,
+): VideoTelemetryData {
+  const maxMs = Math.max(0, Math.round(maxDurationMs));
+  return {
+    version: 1,
+    cursorSamples: data.cursorSamples.filter((s) => s.tMs >= 0 && s.tMs <= maxMs),
+    clicks: data.clicks.filter((c) => c.tMs >= 0 && c.tMs <= maxMs),
+    marks: data.marks.filter((m) => m.tMs >= 0 && m.tMs <= maxMs),
+  };
+}
+
+function stepCriticallyDampedSpring(
+  current: number,
+  velocity: number,
+  target: number,
+  omega: number,
+  dt: number,
+): { readonly value: number; readonly velocity: number } {
+  const delta = current - target;
+  const decay = Math.exp(-omega * dt);
+  const nextValue = target + (delta + (velocity + omega * delta) * dt) * decay;
+  const nextVelocity = (velocity - (velocity + omega * delta) * omega * dt) * decay;
+  return { value: nextValue, velocity: nextVelocity };
+}
+
+/**
+ * Deterministic single-pass critically damped spring smoother for 60Hz cursor samples.
+ * Shared verbatim in math with Swift `VideoEffectsEvaluator` so preview and export match <= 1px.
+ */
+export function buildSmoothedCursorTrack(
+  samples: readonly VideoTelemetryCursorSample[],
+  smoothing: VideoCursorSmoothing,
+  clicks: readonly VideoTelemetryClick[] = [],
+): readonly SmoothedCursorSample[] {
+  if (samples.length === 0) {
+    return [];
+  }
+
+  const omega = CURSOR_SPRING_OMEGA[smoothing];
+  const result: SmoothedCursorSample[] = [];
+  const first = samples[0]!;
+
+  let x = first.x;
+  let y = first.y;
+  let vx = 0;
+  let vy = 0;
+  let lastRawX = first.x;
+  let lastRawY = first.y;
+  let lastActiveMs = first.tMs;
+  let clickIdx = 0;
+
+  for (let i = 0; i < samples.length; i += 1) {
+    const sample = samples[i]!;
+    const prev = i > 0 ? samples[i - 1]! : sample;
+    const dtMs = Math.max(0, sample.tMs - prev.tMs);
+    const dtSec = dtMs / 1000;
+
+    while (clickIdx < clicks.length && clicks[clickIdx]!.tMs <= sample.tMs) {
+      lastActiveMs = Math.max(lastActiveMs, clicks[clickIdx]!.tMs);
+      clickIdx += 1;
+    }
+
+    const rawDist = Math.hypot(sample.x - lastRawX, sample.y - lastRawY);
+    if (i === 0 || rawDist > 0.002 || sample.inside !== prev.inside) {
+      lastActiveMs = Math.max(lastActiveMs, sample.tMs);
+      lastRawX = sample.x;
+      lastRawY = sample.y;
+    }
+
+    if (i === 0 || omega <= 0 || dtSec <= 0 || dtSec > 0.25 || !prev.inside || !sample.inside) {
+      x = sample.x;
+      y = sample.y;
+      vx = 0;
+      vy = 0;
+    } else {
+      const nextX = stepCriticallyDampedSpring(x, vx, sample.x, omega, dtSec);
+      const nextY = stepCriticallyDampedSpring(y, vy, sample.y, omega, dtSec);
+      x = clamp(nextX.value, 0, 1);
+      vx = nextX.velocity;
+      y = clamp(nextY.value, 0, 1);
+      vy = nextY.velocity;
+    }
+
+    result.push({
+      tMs: sample.tMs,
+      x,
+      y,
+      shape: sample.shape,
+      inside: sample.inside,
+      lastActiveMs,
+    });
+  }
+
+  return result;
+}
+
+export function sampleCursorAtSourceMs(
+  smoothedTrack: readonly SmoothedCursorSample[],
+  clicks: readonly VideoTelemetryClick[],
+  sourceTimeMs: number,
+  cursor: VideoCursorEffects,
+): EvaluatedCursorState {
+  if (cursor.mode === "hidden" || smoothedTrack.length === 0) {
+    return {
+      visible: false,
+      x: 0.5,
+      y: 0.5,
+      shape: "arrow",
+      alpha: 0,
+      scale: 1,
+      ripples: [],
+    };
+  }
+
+  // Binary search for largest index with tMs <= sourceTimeMs
+  let lo = 0;
+  let hi = smoothedTrack.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (smoothedTrack[mid]!.tMs <= sourceTimeMs) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const a = smoothedTrack[lo]!;
+  const b = smoothedTrack[Math.min(lo + 1, smoothedTrack.length - 1)]!;
+
+  let x = a.x;
+  let y = a.y;
+  let inside = a.inside;
+  const shape = a.shape;
+  const lastActiveMs = a.lastActiveMs;
+
+  if (b.tMs > a.tMs && sourceTimeMs >= a.tMs && sourceTimeMs <= b.tMs) {
+    const dt = b.tMs - a.tMs;
+    if (dt <= 250 && a.inside && b.inside) {
+      const ratio = (sourceTimeMs - a.tMs) / dt;
+      x = a.x + (b.x - a.x) * ratio;
+      y = a.y + (b.y - a.y) * ratio;
+    } else {
+      inside = a.inside;
+    }
+  }
+
+  const effectiveScale = cursor.mode === "native-position" ? 1 : clamp(cursor.scale, 0.75, 2.5);
+  const autoHideIdleMs = cursor.mode === "native-position" ? 0 : Math.max(0, cursor.autoHideIdleMs);
+
+  let alpha = inside ? 1 : 0;
+  if (inside && autoHideIdleMs > 0) {
+    const idleMs = Math.max(0, sourceTimeMs - lastActiveMs);
+    if (idleMs > autoHideIdleMs) {
+      const fadeProgress = clamp((idleMs - autoHideIdleMs) / CURSOR_IDLE_FADE_MS, 0, 1);
+      alpha = 1 - fadeProgress;
+    }
+  }
+
+  const ripples: ActiveClickRipple[] = [];
+  if (cursor.mode === "enhanced" && cursor.clickRipple !== "none") {
+    for (const click of clicks) {
+      const elapsed = sourceTimeMs - click.tMs;
+      if (elapsed >= 0 && elapsed <= CLICK_RIPPLE_DURATION_MS) {
+        ripples.push({
+          x: click.x,
+          y: click.y,
+          button: click.button,
+          progress: clamp(elapsed / CLICK_RIPPLE_DURATION_MS, 0, 1),
+        });
+      }
+    }
+  }
+
+  return {
+    visible: (inside && alpha > 0.005) || ripples.length > 0,
+    x: clamp(x, 0, 1),
+    y: clamp(y, 0, 1),
+    shape,
+    alpha,
+    scale: effectiveScale,
+    ripples,
+  };
+}
+
+interface ZoomTriggerEvent {
+  readonly tMs: number;
+  readonly x: number;
+  readonly y: number;
+  readonly isMark: boolean;
+}
+
+/**
+ * Deterministically clusters telemetry clicks and manual highlight marks into
+ * non-overlapping, editable ZoomEffectBlocks anchored to `clipId`.
+ */
+export function generateAutoZoomBlocks(
+  telemetry: VideoTelemetryData,
+  clipId: string,
+  clipStartMs: number,
+  clipEndMs: number,
+): readonly ZoomEffectBlock[] {
+  const startBound = Math.max(0, Math.round(clipStartMs));
+  const endBound = Math.max(startBound, Math.round(clipEndMs));
+  if (endBound - startBound < AUTO_ZOOM_DEFAULTS.minBlockDurationMs) {
+    return [];
+  }
+
+  const inRangeClicks = telemetry.clicks.filter((c) => c.tMs >= startBound && c.tMs <= endBound);
+  const inRangeMarks = telemetry.marks.filter((m) => m.tMs >= startBound && m.tMs <= endBound);
+
+  // High-frequency noise suppression: skip rapid click spam (> 8 clicks within 5s)
+  const filteredClicks: VideoTelemetryClick[] = [];
+  for (let i = 0; i < inRangeClicks.length; i += 1) {
+    const click = inRangeClicks[i]!;
+    let windowCount = 0;
+    const halfWin = AUTO_ZOOM_DEFAULTS.highFreqWindowMs / 2;
+    for (let j = 0; j < inRangeClicks.length; j += 1) {
+      if (Math.abs(inRangeClicks[j]!.tMs - click.tMs) <= halfWin) {
+        windowCount += 1;
+      }
+    }
+    if (windowCount <= AUTO_ZOOM_DEFAULTS.highFreqMaxClicks) {
+      filteredClicks.push(click);
+    }
+  }
+
+  const events: ZoomTriggerEvent[] = [
+    ...filteredClicks.map((c) => ({ tMs: c.tMs, x: c.x, y: c.y, isMark: false })),
+    ...inRangeMarks.map((m) => ({ tMs: m.tMs, x: m.x, y: m.y, isMark: true })),
+  ].toSorted((a, b) => a.tMs - b.tMs);
+
+  if (events.length === 0) {
+    return [];
+  }
+
+  // Group into clusters
+  const clusters: ZoomTriggerEvent[][] = [];
+  for (const ev of events) {
+    const current = clusters[clusters.length - 1];
+    if (!current) {
+      clusters.push([ev]);
+      continue;
+    }
+    const last = current[current.length - 1]!;
+    const gap = ev.tMs - last.tMs;
+    const dist = Math.hypot(ev.x - last.x, ev.y - last.y);
+    if (gap <= AUTO_ZOOM_DEFAULTS.clusterGapMs && dist <= AUTO_ZOOM_DEFAULTS.clusterMaxDist) {
+      current.push(ev);
+    } else {
+      clusters.push([ev]);
+    }
+  }
+
+  const blocks: ZoomEffectBlock[] = [];
+  for (let idx = 0; idx < clusters.length; idx += 1) {
+    const cluster = clusters[idx]!;
+    const first = cluster[0]!;
+    const last = cluster[cluster.length - 1]!;
+    const hasMark = cluster.some((e) => e.isMark);
+
+    let sourceStartMs = clamp(first.tMs - AUTO_ZOOM_DEFAULTS.leadInMs, startBound, endBound);
+    let sourceEndMs = clamp(
+      Math.max(
+        last.tMs + AUTO_ZOOM_DEFAULTS.tailOutMs,
+        sourceStartMs + AUTO_ZOOM_DEFAULTS.minHoldMs,
+      ),
+      sourceStartMs,
+      endBound,
+    );
+
+    // Ensure non-overlapping invariant with previous block
+    const prev = blocks[blocks.length - 1];
+    if (prev && sourceStartMs < prev.sourceEndMs + AUTO_ZOOM_DEFAULTS.minGapMs) {
+      sourceStartMs = Math.max(sourceStartMs, prev.sourceEndMs + AUTO_ZOOM_DEFAULTS.minGapMs);
+      if (sourceEndMs < sourceStartMs + AUTO_ZOOM_DEFAULTS.minBlockDurationMs) {
+        sourceEndMs = Math.min(endBound, sourceStartMs + AUTO_ZOOM_DEFAULTS.minHoldMs);
+      }
+    }
+
+    if (sourceEndMs - sourceStartMs < AUTO_ZOOM_DEFAULTS.minBlockDurationMs) {
+      continue;
+    }
+
+    const markEvents = cluster.filter((e) => e.isMark);
+    const anchorSource = markEvents.length > 0 ? markEvents : cluster;
+    const avgX = anchorSource.reduce((acc, item) => acc + item.x, 0) / anchorSource.length;
+    const avgY = anchorSource.reduce((acc, item) => acc + item.y, 0) / anchorSource.length;
+
+    let maxSpread = 0;
+    for (const item of cluster) {
+      maxSpread = Math.max(maxSpread, Math.hypot(item.x - avgX, item.y - avgY));
+    }
+
+    blocks.push({
+      id: `auto-zoom-${idx + 1}`,
+      kind: "zoom",
+      clipId,
+      sourceStartMs: Math.round(sourceStartMs),
+      sourceEndMs: Math.round(sourceEndMs),
+      enabled: true,
+      origin: "auto",
+      scale: hasMark ? AUTO_ZOOM_DEFAULTS.markScale : AUTO_ZOOM_DEFAULTS.defaultScale,
+      focusMode: cluster.length > 1 && maxSpread > 0.04 ? "follow-cursor" : "fixed-point",
+      anchor: {
+        x: clamp(Number(avgX.toFixed(4)), 0, 1),
+        y: clamp(Number(avgY.toFixed(4)), 0, 1),
+      },
+      enterMs: AUTO_ZOOM_DEFAULTS.enterMs,
+      exitMs: AUTO_ZOOM_DEFAULTS.exitMs,
+      easing: "smooth",
+    });
+  }
+
+  return blocks;
+}

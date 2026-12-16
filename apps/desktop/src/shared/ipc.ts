@@ -12,6 +12,7 @@ import type {
   SnapDocument,
   VideoExportPreset,
   VideoProjectDocument,
+  VideoTelemetryData,
 } from "@snap/core";
 
 export const IPC_CHANNELS = {
@@ -90,6 +91,7 @@ export const IPC_CHANNELS = {
   recordingDiscard: "recording:discard",
   recordingToggleMicMute: "recording:toggle-mic-mute",
   recordingToggleSysAudioMute: "recording:toggle-sys-audio-mute",
+  recordingMarkHighlight: "recording:mark-highlight",
   recordingGetState: "recording:get-state",
   recordingHudMoveBy: "recording:hud-move-by",
   recordingHudSetCollapsed: "recording:hud-set-collapsed",
@@ -143,6 +145,7 @@ export const DEFAULT_HOTKEYS = {
 export const RECORDING_DYNAMIC_HOTKEYS = {
   pauseResume: "Control+Shift+K",
   discard: "Control+Shift+X",
+  markHighlight: "Control+Shift+M",
 } as const;
 
 export interface AppVersions {
@@ -570,6 +573,7 @@ export interface DesktopApi {
     }>;
     toggleMicMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
     toggleSysAudioMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
+    markHighlight(): Promise<{ ok: boolean }>;
     getState(): Promise<RecordingStateSnapshot>;
     hudMoveBy(dx: number, dy: number): void;
     hudSetCollapsed(collapsed: boolean): Promise<void>;
@@ -619,9 +623,11 @@ export interface DesktopApi {
     getWindowState(): Promise<StudioWindowState>;
     dismissReview(): Promise<void>;
     expandStandard(): Promise<void>;
-    getVideoDocument(
-      itemId: string,
-    ): Promise<{ item: CaptureItemSummary; document: VideoProjectDocument } | null>;
+    getVideoDocument(itemId: string): Promise<{
+      item: CaptureItemSummary;
+      document: VideoProjectDocument;
+      telemetry?: VideoTelemetryData;
+    } | null>;
     saveVideoDocument(
       itemId: string,
       document: VideoProjectDocument,

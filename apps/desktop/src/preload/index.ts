@@ -136,6 +136,7 @@ const desktopApi: DesktopApi = {
       ipcRenderer.invoke(IPC_CHANNELS.recordingToggleMicMute, muted),
     toggleSysAudioMute: (muted?: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingToggleSysAudioMute, muted),
+    markHighlight: () => ipcRenderer.invoke(IPC_CHANNELS.recordingMarkHighlight),
     getState: () => ipcRenderer.invoke(IPC_CHANNELS.recordingGetState),
     hudMoveBy: (dx: number, dy: number) => {
       ipcRenderer.send(IPC_CHANNELS.recordingHudMoveBy, { dx, dy });

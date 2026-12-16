@@ -279,7 +279,7 @@ export function LibrarySidebar({
       </div>
 
       {/* Capture Cards List */}
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2.5">
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto p-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {visibleItems.length === 0 ? (
           <Empty className="border bg-background/50 px-3 py-6">
             <EmptyHeader>

@@ -12,6 +12,7 @@ import {
 import {
   AlertTriangleIcon,
   AppWindowIcon,
+  BookmarkIcon,
   GripVerticalIcon,
   InfoIcon,
   MicIcon,
@@ -57,6 +58,7 @@ export function RecordingHudApp() {
   const [meter, setMeter] = useState<RecordingMeterPayload | null>(null);
   const [toasts, setToasts] = useState<readonly ActiveToast[]>([]);
   const [overflowOpen, setOverflowOpen] = useState(false);
+  const [markPulse, setMarkPulse] = useState(false);
   const [localDiscardConfirmUntilMs, setLocalDiscardConfirmUntilMs] = useState<number | null>(null);
   const [dismissedDiscardUntilMs, setDismissedDiscardUntilMs] = useState<number | null>(null);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
@@ -544,6 +546,27 @@ export function RecordingHudApp() {
                   </div>
                 ) : (
                   <>
+                    {!isFullscreenCompact && !isPaused ? (
+                      <button
+                        type="button"
+                        title="标记重点镜头 (⌃⇧M)"
+                        aria-label="标记重点镜头"
+                        onClick={() => {
+                          setMarkPulse(true);
+                          window.setTimeout(() => setMarkPulse(false), 550);
+                          void window.desktop?.recording.markHighlight();
+                        }}
+                        className={cn(
+                          "inline-flex size-5.5 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted",
+                          markPulse
+                            ? "bg-primary/15 text-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        <BookmarkIcon className={cn("size-3", markPulse && "fill-current")} />
+                      </button>
+                    ) : null}
+
                     <button
                       type="button"
                       title={isPaused ? "继续录制 (⌃⇧K)" : "暂停录制 (⌃⇧K)"}

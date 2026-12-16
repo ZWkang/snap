@@ -20,6 +20,16 @@ async function writeDummyVideoFiles(
   return { videoPath, posterPath };
 }
 
+function makePngHeader(width: number, height: number): Buffer {
+  const buf = Buffer.alloc(24);
+  buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write("IHDR", 12, "ascii");
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
+}
+
 describe("CaptureLibraryStore v2 (videos, refCount locks, independent LRU, staging, Disk Guard)", () => {
   it("migrates v1 index.json to v2 and validates images via rendered.png and videos via raw.mp4", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "snap-storage-v1-"));
@@ -278,8 +288,33 @@ describe("CaptureLibraryStore v2 (videos, refCount locks, independent LRU, stagi
 
       const loaded = await store.getVideoDocument(created.id);
       assert.ok(loaded);
-      assert.equal(loaded.document.version, 1);
-      assert.equal(loaded.document.trim.endMs, 10_000);
+      assert.equal(loaded.document.version, 2);
+      assert.equal(loaded.document.clips[0]?.sourceEndMs, 10_000);
+
+      // Verify legacy v1 video.json on disk migrates losslessly to v2 on read
+      const rawVideoFile = store.getVideoFilePath(created.id);
+      assert.ok(rawVideoFile);
+      const v1DocPath = join(rawVideoFile, "..", "video.json");
+      await writeFile(
+        v1DocPath,
+        JSON.stringify({
+          version: 1,
+          source: loaded.document.source,
+          trim: { startMs: 1000, endMs: 9000 },
+          cutSegments: [{ startMs: 3000, endMs: 5000 }],
+          audio: { mute: true },
+          exportPreset: "mp4-pr-10mb",
+        }),
+      );
+      const migratedV1 = await store.getVideoDocument(created.id);
+      assert.ok(migratedV1);
+      assert.equal(migratedV1.document.version, 2);
+      assert.equal(migratedV1.document.clips.length, 2);
+      assert.equal(migratedV1.document.clips[0]?.sourceStartMs, 1000);
+      assert.equal(migratedV1.document.clips[0]?.sourceEndMs, 3000);
+      assert.equal(migratedV1.document.clips[1]?.sourceStartMs, 5000);
+      assert.equal(migratedV1.document.clips[1]?.sourceEndMs, 9000);
+      assert.equal(migratedV1.document.audio.mute, true);
 
       const editedDoc = setVideoMuted(
         addCutSegment(setVideoTrim(loaded.document, { startMs: 1000, endMs: 9000 }), {
@@ -361,6 +396,54 @@ describe("CaptureLibraryStore v2 (videos, refCount locks, independent LRU, stagi
     } finally {
       await rm(workDir, { recursive: true, force: true });
       await rm(srcDir, { recursive: true, force: true });
+    }
+  });
+
+  it("heals @2x image items whose physical pixel dimensions were saved as logical size without touching valid Retina captures", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-storage-heal-"));
+    try {
+      const store = new CaptureLibraryStore({ baseDir: workDir });
+      await store.init();
+
+      // 1) Damaged extracted video frame: physical 1820x982 stored as logical 1820x982 @2x
+      const broken = await store.createItem({
+        pngBuffer: makePngHeader(1820, 982),
+        width: 1820,
+        height: 982,
+        scaleFactor: 2,
+        savedPath: null,
+      });
+
+      // 2) Valid Retina screenshot: physical 1886x850 stored as logical 943x425 @2x
+      const valid = await store.createItem({
+        pngBuffer: makePngHeader(1886, 850),
+        width: 943,
+        height: 425,
+        scaleFactor: 2,
+        savedPath: null,
+      });
+
+      // Reload from disk -> init() heals damaged item and leaves valid Retina screenshot untouched
+      const reloaded = new CaptureLibraryStore({ baseDir: workDir });
+      await reloaded.init();
+
+      const healedSummary = reloaded.getItem(broken.id);
+      assert.equal(healedSummary?.width, 910);
+      assert.equal(healedSummary?.height, 491);
+      assert.equal(healedSummary?.scaleFactor, 2);
+
+      const healedDoc = await reloaded.getDocument(broken.id);
+      assert.equal(healedDoc?.document.source.width, 910);
+      assert.equal(healedDoc?.document.source.height, 491);
+      assert.equal(healedDoc?.document.cropRect.width, 910);
+      assert.equal(healedDoc?.document.cropRect.height, 491);
+
+      const validSummary = reloaded.getItem(valid.id);
+      assert.equal(validSummary?.width, 943);
+      assert.equal(validSummary?.height, 425);
+      assert.equal(validSummary?.scaleFactor, 2);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
     }
   });
 });

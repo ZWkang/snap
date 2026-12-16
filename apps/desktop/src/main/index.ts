@@ -1300,6 +1300,7 @@ function registerIpcHandlers(): void {
     const resolvedArgs = app.isPackaged
       ? rawArgs
       : rawArgs.map((arg, index) => (index === 0 && arg === "." ? app.getAppPath() : arg));
+    app.releaseSingleInstanceLock();
     app.relaunch({ args: [...resolvedArgs, "--resume-capture"] });
     isQuitting = true;
     app.exit(0);
@@ -1445,6 +1446,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.recordingToggleSysAudioMute, (_event, muted?: boolean) =>
     recordingManager.toggleSysAudioMute(muted),
   );
+
+  ipcMain.handle(IPC_CHANNELS.recordingMarkHighlight, () => recordingManager.markHighlight());
 
   ipcMain.handle(IPC_CHANNELS.recordingGetState, () => recordingManager.getStateSnapshot());
 
@@ -1670,6 +1673,28 @@ function registerIpcHandlers(): void {
     const item = libraryStore.getItem(itemId);
     if (!item) return { ok: false };
     if (isVideoAsset(item)) {
+      const exportedPath = await resolveVideoItemMediaPath(itemId, item, "exported");
+      if (exportedPath) {
+        try {
+          const res = await recordingBackend.copyFileToClipboard(exportedPath);
+          return { ok: res.ok };
+        } catch {
+          return { ok: false };
+        }
+      }
+      if (item.hasVideoEdits) {
+        const loaded = await recordingManager.getVideoDocument(itemId);
+        const preset =
+          loaded?.document.exportPreset ??
+          (item.mediaKind === "gif" ? "gif-compact" : "mp4-original");
+        const exported = await recordingManager.exportVideo({
+          itemId,
+          preset,
+          mode: "copy",
+          ...(loaded?.document ? { document: loaded.document } : {}),
+        });
+        return { ok: exported.ok };
+      }
       const primaryPath = await libraryStore.getPrimaryMediaFilePath(itemId);
       if (!primaryPath) return { ok: false };
       try {
@@ -2165,10 +2190,24 @@ function cleanupAllResources(): void {
   appTray = null;
 }
 
-installRuntimeDiagnostics();
-registerIpcHandlers();
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (permissionGuideManager.isOpen()) {
+      permissionGuideManager.focus();
+      return;
+    }
+    showStudioWindow();
+  });
+
+  installRuntimeDiagnostics();
+  registerIpcHandlers();
+}
 
 void app.whenReady().then(async () => {
+  if (!hasSingleInstanceLock) return;
   await Promise.all([libraryStore.init(), recordingManager.init()]);
   installMediaProtocol(sessionFrameStore, libraryStore);
   overlayPool.init({

@@ -1483,4 +1483,350 @@ final class SnapHelperTests: XCTestCase {
     XCTAssertNil(WindowsCommand.parseWindowId(args: ["--exclude-pid", "99"]))
     XCTAssertNil(WindowsCommand.parseWindowId(args: ["--window-id", "not-a-number"]))
   }
+
+  // MARK: - 8. Telemetry Pause/Resume Clock Sync, Cross-Language Math Parity & Metal Compositor E2E
+
+  func testTelemetryRecorderPauseResumeClockSyncAndMarkPersistence() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snap-telemetry-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let telemetryFile = dir.appendingPathComponent("telemetry.jsonl")
+    final class ClockBox: @unchecked Sendable {
+      let lock = NSLock()
+      var timeline = RecordingTimelineState()
+      var hostNow: CFAbsoluteTime = 100.0
+      var pointer = TelemetryRecorder.RawPointerSample(
+        quartzLocation: CGPoint(x: 200, y: 150),
+        leftButtonDown: false,
+        rightButtonDown: false,
+        cursorShape: "arrow"
+      )
+    }
+
+    let box = ClockBox()
+    let bounds = CGRect(x: 100, y: 50, width: 1000, height: 500)
+
+    // Anchor first frame at hostNow = 100.0
+    _ = box.timeline.nextVideoPTS(rawPTS: CMTime(seconds: 10.0, preferredTimescale: 600), nowHost: box.hostNow)
+
+    let recorder = TelemetryRecorder(
+      outputPath: telemetryFile.path,
+      elapsedMsProvider: {
+        box.lock.lock()
+        defer { box.lock.unlock() }
+        guard !box.timeline.isPaused else { return nil }
+        return Int((box.timeline.currentElapsedSeconds(nowHost: box.hostNow) * 1000.0).rounded())
+      },
+      captureRectProvider: { bounds },
+      pointerSampler: {
+        box.lock.lock()
+        defer { box.lock.unlock() }
+        return box.pointer
+      }
+    )
+
+    recorder.start()
+    // Ensure file handle opens on recorder queue before synchronous sampleNow calls
+    recorder.sampleNow()
+
+    // t = 0.5s: move + left click
+    box.lock.lock()
+    box.hostNow = 100.5
+    box.pointer = TelemetryRecorder.RawPointerSample(
+      quartzLocation: CGPoint(x: 600, y: 300),
+      leftButtonDown: true,
+      rightButtonDown: false,
+      cursorShape: "pointer"
+    )
+    box.lock.unlock()
+    recorder.sampleNow()
+
+    // Pause for 5 full seconds: samples during pause MUST be ignored
+    box.lock.lock()
+    _ = box.timeline.beginPause(nowHost: 101.0, hasMicAudioActive: false)
+    box.hostNow = 104.0
+    box.pointer = TelemetryRecorder.RawPointerSample(
+      quartzLocation: CGPoint(x: 900, y: 400),
+      leftButtonDown: true,
+      rightButtonDown: false,
+      cursorShape: "arrow"
+    )
+    box.lock.unlock()
+    recorder.sampleNow()
+
+    // Resume at host 106.0 (elapsed = 1.0s), then click at host 106.4 -> elapsed MUST be 1400ms (zero drift!)
+    box.lock.lock()
+    _ = box.timeline.endPause(nowHost: 106.0, hasMicAudioActive: false)
+    box.hostNow = 106.4
+    box.pointer = TelemetryRecorder.RawPointerSample(
+      quartzLocation: CGPoint(x: 350, y: 175),
+      leftButtonDown: true,
+      rightButtonDown: false,
+      cursorShape: "arrow"
+    )
+    box.lock.unlock()
+    recorder.sampleNow()
+    recorder.recordHighlightMark()
+    recorder.stop(deleteFile: false)
+
+    let parsed = ParsedTelemetry.load(fromPath: telemetryFile.path)
+    XCTAssertEqual(parsed.clicks.count, 2)
+    XCTAssertEqual(parsed.clicks[0].tMs, 500, accuracy: 2.0)
+    XCTAssertEqual(parsed.clicks[0].x, 0.5, accuracy: 0.001)
+    XCTAssertEqual(parsed.clicks[0].y, 0.5, accuracy: 0.001)
+    XCTAssertEqual(parsed.clicks[1].tMs, 1400, accuracy: 2.0)
+    XCTAssertEqual(parsed.clicks[1].x, 0.25, accuracy: 0.001)
+    XCTAssertEqual(parsed.clicks[1].y, 0.25, accuracy: 0.001)
+    XCTAssertEqual(parsed.marks.count, 1)
+    XCTAssertEqual(parsed.marks[0].tMs, 1400, accuracy: 2.0)
+  }
+
+  func testVideoEffectsEvaluatorGoldenParityWithCore() {
+    // Mirrors golden fixture in packages/core/src/video-effects.test.ts (<= 1px tolerance)
+    let backdrop = TranscodeBackdropSpec(
+      preset: "pr-compact",
+      padding: 24,
+      outerRadius: 14,
+      innerRadius: 8,
+      background: "#141416",
+      shadow: true
+    )
+    let stage = VideoEffectsEvaluator.computeStageLayout(
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      backdrop: backdrop,
+      aspectRatio: "auto"
+    )
+    XCTAssertEqual(stage.padding, 36, accuracy: 0.01)
+    XCTAssertEqual(stage.innerRadius, 12, accuracy: 0.01)
+    XCTAssertEqual(stage.stageWidth, 1992)
+    XCTAssertEqual(stage.stageHeight, 1152)
+    XCTAssertEqual(stage.videoFrameRect, CGRect(x: 36, y: 36, width: 1920, height: 1080))
+
+    let telemetry = ParsedTelemetry(
+      cursorSamples: [
+        ParsedTelemetryCursorSample(tMs: 0, x: 0.05, y: 0.05, shape: "arrow", inside: true),
+        ParsedTelemetryCursorSample(tMs: 100, x: 0.25, y: 0.25, shape: "arrow", inside: true),
+        ParsedTelemetryCursorSample(tMs: 200, x: 0.45, y: 0.35, shape: "arrow", inside: true),
+        ParsedTelemetryCursorSample(tMs: 1000, x: 0.08, y: 0.08, shape: "pointer", inside: true),
+      ],
+      clicks: [ParsedTelemetryClick(tMs: 1000, x: 0.08, y: 0.08, button: "left")],
+      marks: []
+    )
+    let global = TranscodeGlobalEffectsSpec(
+      preset: "demo-pro",
+      backdrop: backdrop,
+      aspectRatio: "auto",
+      cursor: TranscodeCursorSpec(mode: "enhanced", scale: 1.25, smoothing: "gentle", clickRipple: "ring", autoHideIdleMs: 2500)
+    )
+    let clips = [TranscodeClipSpec(id: "clip-1", sourceStartMs: 0, sourceEndMs: 16_000, speed: 1.0, mute: false)]
+    let zoom = TranscodeEffectSpec(
+      id: "zoom-corner",
+      kind: "zoom",
+      clipId: "clip-1",
+      sourceStartMs: 500,
+      sourceEndMs: 2500,
+      enabled: true,
+      origin: "manual",
+      scale: 2.0,
+      focusMode: "fixed-point",
+      anchor: PointPayload(x: 0.05, y: 0.05),
+      enterMs: 300,
+      exitMs: 300,
+      easing: "smooth"
+    )
+
+    let segments = VideoEffectsEvaluator.buildTimelineSegments(clips: clips)
+    let smoothed = VideoEffectsEvaluator.buildSmoothedCursorTrack(
+      samples: telemetry.cursorSamples,
+      smoothing: "gentle",
+      clicks: telemetry.clicks
+    )
+    let frame = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 1140,
+      segments: segments,
+      stage: stage,
+      globalEffects: global,
+      effects: [zoom],
+      telemetry: telemetry,
+      smoothedTrack: smoothed
+    )
+
+    XCTAssertEqual(frame.camera.scale, 2.0, accuracy: 1e-4)
+    XCTAssertEqual(frame.camera.centerX, 0.25, accuracy: 1e-4)
+    XCTAssertEqual(frame.camera.centerY, 0.25, accuracy: 1e-4)
+    XCTAssertEqual(Double(frame.camera.cropRect.origin.x), 0.0, accuracy: 1e-4)
+    XCTAssertEqual(Double(frame.camera.cropRect.origin.y), 0.0, accuracy: 1e-4)
+    XCTAssertEqual(Double(frame.camera.cropRect.width), 0.5, accuracy: 1e-4)
+    XCTAssertEqual(Double(frame.camera.cropRect.height), 0.5, accuracy: 1e-4)
+    XCTAssertEqual(frame.cursor.ripples.count, 1)
+    XCTAssertEqual(frame.cursor.ripples[0].progress, 0.5, accuracy: 1e-4)
+
+    let stagePt = VideoEffectsEvaluator.sourceNormToStage(nx: 0.25, ny: 0.25, stage: frame.stage, camera: frame.camera)
+    XCTAssertEqual(Double(stagePt.x), 36.0 + 960.0, accuracy: 0.5)
+    XCTAssertEqual(Double(stagePt.y), 36.0 + 540.0, accuracy: 0.5)
+  }
+
+  func testTranscodeVideoEffectsCompositorMultiClipSpeedAndEffectsE2E() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snap-v2-e2e-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let rawMp4 = dir.appendingPathComponent("raw.mp4")
+    try await generateSyntheticFragmentedMp4(at: rawMp4, width: 640, height: 360, fps: 30, durationSeconds: 1.5)
+
+    let telemetryFile = dir.appendingPathComponent("telemetry.jsonl")
+    let telemetryText = """
+    {"t":0,"k":"c","x":0.2,"y":0.2,"s":"arrow","in":true}
+    {"t":500,"k":"c","x":0.5,"y":0.5,"s":"pointer","in":true}
+    {"t":500,"k":"click","x":0.5,"y":0.5,"b":"left"}
+    {"t":1200,"k":"c","x":0.7,"y":0.6,"s":"ibeam","in":true}
+    """
+    try telemetryText.write(to: telemetryFile, atomically: true, encoding: .utf8)
+
+    // Clip 1: [0..1000ms] at 2x speed (-> 500ms), Clip 2: [1000..1500ms] at 1x speed (-> 500ms) => ~1000ms total
+    let clips = [
+      TranscodeClipSpec(id: "clip-1", sourceStartMs: 0, sourceEndMs: 1000, speed: 2.0, mute: false, transitionIn: "none"),
+      TranscodeClipSpec(id: "clip-2", sourceStartMs: 1000, sourceEndMs: 1500, speed: 1.0, mute: true, transitionIn: "fade"),
+    ]
+    let global = TranscodeGlobalEffectsSpec(
+      preset: "demo-pro",
+      backdrop: TranscodeBackdropSpec(preset: "pr-compact", padding: 24, outerRadius: 14, innerRadius: 8, background: "#141416", shadow: true),
+      aspectRatio: "16:9",
+      cursor: TranscodeCursorSpec(mode: "enhanced", scale: 1.25, smoothing: "gentle", clickRipple: "ring", autoHideIdleMs: 2500)
+    )
+    let effects: [TranscodeEffectSpec] = [
+      TranscodeEffectSpec(
+        id: "zoom-1",
+        kind: "zoom",
+        clipId: "clip-1",
+        sourceStartMs: 100,
+        sourceEndMs: 900,
+        enabled: true,
+        scale: 1.6,
+        focusMode: "fixed-point",
+        anchor: PointPayload(x: 0.5, y: 0.5),
+        enterMs: 150,
+        exitMs: 150,
+        easing: "smooth"
+      ),
+      TranscodeEffectSpec(
+        id: "redact-1",
+        kind: "redact",
+        clipId: "clip-1",
+        sourceStartMs: 0,
+        sourceEndMs: 1000,
+        enabled: true,
+        rect: RectPayload(x: 0.1, y: 0.1, width: 0.3, height: 0.2),
+        mode: "mosaic",
+        intensity: 12
+      ),
+      TranscodeEffectSpec(
+        id: "spot-1",
+        kind: "spotlight",
+        clipId: "clip-2",
+        sourceStartMs: 1000,
+        sourceEndMs: 1500,
+        enabled: true,
+        rect: RectPayload(x: 0.25, y: 0.25, width: 0.5, height: 0.5),
+        dimOpacity: 0.55,
+        radius: 8,
+        fadeMs: 100
+      ),
+      TranscodeEffectSpec(
+        id: "callout-1",
+        kind: "callout",
+        clipId: "clip-2",
+        sourceStartMs: 1000,
+        sourceEndMs: 1500,
+        enabled: true,
+        fadeMs: 100,
+        annotation: TranscodeAnnotationPayload(
+          id: "ann-1",
+          type: "arrow",
+          ink: "crimson",
+          strokeWidth: 3,
+          halo: true,
+          rect: nil,
+          radius: nil,
+          fillOpacity: nil,
+          start: PointPayload(x: 100, y: 100),
+          end: PointPayload(x: 320, y: 180),
+          curveOffset: nil,
+          points: nil,
+          highlighter: nil,
+          position: nil,
+          text: nil,
+          fontSize: nil,
+          fontFamily: nil,
+          withPill: nil,
+          stepNumber: nil
+        )
+      ),
+    ]
+
+    // 1. Composited MP4 Original
+    let outMp4 = dir.appendingPathComponent("composited.mp4")
+    let outPoster = dir.appendingPathComponent("poster.jpg")
+    let mp4Summary = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: rawMp4.path,
+        outputPath: outMp4.path,
+        posterPath: outPoster.path,
+        format: .mp4Original,
+        clips: clips,
+        globalEffects: global,
+        effects: effects,
+        telemetryPath: telemetryFile.path
+      ),
+      onProgress: { _, _ in }
+    )
+    // 640x360 with pr-compact (unitScale=0.75 -> pad=18) => 676x396 -> 16:9 => 704x396
+    XCTAssertGreaterThan(mp4Summary.width, 640)
+    XCTAssertGreaterThan(mp4Summary.height, 360)
+    XCTAssertEqual(mp4Summary.width % 2, 0)
+    XCTAssertEqual(mp4Summary.height % 2, 0)
+    XCTAssertGreaterThan(mp4Summary.durationMs, 800)
+    XCTAssertLessThan(mp4Summary.durationMs, 1250)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: outPoster.path))
+
+    // 2. Composited PR <10MB
+    let outPr = dir.appendingPathComponent("composited-pr.mp4")
+    let prSummary = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: rawMp4.path,
+        outputPath: outPr.path,
+        format: .mp4Pr10mb,
+        clips: clips,
+        globalEffects: global,
+        effects: effects,
+        telemetryPath: telemetryFile.path
+      ),
+      onProgress: { _, _ in }
+    )
+    XCTAssertLessThan(prSummary.sizeBytes, Int64(EncodingMath.defaultPrMaxBytes))
+    XCTAssertGreaterThan(prSummary.sizeBytes, 1000)
+
+    // 3. Composited MIT Delta GIF
+    let outGif = dir.appendingPathComponent("composited.gif")
+    let gifSummary = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: rawMp4.path,
+        outputPath: outGif.path,
+        format: .gifCompact,
+        gifMaxWidth: 480,
+        gifFps: 10,
+        clips: clips,
+        globalEffects: global,
+        effects: effects,
+        telemetryPath: telemetryFile.path
+      ),
+      onProgress: { _, _ in }
+    )
+    XCTAssertLessThanOrEqual(gifSummary.width, 480)
+    XCTAssertGreaterThan(gifSummary.sizeBytes, 200)
+    let gifBytes = try Data(contentsOf: outGif)
+    XCTAssertEqual(String(data: gifBytes.prefix(6), encoding: .ascii), "GIF89a")
+  }
 }

@@ -2,6 +2,7 @@ import {
   isVideoAsset,
   type FramePresetId,
   type MediaKind,
+  type RecordingDefaultEffectsPreset,
   type VideoExportPreset,
 } from "@snap/core";
 import {
@@ -71,6 +72,11 @@ export type StudioCommandAction =
   | { readonly type: "video-trim-start" }
   | { readonly type: "video-trim-end" }
   | { readonly type: "video-toggle-cut" }
+  | {
+      readonly type: "video-add-effect";
+      readonly kind: "zoom" | "redact" | "spotlight" | "callout";
+    }
+  | { readonly type: "video-apply-preset"; readonly preset: RecordingDefaultEffectsPreset }
   | { readonly type: "video-toggle-mute" }
   | { readonly type: "video-extract-frame"; readonly action: "studio" | "pin" | "copy" }
   | {
@@ -247,6 +253,33 @@ export function CommandPalette({
                 <CommandShortcut className="shrink-0">
                   <Kbd>C</Kbd>
                 </CommandShortcut>
+              </CommandItem>
+              <CommandItem
+                value="video-add-zoom 添加镜头缩放 局部放大 zoom"
+                onSelect={() => runAction({ type: "video-add-effect", kind: "zoom" })}
+              >
+                <Maximize2Icon className="size-4 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">在播放头添加镜头缩放段</span>
+                <CommandShortcut className="shrink-0">
+                  <Kbd>Z</Kbd>
+                </CommandShortcut>
+              </CommandItem>
+              <CommandItem
+                value="video-add-redact 动态隐私遮罩 模糊 马赛克 redact blur"
+                onSelect={() => runAction({ type: "video-add-effect", kind: "redact" })}
+              >
+                <EyeOffIcon className="size-4 shrink-0 text-warning" />
+                <span className="min-w-0 flex-1 truncate">添加动态隐私遮罩（模糊/马赛克）</span>
+                <CommandShortcut className="shrink-0">
+                  <Kbd>R</Kbd>
+                </CommandShortcut>
+              </CommandItem>
+              <CommandItem
+                value="video-preset-raw 切换纯净原画 raw reset"
+                onSelect={() => runAction({ type: "video-apply-preset", preset: "raw" })}
+              >
+                <RotateCcwIcon className="size-4 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">一键切换为纯净原画（保留矢量光标）</span>
               </CommandItem>
               <CommandItem
                 disabled={!hasVideoAudio}

@@ -3,6 +3,7 @@ import {
   access,
   copyFile,
   mkdir,
+  open,
   readdir,
   readFile,
   rename,
@@ -14,12 +15,18 @@ import {
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import {
+  EMPTY_VIDEO_TELEMETRY,
+  RECORDING_LIMITS,
   createSnapDocument,
   createVideoProjectDocument,
   hasVideoEdits,
   isVideoAsset,
+  isVideoProjectDocumentV1,
+  isVideoProjectDocumentV2,
+  migrateVideoDocumentToV2,
   normalizeMediaKind,
-  RECORDING_LIMITS,
+  parseVideoTelemetryJsonl,
+  type AnnotationNode,
   type MediaKind,
   type RecordingTarget,
   type Rect,
@@ -27,7 +34,9 @@ import {
   type SnapDocumentSource,
   type VideoExportPreset,
   type VideoProjectDocument,
+  type VideoProjectDocumentV1,
   type VideoProjectSource,
+  type VideoTelemetryData,
   type VideoTrimRange,
 } from "@snap/core";
 import type {
@@ -90,6 +99,8 @@ export interface CreateVideoItemInput {
   readonly sourceVideoPath: string;
   readonly sourcePosterPath?: string | null;
   readonly sourceExportedPath?: string | null;
+  readonly sourceTelemetryPath?: string | null;
+  readonly initialDocument?: VideoProjectDocument;
   readonly moveSource?: boolean;
   readonly width: number;
   readonly height: number;
@@ -112,6 +123,7 @@ export interface StagingSessionPaths {
   readonly dirPath: string;
   readonly rawVideoPath: string;
   readonly posterPath: string;
+  readonly telemetryPath: string;
   readonly exportedGifPath: string;
   readonly configPath: string;
 }
@@ -478,9 +490,10 @@ function isValidVideoExportPreset(value: unknown): value is VideoExportPreset {
   return value === "mp4-original" || value === "mp4-pr-10mb" || value === "gif-compact";
 }
 
-function isValidVideoProjectDocument(value: unknown): value is VideoProjectDocument {
+function isValidVideoProjectDocument(
+  value: unknown,
+): value is VideoProjectDocumentV1 | VideoProjectDocument {
   if (!isRecord(value)) return false;
-  if (value.version !== 1) return false;
   if (!isRecord(value.source)) return false;
   if (
     !isFiniteNumber(value.source.durationMs) ||
@@ -492,13 +505,38 @@ function isValidVideoProjectDocument(value: unknown): value is VideoProjectDocum
   ) {
     return false;
   }
-  if (!isValidVideoTrimRange(value.trim)) return false;
-  if (!Array.isArray(value.cutSegments) || !value.cutSegments.every(isValidVideoTrimRange)) {
-    return false;
-  }
   if (!isRecord(value.audio) || typeof value.audio.mute !== "boolean") return false;
   if (!isValidVideoExportPreset(value.exportPreset)) return false;
-  return true;
+
+  if (value.version === 1) {
+    if (!isValidVideoTrimRange(value.trim)) return false;
+    if (!Array.isArray(value.cutSegments) || !value.cutSegments.every(isValidVideoTrimRange)) {
+      return false;
+    }
+    return isVideoProjectDocumentV1(value);
+  }
+
+  if (value.version === 2) {
+    if (!Array.isArray(value.clips)) return false;
+    for (const clip of value.clips) {
+      if (
+        !isRecord(clip) ||
+        typeof clip.id !== "string" ||
+        !isFiniteNumber(clip.sourceStartMs) ||
+        !isFiniteNumber(clip.sourceEndMs) ||
+        clip.sourceStartMs < 0 ||
+        clip.sourceEndMs < clip.sourceStartMs ||
+        !isFinitePositiveNumber(clip.speed) ||
+        typeof clip.mute !== "boolean"
+      ) {
+        return false;
+      }
+    }
+    if (!isRecord(value.globalEffects) || !Array.isArray(value.effects)) return false;
+    return isVideoProjectDocumentV2(value);
+  }
+
+  return false;
 }
 
 function buildFallbackDocument(item: CaptureItemSummary): SnapDocument {
@@ -567,6 +605,162 @@ async function pathExists(filePath: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function readPngDimensions(
+  filePath: string,
+): Promise<{ readonly width: number; readonly height: number } | null> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(filePath, "r");
+    const header = Buffer.alloc(24);
+    const { bytesRead } = await handle.read(header, 0, 24, 0);
+    if (bytesRead < 24) return null;
+    if (
+      header[0] !== 0x89 ||
+      header[1] !== 0x50 ||
+      header[2] !== 0x4e ||
+      header[3] !== 0x47 ||
+      header[12] !== 0x49 ||
+      header[13] !== 0x48 ||
+      header[14] !== 0x44 ||
+      header[15] !== 0x52
+    ) {
+      return null;
+    }
+    const width = header.readUInt32BE(16);
+    const height = header.readUInt32BE(20);
+    if (width <= 0 || height <= 0) return null;
+    return { width, height };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+function needsPhysicalToLogicalScaleFix(
+  logicalWidth: number,
+  logicalHeight: number,
+  scaleFactor: number,
+  rawPixelDim: { readonly width: number; readonly height: number },
+): boolean {
+  if (!(scaleFactor > 1.01)) return false;
+  return (
+    Math.abs(logicalWidth - rawPixelDim.width) <= 2 &&
+    Math.abs(logicalHeight - rawPixelDim.height) <= 2
+  );
+}
+
+function scaleAnnotationNode(
+  node: AnnotationNode,
+  sx: number,
+  sy: number,
+  avgScale: number,
+): AnnotationNode {
+  const scaleRect = (r: Rect): Rect => ({
+    x: r.x * sx,
+    y: r.y * sy,
+    width: Math.max(1, r.width * sx),
+    height: Math.max(1, r.height * sy),
+  });
+  const strokeWidth = Math.max(1, Number((node.strokeWidth * avgScale).toFixed(2)));
+
+  switch (node.type) {
+    case "rect":
+      return {
+        ...node,
+        strokeWidth,
+        rect: scaleRect(node.rect),
+        radius: Math.max(0, Math.round(node.radius * avgScale)),
+      };
+    case "ellipse":
+      return { ...node, strokeWidth, rect: scaleRect(node.rect) };
+    case "line":
+      return {
+        ...node,
+        strokeWidth,
+        start: { x: node.start.x * sx, y: node.start.y * sy },
+        end: { x: node.end.x * sx, y: node.end.y * sy },
+      };
+    case "arrow":
+      return {
+        ...node,
+        strokeWidth,
+        start: { x: node.start.x * sx, y: node.start.y * sy },
+        end: { x: node.end.x * sx, y: node.end.y * sy },
+        ...(node.curveOffset !== undefined ? { curveOffset: node.curveOffset * avgScale } : {}),
+      };
+    case "freehand":
+      return {
+        ...node,
+        strokeWidth,
+        points: node.points.map((pt) => ({ x: pt.x * sx, y: pt.y * sy })),
+      };
+    case "text":
+      return {
+        ...node,
+        strokeWidth,
+        position: { x: node.position.x * sx, y: node.position.y * sy },
+        fontSize: Math.max(10, Math.round(node.fontSize * avgScale)),
+      };
+    case "step":
+      return {
+        ...node,
+        strokeWidth,
+        position: { x: node.position.x * sx, y: node.position.y * sy },
+      };
+    case "redact":
+      return {
+        ...node,
+        strokeWidth,
+        rect: scaleRect(node.rect),
+        blockSize: Math.max(4, Math.round(node.blockSize * avgScale)),
+      };
+    case "spotlight":
+      return {
+        ...node,
+        strokeWidth,
+        rect: scaleRect(node.rect),
+        radius: Math.max(0, Math.round(node.radius * avgScale)),
+      };
+  }
+}
+
+function scaleSnapDocumentToLogical(
+  doc: SnapDocument,
+  nextWidth: number,
+  nextHeight: number,
+): SnapDocument {
+  const sx = nextWidth / Math.max(1, doc.source.width);
+  const sy = nextHeight / Math.max(1, doc.source.height);
+  const avgScale = (sx + sy) / 2;
+
+  const cropX = Math.max(0, Math.min(nextWidth - 1, Math.round(doc.cropRect.x * sx)));
+  const cropY = Math.max(0, Math.min(nextHeight - 1, Math.round(doc.cropRect.y * sy)));
+  const cropW = Math.max(1, Math.min(nextWidth - cropX, Math.round(doc.cropRect.width * sx)));
+  const cropH = Math.max(1, Math.min(nextHeight - cropY, Math.round(doc.cropRect.height * sy)));
+
+  const nextNodes: Record<string, AnnotationNode> = {};
+  for (const [id, node] of Object.entries(doc.nodes)) {
+    nextNodes[id] = scaleAnnotationNode(node, sx, sy, avgScale);
+  }
+
+  return {
+    ...doc,
+    source: {
+      ...doc.source,
+      width: nextWidth,
+      height: nextHeight,
+    },
+    cropRect: {
+      x: cropX,
+      y: cropY,
+      width: cropW,
+      height: cropH,
+    },
+    nodes: nextNodes,
+  };
 }
 
 async function writeFileAtomic(targetPath: string, data: Buffer | string): Promise<void> {
@@ -742,10 +936,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
           if (resolvedExportedName) {
             this.exportedVariants.set(item.id, resolvedExportedName);
           }
-          const finalItem =
+          let finalItem =
             resolvedExportedName && !exportedVariants.has(item.id)
               ? applyItemUrls(item, item.updatedAt, resolvedExportedName)
               : item;
+          if (!isVideoAsset(finalItem)) {
+            const healed = await this.healImageLogicalDimensions(finalItem);
+            if (healed !== finalItem) {
+              finalItem = healed;
+            }
+          }
           if (finalItem !== item) {
             dirty = true;
           }
@@ -833,6 +1033,12 @@ export class CaptureLibraryStore implements MediaFileResolver {
       await moveOrCopyFile(input.sourcePosterPath, posterPath, moveSource);
     }
 
+    let hasTelemetryFile = false;
+    if (input.sourceTelemetryPath && (await pathExists(input.sourceTelemetryPath))) {
+      await moveOrCopyFile(input.sourceTelemetryPath, join(itemDir, "telemetry.jsonl"), moveSource);
+      hasTelemetryFile = true;
+    }
+
     let exportedByteSize = 0;
     if (input.sourceExportedPath && (await pathExists(input.sourceExportedPath))) {
       const ext = normalizeExportExtension(input.sourceExportedPath);
@@ -876,9 +1082,24 @@ export class CaptureLibraryStore implements MediaFileResolver {
       ...(input.appName ? { appName: input.appName } : {}),
       ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
     };
-    const initialDoc = createVideoProjectDocument(docSource, {
-      exportPreset: input.exportPreset ?? (mediaKind === "gif" ? "gif-compact" : "mp4-original"),
-    });
+    const initialDoc = input.initialDocument
+      ? migrateVideoDocumentToV2({
+          ...input.initialDocument,
+          source: {
+            ...docSource,
+            ...input.initialDocument.source,
+            durationMs: safeDurationMs,
+            byteSize: reportedByteSize,
+          },
+          ...(hasTelemetryFile && !input.initialDocument.telemetryRef
+            ? { telemetryRef: "telemetry.jsonl" }
+            : {}),
+        })
+      : createVideoProjectDocument(docSource, {
+          exportPreset:
+            input.exportPreset ?? (mediaKind === "gif" ? "gif-compact" : "mp4-original"),
+          ...(hasTelemetryFile ? { telemetryRef: "telemetry.jsonl" } : {}),
+        });
 
     await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(initialDoc, null, 2));
 
@@ -909,7 +1130,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
       codec: safeCodec,
       hasSystemAudio: input.hasSystemAudio,
       hasMicAudio: input.hasMicAudio,
-      hasVideoEdits: false,
+      hasVideoEdits: hasVideoEdits(initialDoc),
       ...(input.recordingTarget ? { recordingTarget: input.recordingTarget } : {}),
     };
 
@@ -933,18 +1154,81 @@ export class CaptureLibraryStore implements MediaFileResolver {
     return this.items.get(itemId) ?? null;
   }
 
+  private async healImageLogicalDimensions(item: CaptureItemSummary): Promise<CaptureItemSummary> {
+    if (isVideoAsset(item) || !(item.scaleFactor > 1.01)) {
+      return item;
+    }
+    const itemDir = this.getItemDir(item.id);
+    const rawDim = await readPngDimensions(join(itemDir, "raw.png"));
+    if (!rawDim) {
+      return item;
+    }
+
+    const expectedLogicalW = Math.max(1, Math.round(rawDim.width / item.scaleFactor));
+    const expectedLogicalH = Math.max(1, Math.round(rawDim.height / item.scaleFactor));
+    const scenePath = join(itemDir, "scene.json");
+    let itemNeedsFix = needsPhysicalToLogicalScaleFix(
+      item.width,
+      item.height,
+      item.scaleFactor,
+      rawDim,
+    );
+
+    try {
+      const rawScene = await readFile(scenePath, "utf8");
+      const parsed: unknown = JSON.parse(rawScene);
+      if (
+        isValidSnapDocument(parsed) &&
+        needsPhysicalToLogicalScaleFix(
+          parsed.source.width,
+          parsed.source.height,
+          parsed.source.scaleFactor,
+          rawDim,
+        )
+      ) {
+        const docLogicalW = Math.max(1, Math.round(rawDim.width / parsed.source.scaleFactor));
+        const docLogicalH = Math.max(1, Math.round(rawDim.height / parsed.source.scaleFactor));
+        const healedDoc = scaleSnapDocumentToLogical(parsed, docLogicalW, docLogicalH);
+        await writeFileAtomic(scenePath, JSON.stringify(healedDoc, null, 2));
+        itemNeedsFix = true;
+      }
+    } catch {
+      // No valid scene.json to heal; index summary check still applies
+    }
+
+    if (!itemNeedsFix) {
+      return item;
+    }
+    if (item.width === expectedLogicalW && item.height === expectedLogicalH) {
+      return item;
+    }
+    return {
+      ...item,
+      width: expectedLogicalW,
+      height: expectedLogicalH,
+    };
+  }
+
   async getDocument(
     itemId: string,
   ): Promise<{ item: CaptureItemSummary; document: SnapDocument } | null> {
     if (!isSafeItemId(itemId)) return null;
-    const item = this.items.get(itemId);
-    if (!item || isVideoAsset(item)) return null;
+    const initialItem = this.items.get(itemId);
+    if (!initialItem || isVideoAsset(initialItem)) return null;
 
     const itemDir = this.getItemDir(itemId);
     const hasRendered = await pathExists(join(itemDir, "rendered.png"));
     const hasRaw = await pathExists(join(itemDir, "raw.png"));
     if (!hasRendered && !hasRaw) {
       return null;
+    }
+
+    let item = initialItem;
+    const healed = await this.healImageLogicalDimensions(item);
+    if (healed !== item) {
+      item = healed;
+      this.items.set(itemId, item);
+      await this.persistIndex();
     }
 
     const scenePath = join(itemDir, "scene.json");
@@ -1045,9 +1329,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
     return updated;
   }
 
-  async getVideoDocument(
-    itemId: string,
-  ): Promise<{ item: CaptureItemSummary; document: VideoProjectDocument } | null> {
+  async getVideoDocument(itemId: string): Promise<{
+    item: CaptureItemSummary;
+    document: VideoProjectDocument;
+    telemetry?: VideoTelemetryData;
+  } | null> {
     if (!isSafeItemId(itemId)) return null;
     const item = this.items.get(itemId);
     if (!item || !isVideoAsset(item)) return null;
@@ -1057,18 +1343,29 @@ export class CaptureLibraryStore implements MediaFileResolver {
       return null;
     }
 
+    let document: VideoProjectDocument | null = null;
     const docPath = join(itemDir, "video.json");
     try {
       const rawText = await readFile(docPath, "utf8");
       const parsed: unknown = JSON.parse(rawText);
       if (isValidVideoProjectDocument(parsed)) {
-        return { item, document: parsed };
+        document = migrateVideoDocumentToV2(parsed);
       }
     } catch {
       // Reconstruct clean VideoProjectDocument if video.json is missing or corrupt
     }
 
-    return { item, document: buildFallbackVideoDocument(item) };
+    const resolvedDoc = document ?? buildFallbackVideoDocument(item);
+    const telemetry = await this.readVideoTelemetry(itemId, resolvedDoc.source.durationMs);
+    return {
+      item,
+      document: resolvedDoc,
+      ...(telemetry.cursorSamples.length > 0 ||
+      telemetry.clicks.length > 0 ||
+      telemetry.marks.length > 0
+        ? { telemetry }
+        : {}),
+    };
   }
 
   async saveVideoDocument(
@@ -1082,25 +1379,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     const itemDir = this.getItemDir(itemId);
     await mkdir(itemDir, { recursive: true });
 
-    const normalizedDoc: VideoProjectDocument = {
-      version: 1,
-      source: {
-        ...document.source,
-        durationMs: Math.max(0, Math.round(document.source.durationMs)),
-      },
-      trim: {
-        startMs: Math.max(0, Math.round(document.trim.startMs)),
-        endMs: Math.max(0, Math.round(document.trim.endMs)),
-      },
-      cutSegments: document.cutSegments.map((seg) => ({
-        startMs: Math.max(0, Math.round(seg.startMs)),
-        endMs: Math.max(0, Math.round(seg.endMs)),
-      })),
-      audio: {
-        mute: Boolean(document.audio.mute),
-      },
-      exportPreset: document.exportPreset,
-    };
+    const normalizedDoc = migrateVideoDocumentToV2(document);
 
     await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(normalizedDoc, null, 2));
 
@@ -1279,6 +1558,24 @@ export class CaptureLibraryStore implements MediaFileResolver {
     return join(this.getItemDir(itemId), "raw.mp4");
   }
 
+  getTelemetryFilePath(itemId: string): string | null {
+    if (!isSafeItemId(itemId)) return null;
+    const item = this.items.get(itemId);
+    if (!item || !isVideoAsset(item)) return null;
+    return join(this.getItemDir(itemId), "telemetry.jsonl");
+  }
+
+  async readVideoTelemetry(itemId: string, maxDurationMs?: number): Promise<VideoTelemetryData> {
+    const telemetryPath = this.getTelemetryFilePath(itemId);
+    if (!telemetryPath) return EMPTY_VIDEO_TELEMETRY;
+    try {
+      const content = await readFile(telemetryPath, "utf8");
+      return parseVideoTelemetryJsonl(content, maxDurationMs);
+    } catch {
+      return EMPTY_VIDEO_TELEMETRY;
+    }
+  }
+
   async getPrimaryMediaFilePath(itemId: string): Promise<string | null> {
     if (!isSafeItemId(itemId)) return null;
     const item = this.items.get(itemId);
@@ -1424,6 +1721,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
       dirPath,
       rawVideoPath: join(dirPath, "raw.mp4"),
       posterPath: join(dirPath, "poster.jpg"),
+      telemetryPath: join(dirPath, "telemetry.jsonl"),
       exportedGifPath: join(dirPath, "exported.gif"),
       configPath: join(dirPath, "record-config.json"),
     };

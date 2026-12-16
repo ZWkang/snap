@@ -61,20 +61,23 @@ public enum TranscodeCommand {
       throw TranscodeError.noVideoTrack
     }
 
-    let keptSegments = EncodingMath.computeKeptSegments(
-      durationMs: totalDurationMs,
-      trim: config.trim,
-      cutSegments: config.cutSegments
-    )
-    guard !keptSegments.isEmpty else {
+    let resolvedClips = resolveClips(config: config, totalDurationMs: totalDurationMs)
+    guard !resolvedClips.isEmpty else {
       throw TranscodeError.emptyTimeline
     }
 
-    let keptTotalMs = keptSegments.reduce(0.0) { $0 + ($1.endMs - $1.startMs) }
-    let hasTemporalEdits = keptSegments.count > 1
+    let keptTotalMs = resolvedClips.reduce(0.0) { $0 + ($1.sourceEndMs - $1.sourceStartMs) }
+    let hasSpeedOrClipMute = resolvedClips.contains {
+      abs(VideoEffectsEvaluator.normalizeSpeed($0.speed) - 1.0) > 0.001
+        || $0.mute
+        || $0.transitionIn == "fade"
+    }
+    let hasTemporalEdits = resolvedClips.count > 1
       || abs(keptTotalMs - totalDurationMs) > 2.0
-      || (keptSegments.first?.startMs ?? 0.0) > 2.0
-    let hasEdits = hasTemporalEdits || (config.muteAudio == true)
+      || (resolvedClips.first?.sourceStartMs ?? 0.0) > 2.0
+      || hasSpeedOrClipMute
+    let needsCompositor = requiresVisualCompositor(config: config, clips: resolvedClips)
+    let hasEdits = hasTemporalEdits || (config.muteAudio == true) || needsCompositor
 
     switch config.format {
     case .faststartRemux:
@@ -96,6 +99,10 @@ public enum TranscodeCommand {
         muteAudio: config.muteAudio ?? false,
         prMaxBytes: nil,
         format: .faststartRemux,
+        clips: config.clips,
+        globalEffects: config.globalEffects,
+        effects: config.effects,
+        telemetryPath: config.telemetryPath,
         onProgress: onProgress
       )
 
@@ -118,6 +125,10 @@ public enum TranscodeCommand {
         muteAudio: config.muteAudio ?? false,
         prMaxBytes: nil,
         format: .mp4Original,
+        clips: config.clips,
+        globalEffects: config.globalEffects,
+        effects: config.effects,
+        telemetryPath: config.telemetryPath,
         onProgress: onProgress
       )
 
@@ -132,6 +143,10 @@ public enum TranscodeCommand {
         muteAudio: config.muteAudio ?? false,
         prMaxBytes: maxBytes,
         format: .mp4Pr10mb,
+        clips: config.clips,
+        globalEffects: config.globalEffects,
+        effects: config.effects,
+        telemetryPath: config.telemetryPath,
         onProgress: onProgress
       )
 
@@ -140,12 +155,74 @@ public enum TranscodeCommand {
         inputURL: inputURL,
         outputURL: outputURL,
         posterPath: config.posterPath,
-        keptSegments: keptSegments,
+        clips: resolvedClips,
+        globalEffects: config.globalEffects,
+        effects: config.effects,
+        telemetryPath: config.telemetryPath,
         gifMaxWidth: config.gifMaxWidth ?? EncodingMath.maxGifWidth,
         gifFps: config.gifFps ?? 10,
         onProgress: onProgress
       )
     }
+  }
+
+  private static func resolveClips(
+    config: TranscodeHelperConfig,
+    totalDurationMs: Double
+  ) -> [TranscodeClipSpec] {
+    if let explicit = config.clips, !explicit.isEmpty {
+      var result: [TranscodeClipSpec] = []
+      for clip in explicit {
+        let start = min(max(0.0, clip.sourceStartMs), totalDurationMs)
+        let end = min(max(start, clip.sourceEndMs), totalDurationMs)
+        guard end - start > 1.0 else { continue }
+        result.append(
+          TranscodeClipSpec(
+            id: clip.id,
+            sourceStartMs: start,
+            sourceEndMs: end,
+            speed: VideoEffectsEvaluator.normalizeSpeed(clip.speed),
+            mute: clip.mute,
+            transitionIn: clip.transitionIn
+          )
+        )
+      }
+      return result
+    }
+
+    let kept = EncodingMath.computeKeptSegments(
+      durationMs: totalDurationMs,
+      trim: config.trim,
+      cutSegments: config.cutSegments
+    )
+    return kept.enumerated().map { idx, seg in
+      TranscodeClipSpec(
+        id: seg.id ?? "clip-\(idx + 1)",
+        sourceStartMs: seg.startMs,
+        sourceEndMs: seg.endMs,
+        speed: 1.0,
+        mute: false,
+        transitionIn: "none"
+      )
+    }
+  }
+
+  private static func requiresVisualCompositor(
+    config: TranscodeHelperConfig,
+    clips: [TranscodeClipSpec]
+  ) -> Bool {
+    if clips.contains(where: { $0.transitionIn == "fade" }) {
+      return true
+    }
+    if let global = config.globalEffects {
+      if global.backdrop.preset != "none" { return true }
+      if global.aspectRatio != "auto" { return true }
+      if global.cursor.mode != "hidden" { return true }
+    }
+    if let effects = config.effects, effects.contains(where: { $0.enabled }) {
+      return true
+    }
+    return false
   }
 
   // MARK: - Fast-Start Remux (strictly zero-edits only)
@@ -203,18 +280,31 @@ public enum TranscodeCommand {
     muteAudio: Bool,
     prMaxBytes: Int?,
     format: TranscodeFormat = .mp4Original,
+    clips: [TranscodeClipSpec]? = nil,
+    globalEffects: TranscodeGlobalEffectsSpec? = nil,
+    effects: [TranscodeEffectSpec]? = nil,
+    telemetryPath: String? = nil,
     onProgress: @escaping @Sendable (Double, String) -> Void
   ) async throws -> TranscodeOutputSummary {
     onProgress(0.02, "preparing")
     let asset = AVURLAsset(url: inputURL)
     let duration = try await asset.load(.duration)
     let totalDurationMs = max(0.0, CMTimeGetSeconds(duration) * 1000.0)
-    let keptSegments = EncodingMath.computeKeptSegments(
-      durationMs: totalDurationMs,
+    let tempConfig = TranscodeHelperConfig(
+      inputPath: inputURL.path,
+      outputPath: outputURL.path,
+      posterPath: posterPath,
+      format: format,
       trim: trim,
-      cutSegments: cutSegments
+      cutSegments: cutSegments,
+      muteAudio: muteAudio,
+      clips: clips,
+      globalEffects: globalEffects,
+      effects: effects,
+      telemetryPath: telemetryPath
     )
-    guard !keptSegments.isEmpty else {
+    let resolvedClips = resolveClips(config: tempConfig, totalDurationMs: totalDurationMs)
+    guard !resolvedClips.isEmpty else {
       throw TranscodeError.emptyTimeline
     }
 
@@ -222,7 +312,8 @@ public enum TranscodeCommand {
     guard let srcVideo = videoTracks.first else {
       throw TranscodeError.noVideoTrack
     }
-    let srcAudioTracks = muteAudio ? [] : (try await asset.loadTracks(withMediaType: .audio))
+    let hasUnmutedClip = resolvedClips.contains { !$0.mute }
+    let srcAudioTracks = (muteAudio || !hasUnmutedClip) ? [] : (try await asset.loadTracks(withMediaType: .audio))
     let srcAudio = srcAudioTracks.first
 
     let naturalSize = try await srcVideo.load(.naturalSize)
@@ -234,10 +325,34 @@ public enum TranscodeCommand {
     let srcW = max(16.0, abs(transformedRect.width))
     let srcH = max(16.0, abs(transformedRect.height))
 
-    let composition = try await buildComposition(
+    let needsCompositor = requiresVisualCompositor(config: tempConfig, clips: resolvedClips)
+    let effectiveGlobal = globalEffects ?? TranscodeGlobalEffectsSpec()
+    let stageLayout = needsCompositor
+      ? VideoEffectsEvaluator.computeStageLayout(
+        sourceWidth: Double(srcW),
+        sourceHeight: Double(srcH),
+        backdrop: effectiveGlobal.backdrop,
+        aspectRatio: effectiveGlobal.aspectRatio
+      )
+      : nil
+    let logicalStageW = stageLayout.map { Double($0.stageWidth) } ?? Double(srcW)
+    let logicalStageH = stageLayout.map { Double($0.stageHeight) } ?? Double(srcH)
+
+    let telemetry = needsCompositor ? ParsedTelemetry.load(fromPath: telemetryPath) : .empty
+    let compositorPayload: CompositorPayload? = needsCompositor
+      ? CompositorPayload(
+        globalEffects: effectiveGlobal,
+        clips: resolvedClips,
+        effects: effects ?? [],
+        telemetry: telemetry
+      )
+      : nil
+
+    let (composition, audioMix) = try await buildComposition(
       srcVideo: srcVideo,
       srcAudio: srcAudio,
-      keptSegments: keptSegments
+      clips: resolvedClips,
+      globalMute: muteAudio
     )
     let compDuration = try await composition.load(.duration)
     let compDurationSec = max(0.05, CMTimeGetSeconds(compDuration))
@@ -253,8 +368,8 @@ public enum TranscodeCommand {
     let audioBitrate: Int
     if let prMaxBytes {
       let plan = EncodingMath.computePrBitratePlan(
-        sourceWidth: Int(srcW.rounded()),
-        sourceHeight: Int(srcH.rounded()),
+        sourceWidth: Int(logicalStageW.rounded()),
+        sourceHeight: Int(logicalStageH.rounded()),
         durationSec: compDurationSec,
         includeAudio: hasAudio,
         prMaxBytes: prMaxBytes
@@ -264,8 +379,8 @@ public enum TranscodeCommand {
       audioBitrate = plan.audioBitrate
     } else {
       outSize = EncodingMath.evenPhysicalSize(
-        logicalWidth: srcW,
-        logicalHeight: srcH,
+        logicalWidth: logicalStageW,
+        logicalHeight: logicalStageH,
         scaleFactor: 1.0,
         maxWidth: EncodingMath.defaultMaxWidth,
         maxHeight: EncodingMath.defaultMaxHeight
@@ -285,6 +400,7 @@ public enum TranscodeCommand {
       composition: composition,
       compVideo: compVideo,
       compAudioTracks: compAudioTracks,
+      audioMix: audioMix,
       naturalSize: naturalSize,
       preferredTransform: preferredTransform,
       outputSize: outSize,
@@ -292,6 +408,7 @@ public enum TranscodeCommand {
       videoBitrate: videoBitrate,
       audioBitrate: audioBitrate,
       durationSec: compDurationSec,
+      compositorPayload: compositorPayload,
       destinationURL: stagingURL,
       onProgress: { p in onProgress(0.05 + p * 0.85, "encoding") }
     )
@@ -324,6 +441,7 @@ public enum TranscodeCommand {
           composition: composition,
           compVideo: compVideo,
           compAudioTracks: compAudioTracks,
+          audioMix: audioMix,
           naturalSize: naturalSize,
           preferredTransform: preferredTransform,
           outputSize: tightenedSize,
@@ -331,6 +449,7 @@ public enum TranscodeCommand {
           videoBitrate: tightenedBitrate,
           audioBitrate: tightenedAudio,
           durationSec: compDurationSec,
+          compositorPayload: compositorPayload,
           destinationURL: stagingURL,
           onProgress: { p in onProgress(0.90 + p * 0.05, "rebalancing") }
         )
@@ -358,7 +477,10 @@ public enum TranscodeCommand {
     inputURL: URL,
     outputURL: URL,
     posterPath: String?,
-    keptSegments: [TimeRangeMs],
+    clips: [TranscodeClipSpec],
+    globalEffects: TranscodeGlobalEffectsSpec?,
+    effects: [TranscodeEffectSpec]?,
+    telemetryPath: String?,
     gifMaxWidth: Int,
     gifFps: Int,
     onProgress: @escaping @Sendable (Double, String) -> Void
@@ -370,28 +492,41 @@ public enum TranscodeCommand {
       throw TranscodeError.noVideoTrack
     }
 
-    // Enforce 30s hard duration cap for GIF
-    var cappedSegments: [TimeRangeMs] = []
-    var remainingMs = EncodingMath.maxGifDurationMs
-    for seg in keptSegments {
-      if remainingMs <= 1.0 { break }
-      let span = seg.endMs - seg.startMs
-      if span <= remainingMs {
-        cappedSegments.append(seg)
-        remainingMs -= span
+    // Enforce 30s hard timeline duration cap for GIF (accounting for per-clip speed)
+    var cappedClips: [TranscodeClipSpec] = []
+    var remainingTimelineMs = EncodingMath.maxGifDurationMs
+    for clip in clips {
+      if remainingTimelineMs <= 1.0 { break }
+      let speed = VideoEffectsEvaluator.normalizeSpeed(clip.speed)
+      let srcSpan = max(0.0, clip.sourceEndMs - clip.sourceStartMs)
+      let tlSpan = srcSpan / speed
+      if tlSpan <= remainingTimelineMs {
+        cappedClips.append(clip)
+        remainingTimelineMs -= tlSpan
       } else {
-        cappedSegments.append(TimeRangeMs(startMs: seg.startMs, endMs: seg.startMs + remainingMs))
-        remainingMs = 0
+        let allowedSrcSpan = remainingTimelineMs * speed
+        cappedClips.append(
+          TranscodeClipSpec(
+            id: clip.id,
+            sourceStartMs: clip.sourceStartMs,
+            sourceEndMs: clip.sourceStartMs + allowedSrcSpan,
+            speed: speed,
+            mute: true,
+            transitionIn: clip.transitionIn
+          )
+        )
+        remainingTimelineMs = 0
       }
     }
-    guard !cappedSegments.isEmpty else {
+    guard !cappedClips.isEmpty else {
       throw TranscodeError.emptyTimeline
     }
 
-    let composition = try await buildComposition(
+    let (composition, _) = try await buildComposition(
       srcVideo: srcVideo,
       srcAudio: nil,
-      keptSegments: cappedSegments
+      clips: cappedClips,
+      globalMute: true
     )
     let compDuration = try await composition.load(.duration)
     let compDurationSec = max(0.05, min(EncodingMath.maxGifDurationMs / 1000.0, CMTimeGetSeconds(compDuration)))
@@ -406,15 +541,46 @@ public enum TranscodeCommand {
     let srcW = max(16.0, abs(transformedRect.width))
     let srcH = max(16.0, abs(transformedRect.height))
 
+    let tempConfig = TranscodeHelperConfig(
+      inputPath: inputURL.path,
+      outputPath: outputURL.path,
+      format: .gifCompact,
+      clips: cappedClips,
+      globalEffects: globalEffects,
+      effects: effects,
+      telemetryPath: telemetryPath
+    )
+    let needsCompositor = requiresVisualCompositor(config: tempConfig, clips: cappedClips)
+    let effectiveGlobal = globalEffects ?? TranscodeGlobalEffectsSpec()
+    let stageLayout = needsCompositor
+      ? VideoEffectsEvaluator.computeStageLayout(
+        sourceWidth: Double(srcW),
+        sourceHeight: Double(srcH),
+        backdrop: effectiveGlobal.backdrop,
+        aspectRatio: effectiveGlobal.aspectRatio
+      )
+      : nil
+    let logicalStageW = stageLayout.map { Double($0.stageWidth) } ?? Double(srcW)
+    let logicalStageH = stageLayout.map { Double($0.stageHeight) } ?? Double(srcH)
+
     let clampedMaxW = min(EncodingMath.maxGifWidth, max(64, gifMaxWidth))
     let clampedFps = min(15, max(1, gifFps))
     let gifSize = EncodingMath.evenPhysicalSize(
-      logicalWidth: srcW,
-      logicalHeight: srcH,
+      logicalWidth: logicalStageW,
+      logicalHeight: logicalStageH,
       scaleFactor: 1.0,
       maxWidth: clampedMaxW,
       maxHeight: clampedMaxW
     )
+
+    let compositorPayload: CompositorPayload? = needsCompositor
+      ? CompositorPayload(
+        globalEffects: effectiveGlobal,
+        clips: cappedClips,
+        effects: effects ?? [],
+        telemetry: ParsedTelemetry.load(fromPath: telemetryPath)
+      )
+      : nil
 
     let videoComposition = makeVideoComposition(
       compVideo: compVideo,
@@ -422,7 +588,8 @@ public enum TranscodeCommand {
       preferredTransform: preferredTransform,
       outputSize: gifSize,
       fps: clampedFps,
-      duration: compDuration
+      duration: compDuration,
+      compositorPayload: compositorPayload
     )
 
     let reader = try AVAssetReader(asset: composition)
@@ -504,11 +671,19 @@ public enum TranscodeCommand {
 
   // MARK: - Helpers
 
+  private struct CompositorPayload: Sendable {
+    let globalEffects: TranscodeGlobalEffectsSpec
+    let clips: [TranscodeClipSpec]
+    let effects: [TranscodeEffectSpec]
+    let telemetry: ParsedTelemetry
+  }
+
   private static func buildComposition(
     srcVideo: AVAssetTrack,
     srcAudio: AVAssetTrack?,
-    keptSegments: [TimeRangeMs]
-  ) async throws -> AVMutableComposition {
+    clips: [TranscodeClipSpec],
+    globalMute: Bool
+  ) async throws -> (composition: AVMutableComposition, audioMix: AVAudioMix?) {
     let composition = AVMutableComposition()
     guard let compVideo = composition.addMutableTrack(
       withMediaType: .video,
@@ -519,7 +694,7 @@ public enum TranscodeCommand {
 
     let compAudio: AVMutableCompositionTrack?
     let audioTimeRange: CMTimeRange?
-    if let srcAudio {
+    if let srcAudio, !globalMute {
       compAudio = composition.addMutableTrack(
         withMediaType: .audio,
         preferredTrackID: kCMPersistentTrackID_Invalid
@@ -530,31 +705,78 @@ public enum TranscodeCommand {
       audioTimeRange = nil
     }
 
+    let audioParams: AVMutableAudioMixInputParameters? = compAudio.map {
+      AVMutableAudioMixInputParameters(track: $0)
+    }
+    var hasAudioRamps = false
+
     let videoTimeRange = try await srcVideo.load(.timeRange)
     var insertCursor = CMTime.zero
 
-    for seg in keptSegments {
-      let start = CMTime(seconds: seg.startMs / 1000.0, preferredTimescale: 600)
-      let end = CMTime(seconds: seg.endMs / 1000.0, preferredTimescale: 600)
+    for clip in clips {
+      let start = CMTime(seconds: clip.sourceStartMs / 1000.0, preferredTimescale: 600)
+      let end = CMTime(seconds: clip.sourceEndMs / 1000.0, preferredTimescale: 600)
       let requested = CMTimeRangeFromTimeToTime(start: start, end: end)
       let clampedVideo = requested.intersection(videoTimeRange)
-      guard clampedVideo.duration.isValid, CMTimeGetSeconds(clampedVideo.duration) > 0.001 else {
+      let origSec = CMTimeGetSeconds(clampedVideo.duration)
+      guard clampedVideo.duration.isValid, origSec > 0.001 else {
         continue
       }
 
       try compVideo.insertTimeRange(clampedVideo, of: srcVideo, at: insertCursor)
 
-      if let srcAudio, let compAudio, let audioRange = audioTimeRange {
+      let speed = VideoEffectsEvaluator.normalizeSpeed(clip.speed)
+      let effectiveDuration: CMTime
+      if abs(speed - 1.0) > 0.001 {
+        let scaled = CMTime(seconds: max(0.01, origSec / speed), preferredTimescale: 600)
+        compVideo.scaleTimeRange(
+          CMTimeRange(start: insertCursor, duration: clampedVideo.duration),
+          toDuration: scaled
+        )
+        effectiveDuration = scaled
+      } else {
+        effectiveDuration = clampedVideo.duration
+      }
+
+      if let srcAudio, let compAudio, let audioRange = audioTimeRange, !clip.mute {
         let clampedAudio = clampedVideo.intersection(audioRange)
-        if clampedAudio.duration.isValid, CMTimeGetSeconds(clampedAudio.duration) > 0.001 {
+        let audioOrigSec = CMTimeGetSeconds(clampedAudio.duration)
+        if clampedAudio.duration.isValid, audioOrigSec > 0.001 {
           try compAudio.insertTimeRange(clampedAudio, of: srcAudio, at: insertCursor)
+          let audioDur: CMTime
+          if abs(speed - 1.0) > 0.001 {
+            let scaledAudio = CMTime(seconds: max(0.01, audioOrigSec / speed), preferredTimescale: 600)
+            compAudio.scaleTimeRange(
+              CMTimeRange(start: insertCursor, duration: clampedAudio.duration),
+              toDuration: scaledAudio
+            )
+            audioDur = scaledAudio
+          } else {
+            audioDur = clampedAudio.duration
+          }
+
+          // Smooth 15ms edge fade on >= 2x speed clips to prevent audio seam clicks
+          let audioDurSec = CMTimeGetSeconds(audioDur)
+          if speed >= 2.0, audioDurSec >= 0.06, let params = audioParams {
+            let fade = CMTime(seconds: 0.015, preferredTimescale: 600)
+            params.setVolumeRamp(fromStartVolume: 0.0, toEndVolume: 1.0, timeRange: CMTimeRange(start: insertCursor, duration: fade))
+            let fadeOutStart = CMTimeSubtract(CMTimeAdd(insertCursor, audioDur), fade)
+            params.setVolumeRamp(fromStartVolume: 1.0, toEndVolume: 0.0, timeRange: CMTimeRange(start: fadeOutStart, duration: fade))
+            hasAudioRamps = true
+          }
         }
       }
 
-      insertCursor = CMTimeAdd(insertCursor, clampedVideo.duration)
+      insertCursor = CMTimeAdd(insertCursor, effectiveDuration)
     }
 
-    return composition
+    var finalAudioMix: AVAudioMix?
+    if hasAudioRamps, let params = audioParams {
+      let mix = AVMutableAudioMix()
+      mix.inputParameters = [params]
+      finalAudioMix = mix
+    }
+    return (composition, finalAudioMix)
   }
 
   private static func makeVideoComposition(
@@ -563,8 +785,35 @@ public enum TranscodeCommand {
     preferredTransform: CGAffineTransform,
     outputSize: EvenSize,
     fps: Int,
-    duration: CMTime
+    duration: CMTime,
+    compositorPayload: CompositorPayload?
   ) -> AVMutableVideoComposition {
+    if let payload = compositorPayload {
+      let plan = VideoEffectsRenderPlan(
+        sourceTrackID: compVideo.trackID,
+        naturalSize: naturalSize,
+        preferredTransform: preferredTransform,
+        outputSize: outputSize,
+        globalEffects: payload.globalEffects,
+        clips: payload.clips,
+        effects: payload.effects,
+        telemetry: payload.telemetry
+      )
+      let instruction = VideoEffectsCompositionInstruction(
+        timeRange: CMTimeRange(start: .zero, duration: duration),
+        plan: plan
+      )
+      let videoComp = AVMutableVideoComposition()
+      videoComp.customVideoCompositorClass = VideoEffectsCompositor.self
+      videoComp.renderSize = CGSize(width: outputSize.width, height: outputSize.height)
+      videoComp.frameDuration = CMTime(value: 1, timescale: Int32(max(1, fps)))
+      videoComp.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
+      videoComp.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+      videoComp.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+      videoComp.instructions = [instruction]
+      return videoComp
+    }
+
     let transformedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
     let srcW = max(1.0, abs(transformedRect.width))
     let srcH = max(1.0, abs(transformedRect.height))
@@ -599,6 +848,7 @@ public enum TranscodeCommand {
     composition: AVMutableComposition,
     compVideo: AVAssetTrack,
     compAudioTracks: [AVAssetTrack],
+    audioMix: AVAudioMix?,
     naturalSize: CGSize,
     preferredTransform: CGAffineTransform,
     outputSize: EvenSize,
@@ -606,6 +856,7 @@ public enum TranscodeCommand {
     videoBitrate: Int,
     audioBitrate: Int,
     durationSec: Double,
+    compositorPayload: CompositorPayload?,
     destinationURL: URL,
     onProgress: @escaping @Sendable (Double) -> Void
   ) async throws {
@@ -624,7 +875,8 @@ public enum TranscodeCommand {
       preferredTransform: preferredTransform,
       outputSize: outputSize,
       fps: fps,
-      duration: compDuration
+      duration: compDuration,
+      compositorPayload: compositorPayload
     )
 
     let videoOutput = AVAssetReaderVideoCompositionOutput(
@@ -666,6 +918,9 @@ public enum TranscodeCommand {
         AVLinearPCMIsNonInterleaved: false,
       ]
       let ao = AVAssetReaderAudioMixOutput(audioTracks: compAudioTracks, audioSettings: pcmSettings)
+      if let audioMix {
+        ao.audioMix = audioMix
+      }
       ao.alwaysCopiesSampleData = false
       let ai = AVAssetWriterInput(
         mediaType: .audio,

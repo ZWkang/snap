@@ -1,17 +1,23 @@
 import { randomUUID } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
+import { access, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  EMPTY_VIDEO_TELEMETRY,
+  INITIAL_RECORDING_SESSION,
+  RECORDING_LIMITS,
   computeEffectiveDurationMs,
   hasVideoEdits,
-  INITIAL_RECORDING_SESSION,
   isDiscardConfirmationActive,
   isVideoAsset,
-  RECORDING_LIMITS,
+  needsVideoCompositeExport,
+  parseVideoTelemetryJsonl,
   requiresDiscardConfirmation,
+  serializeVideoTelemetryJsonl,
   shouldDebounceStopHotkey,
+  synthesizeInitialVideoDocument,
   transitionRecordingSession,
+  truncateVideoTelemetry,
   type RecordingPreferences,
   type RecordingSessionEvent,
   type RecordingSessionState,
@@ -19,6 +25,8 @@ import {
   type Rect,
   type VideoExportPreset,
   type VideoProjectDocument,
+  type VideoProjectSource,
+  type VideoTelemetryData,
 } from "@snap/core";
 import {
   RECORDING_DYNAMIC_HOTKEYS,
@@ -336,6 +344,7 @@ export class RecordingManager {
   private recordHotkeyRegistered = false;
   private dynamicPauseRegistered = false;
   private dynamicDiscardRegistered = false;
+  private dynamicMarkRegistered = false;
   private countdownEscapeRegistered = false;
 
   constructor(deps: RecordingManagerDeps) {
@@ -1428,9 +1437,29 @@ export class RecordingManager {
     this.broadcastState();
   }
 
-  async getVideoDocument(
-    itemId: string,
-  ): Promise<{ item: CaptureItemSummary; document: VideoProjectDocument } | null> {
+  async markHighlight(): Promise<{ ok: boolean }> {
+    if (this.state.phase !== "recording" || !this.activeSession) {
+      return { ok: false };
+    }
+    try {
+      await this.activeSession.handle.sendCommand({ type: "mark-highlight" });
+      this.emitToast({
+        tone: "info",
+        title: "已标记重点镜头",
+        detail: "停录后将自动生成聚焦缩放段",
+        durationMs: 1_800,
+      });
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async getVideoDocument(itemId: string): Promise<{
+    item: CaptureItemSummary;
+    document: VideoProjectDocument;
+    telemetry?: VideoTelemetryData;
+  } | null> {
     return this.libraryStore.getVideoDocument(itemId);
   }
 
@@ -1502,18 +1531,34 @@ export class RecordingManager {
         userSavePath ?? join(tmpdir(), `snap-export-${request.itemId}-${jobId}.${extension}`);
 
       const edited = document ? hasVideoEdits(document) : false;
+      const needsComposite = document ? needsVideoCompositeExport(document) : false;
       const format: TranscodeHelperFormat =
-        request.preset === "mp4-original" && !edited ? "faststart-remux" : request.preset;
+        request.preset === "mp4-original" && !edited && !needsComposite
+          ? "faststart-remux"
+          : request.preset;
+
+      const candidateTelemetryPath = this.libraryStore.getTelemetryFilePath(request.itemId);
+      let existingTelemetryPath: string | undefined;
+      if (candidateTelemetryPath) {
+        try {
+          await access(candidateTelemetryPath);
+          existingTelemetryPath = candidateTelemetryPath;
+        } catch {
+          existingTelemetryPath = undefined;
+        }
+      }
 
       const config: TranscodeHelperConfig = {
         inputPath: videoPath,
         outputPath: tempOutputPath,
         format,
-        ...(document && edited
+        ...(document && (edited || needsComposite || request.preset !== "mp4-original")
           ? {
-              trim: document.trim,
-              cutSegments: document.cutSegments,
+              clips: document.clips,
+              globalEffects: document.globalEffects,
+              effects: document.effects,
               muteAudio: document.audio.mute,
+              ...(existingTelemetryPath ? { telemetryPath: existingTelemetryPath } : {}),
             }
           : {}),
         ...(request.preset === "gif-compact"
@@ -1726,11 +1771,16 @@ export class RecordingManager {
       }
 
       const pngBuffer = await readFile(extracted.outputPath);
+      const safeScale = item.scaleFactor > 0 ? item.scaleFactor : 1;
+      const physicalWidth = extracted.width || item.width;
+      const physicalHeight = extracted.height || item.height;
+      const logicalWidth = Math.max(1, Math.round(physicalWidth / safeScale));
+      const logicalHeight = Math.max(1, Math.round(physicalHeight / safeScale));
       const frameItem = await this.libraryStore.createItem({
         pngBuffer,
-        width: extracted.width || item.width,
-        height: extracted.height || item.height,
-        scaleFactor: item.scaleFactor || 1,
+        width: logicalWidth,
+        height: logicalHeight,
+        scaleFactor: safeScale,
         savedPath: null,
         appName: item.appName,
         windowTitle: item.windowTitle,
@@ -1938,10 +1988,51 @@ export class RecordingManager {
         return { ok: false, error: res.reason ?? "录屏片段已损坏，无法恢复" };
       }
 
+      const stagingTelemetryPath = join(stagingDir, "telemetry.jsonl");
+      let recoveredTelemetryPath: string | null = null;
+      let recoveredTelemetry: VideoTelemetryData = EMPTY_VIDEO_TELEMETRY;
+      try {
+        const rawTelemetry = await readFile(stagingTelemetryPath, "utf8");
+        recoveredTelemetry = truncateVideoTelemetry(
+          parseVideoTelemetryJsonl(rawTelemetry, res.durationMs ?? 0),
+          res.durationMs ?? 0,
+        );
+        const truncatedPath = join(stagingDir, "recovered-telemetry.jsonl");
+        await writeFile(truncatedPath, serializeVideoTelemetryJsonl(recoveredTelemetry), "utf8");
+        recoveredTelemetryPath = truncatedPath;
+      } catch {
+        recoveredTelemetryPath = null;
+      }
+
+      const recoveredSource: VideoProjectSource = {
+        durationMs: res.durationMs ?? 0,
+        width: res.width ?? 1280,
+        height: res.height ?? 720,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+        byteSize: res.sizeBytes,
+        cursorHiddenInRaw: Boolean(recoveredTelemetryPath),
+      };
+      const recoveredInitialDoc = recoveredTelemetryPath
+        ? synthesizeInitialVideoDocument(
+            recoveredSource,
+            recoveredTelemetry,
+            this.preferencesStore.get().defaultEffects,
+            {
+              exportPreset: "mp4-original",
+              telemetryRef: "telemetry.jsonl",
+            },
+          )
+        : undefined;
+
       const item = await this.libraryStore.createVideoItem({
         mediaKind: "video",
         sourceVideoPath: recoveredMp4Path,
         sourcePosterPath: recoveredPosterPath,
+        sourceTelemetryPath: recoveredTelemetryPath,
+        ...(recoveredInitialDoc ? { initialDocument: recoveredInitialDoc } : {}),
         moveSource: true,
         width: res.width ?? 1280,
         height: res.height ?? 720,
@@ -2314,6 +2405,8 @@ export class RecordingManager {
       sessionId,
       outputPath: staging.rawVideoPath,
       posterPath: staging.posterPath,
+      telemetryPath: staging.telemetryPath,
+      hideSystemCursor: true,
       target: toRecordHelperTarget(effectiveTarget),
       excludeWindowIds,
       fps: this.state.fps,
@@ -2748,6 +2841,49 @@ export class RecordingManager {
       let mediaKind: "video" | "gif" = "video";
       let sourceExportedPath: string | null = null;
 
+      // Load recording telemetry (if emitted) and synthesize default v2 project document (<200ms)
+      const candidateTelemetryPath = stopped.telemetryPath ?? session.staging.telemetryPath;
+      let telemetrySourcePath: string | null = null;
+      let parsedTelemetry: VideoTelemetryData = EMPTY_VIDEO_TELEMETRY;
+      try {
+        const rawJsonl = await readFile(candidateTelemetryPath, "utf8");
+        parsedTelemetry = parseVideoTelemetryJsonl(rawJsonl, stopped.durationMs);
+        telemetrySourcePath = candidateTelemetryPath;
+      } catch {
+        telemetrySourcePath = null;
+      }
+
+      const targetMeta =
+        session.target.kind === "window"
+          ? {
+              appName: session.target.appName,
+              windowTitle: session.target.windowTitle,
+            }
+          : {};
+
+      const docSource: VideoProjectSource = {
+        durationMs: stopped.durationMs,
+        width: stopped.width,
+        height: stopped.height,
+        fps: stopped.fps,
+        codec: stopped.codec,
+        hasSystemAudio: stopped.hasSystemAudio,
+        hasMicAudio: stopped.hasMicAudio,
+        byteSize: stopped.sizeBytes,
+        cursorHiddenInRaw: true,
+        ...targetMeta,
+      };
+      const prefs = this.preferencesStore.get();
+      const initialDocument = synthesizeInitialVideoDocument(
+        docSource,
+        parsedTelemetry,
+        prefs.defaultEffects,
+        {
+          exportPreset: session.format === "gif" ? "gif-compact" : "mp4-original",
+          telemetryRef: telemetrySourcePath ? "telemetry.jsonl" : undefined,
+        },
+      );
+
       if (session.format === "gif") {
         this.clearFinalizingChipTimer();
         const gifJobId = `final-gif-${session.sessionId}`;
@@ -2758,6 +2894,10 @@ export class RecordingManager {
             format: "gif-compact",
             gifMaxWidth: RECORDING_LIMITS.gifMaxWidth,
             gifFps: RECORDING_LIMITS.gifDefaultFps,
+            clips: initialDocument.clips,
+            globalEffects: initialDocument.globalEffects,
+            effects: initialDocument.effects,
+            ...(telemetrySourcePath ? { telemetryPath: telemetrySourcePath } : {}),
           },
           gifJobId,
         );
@@ -2817,19 +2957,13 @@ export class RecordingManager {
         }
       }
 
-      const targetMeta =
-        session.target.kind === "window"
-          ? {
-              appName: session.target.appName,
-              windowTitle: session.target.windowTitle,
-            }
-          : {};
-
       const item = await this.libraryStore.createVideoItem({
         mediaKind,
         sourceVideoPath: stopped.outputPath,
         sourcePosterPath: stopped.posterPath,
         sourceExportedPath,
+        sourceTelemetryPath: telemetrySourcePath,
+        initialDocument,
         moveSource: true,
         width: stopped.width,
         height: stopped.height,
@@ -2847,9 +2981,13 @@ export class RecordingManager {
       this.activeStagingIds.delete(session.staging.stagingId);
       await this.libraryStore.discardStagingSession(session.staging.stagingId);
 
-      const primaryFilePath = await this.libraryStore.getPrimaryMediaFilePath(item.id);
-      if (primaryFilePath) {
-        await this.backend.copyFileToClipboard(primaryFilePath).catch(() => undefined);
+      // Decision #4 (on-demand-export): never copy un-composited cursorless raw.mp4 on stop.
+      // GIF recordings are already composited above, so copying the final GIF is safe.
+      if (mediaKind === "gif" && sourceExportedPath) {
+        const primaryFilePath = await this.libraryStore.getPrimaryMediaFilePath(item.id);
+        if (primaryFilePath) {
+          await this.backend.copyFileToClipboard(primaryFilePath).catch(() => undefined);
+        }
       }
 
       this.clearFinalizingChipTimer();
@@ -2864,7 +3002,7 @@ export class RecordingManager {
       } else {
         this.host.showPreviewChip({
           item,
-          badgeText: "已存 · 可粘贴/拖出",
+          badgeText: mediaKind === "gif" ? "已存 · 可粘贴/拖出" : "已存 · 打开编辑或 ⌘C 导出",
           mediaKind: item.mediaKind ?? mediaKind,
           posterUrl: item.posterUrl,
           mediaUrl: item.mediaUrl,
@@ -2962,6 +3100,13 @@ export class RecordingManager {
       },
     );
 
+    this.dynamicMarkRegistered = this.host.registerShortcut(
+      RECORDING_DYNAMIC_HOTKEYS.markHighlight,
+      () => {
+        void this.markHighlight();
+      },
+    );
+
     const failedKeys: string[] = [];
     if (!this.dynamicPauseRegistered) failedKeys.push("⌃⇧K");
     if (!this.dynamicDiscardRegistered) failedKeys.push("⌃⇧X");
@@ -2983,6 +3128,10 @@ export class RecordingManager {
     if (this.dynamicDiscardRegistered) {
       this.dynamicDiscardRegistered = false;
       this.host.unregisterShortcut(RECORDING_DYNAMIC_HOTKEYS.discard);
+    }
+    if (this.dynamicMarkRegistered) {
+      this.dynamicMarkRegistered = false;
+      this.host.unregisterShortcut(RECORDING_DYNAMIC_HOTKEYS.markHighlight);
     }
   }
 

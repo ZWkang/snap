@@ -1,0 +1,295 @@
+import { describe, expect, test } from "bun:test";
+import {
+  DEFAULT_RECORDING_EFFECTS,
+  FRAME_PRESETS,
+  addVideoEffect,
+  applyVideoEffectPreset,
+  buildSmoothedCursorTrack,
+  computeEffectiveDurationMs,
+  computeStageLayout,
+  computeVideoTimelineLayout,
+  createVideoProjectDocument,
+  deleteVideoClip,
+  estimateVideoExportBytes,
+  evaluateVideoFrame,
+  generateAutoZoomBlocks,
+  hasUnexportedPrivacyProtections,
+  hasVideoEdits,
+  needsVideoCompositeExport,
+  parseVideoTelemetryJsonl,
+  serializeVideoTelemetryJsonl,
+  setVideoClipSpeed,
+  setVideoGlobalEffects,
+  sourceNormToStage,
+  sourceTimeToTimelineMs,
+  splitVideoClip,
+  stageToSourceNorm,
+  synthesizeInitialVideoDocument,
+  timelineMsToSourceTime,
+  trimVideoClip,
+  type RedactEffectBlock,
+  type VideoProjectSource,
+  type VideoTelemetryData,
+  type ZoomEffectBlock,
+} from "./index";
+
+const SAMPLE_SOURCE: VideoProjectSource = {
+  durationMs: 16_000,
+  width: 1920,
+  height: 1080,
+  fps: 60,
+  codec: "h264",
+  hasSystemAudio: true,
+  hasMicAudio: false,
+  byteSize: 12_000_000,
+  cursorHiddenInRaw: true,
+};
+
+describe("@snap/core video effects v2, telemetry & render evaluation", () => {
+  test("clip split cleanly splits spanning redact/zoom effects, and ripple delete causes zero drift on later clips", () => {
+    let doc = createVideoProjectDocument(SAMPLE_SOURCE);
+
+    const redact: RedactEffectBlock = {
+      id: "redact-api-key",
+      kind: "redact",
+      clipId: "clip-1",
+      sourceStartMs: 8_000,
+      sourceEndMs: 13_000,
+      enabled: true,
+      origin: "manual",
+      rect: { x: 0.2, y: 0.3, width: 0.25, height: 0.08 },
+      mode: "mosaic",
+      intensity: 14,
+    };
+    doc = addVideoEffect(doc, redact);
+    expect(hasUnexportedPrivacyProtections(doc)).toBe(true);
+
+    // Split at 5_000ms (before redact) -> redact moves cleanly onto clip-2
+    doc = splitVideoClip(doc, "clip-1", 5_000);
+    expect(doc.clips.map((c) => [c.id, c.sourceStartMs, c.sourceEndMs])).toEqual([
+      ["clip-1", 0, 5_000],
+      ["clip-2", 5_000, 16_000],
+    ]);
+    expect(doc.effects).toHaveLength(1);
+    expect(doc.effects[0]?.clipId).toBe("clip-2");
+    expect(doc.effects[0]?.sourceStartMs).toBe(8_000);
+    expect(doc.effects[0]?.sourceEndMs).toBe(13_000);
+
+    // Speed up clip-1 to 2x -> clip-2 redact stays rigidly anchored to source [8_000, 13_000]
+    doc = setVideoClipSpeed(doc, "clip-1", 2);
+    expect(computeEffectiveDurationMs(doc)).toBe(2_500 + 11_000);
+    // Timeline 5_500ms maps to clip-2 source 5_000 + (5_500 - 2_500) = 8_000ms
+    const mappingAtRedactStart = timelineMsToSourceTime(doc, 5_500);
+    expect(mappingAtRedactStart?.clip.id).toBe("clip-2");
+    expect(mappingAtRedactStart?.sourceTimeMs).toBe(8_000);
+    expect(sourceTimeToTimelineMs(doc, 8_000, "clip-2")).toBe(5_500);
+
+    const frameAtRedactStart = evaluateVideoFrame(doc, undefined, 5_500);
+    expect(frameAtRedactStart.redacts).toHaveLength(1);
+    expect(frameAtRedactStart.redacts[0]?.block.id).toBe("redact-api-key");
+
+    // Split clip-2 right through the middle of the redact block at 10_000ms
+    doc = splitVideoClip(doc, "clip-2", 10_000);
+    expect(doc.effects).toHaveLength(2);
+    const leftRedact = doc.effects.find((e) => e.clipId === "clip-2");
+    const rightRedact = doc.effects.find((e) => e.clipId === "clip-3");
+    expect(leftRedact?.sourceStartMs).toBe(8_000);
+    expect(leftRedact?.sourceEndMs).toBe(10_000);
+    expect(rightRedact?.sourceStartMs).toBe(10_000);
+    expect(rightRedact?.sourceEndMs).toBe(13_000);
+
+    // Ripple delete clip-1 -> clip-2 starts at timeline 0ms, redact still covers source [8_000, 10_000]
+    doc = deleteVideoClip(doc, "clip-1");
+    expect(doc.clips.map((c) => c.id)).toEqual(["clip-2", "clip-3"]);
+    const frameAfterDelete = evaluateVideoFrame(doc, undefined, 3_000); // source 5_000 + 3_000 = 8_000
+    expect(frameAfterDelete.sourceTimeMs).toBe(8_000);
+    expect(frameAfterDelete.redacts).toHaveLength(1);
+
+    // Trimming clip-2 clamps its effect cleanly without touching clip-3
+    doc = trimVideoClip(doc, "clip-2", { startMs: 6_000, endMs: 9_000 });
+    expect(doc.effects.find((e) => e.clipId === "clip-2")?.sourceEndMs).toBe(9_000);
+    expect(doc.effects.find((e) => e.clipId === "clip-3")?.sourceStartMs).toBe(10_000);
+
+    // Cannot delete last remaining clip
+    const oneClip = deleteVideoClip(doc, "clip-3");
+    expect(oneClip.clips).toHaveLength(1);
+    expect(deleteVideoClip(oneClip, oneClip.clips[0]!.id)).toBe(oneClip);
+  });
+
+  test("enforces non-overlapping zoom blocks on the same clip", () => {
+    let doc = createVideoProjectDocument(SAMPLE_SOURCE);
+    const baseZoom: ZoomEffectBlock = {
+      id: "zoom-1",
+      kind: "zoom",
+      clipId: "clip-1",
+      sourceStartMs: 2_000,
+      sourceEndMs: 8_000,
+      enabled: true,
+      origin: "manual",
+      scale: 1.8,
+      focusMode: "fixed-point",
+      anchor: { x: 0.3, y: 0.3 },
+      enterMs: 300,
+      exitMs: 300,
+      easing: "smooth",
+    };
+    doc = addVideoEffect(doc, baseZoom);
+
+    // Insert middle zoom -> splits zoom-1 cleanly into left + right remnants
+    doc = addVideoEffect(doc, {
+      ...baseZoom,
+      id: "zoom-2",
+      sourceStartMs: 4_000,
+      sourceEndMs: 6_000,
+      scale: 2.2,
+    });
+    const zooms = doc.effects
+      .filter((e): e is ZoomEffectBlock => e.kind === "zoom")
+      .toSorted((a, b) => a.sourceStartMs - b.sourceStartMs);
+    expect(zooms.map((z) => [z.sourceStartMs, z.sourceEndMs, z.scale])).toEqual([
+      [2_000, 4_000, 1.8],
+      [4_000, 6_000, 2.2],
+      [6_000, 8_000, 1.8],
+    ]);
+  });
+
+  test("parses telemetry JSONL resiliently (ignoring crash-truncated trailing line) and synthesizes demo-pro vs raw", () => {
+    const rawTelemetry: VideoTelemetryData = {
+      version: 1,
+      cursorSamples: [
+        { tMs: 0, x: 0.1, y: 0.2, shape: "arrow", inside: true },
+        { tMs: 500, x: 0.25, y: 0.35, shape: "pointer", inside: true },
+        { tMs: 1_000, x: 0.28, y: 0.36, shape: "pointer", inside: true },
+        { tMs: 5_000, x: 0.8, y: 0.75, shape: "ibeam", inside: true },
+      ],
+      clicks: [
+        { tMs: 1_000, x: 0.28, y: 0.36, button: "left" },
+        { tMs: 1_900, x: 0.31, y: 0.38, button: "left" }, // clustered with 1_000ms click
+        { tMs: 6_000, x: 0.8, y: 0.75, button: "right" }, // distinct cluster
+      ],
+      marks: [{ tMs: 10_000, x: 0.5, y: 0.5 }],
+    };
+
+    const jsonl = `${serializeVideoTelemetryJsonl(rawTelemetry)}{"t":15000,"k":"c","x":0.4`;
+    const parsed = parseVideoTelemetryJsonl(jsonl, 16_000);
+    expect(parsed.cursorSamples).toHaveLength(4);
+    expect(parsed.clicks).toHaveLength(3);
+    expect(parsed.marks).toHaveLength(1);
+
+    const autoZooms = generateAutoZoomBlocks(parsed, "clip-1", 0, 16_000);
+    expect(autoZooms).toHaveLength(3);
+    expect(autoZooms[0]?.scale).toBe(1.6);
+    expect(autoZooms[2]?.scale).toBe(1.85); // manual highlight mark
+
+    // Default demo-pro synthesis
+    const demoDoc = synthesizeInitialVideoDocument(
+      SAMPLE_SOURCE,
+      parsed,
+      DEFAULT_RECORDING_EFFECTS,
+    );
+    expect(demoDoc.globalEffects.preset).toBe("demo-pro");
+    expect(demoDoc.globalEffects.backdrop.preset).toBe("pr-compact");
+    expect(demoDoc.globalEffects.cursor.mode).toBe("enhanced");
+    expect(demoDoc.effects).toHaveLength(3);
+    expect(needsVideoCompositeExport(demoDoc)).toBe(true);
+    expect(hasVideoEdits(demoDoc)).toBe(true);
+
+    // Switching to raw preserves native-position cursor AND preserves manual redact blocks
+    const withManualRedact = addVideoEffect(demoDoc, {
+      id: "redact-1",
+      kind: "redact",
+      clipId: "clip-1",
+      sourceStartMs: 2_000,
+      sourceEndMs: 4_000,
+      enabled: true,
+      origin: "manual",
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 },
+      mode: "blur",
+      intensity: 16,
+    });
+    const rawSwitched = applyVideoEffectPreset(withManualRedact, "raw", parsed);
+    expect(rawSwitched.globalEffects.preset).toBe("raw");
+    expect(rawSwitched.globalEffects.backdrop.preset).toBe("none");
+    expect(rawSwitched.globalEffects.cursor.mode).toBe("native-position");
+    expect(rawSwitched.effects.map((e) => e.id)).toEqual(["redact-1"]);
+
+    // Explicitly hiding cursor on clean raw doc allows direct passthrough copy
+    const purePassthrough = setVideoGlobalEffects(
+      createVideoProjectDocument({ ...SAMPLE_SOURCE, cursorHiddenInRaw: false }),
+      { cursor: { mode: "hidden" } },
+    );
+    expect(needsVideoCompositeExport(purePassthrough)).toBe(false);
+    expect(estimateVideoExportBytes(purePassthrough, "mp4-original").isOriginalDirectCopy).toBe(
+      true,
+    );
+  });
+
+  test("golden frame evaluation parity fixture (stage layout, clamped zoom crop, spring cursor, coordinate round-trip)", () => {
+    const stage = computeStageLayout(1920, 1080, FRAME_PRESETS["pr-compact"], "auto");
+    // 1080 / 720 = 1.5 scale -> padding 24 * 1.5 = 36, innerRadius 8 * 1.5 = 12
+    expect(stage.padding).toBe(36);
+    expect(stage.innerRadius).toBe(12);
+    expect(stage.stageWidth).toBe(1992);
+    expect(stage.stageHeight).toBe(1152);
+    expect(stage.videoFrameRect).toEqual({ x: 36, y: 36, width: 1920, height: 1080 });
+
+    const telemetry: VideoTelemetryData = {
+      version: 1,
+      cursorSamples: [
+        { tMs: 0, x: 0.05, y: 0.05, shape: "arrow", inside: true },
+        { tMs: 100, x: 0.25, y: 0.25, shape: "arrow", inside: true },
+        { tMs: 200, x: 0.45, y: 0.35, shape: "arrow", inside: true },
+        { tMs: 1_000, x: 0.08, y: 0.08, shape: "pointer", inside: true },
+      ],
+      clicks: [{ tMs: 1_000, x: 0.08, y: 0.08, button: "left" }],
+      marks: [],
+    };
+
+    let doc = createVideoProjectDocument(SAMPLE_SOURCE, {
+      preset: "demo-pro",
+      backdropPreset: "pr-compact",
+      telemetryRef: "telemetry.jsonl",
+    });
+    doc = addVideoEffect(doc, {
+      id: "zoom-corner",
+      kind: "zoom",
+      clipId: "clip-1",
+      sourceStartMs: 500,
+      sourceEndMs: 2_500,
+      enabled: true,
+      origin: "manual",
+      scale: 2.0,
+      focusMode: "fixed-point",
+      // Corner focus (0.05, 0.05) MUST clamp to (0.25, 0.25) at 2.0x so cropRect stays >= 0
+      anchor: { x: 0.05, y: 0.05 },
+      enterMs: 300,
+      exitMs: 300,
+      easing: "smooth",
+    });
+
+    const smoothed = buildSmoothedCursorTrack(
+      telemetry.cursorSamples,
+      doc.globalEffects.cursor.smoothing,
+      telemetry.clicks,
+    );
+    const frame = evaluateVideoFrame(doc, telemetry, 1_140, smoothed);
+    expect(frame.camera.scale).toBeCloseTo(2.0, 5);
+    expect(frame.camera.centerX).toBeCloseTo(0.25, 5);
+    expect(frame.camera.centerY).toBeCloseTo(0.25, 5);
+    expect(frame.camera.cropRect).toEqual({ x: 0, y: 0, width: 0.5, height: 0.5 });
+    expect(frame.cursor.ripples).toHaveLength(1);
+    expect(frame.cursor.ripples[0]?.progress).toBeCloseTo(0.5, 5);
+
+    // Stage <-> Source normalized coordinate round-trip accuracy < 1e-6
+    const stagePt = sourceNormToStage(0.25, 0.25, frame.stage, frame.camera);
+    expect(stagePt.x).toBeCloseTo(36 + 960, 4);
+    expect(stagePt.y).toBeCloseTo(36 + 540, 4);
+    const back = stageToSourceNorm(stagePt.x, stagePt.y, frame.stage, frame.camera);
+    expect(back.x).toBeCloseTo(0.25, 6);
+    expect(back.y).toBeCloseTo(0.25, 6);
+
+    // Timeline layout tracks exact speed scaling
+    const fastDoc = setVideoClipSpeed(doc, "clip-1", 2);
+    expect(computeVideoTimelineLayout(fastDoc)[0]?.timelineDurationMs).toBe(8_000);
+  });
+});
