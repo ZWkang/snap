@@ -29,8 +29,14 @@ export const IPC_CHANNELS = {
   captureCommit: "capture:commit",
   overlayPrepare: "overlay:prepare",
   overlayReset: "overlay:reset",
+  overlayMounted: "overlay:mounted",
   overlayFrameReady: "overlay:frame-ready",
+  overlayPrepareFailed: "overlay:prepare-failed",
+  overlayGetSessionFrame: "overlay:get-session-frame",
+  overlayClaimActiveDisplay: "overlay:claim-active-display",
+  overlayClearSelection: "overlay:clear-selection",
   studioListRecent: "studio:list-recent",
+  studioReadItemImageBytes: "studio:read-item-image-bytes",
   studioGetDocument: "studio:get-document",
   studioSaveDocument: "studio:save-document",
   studioBurnInRedactions: "studio:burn-in-redactions",
@@ -51,6 +57,13 @@ export const IPC_CHANNELS = {
   studioCancelExport: "studio:cancel-export",
   studioExportProgress: "studio:export-progress",
   studioExtractVideoFrame: "studio:extract-video-frame",
+  studioGetVideoTimelinePreview: "studio:get-video-timeline-preview",
+  studioStartDrag: "studio:start-drag",
+  studioRevealItem: "studio:reveal-item",
+  studioGetWindowState: "studio:get-window-state",
+  studioDismissReview: "studio:dismiss-review",
+  studioExpandStandard: "studio:expand-standard",
+  studioWindowModeChanged: "studio:window-mode-changed",
   studioGetStorageStats: "studio:get-storage-stats",
   studioPruneRecordings: "studio:prune-recordings",
   studioListRecoverableRecordings: "studio:list-recoverable-recordings",
@@ -73,6 +86,7 @@ export const IPC_CHANNELS = {
   recordingResume: "recording:resume",
   recordingStop: "recording:stop",
   recordingRestart: "recording:restart",
+  recordingRetakeLast: "recording:retake-last",
   recordingDiscard: "recording:discard",
   recordingToggleMicMute: "recording:toggle-mic-mute",
   recordingToggleSysAudioMute: "recording:toggle-sys-audio-mute",
@@ -85,11 +99,15 @@ export const IPC_CHANNELS = {
   pinCreate: "pin:create",
   pinUpdate: "pin:update",
   pinClose: "pin:close",
+  pinCloseCurrent: "pin:close-current",
+  pinGetInitState: "pin:get-init-state",
+  pinMoveBy: "pin:move-by",
   pinToggleAll: "pin:toggle-all",
   pinEditInStudio: "pin:edit-in-studio",
   pinInit: "pin:init",
   pinStateChanged: "pin:state-changed",
   previewShow: "preview:show",
+  previewGetPayload: "preview:get-payload",
   previewDismiss: "preview:dismiss",
   previewStartDrag: "preview:start-drag",
   previewAction: "preview:action",
@@ -169,6 +187,17 @@ export interface WindowSnapTarget {
   readonly appName: string;
   readonly title: string;
   readonly bounds: Rect;
+  readonly globalBounds?: Rect;
+}
+
+export interface ImageBytesPayload {
+  readonly bytes: Uint8Array;
+  readonly mimeType: string;
+}
+
+export interface OverlayClearSelectionPayload {
+  readonly sessionId: string;
+  readonly activeDisplayId: number;
 }
 
 export type OverlayIntent = "still" | "motion";
@@ -176,6 +205,7 @@ export type OverlayIntent = "still" | "motion";
 export interface OverlayPreparePayload {
   readonly sessionId: string;
   readonly displayId: number;
+  readonly displayOrigin?: { readonly x: number; readonly y: number };
   readonly width: number;
   readonly height: number;
   readonly scaleFactor: number;
@@ -234,6 +264,7 @@ export interface CaptureItemSummary {
   readonly hasSystemAudio?: boolean;
   readonly hasMicAudio?: boolean;
   readonly hasVideoEdits?: boolean;
+  readonly recordingTarget?: RecordingTarget;
 }
 
 export interface CaptureCommitResult {
@@ -316,6 +347,7 @@ export interface BridgeFromScreenshotRequest {
 }
 
 export interface BeginRecordingRequest {
+  readonly sessionId?: string;
   readonly target: RecordingTarget;
   readonly format: RecordingFormat;
   readonly fps: RecordingFps;
@@ -396,6 +428,34 @@ export interface ExtractVideoFrameOptions {
   readonly action?: "studio" | "pin" | "copy";
 }
 
+export type StudioWindowMode = "standard" | "review";
+export type StudioMediaDragVariant = "primary" | "exported";
+
+export interface StudioOpenItemPayload {
+  readonly itemId: string;
+  readonly mode?: StudioWindowMode;
+  readonly collapseSidebar?: boolean;
+}
+
+export interface StudioWindowState {
+  readonly mode: StudioWindowMode;
+  readonly pendingOpenItem: StudioOpenItemPayload | null;
+}
+
+export interface VideoTimelineThumbnail {
+  readonly timeMs: number;
+  readonly dataUrl: string;
+}
+
+export interface VideoTimelinePreview {
+  readonly ok: boolean;
+  readonly durationMs: number;
+  readonly hasAudio: boolean;
+  readonly thumbnails: readonly VideoTimelineThumbnail[];
+  readonly waveformPeaks: readonly number[];
+  readonly error?: string;
+}
+
 export interface StorageQuotaStats {
   readonly imageCount: number;
   readonly imageBytes: number;
@@ -453,7 +513,12 @@ export interface DesktopApi {
   overlay: {
     onPrepare(listener: (payload: OverlayPreparePayload) => void): () => void;
     onReset(listener: () => void): () => void;
+    onClearSelection(listener: (payload: OverlayClearSelectionPayload) => void): () => void;
+    notifyMounted(): void;
     notifyFrameReady(sessionId: string, displayId: number): void;
+    notifyPrepareFailed(sessionId: string, displayId: number, error: string): void;
+    getSessionFrame(sessionId: string, displayId: number): Promise<ImageBytesPayload | null>;
+    claimActiveDisplay(sessionId: string, displayId: number): void;
   };
   recording: {
     listAudioDevices(): Promise<AudioDevicesSnapshot>;
@@ -478,6 +543,9 @@ export interface DesktopApi {
     resume(): Promise<{ ok: boolean }>;
     stop(): Promise<{ ok: boolean; item?: CaptureItemSummary; error?: string }>;
     restart(): Promise<{ ok: boolean; error?: string }>;
+    retakeLast(
+      itemId?: string,
+    ): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }>;
     discard(force?: boolean): Promise<{
       ok: boolean;
       needsConfirm?: boolean;
@@ -494,6 +562,10 @@ export interface DesktopApi {
   };
   studio: {
     listRecent(query?: string): Promise<readonly CaptureItemSummary[]>;
+    readItemImageBytes(
+      itemId: string,
+      variant?: "raw" | "rendered",
+    ): Promise<ImageBytesPayload | null>;
     getDocument(
       itemId: string,
     ): Promise<{ item: CaptureItemSummary; document: SnapDocument } | null>;
@@ -515,6 +587,7 @@ export interface DesktopApi {
       itemId: string,
       format: "path" | "markdown",
       pngBytes?: Uint8Array,
+      variant?: StudioMediaDragVariant,
     ): Promise<{ ok: boolean; text?: string }>;
     saveItem(
       itemId: string,
@@ -524,6 +597,11 @@ export interface DesktopApi {
       suggestedName?: string,
     ): Promise<{ ok: boolean; savedPath?: string | null; cancelled?: boolean }>;
     revealPath(filePath: string): Promise<void>;
+    revealItem(itemId: string, variant?: StudioMediaDragVariant): Promise<{ ok: boolean }>;
+    startDrag(itemId: string, variant?: StudioMediaDragVariant): void;
+    getWindowState(): Promise<StudioWindowState>;
+    dismissReview(): Promise<void>;
+    expandStandard(): Promise<void>;
     getVideoDocument(
       itemId: string,
     ): Promise<{ item: CaptureItemSummary; document: VideoProjectDocument } | null>;
@@ -539,6 +617,7 @@ export interface DesktopApi {
       timeMs: number,
       options?: ExtractVideoFrameOptions,
     ): Promise<{ ok: boolean; item?: CaptureItemSummary; error?: string }>;
+    getVideoTimelinePreview(itemId: string): Promise<VideoTimelinePreview>;
     getStorageStats(): Promise<StorageQuotaStats>;
     pruneRecordings(
       options?: PruneRecordingsOptions,
@@ -551,7 +630,8 @@ export interface DesktopApi {
     openQuickLook(itemId: string): Promise<{ ok: boolean; error?: string }>;
     onCaptureCreated(listener: (item: CaptureItemSummary) => void): () => void;
     onHistoryChanged(listener: () => void): () => void;
-    onOpenItem(listener: (itemId: string) => void): () => void;
+    onOpenItem(listener: (payload: string | StudioOpenItemPayload) => void): () => void;
+    onWindowModeChanged(listener: (mode: StudioWindowMode) => void): () => void;
   };
   pin: {
     create(
@@ -564,12 +644,16 @@ export interface DesktopApi {
       patch: { opacity?: number; zoom?: number; clickThrough?: boolean },
     ): Promise<{ ok: boolean }>;
     close(pinId: string): Promise<void>;
+    closeCurrent(): Promise<void>;
+    getInitState(): Promise<PinWindowState | null>;
+    moveBy(dx: number, dy: number): void;
     toggleAll(): Promise<void>;
     editInStudio(itemId: string): Promise<void>;
     onInit(listener: (state: PinWindowState) => void): () => void;
     onStateChanged(listener: (state: PinWindowState) => void): () => void;
   };
   preview: {
+    getPayload(): Promise<PreviewChipPayload | null>;
     dismiss(): Promise<void>;
     startDrag(itemId: string): void;
     performAction(itemId: string, action: PreviewChipAction): Promise<void>;

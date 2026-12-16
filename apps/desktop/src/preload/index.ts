@@ -18,6 +18,7 @@ import {
   type CapturePermissions,
   type DesktopApi,
   type ExtractVideoFrameOptions,
+  type OverlayClearSelectionPayload,
   type OverlayPreparePayload,
   type PermissionGuideState,
   type PinWindowState,
@@ -28,6 +29,9 @@ import {
   type RecordingStateSnapshot,
   type RecordingToastPayload,
   type StartRecordingSelectionOptions,
+  type StudioMediaDragVariant,
+  type StudioOpenItemPayload,
+  type StudioWindowMode,
   type VideoExportProgressPayload,
   type VideoExportRequest,
 } from "../shared/ipc";
@@ -85,8 +89,21 @@ const desktopApi: DesktopApi = {
     onPrepare: (listener: (payload: OverlayPreparePayload) => void) =>
       subscribeIpc(IPC_CHANNELS.overlayPrepare, listener),
     onReset: (listener: () => void) => subscribeIpcVoid(IPC_CHANNELS.overlayReset, listener),
+    onClearSelection: (listener: (payload: OverlayClearSelectionPayload) => void) =>
+      subscribeIpc(IPC_CHANNELS.overlayClearSelection, listener),
+    notifyMounted: () => {
+      ipcRenderer.send(IPC_CHANNELS.overlayMounted);
+    },
     notifyFrameReady: (sessionId: string, displayId: number) => {
       ipcRenderer.send(IPC_CHANNELS.overlayFrameReady, { sessionId, displayId });
+    },
+    notifyPrepareFailed: (sessionId: string, displayId: number, error: string) => {
+      ipcRenderer.send(IPC_CHANNELS.overlayPrepareFailed, { sessionId, displayId, error });
+    },
+    getSessionFrame: (sessionId: string, displayId: number) =>
+      ipcRenderer.invoke(IPC_CHANNELS.overlayGetSessionFrame, sessionId, displayId),
+    claimActiveDisplay: (sessionId: string, displayId: number) => {
+      ipcRenderer.send(IPC_CHANNELS.overlayClaimActiveDisplay, { sessionId, displayId });
     },
   },
   recording: {
@@ -112,6 +129,7 @@ const desktopApi: DesktopApi = {
     resume: () => ipcRenderer.invoke(IPC_CHANNELS.recordingResume),
     stop: () => ipcRenderer.invoke(IPC_CHANNELS.recordingStop),
     restart: () => ipcRenderer.invoke(IPC_CHANNELS.recordingRestart),
+    retakeLast: (itemId?: string) => ipcRenderer.invoke(IPC_CHANNELS.recordingRetakeLast, itemId),
     discard: (force?: boolean) => ipcRenderer.invoke(IPC_CHANNELS.recordingDiscard, force),
     toggleMicMute: (muted?: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingToggleMicMute, muted),
@@ -132,6 +150,8 @@ const desktopApi: DesktopApi = {
   },
   studio: {
     listRecent: (query?: string) => ipcRenderer.invoke(IPC_CHANNELS.studioListRecent, query),
+    readItemImageBytes: (itemId: string, variant?: "raw" | "rendered") =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioReadItemImageBytes, itemId, variant),
     getDocument: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioGetDocument, itemId),
     saveDocument: (itemId: string, document: SnapDocument, renderedPngBytes: Uint8Array) =>
       ipcRenderer.invoke(IPC_CHANNELS.studioSaveDocument, itemId, document, renderedPngBytes),
@@ -141,12 +161,24 @@ const desktopApi: DesktopApi = {
     deleteItem: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioDeleteItem, itemId),
     copyItem: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioCopyItem, itemId),
     copyBytes: (pngBytes: Uint8Array) => ipcRenderer.invoke(IPC_CHANNELS.studioCopyBytes, pngBytes),
-    copyPath: (itemId: string, format: "path" | "markdown", pngBytes?: Uint8Array) =>
-      ipcRenderer.invoke(IPC_CHANNELS.studioCopyPath, itemId, format, pngBytes),
+    copyPath: (
+      itemId: string,
+      format: "path" | "markdown",
+      pngBytes?: Uint8Array,
+      variant?: StudioMediaDragVariant,
+    ) => ipcRenderer.invoke(IPC_CHANNELS.studioCopyPath, itemId, format, pngBytes, variant),
     saveItem: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioSaveItem, itemId),
     saveBytes: (pngBytes: Uint8Array, suggestedName?: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.studioSaveBytes, pngBytes, suggestedName),
     revealPath: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.studioRevealPath, filePath),
+    revealItem: (itemId: string, variant?: StudioMediaDragVariant) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioRevealItem, itemId, variant),
+    startDrag: (itemId: string, variant: StudioMediaDragVariant = "primary") => {
+      ipcRenderer.send(IPC_CHANNELS.studioStartDrag, itemId, variant);
+    },
+    getWindowState: () => ipcRenderer.invoke(IPC_CHANNELS.studioGetWindowState),
+    dismissReview: () => ipcRenderer.invoke(IPC_CHANNELS.studioDismissReview),
+    expandStandard: () => ipcRenderer.invoke(IPC_CHANNELS.studioExpandStandard),
     getVideoDocument: (itemId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.studioGetVideoDocument, itemId),
     saveVideoDocument: (itemId: string, document: VideoProjectDocument) =>
@@ -158,6 +190,8 @@ const desktopApi: DesktopApi = {
       subscribeIpc(IPC_CHANNELS.studioExportProgress, listener),
     extractVideoFrame: (itemId: string, timeMs: number, options?: ExtractVideoFrameOptions) =>
       ipcRenderer.invoke(IPC_CHANNELS.studioExtractVideoFrame, itemId, timeMs, options),
+    getVideoTimelinePreview: (itemId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioGetVideoTimelinePreview, itemId),
     getStorageStats: () => ipcRenderer.invoke(IPC_CHANNELS.studioGetStorageStats),
     pruneRecordings: (options?: PruneRecordingsOptions) =>
       ipcRenderer.invoke(IPC_CHANNELS.studioPruneRecordings, options),
@@ -172,8 +206,10 @@ const desktopApi: DesktopApi = {
       subscribeIpc(IPC_CHANNELS.studioCaptureCreated, listener),
     onHistoryChanged: (listener: () => void) =>
       subscribeIpcVoid(IPC_CHANNELS.studioHistoryChanged, listener),
-    onOpenItem: (listener: (itemId: string) => void) =>
+    onOpenItem: (listener: (payload: string | StudioOpenItemPayload) => void) =>
       subscribeIpc(IPC_CHANNELS.studioOpenItem, listener),
+    onWindowModeChanged: (listener: (mode: StudioWindowMode) => void) =>
+      subscribeIpc(IPC_CHANNELS.studioWindowModeChanged, listener),
   },
   pin: {
     create: (itemId: string, pngBytes?: Uint8Array, bounds?: Rect) =>
@@ -181,6 +217,11 @@ const desktopApi: DesktopApi = {
     update: (pinId: string, patch: { opacity?: number; zoom?: number; clickThrough?: boolean }) =>
       ipcRenderer.invoke(IPC_CHANNELS.pinUpdate, pinId, patch),
     close: (pinId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinClose, pinId),
+    closeCurrent: () => ipcRenderer.invoke(IPC_CHANNELS.pinCloseCurrent),
+    getInitState: () => ipcRenderer.invoke(IPC_CHANNELS.pinGetInitState),
+    moveBy: (dx: number, dy: number) => {
+      ipcRenderer.send(IPC_CHANNELS.pinMoveBy, { dx, dy });
+    },
     toggleAll: () => ipcRenderer.invoke(IPC_CHANNELS.pinToggleAll),
     editInStudio: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinEditInStudio, itemId),
     onInit: (listener: (state: PinWindowState) => void) =>
@@ -189,6 +230,7 @@ const desktopApi: DesktopApi = {
       subscribeIpc(IPC_CHANNELS.pinStateChanged, listener),
   },
   preview: {
+    getPayload: () => ipcRenderer.invoke(IPC_CHANNELS.previewGetPayload),
     dismiss: () => ipcRenderer.invoke(IPC_CHANNELS.previewDismiss),
     startDrag: (itemId: string) => {
       ipcRenderer.send(IPC_CHANNELS.previewStartDrag, itemId);

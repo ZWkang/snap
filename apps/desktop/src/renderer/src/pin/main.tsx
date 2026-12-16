@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { RendererErrorBoundary } from "../components/RendererErrorBoundary";
 import "../styles.css";
 import { PinApp } from "./PinApp";
 
@@ -10,6 +11,8 @@ if (!rootElement) {
 
 createRoot(rootElement).render(
   <StrictMode>
-    <PinApp />
+    <RendererErrorBoundary windowKind="pin">
+      <PinApp />
+    </RendererErrorBoundary>
   </StrictMode>,
 );

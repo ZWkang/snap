@@ -41,6 +41,7 @@ import {
   type CaptureCommitResult,
   type CaptureItemSummary,
   type ExtractVideoFrameOptions,
+  type ImageBytesPayload,
   type OverlayPreparePayload,
   type PreviewChipAction,
   type PruneRecordingsOptions,
@@ -49,6 +50,10 @@ import {
   type RecordingToastPayload,
   type ScreenPermissionState,
   type StartRecordingSelectionOptions,
+  type StudioMediaDragVariant,
+  type StudioOpenItemPayload,
+  type StudioWindowMode,
+  type StudioWindowState,
   type VideoExportProgressPayload,
   type VideoExportRequest,
   type WindowSnapTarget,
@@ -78,7 +83,23 @@ import {
   type RecordingHost,
 } from "./recording/manager";
 import { FileRecordingPreferencesStore } from "./recording/preferences";
+import { installRuntimeDiagnostics } from "./runtime-log";
 import { CaptureLibraryStore } from "./storage";
+import {
+  canDecodeAsDragIconBuffer,
+  clampBoundsToWorkArea,
+  computeDefaultStandardBounds,
+  computeFloatingReviewBounds,
+  deferStandardBoundsRestoreState,
+  enterReviewBoundsState,
+  INITIAL_STUDIO_WINDOW_BOUNDS_STATE,
+  isSafeRevealCandidatePath,
+  normalizeStudioMediaVariant,
+  resolveExistingRegularFile,
+  resolveVideoMediaVariantPath,
+  restoreStandardBoundsState,
+  type StudioWindowBoundsState,
+} from "./studio-window-helpers";
 import { createAppTray, type AppTrayController } from "./tray";
 
 registerMediaSchemePrivileges();
@@ -100,6 +121,12 @@ const recordingHudWindow = new RecordingHudWindow();
 const nativeBridge = new MacOsNativeBridge();
 
 let studioWindow: BrowserWindow | null = null;
+let studioWindowBoundsState: StudioWindowBoundsState = INITIAL_STUDIO_WINDOW_BOUNDS_STATE;
+let studioWindowReady = false;
+let studioShouldShow = false;
+let studioRendererHydrated = false;
+let pendingStudioOpenItem: StudioOpenItemPayload | null = null;
+const trustedExternalSavedPaths = new Set<string>();
 let appTray: AppTrayController | null = null;
 let cachedAppDragIcon: Electron.NativeImage | null = null;
 let isQuitting = false;
@@ -113,6 +140,7 @@ const permissionGuideManager = new PermissionGuideManager({
   getPermissions: () => captureBackend.getPermissions(nativeBridge.isOcrAvailable()),
   nativeBridge,
   onHideStudio: () => {
+    studioShouldShow = false;
     if (studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()) {
       studioWindow.hide();
     }
@@ -198,6 +226,12 @@ const recordingHost: RecordingHost = {
   getDisplays: toRecordingDisplays,
   getCursorScreenPoint: () => screen.getCursorScreenPoint(),
   listWindows: () => nativeBridge.listWindows(process.pid),
+  findWindowById: (windowId) => nativeBridge.findWindowById(windowId),
+  cancelActiveStillCapture: () => {
+    if (sessionState.phase !== "idle") {
+      cancelActiveCapture(false);
+    }
+  },
   getScreenPermission: () => captureBackend.getPermissions(nativeBridge.isOcrAvailable()).screen,
   openScreenPermissionGuide: () => {
     permissionGuideManager.open("intro");
@@ -331,6 +365,10 @@ const recordingHost: RecordingHost = {
   openItemInStudio: (itemId) => {
     openItemInStudio(itemId);
   },
+  openRecordingReview: (itemId, preferredDisplayId) => {
+    openRecordingReviewInStudio(itemId, preferredDisplayId);
+  },
+  hideRecordingReview: () => hideStudioForRecording(),
   createPinForImageItem: (itemId) => createPinForItem(itemId),
   writePngToClipboard: (pngBuffer) => writePngToClipboard(pngBuffer),
   showSaveVideoDialog: async (defaultFileName, extension) => {
@@ -376,6 +414,14 @@ function registerCaptureEscapeShortcut(): void {
   if (captureEscapeRegistered) return;
   try {
     captureEscapeRegistered = globalShortcut.register("Escape", () => {
+      const recPhase = recordingManager.getStateSnapshot().phase;
+      if (recPhase === "selecting" || recPhase === "arranging" || recPhase === "countdown") {
+        return;
+      }
+      if (sessionState.phase !== "preparing" && sessionState.phase !== "selecting") {
+        unregisterCaptureEscapeShortcut();
+        return;
+      }
       cancelActiveCapture(true);
     });
   } catch {
@@ -443,6 +489,12 @@ function mapWindowsToDisplay(
         width,
         height,
       },
+      globalBounds: {
+        x: Math.round(target.bounds.x),
+        y: Math.round(target.bounds.y),
+        width: Math.round(target.bounds.width),
+        height: Math.round(target.bounds.height),
+      },
     });
   }
 
@@ -483,7 +535,22 @@ function getOrCreateStudioWindow(): BrowserWindow {
     },
   });
 
+  studioWindowReady = false;
+  studioRendererHydrated = false;
+
+  win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) {
+      studioRendererHydrated = false;
+    }
+  });
+
   win.once("ready-to-show", () => {
+    if (win.isDestroyed()) return;
+    studioWindowReady = true;
+    if (!studioShouldShow) return;
+    if (win.isMinimized()) {
+      win.restore();
+    }
     win.show();
     if (process.platform === "darwin") {
       app.focus({ steal: true });
@@ -492,15 +559,26 @@ function getOrCreateStudioWindow(): BrowserWindow {
   });
 
   win.on("close", (event) => {
+    studioShouldShow = false;
+    studioWindowBoundsState = deferStandardBoundsRestoreState(studioWindowBoundsState);
     win.setAlwaysOnTop(false);
+    if (process.platform === "darwin") {
+      win.setVisibleOnAllWorkspaces(false);
+    }
     if (!isQuitting && process.platform === "darwin") {
       event.preventDefault();
+      notifyStudioWindowMode(win, "standard");
       win.hide();
     }
   });
 
   win.on("closed", () => {
     studioWindow = null;
+    studioWindowReady = false;
+    studioShouldShow = false;
+    studioRendererHydrated = false;
+    pendingStudioOpenItem = null;
+    studioWindowBoundsState = INITIAL_STUDIO_WINDOW_BOUNDS_STATE;
   });
 
   const rendererUrl = process.env.ELECTRON_RENDERER_URL;
@@ -519,30 +597,248 @@ function getOrCreateStudioWindow(): BrowserWindow {
   return win;
 }
 
+function buildSafeDragIcon(iconBuffer: Buffer | null): Electron.NativeImage {
+  let baseIcon = canDecodeAsDragIconBuffer(iconBuffer)
+    ? nativeImage.createFromBuffer(Buffer.from(iconBuffer))
+    : nativeImage.createEmpty();
+  if (baseIcon.isEmpty()) {
+    baseIcon = getAppDragIcon();
+  }
+  return baseIcon.isEmpty() ? baseIcon : baseIcon.resize({ width: 96 });
+}
+
+function resolveDisplayForReview(preferredDisplayId?: number): Display {
+  if (preferredDisplayId !== undefined) {
+    const matched = screen.getAllDisplays().find((display) => display.id === preferredDisplayId);
+    if (matched) {
+      return matched;
+    }
+  }
+  return screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+}
+
+function restoreStandardStudioBounds(
+  win: BrowserWindow,
+  savedBounds: Electron.Rectangle | null,
+): void {
+  if (savedBounds) {
+    const matchedDisplay = screen.getDisplayMatching(savedBounds);
+    const visibleBounds = clampBoundsToWorkArea(savedBounds, matchedDisplay.workArea);
+    win.setBounds(visibleBounds, false);
+    return;
+  }
+  const workArea = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  win.setBounds(computeDefaultStandardBounds(workArea), false);
+}
+
+function notifyStudioWindowMode(win: BrowserWindow, mode: StudioWindowMode): void {
+  if (win.isDestroyed()) return;
+  if (studioRendererHydrated && !win.webContents.isLoading()) {
+    win.webContents.send(IPC_CHANNELS.studioWindowModeChanged, mode);
+  }
+}
+
+function exitReviewModeToStandard(win: BrowserWindow, restoreBounds: boolean): void {
+  const { nextState, shouldRestoreBounds, savedStandardBounds } =
+    restoreStandardBoundsState(studioWindowBoundsState);
+  studioWindowBoundsState = restoreBounds
+    ? nextState
+    : deferStandardBoundsRestoreState(studioWindowBoundsState);
+  win.setAlwaysOnTop(false);
+  if (process.platform === "darwin") {
+    win.setVisibleOnAllWorkspaces(false);
+  }
+  if (shouldRestoreBounds && restoreBounds) {
+    restoreStandardStudioBounds(win, savedStandardBounds);
+  }
+  notifyStudioWindowMode(win, "standard");
+}
+
 function showStudioWindow(): BrowserWindow {
   const win = getOrCreateStudioWindow();
-  if (win.isMinimized()) {
-    win.restore();
+  studioShouldShow = true;
+  if (
+    studioWindowBoundsState.mode === "review" ||
+    studioWindowBoundsState.pendingStandardBoundsRestore
+  ) {
+    exitReviewModeToStandard(win, true);
   }
-  win.show();
-  if (process.platform === "darwin") {
-    app.focus({ steal: true });
+  if (studioWindowReady) {
+    if (win.isMinimized()) {
+      win.restore();
+    }
+    win.show();
+    if (process.platform === "darwin") {
+      app.focus({ steal: true });
+    }
+    win.focus();
   }
-  win.focus();
   return win;
+}
+
+function sendStudioOpenItem(win: BrowserWindow, payload: StudioOpenItemPayload): void {
+  if (studioRendererHydrated && !win.webContents.isLoading()) {
+    pendingStudioOpenItem = null;
+    win.webContents.send(IPC_CHANNELS.studioOpenItem, payload);
+  } else {
+    pendingStudioOpenItem = payload;
+  }
 }
 
 function openItemInStudio(itemId: string): void {
   const win = showStudioWindow();
-  if (win.webContents.isLoading()) {
-    win.webContents.once("did-finish-load", () => {
-      if (!win.isDestroyed()) {
-        win.webContents.send(IPC_CHANNELS.studioOpenItem, itemId);
-      }
-    });
-  } else {
-    win.webContents.send(IPC_CHANNELS.studioOpenItem, itemId);
+  sendStudioOpenItem(win, { itemId, mode: "standard" });
+}
+
+function openRecordingReviewInStudio(itemId: string, preferredDisplayId?: number): void {
+  const win = getOrCreateStudioWindow();
+  const canCaptureStandard = !win.isMinimized() && !win.isFullScreen();
+  studioWindowBoundsState = enterReviewBoundsState(
+    studioWindowBoundsState,
+    canCaptureStandard ? win.getBounds() : null,
+    canCaptureStandard,
+  );
+  studioShouldShow = true;
+
+  if (win.isMinimized()) {
+    win.restore();
   }
+
+  const targetDisplay = resolveDisplayForReview(preferredDisplayId);
+  const reviewBounds = computeFloatingReviewBounds(targetDisplay.workArea);
+  const applyReviewLayout = (): void => {
+    if (win.isDestroyed() || studioWindowBoundsState.mode !== "review") return;
+    if (process.platform === "darwin") {
+      win.setVisibleOnAllWorkspaces(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true,
+      });
+      win.setAlwaysOnTop(true, "floating", 1);
+    } else {
+      win.setAlwaysOnTop(true);
+    }
+    win.setBounds(reviewBounds, false);
+  };
+
+  if (win.isFullScreen()) {
+    win.once("leave-full-screen", () => {
+      applyReviewLayout();
+    });
+    win.setFullScreen(false);
+  } else {
+    applyReviewLayout();
+  }
+
+  if (studioWindowReady) {
+    win.show();
+    if (process.platform === "darwin") {
+      app.focus({ steal: true });
+    }
+    win.focus();
+  }
+
+  notifyStudioWindowMode(win, "review");
+  sendStudioOpenItem(win, { itemId, mode: "review", collapseSidebar: true });
+}
+
+async function hideStudioWindowSafely(win: BrowserWindow): Promise<boolean> {
+  if (win.isDestroyed()) return false;
+  let waitedForFullscreenExit = false;
+  if (process.platform === "darwin" && win.isFullScreen()) {
+    waitedForFullscreenExit = true;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, 900);
+      win.once("leave-full-screen", done);
+      win.setFullScreen(false);
+    });
+  }
+  if (!win.isDestroyed() && win.isVisible()) {
+    win.hide();
+  }
+  return waitedForFullscreenExit;
+}
+
+async function hideStudioForRecording(): Promise<void> {
+  studioShouldShow = false;
+  if (!studioWindow || studioWindow.isDestroyed()) return;
+  const wasReview = studioWindowBoundsState.mode === "review";
+  if (wasReview) {
+    studioWindowBoundsState = deferStandardBoundsRestoreState(studioWindowBoundsState);
+    studioWindow.setAlwaysOnTop(false);
+    if (process.platform === "darwin") {
+      studioWindow.setVisibleOnAllWorkspaces(false);
+    }
+    notifyStudioWindowMode(studioWindow, "standard");
+  }
+  const waitedFullscreen = await hideStudioWindowSafely(studioWindow);
+  if (waitedFullscreen) {
+    await new Promise((resolve) => setTimeout(resolve, 90));
+  }
+}
+
+function dismissStudioReview(): void {
+  studioShouldShow = false;
+  if (!studioWindow || studioWindow.isDestroyed()) return;
+  studioWindowBoundsState = deferStandardBoundsRestoreState(studioWindowBoundsState);
+  studioWindow.setAlwaysOnTop(false);
+  if (process.platform === "darwin") {
+    studioWindow.setVisibleOnAllWorkspaces(false);
+  }
+  notifyStudioWindowMode(studioWindow, "standard");
+  studioWindow.hide();
+  if (process.platform === "darwin" && !hasAnyVisibleAppWindow()) {
+    app.hide();
+  }
+}
+
+function expandStudioToStandard(): void {
+  if (!studioWindow || studioWindow.isDestroyed()) return;
+  studioShouldShow = true;
+  exitReviewModeToStandard(studioWindow, true);
+  if (studioWindowReady) {
+    studioWindow.show();
+    studioWindow.focus();
+  }
+}
+
+async function resolveVideoItemMediaPath(
+  itemId: string,
+  item: CaptureItemSummary,
+  variant: StudioMediaDragVariant | undefined,
+): Promise<string | null> {
+  const [exportedLibraryPath, primaryPath] = await Promise.all([
+    variant === "exported"
+      ? libraryStore.resolveMediaFilePath(itemId, "exported")
+      : Promise.resolve(null),
+    libraryStore.getPrimaryMediaFilePath(itemId),
+  ]);
+  return resolveVideoMediaVariantPath({
+    variant,
+    latestExportedPath: recordingManager.getLatestExportedPath(itemId),
+    exportedLibraryPath,
+    savedPath: item.savedPath,
+    primaryPath,
+  });
+}
+
+function collectAllowedRevealPaths(): readonly string[] {
+  const allowed = new Set<string>(trustedExternalSavedPaths);
+  for (const item of libraryStore.listItems()) {
+    if (item.savedPath) {
+      allowed.add(item.savedPath);
+    }
+  }
+  for (const exportPath of recordingManager.getTrackedExportPaths()) {
+    allowed.add(exportPath);
+  }
+  return Array.from(allowed);
 }
 
 async function savePngWithDialog(
@@ -567,6 +863,7 @@ async function savePngWithDialog(
   }
 
   await writeFile(result.filePath, pngBuffer);
+  trustedExternalSavedPaths.add(result.filePath);
   return { savedPath: result.filePath, cancelled: false };
 }
 
@@ -697,10 +994,21 @@ async function startCapture(
     studioWindow &&
     !studioWindow.isDestroyed() &&
     studioWindow.isVisible() &&
-    studioWindow.isFocused()
+    (studioWindow.isFocused() || studioWindowBoundsState.mode === "review")
   ) {
-    restoreStudioAfterCapture = true;
-    studioWindow.hide();
+    if (studioWindowBoundsState.mode === "review") {
+      studioWindowBoundsState = deferStandardBoundsRestoreState(studioWindowBoundsState);
+      studioWindow.setAlwaysOnTop(false);
+      if (process.platform === "darwin") {
+        studioWindow.setVisibleOnAllWorkspaces(false);
+      }
+      notifyStudioWindowMode(studioWindow, "standard");
+      restoreStudioAfterCapture = false;
+    } else {
+      restoreStudioAfterCapture = true;
+    }
+    studioShouldShow = false;
+    await hideStudioWindowSafely(studioWindow);
     hidOwnWindow = true;
   }
   if (hidOwnWindow) {
@@ -716,7 +1024,9 @@ async function startCapture(
     ]);
 
     if (sessionState.sessionId !== sessionId || sessionState.phase !== "preparing") {
-      unregisterCaptureEscapeShortcut();
+      if (sessionState.sessionId === null) {
+        unregisterCaptureEscapeShortcut();
+      }
       return { ok: false, error: "已取消" };
     }
 
@@ -765,6 +1075,10 @@ async function startCapture(
       return {
         sessionId,
         displayId: frame.display.id,
+        displayOrigin: {
+          x: frame.display.bounds.x,
+          y: frame.display.bounds.y,
+        },
         width: frame.display.bounds.width,
         height: frame.display.bounds.height,
         scaleFactor: frame.display.scaleFactor,
@@ -789,22 +1103,31 @@ async function startCapture(
     });
 
     await overlayPool.prepareAndShow(payloads, focusedDisplay.id);
+    if (sessionState.sessionId !== sessionId || sessionState.phase !== "selecting") {
+      sessionFrameStore.clearSession(sessionId);
+      return { ok: false, error: "已取消" };
+    }
     return { ok: true };
   } catch (error) {
-    unregisterCaptureEscapeShortcut();
     const message = error instanceof Error ? error.message : "捕获屏幕失败";
     sessionFrameStore.clearSession(sessionId);
-    overlayPool.hideAll();
-    sessionState = transitionCaptureSession(sessionState, { type: "FAIL", message });
-    if (restoreStudioAfterCapture) {
-      restoreStudioAfterCapture = false;
-      showStudioWindow();
+    if (sessionState.sessionId === sessionId) {
+      unregisterCaptureEscapeShortcut();
+      overlayPool.hideAll();
+      sessionState = transitionCaptureSession(sessionState, { type: "FAIL", message });
+      if (restoreStudioAfterCapture) {
+        restoreStudioAfterCapture = false;
+        showStudioWindow();
+      }
     }
     return { ok: false, error: message };
   }
 }
 
 async function handleCommitCapture(request: CaptureCommitRequest): Promise<CaptureCommitResult> {
+  if (sessionState.sessionId !== request.sessionId || sessionState.phase !== "selecting") {
+    return { ok: false, action: request.action, error: "当前截屏会话已失效或已提交" };
+  }
   unregisterCaptureEscapeShortcut();
   sessionState = transitionCaptureSession(sessionState, { type: "BEGIN_EXPORT" });
   overlayPool.consumeSavedStillSessionId();
@@ -1005,10 +1328,49 @@ function registerIpcHandlers(): void {
     handleCommitCapture(request),
   );
 
+  ipcMain.on(IPC_CHANNELS.overlayMounted, (event) => {
+    overlayPool.notifyMounted(event.sender);
+  });
+
   ipcMain.on(
     IPC_CHANNELS.overlayFrameReady,
-    (_event, payload: { sessionId: string; displayId: number }) => {
+    (event, payload: { sessionId: string; displayId: number }) => {
+      if (!overlayPool.isOverlayWebContents(event.sender)) return;
       overlayPool.notifyFrameReady(payload.sessionId, payload.displayId);
+    },
+  );
+
+  ipcMain.on(
+    IPC_CHANNELS.overlayPrepareFailed,
+    (event, payload: { sessionId: string; displayId: number; error: string }) => {
+      if (!overlayPool.isOverlayWebContents(event.sender)) return;
+      overlayPool.notifyPrepareFailed(payload.sessionId, payload.displayId, payload.error);
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.overlayGetSessionFrame,
+    (event, sessionId: string, displayId: number): ImageBytesPayload | null => {
+      if (!overlayPool.isOverlayWebContents(event.sender)) return null;
+      const slotDisplayId = overlayPool.getSlotDisplayId(event.sender);
+      if (slotDisplayId === null || slotDisplayId !== displayId) return null;
+      if (overlayPool.getActiveSessionId() !== sessionId) return null;
+      const frame = sessionFrameStore.getSessionFrameByDisplay(sessionId, displayId);
+      if (!frame) return null;
+      return {
+        bytes: new Uint8Array(frame.buffer),
+        mimeType: frame.mimeType,
+      };
+    },
+  );
+
+  ipcMain.on(
+    IPC_CHANNELS.overlayClaimActiveDisplay,
+    (event, payload: { sessionId: string; displayId: number }) => {
+      if (!overlayPool.isOverlayWebContents(event.sender)) return;
+      const slotDisplayId = overlayPool.getSlotDisplayId(event.sender);
+      if (slotDisplayId === null || slotDisplayId !== payload.displayId) return;
+      overlayPool.clearSelectionsExcept(payload.sessionId, payload.displayId);
     },
   );
 
@@ -1067,6 +1429,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.recordingRestart, () => recordingManager.restart());
 
+  ipcMain.handle(IPC_CHANNELS.recordingRetakeLast, (_event, itemId?: string) =>
+    recordingManager.retakeLastTarget(itemId),
+  );
+
   ipcMain.handle(IPC_CHANNELS.recordingDiscard, (_event, force?: boolean) =>
     recordingManager.discard(Boolean(force)),
   );
@@ -1092,6 +1458,29 @@ function registerIpcHandlers(): void {
   // --- Studio & Library IPC handlers ---
   ipcMain.handle(IPC_CHANNELS.studioListRecent, (_event, query?: string) =>
     libraryStore.listItems(query),
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.studioReadItemImageBytes,
+    async (
+      event,
+      itemId: string,
+      variant: "raw" | "rendered" = "raw",
+    ): Promise<ImageBytesPayload | null> => {
+      if (!studioWindow || studioWindow.isDestroyed()) return null;
+      if (event.sender.id !== studioWindow.webContents.id) return null;
+      const item = libraryStore.getItem(itemId);
+      if (!item || isVideoAsset(item)) return null;
+      const safeVariant: "raw" | "rendered" = variant === "rendered" ? "rendered" : "raw";
+      const buffer =
+        (await libraryStore.readImageBuffer(itemId, safeVariant)) ??
+        (safeVariant === "raw" ? await libraryStore.readImageBuffer(itemId, "rendered") : null);
+      if (!buffer) return null;
+      return {
+        bytes: new Uint8Array(buffer),
+        mimeType: "image/png",
+      };
+    },
   );
 
   ipcMain.handle(IPC_CHANNELS.studioGetDocument, (_event, itemId: string) =>
@@ -1150,6 +1539,80 @@ function registerIpcHandlers(): void {
       recordingManager.extractVideoFrame(itemId, timeMs, options),
   );
 
+  ipcMain.handle(IPC_CHANNELS.studioGetVideoTimelinePreview, (_event, itemId: string) =>
+    recordingManager.getVideoTimelinePreview(itemId),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.studioGetWindowState, (): StudioWindowState => {
+    studioRendererHydrated = true;
+    const pendingOpenItem = pendingStudioOpenItem;
+    pendingStudioOpenItem = null;
+    return {
+      mode: studioWindowBoundsState.mode,
+      pendingOpenItem,
+    };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.studioDismissReview, () => {
+    dismissStudioReview();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.studioExpandStandard, () => {
+    expandStudioToStandard();
+  });
+
+  ipcMain.on(
+    IPC_CHANNELS.studioStartDrag,
+    (event, itemId: string, variant?: StudioMediaDragVariant) => {
+      const item = libraryStore.getItem(itemId);
+      if (!item) return;
+
+      if (isVideoAsset(item)) {
+        const normalizedVariant = normalizeStudioMediaVariant(variant);
+        void Promise.all([
+          resolveVideoItemMediaPath(itemId, item, normalizedVariant),
+          libraryStore.readPosterBuffer(itemId),
+        ]).then(([dragPath, posterBuffer]) => {
+          if (!dragPath || event.sender.isDestroyed()) return;
+          const icon = buildSafeDragIcon(posterBuffer);
+          if (icon.isEmpty() || event.sender.isDestroyed()) return;
+          event.sender.startDrag({ file: dragPath, icon });
+        });
+        return;
+      }
+
+      const filePath = libraryStore.getImageFilePath(itemId, "rendered");
+      if (!filePath) return;
+      void libraryStore.readImageBuffer(itemId, "rendered").then((buffer) => {
+        if (!buffer || event.sender.isDestroyed()) return;
+        const icon = buildSafeDragIcon(buffer);
+        if (icon.isEmpty()) return;
+        event.sender.startDrag({ file: filePath, icon });
+      });
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.studioRevealItem,
+    async (_event, itemId: string, variant?: StudioMediaDragVariant) => {
+      const item = libraryStore.getItem(itemId);
+      if (!item) return { ok: false };
+      const targetPath = isVideoAsset(item)
+        ? await resolveVideoItemMediaPath(
+            itemId,
+            item,
+            variant === undefined ? undefined : normalizeStudioMediaVariant(variant),
+          )
+        : await resolveExistingRegularFile([
+            item.savedPath,
+            libraryStore.getImageFilePath(itemId, "rendered"),
+          ]);
+      if (!targetPath) return { ok: false };
+      shell.showItemInFolder(targetPath);
+      return { ok: true };
+    },
+  );
+
   ipcMain.handle(IPC_CHANNELS.studioGetStorageStats, () => libraryStore.getStorageStats());
 
   ipcMain.handle(
@@ -1157,6 +1620,7 @@ function registerIpcHandlers(): void {
     async (_event, options?: PruneRecordingsOptions) => {
       const result = await libraryStore.pruneRecordings(options);
       if (result.removedCount > 0) {
+        recordingManager.pruneStaleCaches();
         notifyStudioHistoryChanged();
       }
       return { ok: true, ...result };
@@ -1187,8 +1651,10 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.studioDeleteItem, async (_event, itemId: string) => {
+    recordingManager.invalidateTimelinePreview(itemId);
     const ok = await libraryStore.deleteItem(itemId);
     if (ok) {
+      recordingManager.pruneStaleCaches();
       notifyStudioHistoryChanged();
     }
     return { ok };
@@ -1220,14 +1686,23 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.studioCopyPath,
-    async (_event, itemId: string, format: "path" | "markdown", pngBytes?: Uint8Array) => {
+    async (
+      _event,
+      itemId: string,
+      format: "path" | "markdown",
+      pngBytes?: Uint8Array,
+      variant?: StudioMediaDragVariant,
+    ) => {
       const item = libraryStore.getItem(itemId);
       if (!item) return { ok: false };
 
       if (isVideoAsset(item)) {
-        const mediaPath = await libraryStore.getPrimaryMediaFilePath(itemId);
-        if (!mediaPath) return { ok: false };
-        const targetPath = item.savedPath ?? mediaPath;
+        const targetPath = await resolveVideoItemMediaPath(
+          itemId,
+          item,
+          variant === undefined ? undefined : normalizeStudioMediaVariant(variant),
+        );
+        if (!targetPath) return { ok: false };
         const text = format === "markdown" ? `[snap](${targetPath})` : targetPath;
         await clipboard.writeText(text);
         return { ok: true, text };
@@ -1283,8 +1758,12 @@ function registerIpcHandlers(): void {
     },
   );
 
-  ipcMain.handle(IPC_CHANNELS.studioRevealPath, (_event, filePath: string) => {
-    if (filePath) {
+  ipcMain.handle(IPC_CHANNELS.studioRevealPath, async (_event, filePath: string) => {
+    const allowed = await isSafeRevealCandidatePath(filePath, {
+      libraryBaseDir: libraryStore.getBaseDir(),
+      allowedSavedPaths: collectAllowedRevealPaths(),
+    });
+    if (allowed) {
       shell.showItemInFolder(filePath);
     }
   });
@@ -1308,6 +1787,19 @@ function registerIpcHandlers(): void {
     recordingManager.refreshExclusions();
   });
 
+  ipcMain.handle(IPC_CHANNELS.pinCloseCurrent, (event) => {
+    pinManager.closeByWebContents(event.sender);
+    recordingManager.refreshExclusions();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.pinGetInitState, (event) =>
+    pinManager.getStateForWebContents(event.sender),
+  );
+
+  ipcMain.on(IPC_CHANNELS.pinMoveBy, (event, payload: { dx: number; dy: number }) => {
+    pinManager.movePinBy(event.sender, payload.dx, payload.dy);
+  });
+
   ipcMain.handle(IPC_CHANNELS.pinToggleAll, () => {
     pinManager.toggleAllVisibility();
   });
@@ -1315,6 +1807,8 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.pinEditInStudio, (_event, itemId: string) => {
     openItemInStudio(itemId);
   });
+
+  ipcMain.handle(IPC_CHANNELS.previewGetPayload, () => previewChipManager.getActivePayload());
 
   ipcMain.handle(IPC_CHANNELS.previewDismiss, () => {
     previewChipManager.dismiss();
@@ -1415,8 +1909,10 @@ function registerIpcHandlers(): void {
         return;
       }
       if (action === "delete") {
+        recordingManager.invalidateTimelinePreview(itemId);
         const removed = await libraryStore.deleteItem(itemId);
         if (removed) {
+          recordingManager.pruneStaleCaches();
           notifyStudioHistoryChanged();
         }
       }
@@ -1538,12 +2034,22 @@ function cleanupAllResources(): void {
   appTray = null;
 }
 
+installRuntimeDiagnostics();
 registerIpcHandlers();
 
 void app.whenReady().then(async () => {
   await Promise.all([libraryStore.init(), recordingManager.init()]);
   installMediaProtocol(sessionFrameStore, libraryStore);
-  overlayPool.init();
+  overlayPool.init({
+    onActiveDisplayTopologyChanged: () => {
+      if (sessionState.phase === "selecting") {
+        cancelActiveCapture(false);
+      }
+      if (recordingManager.getStateSnapshot().phase === "selecting") {
+        void recordingManager.handleDisplayTopologyChanged();
+      }
+    },
+  });
 
   // Strictly block unsolicited microphone access in renderer unless explicit mic test is active
   session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
@@ -1563,7 +2069,7 @@ void app.whenReady().then(async () => {
   } else if (hadPendingOnboarding || process.argv.includes("--resume-capture")) {
     permissionGuideManager.open("intro");
   } else {
-    getOrCreateStudioWindow();
+    showStudioWindow();
   }
 
   // Warm macOS Swift native helper in background so first window-snap & Vision OCR are instant
@@ -1590,6 +2096,10 @@ void app.whenReady().then(async () => {
     onCancelArranging: () => void recordingManager.cancelArranging(),
     onTogglePins: () => {
       pinManager.toggleAllVisibility();
+    },
+    onCloseAllPins: () => {
+      pinManager.closeAll();
+      recordingManager.refreshExclusions();
     },
     onTogglePinClickThrough: () => {
       pinManager.toggleActiveClickThrough();

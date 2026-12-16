@@ -7,6 +7,7 @@ import {
   type RecordingStateSnapshot,
   type RecordingToastPayload,
 } from "../../shared/ipc";
+import { clampHudRectToNearestDisplay } from "../studio-window-helpers";
 import { getWindowCgWindowId } from "./window-id";
 
 const ARRANGING_HUD_SIZE: Size = { width: 320, height: 44 };
@@ -53,28 +54,12 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
-function getVirtualDesktopBounds(): Rect {
+function getAllDisplayWorkAreas(): readonly Rect[] {
   const displays = screen.getAllDisplays();
   if (displays.length === 0) {
-    return { x: 0, y: 0, width: 1440, height: 900 };
+    return [{ x: 0, y: 0, width: 1440, height: 900 }];
   }
-  let minX = Number.POSITIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
-  for (const display of displays) {
-    const area = display.workArea;
-    if (area.x < minX) minX = area.x;
-    if (area.y < minY) minY = area.y;
-    if (area.x + area.width > maxX) maxX = area.x + area.width;
-    if (area.y + area.height > maxY) maxY = area.y + area.height;
-  }
-  return {
-    x: Math.round(minX),
-    y: Math.round(minY),
-    width: Math.max(1, Math.round(maxX - minX)),
-    height: Math.max(1, Math.round(maxY - minY)),
-  };
+  return displays.map((d) => d.workArea);
 }
 
 function computeTopRightBounds(size: Size, workArea: Rect): Rect {
@@ -200,16 +185,23 @@ export class RecordingHudWindow {
     if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
     if (!this.window || this.window.isDestroyed() || this.mode === "hidden") return;
 
-    const desktop = getVirtualDesktopBounds();
     const width = this.currentBounds.width;
     const height = this.currentBounds.height;
-    const minX = desktop.x - Math.floor(width * 0.5);
-    const maxX = desktop.x + desktop.width - Math.ceil(width * 0.5);
-    const minY = desktop.y;
-    const maxY = desktop.y + desktop.height - Math.min(height, 36);
-
-    const nextX = Math.round(clamp(this.currentBounds.x + dx, minX, Math.max(minX, maxX)));
-    const nextY = Math.round(clamp(this.currentBounds.y + dy, minY, Math.max(minY, maxY)));
+    const clamped = clampHudRectToNearestDisplay(
+      {
+        x: Math.round(this.currentBounds.x + dx),
+        y: Math.round(this.currentBounds.y + dy),
+        width,
+        height,
+      },
+      getAllDisplayWorkAreas(),
+      {
+        allowHorizontalHalfBleed: true,
+        minVisibleHeight: 36,
+      },
+    );
+    const nextX = clamped.x;
+    const nextY = clamped.y;
     const deltaX = nextX - this.currentBounds.x;
     const deltaY = nextY - this.currentBounds.y;
 
@@ -322,25 +314,15 @@ export class RecordingHudWindow {
     keepUserAnchor: boolean,
   ): Rect {
     if (keepUserAnchor) {
-      // Keep the top-right anchor stable when collapsing/expanding after a user drag
+      // Keep the top-right anchor stable when collapsing/expanding after a user drag,
+      // clamped strictly against the actual nearest display's workArea.
       const rightEdge = this.baseBounds.x + this.baseBounds.width;
       const candidateX = Math.round(rightEdge - size.width);
-      const desktop = getVirtualDesktopBounds();
-      const x = Math.round(
-        clamp(
-          candidateX,
-          desktop.x + EDGE_MARGIN_PX,
-          desktop.x + desktop.width - size.width - EDGE_MARGIN_PX,
-        ),
+      return clampHudRectToNearestDisplay(
+        { x: candidateX, y: this.baseBounds.y, width: size.width, height: size.height },
+        getAllDisplayWorkAreas(),
+        { margin: EDGE_MARGIN_PX },
       );
-      const y = Math.round(
-        clamp(
-          this.baseBounds.y,
-          desktop.y + EDGE_MARGIN_PX,
-          desktop.y + desktop.height - size.height - EDGE_MARGIN_PX,
-        ),
-      );
-      return { x, y, width: size.width, height: size.height };
     }
 
     if (

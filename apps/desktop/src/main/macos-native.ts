@@ -76,6 +76,7 @@ func emitJson<T: Encodable>(_ value: T) {
 
 func handleWindows(args: [String]) {
   var excludePid: Int32? = nil
+  var targetWindowId: UInt32? = nil
   var idx = 0
   while idx < args.count {
     if args[idx] == "--exclude-pid", idx + 1 < args.count {
@@ -83,7 +84,49 @@ func handleWindows(args: [String]) {
       idx += 2
       continue
     }
+    if args[idx] == "--window-id", idx + 1 < args.count {
+      targetWindowId = UInt32(args[idx + 1])
+      idx += 2
+      continue
+    }
     idx += 1
+  }
+
+  if let wid = targetWindowId {
+    guard wid > 0,
+          let rawList = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(wid)) as? [[String: Any]],
+          let info = rawList.first
+    else {
+      emitJson([WindowTargetPayload]())
+      return
+    }
+    let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+    guard layer == 0,
+          let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+          let rect = CGRect(dictionaryRepresentation: boundsDict),
+          rect.width >= 16.0,
+          rect.height >= 16.0
+    else {
+      emitJson([WindowTargetPayload]())
+      return
+    }
+    let resolvedId = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? Int(wid)
+    let appName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+    let title = (info[kCGWindowName as String] as? String) ?? ""
+    emitJson([
+      WindowTargetPayload(
+        windowId: resolvedId,
+        appName: appName,
+        title: title,
+        bounds: RectPayload(
+          x: Double(rect.origin.x),
+          y: Double(rect.origin.y),
+          width: Double(rect.size.width),
+          height: Double(rect.size.height)
+        )
+      )
+    ])
+    return
   }
 
   let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
@@ -583,6 +626,39 @@ export class MacOsNativeBridge {
       return parseWindowTargets(parsed);
     } catch {
       return [];
+    }
+  }
+
+  /**
+   * Probes whether a single window ID still exists across all macOS Spaces.
+   * Returns `WindowSnapTarget` when found, `null` when confirmed closed,
+   * or `undefined` when the native helper is unavailable or timed out.
+   */
+  async findWindowById(windowId: number): Promise<WindowSnapTarget | null | undefined> {
+    if (process.platform !== "darwin") {
+      return undefined;
+    }
+    if (!Number.isSafeInteger(windowId) || windowId <= 0) {
+      return null;
+    }
+    if (
+      this.getPrecompiledBinaryPath() === null &&
+      !this.ready &&
+      !existsSync(this.getLegacyBinaryPath())
+    ) {
+      return undefined;
+    }
+    try {
+      const stdout = await this.execHelper(
+        ["windows", "--window-id", String(Math.round(windowId))],
+        WINDOWS_TIMEOUT_MS,
+      );
+      if (stdout === null) return undefined;
+      const parsed: unknown = JSON.parse(stdout);
+      const targets = parseWindowTargets(parsed);
+      return targets.find((item) => item.windowId === windowId) ?? null;
+    } catch {
+      return undefined;
     }
   }
 

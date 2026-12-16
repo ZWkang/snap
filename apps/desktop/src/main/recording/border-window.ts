@@ -104,6 +104,7 @@ export class RecordingBorderWindow {
       y: initialBounds.y,
       width: initialBounds.width,
       height: initialBounds.height,
+      ...(process.platform === "darwin" ? { type: "panel" as const } : {}),
       frame: false,
       transparent: true,
       backgroundColor: "#00000000",

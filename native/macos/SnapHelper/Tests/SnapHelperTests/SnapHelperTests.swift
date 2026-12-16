@@ -1051,4 +1051,436 @@ final class SnapHelperTests: XCTestCase {
     }
     return pixelBuffer
   }
+
+  // MARK: - 14. Timeline Preview (Filmstrip Thumbnails + Audio Waveform Peaks)
+
+  func testTimelinePreviewFilmstripAndWaveform() async throws {
+    let mp4URL = tempDir.appendingPathComponent("timeline-sample.mp4")
+    try await generateSyntheticFragmentedMp4(
+      at: mp4URL,
+      width: 320,
+      height: 180,
+      fps: 30,
+      durationSeconds: 1.5
+    )
+
+    let preview = try await TimelinePreviewCommand.generate(
+      videoPath: mp4URL.path,
+      frameCount: 6,
+      peakCount: 24,
+      thumbWidth: 120
+    )
+
+    XCTAssertTrue(preview.ok)
+    XCTAssertGreaterThanOrEqual(preview.durationMs, 1_300)
+    XCTAssertTrue(preview.hasAudio)
+    XCTAssertEqual(preview.thumbnails.count, 6)
+    for thumb in preview.thumbnails {
+      XCTAssertTrue(thumb.dataUrl.hasPrefix("data:image/jpeg;base64,"))
+      XCTAssertGreaterThan(thumb.dataUrl.count, 100)
+    }
+    XCTAssertEqual(preview.waveformPeaks.count, 24)
+    XCTAssertTrue(preview.waveformPeaks.contains { $0 > 0.2 }, "Expected non-zero audio peaks from 440Hz sine")
+    for peak in preview.waveformPeaks {
+      XCTAssertGreaterThanOrEqual(peak, 0.0)
+      XCTAssertLessThanOrEqual(peak, 1.0)
+    }
+  }
+
+  func testTimelinePreviewVideoOnlyWithoutAudioTrack() async throws {
+    let mp4URL = tempDir.appendingPathComponent("timeline-video-only.mp4")
+    try await generateSyntheticMp4Custom(
+      at: mp4URL,
+      width: 320,
+      height: 180,
+      fps: 30,
+      durationSeconds: 3.5,
+      includeAudio: false,
+      silentAudio: false
+    )
+
+    let preview = try await TimelinePreviewCommand.generate(
+      videoPath: mp4URL.path,
+      frameCount: 8,
+      peakCount: 32,
+      thumbWidth: 160
+    )
+
+    XCTAssertTrue(preview.ok)
+    XCTAssertFalse(preview.hasAudio)
+    XCTAssertTrue(preview.waveformPeaks.isEmpty)
+    XCTAssertEqual(preview.thumbnails.count, 8)
+    for thumb in preview.thumbnails {
+      XCTAssertTrue(thumb.dataUrl.hasPrefix("data:image/jpeg;base64,"))
+    }
+  }
+
+  func testTimelinePreviewSilentAudioTrackHasZeroPeaks() async throws {
+    let mp4URL = tempDir.appendingPathComponent("timeline-silent-audio.mp4")
+    try await generateSyntheticMp4Custom(
+      at: mp4URL,
+      width: 320,
+      height: 180,
+      fps: 30,
+      durationSeconds: 3.2,
+      includeAudio: true,
+      silentAudio: true
+    )
+
+    let preview = try await TimelinePreviewCommand.generate(
+      videoPath: mp4URL.path,
+      frameCount: 6,
+      peakCount: 40,
+      thumbWidth: 120
+    )
+
+    XCTAssertTrue(preview.ok)
+    XCTAssertTrue(preview.hasAudio)
+    XCTAssertEqual(preview.waveformPeaks.count, 40)
+    XCTAssertEqual(preview.thumbnails.count, 6)
+    for peak in preview.waveformPeaks {
+      XCTAssertFalse(peak.isNaN)
+      XCTAssertEqual(peak, 0.0, accuracy: 1e-6)
+    }
+  }
+
+  func testTimelinePreviewMissingAndCorruptFilesThrow() async throws {
+    let missingPath = tempDir.appendingPathComponent("does-not-exist.mp4").path
+    do {
+      _ = try await TimelinePreviewCommand.generate(videoPath: missingPath)
+      XCTFail("Expected TimelinePreviewError.fileNotFound")
+    } catch let err as TimelinePreviewError {
+      switch err {
+      case let .fileNotFound(path):
+        XCTAssertEqual(path, missingPath)
+      }
+    }
+
+    let corruptURL = tempDir.appendingPathComponent("corrupt.mp4")
+    try Data([0x00, 0x01, 0x02, 0x03]).write(to: corruptURL)
+    do {
+      _ = try await TimelinePreviewCommand.generate(videoPath: corruptURL.path)
+      XCTFail("Expected corrupt file to fail loading")
+    } catch {
+      // Expected failure on unreadable/corrupt container
+    }
+  }
+
+  func testTimelinePreviewParameterClampingAndShortVideoNarrowing() async throws {
+    let longEnoughURL = tempDir.appendingPathComponent("timeline-clamp.mp4")
+    try await generateSyntheticMp4Custom(
+      at: longEnoughURL,
+      width: 640,
+      height: 360,
+      fps: 30,
+      durationSeconds: 3.5,
+      includeAudio: true,
+      silentAudio: false
+    )
+
+    // Upper clamp: frameCount <= 24, peakCount <= 200, thumbWidth <= 360
+    let upper = try await TimelinePreviewCommand.generate(
+      videoPath: longEnoughURL.path,
+      frameCount: 100,
+      peakCount: 500,
+      thumbWidth: 9999
+    )
+    XCTAssertTrue(upper.ok)
+    XCTAssertEqual(upper.thumbnails.count, 24)
+    XCTAssertEqual(upper.waveformPeaks.count, 200)
+    if let firstThumb = upper.thumbnails.first, let dims = decodeDataUrlImageSize(firstThumb.dataUrl) {
+      XCTAssertLessThanOrEqual(dims.width, 360)
+      XCTAssertGreaterThanOrEqual(dims.width, 350)
+    } else {
+      XCTFail("Expected decodable JPEG thumbnail for upper clamp")
+    }
+
+    // Lower clamp: frameCount >= 1, peakCount >= 8, thumbWidth >= 64
+    let lower = try await TimelinePreviewCommand.generate(
+      videoPath: longEnoughURL.path,
+      frameCount: -5,
+      peakCount: 1,
+      thumbWidth: 10
+    )
+    XCTAssertTrue(lower.ok)
+    XCTAssertEqual(lower.thumbnails.count, 1)
+    XCTAssertEqual(lower.waveformPeaks.count, 8)
+    if let firstThumb = lower.thumbnails.first, let dims = decodeDataUrlImageSize(firstThumb.dataUrl) {
+      XCTAssertEqual(dims.width, 64)
+    } else {
+      XCTFail("Expected decodable JPEG thumbnail for lower clamp")
+    }
+
+    // Very short clip (~0.1s) narrows thumbnail count instead of decoding 12 identical frames
+    let tinyURL = tempDir.appendingPathComponent("timeline-tiny.mp4")
+    try await generateSyntheticMp4Custom(
+      at: tinyURL,
+      width: 320,
+      height: 180,
+      fps: 30,
+      durationSeconds: 0.1,
+      includeAudio: false,
+      silentAudio: false
+    )
+    let tiny = try await TimelinePreviewCommand.generate(
+      videoPath: tinyURL.path,
+      frameCount: 12,
+      peakCount: 20,
+      thumbWidth: 120
+    )
+    XCTAssertTrue(tiny.ok)
+    XCTAssertEqual(tiny.thumbnails.count, 1)
+  }
+
+  private func decodeDataUrlImageSize(_ dataUrl: String) -> (width: Int, height: Int)? {
+    let prefix = "data:image/jpeg;base64,"
+    guard dataUrl.hasPrefix(prefix) else { return nil }
+    let b64 = String(dataUrl.dropFirst(prefix.count))
+    guard let data = Data(base64Encoded: b64),
+          let src = CGImageSourceCreateWithData(data as CFData, nil),
+          let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+    else {
+      return nil
+    }
+    return (cgImg.width, cgImg.height)
+  }
+
+  private func generateSyntheticMp4Custom(
+    at url: URL,
+    width: Int,
+    height: Int,
+    fps: Int,
+    durationSeconds: Double,
+    includeAudio: Bool,
+    silentAudio: Bool
+  ) async throws {
+    let sink = try FragmentedMp4FileSink(outputURL: url)
+    let writer = AVAssetWriter(contentType: .mpeg4Movie)
+    writer.outputFileTypeProfile = .mpeg4AppleHLS
+    writer.preferredOutputSegmentInterval = CMTime(seconds: 0.5, preferredTimescale: 600)
+    writer.initialSegmentStartTime = .zero
+    writer.delegate = sink
+
+    let videoSettings = EncodingMath.videoOutputSettings(
+      width: width,
+      height: height,
+      fps: fps,
+      bitrate: 1_500_000
+    )
+    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+    videoInput.expectsMediaDataInRealTime = false
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+      assetWriterInput: videoInput,
+      sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: width,
+        kCVPixelBufferHeightKey as String: height,
+      ]
+    )
+    writer.add(videoInput)
+
+    let audioInput: AVAssetWriterInput?
+    if includeAudio {
+      let input = AVAssetWriterInput(
+        mediaType: .audio,
+        outputSettings: EncodingMath.audioOutputSettings(bitrate: 128_000)
+      )
+      input.expectsMediaDataInRealTime = false
+      writer.add(input)
+      audioInput = input
+    } else {
+      audioInput = nil
+    }
+
+    XCTAssertTrue(writer.startWriting())
+    writer.startSession(atSourceTime: .zero)
+
+    let solidPB = try makeSolidBGRA(width: width, height: height, b: 180, g: 120, r: 40)
+    let totalFrames = max(1, Int((durationSeconds * Double(fps)).rounded()))
+    let sampleRate = 48_000
+    let chunkFrames = 960
+    let totalAudioFrames = max(chunkFrames, Int(durationSeconds * Double(sampleRate)))
+
+    struct UncheckedBox<T>: @unchecked Sendable { let value: T }
+    let vInBox = UncheckedBox(value: videoInput)
+    let adaptorBox = UncheckedBox(value: adaptor)
+    let pbBox = UncheckedBox(value: solidPB)
+
+    let group = DispatchGroup()
+    let vQueue = DispatchQueue(label: "com.snap.test.synth.custom.video")
+    var frameIdx = 0
+    var videoDone = false
+    group.enter()
+    videoInput.requestMediaDataWhenReady(on: vQueue) {
+      guard !videoDone else { return }
+      let vIn = vInBox.value
+      let ad = adaptorBox.value
+      while vIn.isReadyForMoreMediaData && frameIdx < totalFrames {
+        let pts = CMTime(value: CMTimeValue(frameIdx), timescale: CMTimeScale(fps))
+        _ = ad.append(pbBox.value, withPresentationTime: pts)
+        frameIdx += 1
+      }
+      if frameIdx >= totalFrames {
+        videoDone = true
+        vIn.markAsFinished()
+        group.leave()
+      }
+    }
+
+    if let audioInput {
+      var asbd = AudioStreamBasicDescription(
+        mSampleRate: Double(sampleRate),
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+        mBytesPerPacket: 8,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: 8,
+        mChannelsPerFrame: 2,
+        mBitsPerChannel: 32,
+        mReserved: 0
+      )
+      var formatDesc: CMAudioFormatDescription?
+      CMAudioFormatDescriptionCreate(
+        allocator: kCFAllocatorDefault,
+        asbd: &asbd,
+        layoutSize: 0,
+        layout: nil,
+        magicCookieSize: 0,
+        magicCookie: nil,
+        extensions: nil,
+        formatDescriptionOut: &formatDesc
+      )
+      guard let audioDesc = formatDesc else {
+        XCTFail("Failed to create audio format description")
+        return
+      }
+
+      let aInBox = UncheckedBox(value: audioInput)
+      let audioDescBox = UncheckedBox(value: audioDesc)
+      let aQueue = DispatchQueue(label: "com.snap.test.synth.custom.audio")
+      var writtenFrames = 0
+      var audioDone = false
+      group.enter()
+      audioInput.requestMediaDataWhenReady(on: aQueue) {
+        guard !audioDone else { return }
+        let aIn = aInBox.value
+        let desc = audioDescBox.value
+        while aIn.isReadyForMoreMediaData && writtenFrames < totalAudioFrames {
+          let count = min(chunkFrames, totalAudioFrames - writtenFrames)
+          var samples = [Float](repeating: 0, count: count * 2)
+          if !silentAudio {
+            for i in 0..<count {
+              let phase = 2.0 * Double.pi * 440.0 * Double(writtenFrames + i) / Double(sampleRate)
+              let v = Float(sin(phase) * 0.35)
+              samples[i * 2] = v
+              samples[i * 2 + 1] = v
+            }
+          }
+          let byteCount = samples.count * MemoryLayout<Float>.size
+          var blockBuf: CMBlockBuffer?
+          CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: 0,
+            blockBufferOut: &blockBuf
+          )
+          guard let block = blockBuf else { break }
+          samples.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+              CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+            }
+          }
+          var sbuf: CMSampleBuffer?
+          let pts = CMTime(value: CMTimeValue(writtenFrames), timescale: CMTimeScale(sampleRate))
+          CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: desc,
+            sampleCount: count,
+            presentationTimeStamp: pts,
+            packetDescriptions: nil,
+            sampleBufferOut: &sbuf
+          )
+          if let sbuf {
+            _ = aIn.append(sbuf)
+          }
+          writtenFrames += count
+        }
+        if writtenFrames >= totalAudioFrames {
+          audioDone = true
+          aIn.markAsFinished()
+          group.leave()
+        }
+      }
+    }
+
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+        continuation.resume()
+      }
+    }
+
+    await writer.finishWriting()
+    sink.close()
+    XCTAssertEqual(writer.status, .completed, "Writer failed: \(writer.error?.localizedDescription ?? "none")")
+  }
+
+  // MARK: - 7. Multi-Display Space-Change Filter & Cross-Space Window Probe CLI Parsing
+
+  func testSpaceChangeFilterSuppressesOtherDisplaySpaceSwitches() {
+    // Single display always emits space-changed
+    XCTAssertTrue(
+      SpaceChangeFilter.shouldEmitSpaceChanged(
+        displayCount: 1,
+        previousVisibleWindows: [101, 102],
+        currentVisibleWindows: [101, 102]
+      )
+    )
+
+    // Multi-display with identical non-empty visible windows on recorded display -> another display switched Spaces
+    XCTAssertFalse(
+      SpaceChangeFilter.shouldEmitSpaceChanged(
+        displayCount: 2,
+        previousVisibleWindows: [101, 102],
+        currentVisibleWindows: [101, 102]
+      )
+    )
+
+    // Multi-display where recorded display's visible window set changed -> emit space-changed
+    XCTAssertTrue(
+      SpaceChangeFilter.shouldEmitSpaceChanged(
+        displayCount: 2,
+        previousVisibleWindows: [101, 102],
+        currentVisibleWindows: [201, 202]
+      )
+    )
+
+    // Multi-display with empty desktop or unavailable snapshot -> conservative emit
+    XCTAssertTrue(
+      SpaceChangeFilter.shouldEmitSpaceChanged(
+        displayCount: 2,
+        previousVisibleWindows: [],
+        currentVisibleWindows: []
+      )
+    )
+    XCTAssertTrue(
+      SpaceChangeFilter.shouldEmitSpaceChanged(
+        displayCount: 2,
+        previousVisibleWindows: nil,
+        currentVisibleWindows: [101]
+      )
+    )
+  }
+
+  func testWindowsCommandParseWindowId() {
+    XCTAssertEqual(WindowsCommand.parseWindowId(args: ["--window-id", "42819"]), 42819)
+    XCTAssertEqual(WindowsCommand.parseWindowId(args: ["--exclude-pid", "99", "--window-id", "7"]), 7)
+    XCTAssertNil(WindowsCommand.parseWindowId(args: ["--exclude-pid", "99"]))
+    XCTAssertNil(WindowsCommand.parseWindowId(args: ["--window-id", "not-a-number"]))
+  }
 }

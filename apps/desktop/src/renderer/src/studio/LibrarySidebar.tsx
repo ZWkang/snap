@@ -223,7 +223,7 @@ export function LibrarySidebar({
           <Input
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="搜索应用、文字或格式..."
+            placeholder="搜索应用、文字或格式…"
             aria-label="搜索捕获库"
             className="h-7 bg-background pr-7 pl-7 text-xs"
           />

@@ -113,12 +113,15 @@ export function PreviewChipApp() {
     [clearHoverTimer, payload],
   );
 
-  // Listen for preview chip payloads and live export progress updates from main process
+  // Listen for preview chip payloads and pull active payload on mount to prevent did-finish-load race
   useEffect(() => {
     const desktop = window.desktop;
     if (!desktop) return;
 
-    const unsubShow = desktop.preview.onShow((nextPayload) => {
+    let cancelled = false;
+    let receivedLiveShow = false;
+
+    const applyPayload = (nextPayload: PreviewChipPayload) => {
       clearHoverTimer();
       pausedRef.current = false;
       dismissedRef.current = false;
@@ -129,6 +132,11 @@ export function PreviewChipApp() {
       setCopiedPathFlash(false);
       setPayload(nextPayload);
       setShowRevision((prev) => prev + 1);
+    };
+
+    const unsubShow = desktop.preview.onShow((nextPayload) => {
+      receivedLiveShow = true;
+      applyPayload(nextPayload);
     });
 
     const unsubProgress = desktop.studio.onExportProgress((event) => {
@@ -139,7 +147,19 @@ export function PreviewChipApp() {
       }
     });
 
+    void desktop.preview
+      .getPayload()
+      .then((initialPayload) => {
+        if (!cancelled && !receivedLiveShow && initialPayload) {
+          applyPayload(initialPayload);
+        }
+      })
+      .catch(() => {
+        // Ignore if preview pull is unavailable in browser preview
+      });
+
     return () => {
+      cancelled = true;
       unsubShow();
       unsubProgress();
       clearHoverTimer();
@@ -319,6 +339,11 @@ export function PreviewChipApp() {
               role="button"
               tabIndex={0}
               draggable
+              aria-label={
+                isVideo
+                  ? "打开 Studio 轻剪辑或按住拖拽分享录屏"
+                  : "打开 Studio 编辑或按住拖拽分享截图"
+              }
               title={
                 isVideo
                   ? `${HONEST_VIDEO_DELIVERY_TOOLTIP}（点击进 Studio 轻剪辑）`
@@ -329,7 +354,7 @@ export function PreviewChipApp() {
               onKeyDown={handleThumbKeyDown}
               onPointerEnter={handleThumbPointerEnter}
               onPointerLeave={handleThumbPointerLeave}
-              className="relative flex h-[104px] w-full cursor-grab items-center justify-center overflow-hidden rounded-sm border border-border bg-background active:cursor-grabbing"
+              className="relative flex h-[104px] w-full cursor-grab items-center justify-center overflow-hidden rounded-sm border border-border bg-background outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing"
             >
               {isVideo && hoverPreviewActive && !videoPlaybackError ? (
                 isGif ? (

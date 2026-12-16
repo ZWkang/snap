@@ -4,6 +4,7 @@ import type {
   AudioDevicesSnapshot,
   NativeRecordingPermissions,
   OcrResult,
+  VideoTimelinePreview,
   WindowSnapTarget,
 } from "../../shared/ipc";
 
@@ -217,6 +218,14 @@ export interface RecordingBackend {
     outputPngPath: string,
   ): Promise<ExtractFrameHelperResult>;
   copyFileToClipboard(filePath: string): Promise<ClipboardFileHelperResult>;
+  getTimelinePreview?(
+    videoPath: string,
+    options?: {
+      readonly frameCount?: number;
+      readonly peakCount?: number;
+      readonly thumbWidth?: number;
+    },
+  ): Promise<VideoTimelinePreview>;
   listWindows?(excludePid?: number): Promise<readonly WindowSnapTarget[]>;
   recognizeOcr?(imagePath: string): Promise<OcrResult>;
 }

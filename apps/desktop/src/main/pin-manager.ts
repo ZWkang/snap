@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { Rect } from "@snap/core";
-import { app, BrowserWindow, screen, type Rectangle } from "electron";
+import { app, BrowserWindow, screen, type Rectangle, type WebContents } from "electron";
 import { IPC_CHANNELS, type PinWindowState } from "../shared/ipc";
 import { collectCgWindowIds } from "./recording/window-id";
 
@@ -221,6 +221,7 @@ export class PinManager {
       maximizable: false,
       fullscreenable: false,
       skipTaskbar: true,
+      acceptFirstMouse: true,
       show: false,
       webPreferences: {
         preload: fileURLToPath(new URL("../preload/index.cjs", import.meta.url)),
@@ -392,6 +393,60 @@ export class PinManager {
     }
   }
 
+  getStateForWebContents(sender: WebContents): PinWindowState | null {
+    const entry = this.findEntryByWebContents(sender);
+    if (!entry || entry.window.isDestroyed()) return null;
+    entry.loaded = true;
+    if (!entry.shown) {
+      entry.shown = true;
+      entry.window.show();
+    }
+    return entry.state;
+  }
+
+  movePinBy(sender: WebContents, dx: number, dy: number): void {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    const entry = this.findEntryByWebContents(sender);
+    if (!entry || entry.window.isDestroyed()) return;
+    const win = entry.window;
+    const bounds = win.getBounds();
+    const nextX = Math.round(bounds.x + dx);
+    const nextY = Math.round(bounds.y + dy);
+    if (nextX === bounds.x && nextY === bounds.y) return;
+
+    entry.resizingProgrammatically = true;
+    try {
+      win.setBounds({ x: nextX, y: nextY, width: bounds.width, height: bounds.height }, false);
+    } finally {
+      entry.resizingProgrammatically = false;
+    }
+    this.touchPin(entry.pinId);
+  }
+
+  closeByWebContents(sender: WebContents): void {
+    const entry = this.findEntryByWebContents(sender);
+    if (entry) {
+      this.closePin(entry.pinId);
+      return;
+    }
+    const win = BrowserWindow.fromWebContents(sender);
+    if (win && !win.isDestroyed()) {
+      win.close();
+    }
+  }
+
+  closeAll(): void {
+    const entries = [...this.pins.values()];
+    this.pins.clear();
+    this.creationOrder.length = 0;
+    this.mruOrder.length = 0;
+    for (const entry of entries) {
+      if (!entry.window.isDestroyed()) {
+        entry.window.close();
+      }
+    }
+  }
+
   toggleAllVisibility(): void {
     const activeEntries: PinEntry[] = [];
     for (const entry of this.pins.values()) {
@@ -448,6 +503,15 @@ export class PinManager {
     this.pins.clear();
     this.creationOrder.length = 0;
     this.mruOrder.length = 0;
+  }
+
+  private findEntryByWebContents(sender: WebContents): PinEntry | null {
+    for (const entry of this.pins.values()) {
+      if (!entry.window.isDestroyed() && entry.window.webContents.id === sender.id) {
+        return entry;
+      }
+    }
+    return null;
   }
 
   private findActivePinId(): string | null {

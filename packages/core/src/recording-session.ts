@@ -18,6 +18,7 @@ export type RecordingPauseReason = "user" | "space-changed";
 export interface RecordingRegionTarget {
   readonly kind: "region";
   readonly displayId: number;
+  /** Display-local logical coordinates relative to `display.bounds.{x,y}`. */
   readonly localRect: Rect;
   readonly scaleFactor: number;
 }
@@ -27,6 +28,7 @@ export interface RecordingWindowTarget {
   readonly windowId: number;
   readonly displayId: number;
   readonly scaleFactor: number;
+  /** Global logical screen coordinates (unclamped across displays). */
   readonly bounds?: Rect;
   readonly appName?: string;
   readonly windowTitle?: string;
@@ -36,6 +38,7 @@ export interface RecordingFullscreenTarget {
   readonly kind: "fullscreen";
   readonly displayId: number;
   readonly scaleFactor: number;
+  /** Global logical display bounds (`display.bounds`). */
   readonly bounds?: Rect;
 }
 
@@ -335,7 +338,7 @@ export function transitionRecordingSession(
       if (state.phase !== "arranging") {
         return state;
       }
-      return toIdleState(state, state.pendingSelection ?? state.target ?? state.lastSelection);
+      return toIdleState(state, state.lastSelection);
     }
 
     case "REVERT_TO_STILL": {
@@ -614,16 +617,31 @@ export function transitionRecordingSession(
       if (state.phase === "idle") {
         return state;
       }
-      return toIdleState(state, state.target ?? state.pendingSelection ?? state.lastSelection);
+      const hadStartedRecording =
+        state.phase === "countdown" ||
+        state.phase === "recording" ||
+        state.phase === "paused" ||
+        state.phase === "finalizing";
+      return toIdleState(
+        state,
+        hadStartedRecording ? (state.target ?? state.lastSelection) : state.lastSelection,
+      );
     }
 
     case "FAIL": {
+      const hadStartedRecording =
+        state.phase === "countdown" ||
+        state.phase === "recording" ||
+        state.phase === "paused" ||
+        state.phase === "finalizing";
       return {
         ...state,
         phase: "failed",
         sessionId: null,
         pendingSelection: null,
-        lastSelection: state.target ?? state.pendingSelection ?? state.lastSelection,
+        lastSelection: hadStartedRecording
+          ? (state.target ?? state.lastSelection)
+          : state.lastSelection,
         countdownRemaining: 0,
         bridgedFromFrozenStill: false,
         pauseReason: null,
@@ -635,7 +653,15 @@ export function transitionRecordingSession(
     }
 
     case "RESET": {
-      return toIdleState(state, state.target ?? state.pendingSelection ?? state.lastSelection);
+      const hadStartedRecording =
+        state.phase === "countdown" ||
+        state.phase === "recording" ||
+        state.phase === "paused" ||
+        state.phase === "finalizing";
+      return toIdleState(
+        state,
+        hadStartedRecording ? (state.target ?? state.lastSelection) : state.lastSelection,
+      );
     }
   }
 }

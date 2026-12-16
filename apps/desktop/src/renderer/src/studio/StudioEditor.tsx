@@ -192,6 +192,21 @@ function isEditableElement(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || target.isContentEditable;
 }
 
+function isInsideMenuOrDialog(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('[role="menu"], [role="dialog"]'));
+}
+
+function hasOpenMenuOrDialog(): boolean {
+  if (typeof document === "undefined") return false;
+  const nodes = document.querySelectorAll('[role="menu"], [role="dialog"]');
+  for (const node of nodes) {
+    if (node instanceof HTMLElement && !node.hidden && !node.hasAttribute("data-closed")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function rectsMostlyOverlap(a: Rect, b: Rect): boolean {
   const x0 = Math.max(a.x, b.x);
   const y0 = Math.max(a.y, b.y);
@@ -245,51 +260,50 @@ function appendCacheBuster(url: string, token: number): string {
   return `${url}${sep}v=${token}`;
 }
 
-function loadImageSafe(
-  url: string,
+function loadImageFromBlob(
+  blob: Blob,
 ): Promise<{ readonly image: HTMLImageElement; readonly revoke: () => void }> {
   return new Promise((resolve, reject) => {
-    void (async () => {
-      try {
-        const response = await fetch(url, { cache: "no-store" });
-        if (response.ok) {
-          const blob = await response.blob();
-          const objectUrl = URL.createObjectURL(blob);
-          const img = new Image();
-          img.addEventListener(
-            "load",
-            () => resolve({ image: img, revoke: () => URL.revokeObjectURL(objectUrl) }),
-            { once: true },
-          );
-          img.addEventListener(
-            "error",
-            () => {
-              URL.revokeObjectURL(objectUrl);
-              reject(new Error("Failed to decode image blob"));
-            },
-            { once: true },
-          );
-          img.src = objectUrl;
-          return;
-        }
-      } catch {
-        // Fallback to direct image src loading
-      }
-
-      const fallbackImg = new Image();
-      fallbackImg.addEventListener(
-        "load",
-        () => resolve({ image: fallbackImg, revoke: () => {} }),
-        { once: true },
-      );
-      fallbackImg.addEventListener(
-        "error",
-        () => reject(new Error("Failed to load capture image")),
-        { once: true },
-      );
-      fallbackImg.src = url;
-    })();
+    const objectUrl = URL.createObjectURL(blob);
+    const img = new Image();
+    img.addEventListener(
+      "load",
+      () => resolve({ image: img, revoke: () => URL.revokeObjectURL(objectUrl) }),
+      { once: true },
+    );
+    img.addEventListener(
+      "error",
+      () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error("Failed to decode image blob"));
+      },
+      { once: true },
+    );
+    img.src = objectUrl;
   });
+}
+
+async function loadImageSafe(
+  itemId: string,
+  fallbackUrl: string,
+): Promise<{ readonly image: HTMLImageElement; readonly revoke: () => void }> {
+  const desktop = window.desktop;
+  if (desktop?.studio.readItemImageBytes) {
+    const payload = await desktop.studio.readItemImageBytes(itemId, "raw");
+    if (!payload || payload.bytes.byteLength === 0) {
+      throw new Error("Failed to read capture image bytes via IPC");
+    }
+    const blob = new Blob([new Uint8Array(payload.bytes)], { type: payload.mimeType });
+    return loadImageFromBlob(blob);
+  }
+
+  // Browser / design workbench preview mode (non-Electron same-origin URL)
+  const response = await fetch(fallbackUrl, { cache: "no-store" });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch capture image (${response.status})`);
+  }
+  const blob = await response.blob();
+  return loadImageFromBlob(blob);
 }
 
 export function StudioEditor(props: StudioEditorProps) {
@@ -415,13 +429,13 @@ function ImageStudioEditor({
     });
   }, [doc.backdrop.preset, hasPendingRedactions, onStateMetaChange]);
 
-  // Load un-annotated raw image safely via same-origin blob URL
+  // Load un-annotated raw image safely via trusted IPC bytes -> same-origin blob URL
   useEffect(() => {
     let cancelled = false;
     let revokeUrl = () => {};
     const url = appendCacheBuster(item.rawImageUrl || item.imageUrl, imageReloadToken);
 
-    void loadImageSafe(url)
+    void loadImageSafe(item.id, url)
       .then(({ image, revoke }) => {
         if (cancelled) {
           revoke();
@@ -440,7 +454,7 @@ function ImageStudioEditor({
       cancelled = true;
       revokeUrl();
     };
-  }, [item.rawImageUrl, item.imageUrl, imageReloadToken]);
+  }, [item.id, item.rawImageUrl, item.imageUrl, imageReloadToken]);
 
   // Cleanup copy flash timer on unmount
   useEffect(() => {
@@ -832,9 +846,10 @@ function ImageStudioEditor({
     ],
   );
 
-  // Studio keyboard shortcuts (single-key shortcuts auto-suspend inside editable inputs)
+  // Studio keyboard shortcuts (bound on document so Esc resolves before App window listener)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       const editable = isEditableElement(event.target);
       const key = event.key.toLowerCase();
       const mod = event.metaKey || event.ctrlKey;
@@ -845,7 +860,7 @@ function ImageStudioEditor({
           onOpenCommandPalette();
           return;
         }
-        if (editable) return;
+        if (editable || isInsideMenuOrDialog(event.target) || hasOpenMenuOrDialog()) return;
 
         if (key === "z" && event.shiftKey) {
           event.preventDefault();
@@ -905,11 +920,16 @@ function ImageStudioEditor({
         return;
       }
 
-      if (editable || event.altKey) return;
+      if (editable || isInsideMenuOrDialog(event.target) || hasOpenMenuOrDialog() || event.altKey) {
+        return;
+      }
 
       if (event.key === "Escape") {
-        setSelectedNodeId(null);
-        setFramePickerOpen(false);
+        if (selectedNodeId !== null || framePickerOpen) {
+          event.preventDefault();
+          setSelectedNodeId(null);
+          setFramePickerOpen(false);
+        }
         return;
       }
 
@@ -978,9 +998,10 @@ function ImageStudioEditor({
       }
     };
 
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
   }, [
+    framePickerOpen,
     handleCopyImage,
     handleCopyMarkdownPath,
     handlePinCurrent,
@@ -993,6 +1014,7 @@ function ImageStudioEditor({
     handleToggleFrame,
     handleUndo,
     onOpenCommandPalette,
+    selectedNodeId,
     strokeWidth,
   ]);
 
@@ -1470,7 +1492,7 @@ function ImageStudioEditor({
           ) : (
             <div className="flex items-center gap-2 rounded-lg border bg-card px-3 py-2 text-xs text-muted-foreground shadow-[var(--shadow-card)]">
               <Loader2Icon className="size-3.5 animate-spin" />
-              <span>正在载入高清画布...</span>
+              <span>正在载入高清画布…</span>
             </div>
           )}
         </div>

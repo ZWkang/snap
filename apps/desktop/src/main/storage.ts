@@ -21,6 +21,8 @@ import {
   normalizeMediaKind,
   RECORDING_LIMITS,
   type MediaKind,
+  type RecordingTarget,
+  type Rect,
   type SnapDocument,
   type SnapDocumentSource,
   type VideoExportPreset,
@@ -102,6 +104,7 @@ export interface CreateVideoItemInput {
   readonly appName?: string;
   readonly windowTitle?: string;
   readonly exportPreset?: VideoExportPreset;
+  readonly recordingTarget?: RecordingTarget;
 }
 
 export interface StagingSessionPaths {
@@ -245,6 +248,68 @@ function computeHasAnnotations(document: SnapDocument): boolean {
   return document.nodeOrder.length > 0 || document.backdrop.preset !== "none";
 }
 
+function normalizeOptionalRect(value: unknown): Rect | undefined {
+  if (!isRecord(value)) return undefined;
+  if (
+    !isFiniteNumber(value.x) ||
+    !isFiniteNumber(value.y) ||
+    !isFinitePositiveNumber(value.width) ||
+    !isFinitePositiveNumber(value.height)
+  ) {
+    return undefined;
+  }
+  return {
+    x: value.x,
+    y: value.y,
+    width: value.width,
+    height: value.height,
+  };
+}
+
+function normalizeRecordingTarget(value: unknown): RecordingTarget | undefined {
+  if (!isRecord(value)) return undefined;
+  if (!isFiniteNumber(value.displayId) || !isFinitePositiveNumber(value.scaleFactor)) {
+    return undefined;
+  }
+  if (value.kind === "region") {
+    const localRect = normalizeOptionalRect(value.localRect);
+    if (!localRect) return undefined;
+    return {
+      kind: "region",
+      displayId: value.displayId,
+      localRect,
+      scaleFactor: value.scaleFactor,
+    };
+  }
+  if (value.kind === "window") {
+    if (!isFinitePositiveNumber(value.windowId)) return undefined;
+    const bounds = normalizeOptionalRect(value.bounds);
+    return {
+      kind: "window",
+      windowId: value.windowId,
+      displayId: value.displayId,
+      scaleFactor: value.scaleFactor,
+      ...(bounds ? { bounds } : {}),
+      ...(typeof value.appName === "string" && value.appName.length > 0
+        ? { appName: value.appName }
+        : {}),
+      ...(typeof value.windowTitle === "string" && value.windowTitle.length > 0
+        ? { windowTitle: value.windowTitle }
+        : {}),
+    };
+  }
+  if (value.kind === "fullscreen") {
+    const bounds = normalizeOptionalRect(value.bounds);
+    return {
+      kind: "fullscreen",
+      displayId: value.displayId,
+      scaleFactor: value.scaleFactor,
+      ...(bounds ? { bounds } : {}),
+    };
+  }
+  return undefined;
+}
+
 function normalizeSummary(
   raw: unknown,
   exportedFileName?: string | null,
@@ -267,6 +332,7 @@ function normalizeSummary(
     : [];
   const mediaKind: MediaKind = normalizeMediaKind(raw.mediaKind);
   const videoLike = isVideoAsset(mediaKind);
+  const recordingTarget = videoLike ? normalizeRecordingTarget(raw.recordingTarget) : undefined;
 
   const summary: CaptureItemSummary = {
     id: raw.id,
@@ -301,6 +367,7 @@ function normalizeSummary(
           hasSystemAudio: raw.hasSystemAudio === true,
           hasMicAudio: raw.hasMicAudio === true,
           hasVideoEdits: raw.hasVideoEdits === true,
+          ...(recordingTarget ? { recordingTarget } : {}),
         }
       : {}),
   };
@@ -843,6 +910,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
       hasSystemAudio: input.hasSystemAudio,
       hasMicAudio: input.hasMicAudio,
       hasVideoEdits: false,
+      ...(input.recordingTarget ? { recordingTarget: input.recordingTarget } : {}),
     };
 
     this.items.set(id, summary);

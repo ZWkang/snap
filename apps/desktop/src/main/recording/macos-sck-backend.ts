@@ -12,6 +12,8 @@ import type {
   OcrResult,
   OcrTextLine,
   ScreenPermissionState,
+  VideoTimelinePreview,
+  VideoTimelineThumbnail,
   WindowSnapTarget,
 } from "../../shared/ipc";
 import type {
@@ -34,6 +36,7 @@ const execFileAsync = promisify(execFile);
 
 const QUICK_CMD_TIMEOUT_MS = 8_000;
 const EXTRACT_FRAME_TIMEOUT_MS = 20_000;
+const TIMELINE_PREVIEW_TIMEOUT_MS = 45_000;
 const RECOVER_TIMEOUT_MS = 90_000;
 const OCR_TIMEOUT_MS = 20_000;
 const WINDOWS_TIMEOUT_MS = 1_500;
@@ -97,6 +100,72 @@ function parseTranscodeFormat(
     return value;
   }
   return fallback;
+}
+
+export function normalizeTimelinePreviewOptions(
+  options: {
+    readonly frameCount?: number;
+    readonly peakCount?: number;
+    readonly thumbWidth?: number;
+  } = {},
+): {
+  readonly frameCount: number;
+  readonly peakCount: number;
+  readonly thumbWidth: number;
+} {
+  const safeFrame = isFiniteNumber(options.frameCount) ? options.frameCount : 12;
+  const safePeak = isFiniteNumber(options.peakCount) ? options.peakCount : 80;
+  const safeWidth = isFiniteNumber(options.thumbWidth) ? options.thumbWidth : 180;
+  return {
+    frameCount: Math.max(1, Math.min(24, Math.round(safeFrame))),
+    peakCount: Math.max(8, Math.min(200, Math.round(safePeak))),
+    thumbWidth: Math.max(64, Math.min(360, Math.round(safeWidth))),
+  };
+}
+
+export function parseTimelinePreviewPayload(raw: unknown): VideoTimelinePreview {
+  if (!isRecord(raw)) {
+    return {
+      ok: false,
+      durationMs: 0,
+      hasAudio: false,
+      thumbnails: [],
+      waveformPeaks: [],
+      error: "snap-helper timeline-preview returned malformed payload",
+    };
+  }
+  const thumbnails: VideoTimelineThumbnail[] = [];
+  if (Array.isArray(raw.thumbnails)) {
+    for (const entry of raw.thumbnails) {
+      if (!isRecord(entry)) continue;
+      if (
+        !isFiniteNumber(entry.timeMs) ||
+        typeof entry.dataUrl !== "string" ||
+        entry.dataUrl.length === 0
+      ) {
+        continue;
+      }
+      thumbnails.push({
+        timeMs: Math.max(0, Math.round(entry.timeMs)),
+        dataUrl: entry.dataUrl,
+      });
+    }
+  }
+  const waveformPeaks: number[] = [];
+  if (Array.isArray(raw.waveformPeaks)) {
+    for (const value of raw.waveformPeaks) {
+      if (!isFiniteNumber(value)) continue;
+      waveformPeaks.push(Math.min(1, Math.max(0, value)));
+    }
+  }
+  return {
+    ok: raw.ok === true,
+    durationMs: isFiniteNumber(raw.durationMs) ? Math.max(0, Math.round(raw.durationMs)) : 0,
+    hasAudio: raw.hasAudio === true,
+    thumbnails,
+    waveformPeaks,
+    ...(typeof raw.error === "string" ? { error: raw.error } : {}),
+  };
 }
 
 export function parseRecordHelperEvent(raw: unknown): RecordHelperEvent | null {
@@ -745,6 +814,31 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       ok: raw.ok === true,
       ...(typeof raw.error === "string" ? { error: raw.error } : {}),
     };
+  }
+
+  async getTimelinePreview(
+    videoPath: string,
+    options: {
+      readonly frameCount?: number;
+      readonly peakCount?: number;
+      readonly thumbWidth?: number;
+    } = {},
+  ): Promise<VideoTimelinePreview> {
+    const { frameCount, peakCount, thumbWidth } = normalizeTimelinePreviewOptions(options);
+    const raw = await this.runJsonCommand(
+      [
+        "timeline-preview",
+        videoPath,
+        "--frames",
+        String(frameCount),
+        "--peaks",
+        String(peakCount),
+        "--thumb-width",
+        String(thumbWidth),
+      ],
+      TIMELINE_PREVIEW_TIMEOUT_MS,
+    );
+    return parseTimelinePreviewPayload(raw);
   }
 
   async listWindows(excludePid?: number): Promise<readonly WindowSnapTarget[]> {

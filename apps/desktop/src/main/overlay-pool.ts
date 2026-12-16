@@ -1,17 +1,29 @@
 import { fileURLToPath } from "node:url";
 import type { RecordingPreferences, RecordingTarget } from "@snap/core";
-import { app, BrowserWindow, screen, type Display } from "electron";
+import { app, BrowserWindow, screen, type Display, type WebContents } from "electron";
 import {
   IPC_CHANNELS,
   type BridgeFromScreenshotRequest,
+  type OverlayClearSelectionPayload,
   type OverlayPreparePayload,
 } from "../shared/ipc";
 import { collectCgWindowIds } from "./recording/window-id";
+
+const MOUNT_WAIT_TIMEOUT_MS = 2_500;
+const STILL_READY_TIMEOUT_MS = 2_500;
+const MOTION_READY_TIMEOUT_MS = 600;
+
+interface OverlayPrepareOutcome {
+  readonly ok: boolean;
+  readonly error?: string;
+}
 
 interface OverlaySlot {
   readonly displayId: number;
   readonly window: BrowserWindow;
   loaded: boolean;
+  mounted: boolean;
+  mountWaiters: Array<() => void>;
 }
 
 interface SavedStillOverlayState {
@@ -22,21 +34,42 @@ interface SavedStillOverlayState {
 
 export class OverlayPool {
   private readonly slots = new Map<number, OverlaySlot>();
-  private readonly pendingReady = new Map<string, () => void>();
+  private readonly pendingReady = new Map<string, (outcome: OverlayPrepareOutcome) => void>();
   private activeSessionId: string | null = null;
   private savedStillState: SavedStillOverlayState | null = null;
+  private lastDisplayTopologySignature = "";
+  private onActiveDisplayTopologyChanged: (() => void) | null = null;
   private disposed = false;
 
-  init(): void {
+  init(options?: { readonly onActiveDisplayTopologyChanged?: () => void }): void {
+    this.onActiveDisplayTopologyChanged = options?.onActiveDisplayTopologyChanged ?? null;
     this.syncDisplays();
+    this.lastDisplayTopologySignature = this.computeDisplayTopologySignature();
     screen.on("display-added", this.handleDisplayChange);
     screen.on("display-removed", this.handleDisplayChange);
     screen.on("display-metrics-changed", this.handleDisplayChange);
   }
 
+  private computeDisplayTopologySignature(): string {
+    return screen
+      .getAllDisplays()
+      .map(
+        (d) =>
+          `${d.id}:${d.bounds.x},${d.bounds.y},${d.bounds.width}x${d.bounds.height}@${d.scaleFactor}`,
+      )
+      .toSorted()
+      .join("|");
+  }
+
   private readonly handleDisplayChange = (): void => {
     if (this.disposed) return;
+    const nextSignature = this.computeDisplayTopologySignature();
+    const topologyChanged = nextSignature !== this.lastDisplayTopologySignature;
+    this.lastDisplayTopologySignature = nextSignature;
     this.syncDisplays();
+    if (topologyChanged && this.activeSessionId !== null) {
+      this.onActiveDisplayTopologyChanged?.();
+    }
   };
 
   syncDisplays(): void {
@@ -68,8 +101,61 @@ export class OverlayPool {
 
   broadcastToAll(channel: string, payload: unknown): void {
     for (const slot of this.slots.values()) {
-      if (!slot.loaded || slot.window.isDestroyed()) continue;
+      if ((!slot.mounted && !slot.loaded) || slot.window.isDestroyed()) continue;
       slot.window.webContents.send(channel, payload);
+    }
+  }
+
+  isOverlayWebContents(sender: WebContents): boolean {
+    for (const slot of this.slots.values()) {
+      if (!slot.window.isDestroyed() && slot.window.webContents.id === sender.id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getSlotDisplayId(sender: WebContents): number | null {
+    for (const slot of this.slots.values()) {
+      if (!slot.window.isDestroyed() && slot.window.webContents.id === sender.id) {
+        return slot.displayId;
+      }
+    }
+    return null;
+  }
+
+  getActiveSessionId(): string | null {
+    return this.activeSessionId;
+  }
+
+  clearSelectionsExcept(sessionId: string, activeDisplayId: number): void {
+    if (!sessionId || this.activeSessionId !== sessionId) {
+      return;
+    }
+    const payload: OverlayClearSelectionPayload = { sessionId, activeDisplayId };
+    for (const slot of this.slots.values()) {
+      if (slot.displayId === activeDisplayId) continue;
+      if (!slot.mounted || slot.window.isDestroyed()) continue;
+      slot.window.webContents.send(IPC_CHANNELS.overlayClearSelection, payload);
+    }
+    const activeSlot = this.slots.get(activeDisplayId);
+    if (activeSlot && !activeSlot.window.isDestroyed() && activeSlot.window.isVisible()) {
+      activeSlot.window.focus();
+      activeSlot.window.webContents.focus();
+    }
+  }
+
+  notifyMounted(sender: WebContents): void {
+    for (const slot of this.slots.values()) {
+      if (!slot.window.isDestroyed() && slot.window.webContents.id === sender.id) {
+        slot.mounted = true;
+        slot.loaded = true;
+        const waiters = slot.mountWaiters.splice(0, slot.mountWaiters.length);
+        for (const resolve of waiters) {
+          resolve();
+        }
+        return;
+      }
     }
   }
 
@@ -104,8 +190,12 @@ export class OverlayPool {
     }));
 
     // Keep savedStillState intact so revertToStill() can restore frozen frames losslessly
-    await this.prepareAndShowInternal(motionPayloads, request.displayId, false);
-    return true;
+    try {
+      await this.prepareAndShowInternal(motionPayloads, request.displayId, false);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async revertToStill(): Promise<boolean> {
@@ -114,8 +204,12 @@ export class OverlayPool {
       return false;
     }
 
-    await this.prepareAndShowInternal(saved.payloads, saved.focusedDisplayId, false);
-    return true;
+    try {
+      await this.prepareAndShowInternal(saved.payloads, saved.focusedDisplayId, false);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private createSlot(display: Display): OverlaySlot {
@@ -124,6 +218,12 @@ export class OverlayPool {
       y: display.bounds.y,
       width: display.bounds.width,
       height: display.bounds.height,
+      ...(process.platform === "darwin"
+        ? {
+            focusable: true,
+            acceptFirstMouse: true,
+          }
+        : {}),
       frame: false,
       transparent: true,
       backgroundColor: "#00000000",
@@ -156,13 +256,29 @@ export class OverlayPool {
       displayId: display.id,
       window: win,
       loaded: false,
+      mounted: false,
+      mountWaiters: [],
     };
 
-    win.webContents.once("did-finish-load", () => {
+    win.webContents.on("did-start-loading", () => {
+      slot.loaded = false;
+      slot.mounted = false;
+    });
+
+    win.webContents.on("did-finish-load", () => {
       slot.loaded = true;
     });
 
+    win.webContents.on("render-process-gone", () => {
+      slot.loaded = false;
+      slot.mounted = false;
+    });
+
     win.on("closed", () => {
+      const waiters = slot.mountWaiters.splice(0, slot.mountWaiters.length);
+      for (const resolve of waiters) {
+        resolve();
+      }
       this.slots.delete(display.id);
     });
 
@@ -191,8 +307,43 @@ export class OverlayPool {
     const resolve = this.pendingReady.get(key);
     if (resolve) {
       this.pendingReady.delete(key);
-      resolve();
+      resolve({ ok: true });
     }
+  }
+
+  notifyPrepareFailed(sessionId: string, displayId: number, error: string): void {
+    const key = `${sessionId}:${displayId}`;
+    const resolve = this.pendingReady.get(key);
+    if (resolve) {
+      this.pendingReady.delete(key);
+      resolve({ ok: false, error: error || "覆盖层初始化失败" });
+    }
+  }
+
+  private waitForSlotMounted(slot: OverlaySlot): Promise<boolean> {
+    if (slot.mounted) {
+      return Promise.resolve(true);
+    }
+    if (slot.window.isDestroyed()) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(slot.mounted && !slot.window.isDestroyed());
+      };
+      const timer = setTimeout(() => {
+        const index = slot.mountWaiters.indexOf(done);
+        if (index >= 0) {
+          slot.mountWaiters.splice(index, 1);
+        }
+        done();
+      }, MOUNT_WAIT_TIMEOUT_MS);
+      slot.mountWaiters.push(done);
+    });
   }
 
   async prepareAndShow(
@@ -212,6 +363,65 @@ export class OverlayPool {
     this.activeSessionId = sessionId;
 
     const isMotion = payloads[0]?.intent === "motion";
+    const readyTimeoutMs = isMotion ? MOTION_READY_TIMEOUT_MS : STILL_READY_TIMEOUT_MS;
+    const outcomes = new Map<number, OverlayPrepareOutcome>();
+
+    const prepareTasks = payloads.map(async (payload) => {
+      const slot = this.slots.get(payload.displayId);
+      if (!slot || slot.window.isDestroyed()) {
+        outcomes.set(payload.displayId, { ok: false, error: "显示器覆盖窗口不可用" });
+        return;
+      }
+
+      const isMounted = await this.waitForSlotMounted(slot);
+      if (this.disposed || this.activeSessionId !== sessionId) {
+        return;
+      }
+      if (!isMounted || slot.window.isDestroyed()) {
+        outcomes.set(payload.displayId, { ok: false, error: "覆盖层尚未完成挂载" });
+        return;
+      }
+
+      slot.window.webContents.setBackgroundThrottling(false);
+
+      const readyKey = `${payload.sessionId}:${payload.displayId}`;
+      const outcome = await new Promise<OverlayPrepareOutcome>((resolve) => {
+        const timer = setTimeout(() => {
+          this.pendingReady.delete(readyKey);
+          resolve({ ok: false, error: "覆盖层准备超时" });
+        }, readyTimeoutMs);
+
+        this.pendingReady.set(readyKey, (result) => {
+          clearTimeout(timer);
+          resolve(result);
+        });
+
+        slot.window.webContents.send(IPC_CHANNELS.overlayPrepare, payload);
+      });
+
+      outcomes.set(payload.displayId, outcome);
+    });
+
+    await Promise.all(prepareTasks);
+
+    if (this.disposed || this.activeSessionId !== sessionId) {
+      return;
+    }
+
+    const readyPayloads = payloads.filter(
+      (payload) => outcomes.get(payload.displayId)?.ok === true,
+    );
+    const focusedPayloadExists = payloads.some((payload) => payload.displayId === focusedDisplayId);
+    const focusedOutcome = outcomes.get(focusedDisplayId);
+    const firstError =
+      focusedOutcome?.error ??
+      Array.from(outcomes.values()).find((outcome) => !outcome.ok && outcome.error)?.error;
+
+    if (readyPayloads.length === 0 || (focusedPayloadExists && focusedOutcome?.ok !== true)) {
+      this.hideAll();
+      throw new Error(firstError ?? "初始化选区覆盖层失败");
+    }
+
     if (updateSavedStill) {
       if (!isMotion && sessionId) {
         this.savedStillState = {
@@ -224,54 +434,8 @@ export class OverlayPool {
       }
     }
 
-    const waitTasks: Promise<void>[] = [];
-    const readyTimeoutMs = isMotion ? 160 : 700;
-
-    for (const payload of payloads) {
-      const slot = this.slots.get(payload.displayId);
-      if (!slot || slot.window.isDestroyed()) continue;
-
-      if (!slot.loaded) {
-        await new Promise<void>((resolve) => {
-          slot.window.webContents.once("did-finish-load", () => {
-            slot.loaded = true;
-            resolve();
-          });
-          setTimeout(resolve, 600);
-        });
-      }
-
-      if (this.disposed || this.activeSessionId !== sessionId) {
-        return;
-      }
-
-      slot.window.webContents.setBackgroundThrottling(false);
-
-      const readyKey = `${payload.sessionId}:${payload.displayId}`;
-      const waitPromise = new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          this.pendingReady.delete(readyKey);
-          resolve();
-        }, readyTimeoutMs);
-
-        this.pendingReady.set(readyKey, () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-
-      waitTasks.push(waitPromise);
-      slot.window.webContents.send(IPC_CHANNELS.overlayPrepare, payload);
-    }
-
-    await Promise.all(waitTasks);
-
-    if (this.disposed || this.activeSessionId !== sessionId) {
-      return;
-    }
-
     let focusedSlot: OverlaySlot | null = null;
-    for (const payload of payloads) {
+    for (const payload of readyPayloads) {
       const slot = this.slots.get(payload.displayId);
       if (!slot || slot.window.isDestroyed()) continue;
 
@@ -279,6 +443,11 @@ export class OverlayPool {
       if (display) {
         slot.window.setBounds(display.bounds, false);
       }
+      slot.window.setVisibleOnAllWorkspaces(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true,
+      });
+      slot.window.setAlwaysOnTop(true, "screen-saver", 1);
 
       if (payload.displayId === focusedDisplayId) {
         focusedSlot = slot;
@@ -289,9 +458,7 @@ export class OverlayPool {
 
     if (focusedSlot && !focusedSlot.window.isDestroyed()) {
       focusedSlot.window.show();
-      if (process.platform === "darwin") {
-        app.focus({ steal: true });
-      }
+      focusedSlot.window.moveTop();
       focusedSlot.window.focus();
       focusedSlot.window.webContents.focus();
     }
@@ -302,7 +469,7 @@ export class OverlayPool {
     const resolvers = [...this.pendingReady.values()];
     this.pendingReady.clear();
     for (const resolve of resolvers) {
-      resolve();
+      resolve({ ok: false, error: "已取消" });
     }
     for (const slot of this.slots.values()) {
       if (slot.window.isDestroyed()) continue;

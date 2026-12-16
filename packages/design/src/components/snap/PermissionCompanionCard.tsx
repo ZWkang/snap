@@ -328,7 +328,14 @@ export function PermissionCompanionCard({
                         开发态：弹窗请点「稍后」，再点下方重启按钮
                       </span>
                     </div>
-                  ) : null}
+                  ) : (
+                    <div className="mt-0.5 flex items-start gap-1.5 border-t pt-2 text-[11px] text-muted-foreground">
+                      <LockIcon className="mt-0.5 size-3 shrink-0" />
+                      <span className="min-w-0 leading-snug">
+                        若列表已有 {appName} 仍无效，先选中点左下角 − 移除再拖入
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 

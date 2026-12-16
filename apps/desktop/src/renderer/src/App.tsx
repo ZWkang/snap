@@ -29,10 +29,12 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
+  cn,
   toast,
   useTheme,
 } from "@snap/design";
 import {
+  ArrowLeftIcon,
   CameraIcon,
   CommandIcon,
   CrosshairIcon,
@@ -45,6 +47,9 @@ import {
   ShieldAlertIcon,
   ShieldCheckIcon,
   SparklesIcon,
+  Volume2Icon,
+  VolumeXIcon,
+  XIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import type {
@@ -52,6 +57,7 @@ import type {
   CapturePermissions,
   RecoverableRecordingInfo,
   StorageQuotaStats,
+  StudioWindowMode,
 } from "../../shared/ipc";
 import { formatByteSizeCompact } from "./lib/format-media";
 import { CommandPalette, type StudioCommandAction } from "./studio/CommandPalette";
@@ -70,6 +76,34 @@ type ActiveWorkspaceState =
       readonly item: CaptureItemSummary;
       readonly document: VideoProjectDocument;
     };
+
+const DEFAULT_STUDIO_META: {
+  readonly framePreset: FramePresetId;
+  readonly hasPendingRedactions: boolean;
+} = {
+  framePreset: "none",
+  hasPendingRedactions: false,
+};
+
+const DEFAULT_VIDEO_META: VideoStudioStateMeta = {
+  isMuted: false,
+  hasAudio: false,
+  exportPreset: "mp4-original",
+  effectiveDurationMs: 0,
+  gifDisabled: false,
+  hasCutAnchor: false,
+};
+
+function hasOpenMenuOrDialog(): boolean {
+  if (typeof document === "undefined") return false;
+  const nodes = document.querySelectorAll('[role="menu"], [role="dialog"]');
+  for (const node of nodes) {
+    if (node instanceof HTMLElement && !node.hidden && !node.hasAttribute("data-closed")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const WELCOME_SHORTCUTS: readonly { readonly label: string; readonly key: string }[] = [
   { label: "区域 / 智能窗口截屏", key: "⌃⇧A" },
@@ -90,6 +124,7 @@ export function App() {
   const [loadingDoc, setLoadingDoc] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [windowMode, setWindowMode] = useState<StudioWindowMode>("standard");
   const [commandOpen, setCommandOpen] = useState(false);
   const [permissionGuideOpen, setPermissionGuideOpen] = useState(false);
   const [permissionListening, setPermissionListening] = useState(false);
@@ -103,17 +138,12 @@ export function App() {
   const [studioMeta, setStudioMeta] = useState<{
     readonly framePreset: FramePresetId;
     readonly hasPendingRedactions: boolean;
-  }>({
-    framePreset: "none",
-    hasPendingRedactions: false,
-  });
-  const [videoMeta, setVideoMeta] = useState<VideoStudioStateMeta>({
-    isMuted: false,
-    exportPreset: "mp4-original",
-    effectiveDurationMs: 0,
-    gifDisabled: false,
-    hasCutAnchor: false,
-  });
+  }>(DEFAULT_STUDIO_META);
+  const [videoMeta, setVideoMeta] = useState<VideoStudioStateMeta>(DEFAULT_VIDEO_META);
+  const [extractedFrameOrigin, setExtractedFrameOrigin] = useState<{
+    readonly imageItemId: string;
+    readonly videoItemId: string;
+  } | null>(null);
 
   const studioRef = useRef<StudioEditorHandle | null>(null);
   const videoStudioRef = useRef<VideoStudioHandle | null>(null);
@@ -121,6 +151,8 @@ export function App() {
   searchQueryRef.current = searchQuery;
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const activeWorkspaceRef = useRef(activeWorkspace);
+  activeWorkspaceRef.current = activeWorkspace;
 
   const isElectron = Boolean(window.desktop);
   const versions = window.desktop?.versions;
@@ -166,12 +198,17 @@ export function App() {
     void refreshLibrary(searchQuery);
   }, [refreshLibrary, searchQuery]);
 
-  // Subscribe to main-process studio events
+  // Subscribe to main-process studio events and pull initial window state to eliminate creation IPC races
   useEffect(() => {
     const desktop = window.desktop;
     if (!desktop) return;
 
+    let cancelled = false;
+    let receivedLiveMode = false;
+    let receivedLiveOpen = false;
+
     const unsubCreated = desktop.studio.onCaptureCreated((item) => {
+      receivedLiveOpen = true;
       setItems((prev) => [item, ...prev.filter((existing) => existing.id !== item.id)]);
       setActiveId(item.id);
       void refreshStorageAndRecovery();
@@ -181,9 +218,29 @@ export function App() {
       void refreshLibrary();
     });
 
-    const unsubOpen = desktop.studio.onOpenItem((itemId) => {
-      setActiveId(itemId);
+    const unsubOpen = desktop.studio.onOpenItem((payload) => {
+      receivedLiveOpen = true;
+      if (typeof payload === "string") {
+        setActiveId(payload);
+      } else {
+        setActiveId(payload.itemId);
+        if (payload.mode) {
+          receivedLiveMode = true;
+          setWindowMode(payload.mode);
+        }
+        if (payload.collapseSidebar) {
+          setSidebarOpen(false);
+        }
+      }
       void refreshLibrary();
+    });
+
+    const unsubWindowMode = desktop.studio.onWindowModeChanged((mode) => {
+      receivedLiveMode = true;
+      setWindowMode(mode);
+      if (mode === "review") {
+        setSidebarOpen(false);
+      }
     });
 
     const unsubPermission = desktop.capture.onPermissionRequired((perm) => {
@@ -191,13 +248,50 @@ export function App() {
       void desktop.guide.open("intro");
     });
 
+    void desktop.studio
+      .getWindowState()
+      .then((state) => {
+        if (cancelled || !state) return;
+        if (!receivedLiveMode) {
+          setWindowMode(state.mode);
+          if (state.mode === "review") {
+            setSidebarOpen(false);
+          }
+        }
+        if (!receivedLiveOpen && state.pendingOpenItem) {
+          setActiveId(state.pendingOpenItem.itemId);
+          if (state.pendingOpenItem.mode && !receivedLiveMode) {
+            setWindowMode(state.pendingOpenItem.mode);
+          }
+          if (state.pendingOpenItem.collapseSidebar) {
+            setSidebarOpen(false);
+          }
+          void refreshLibrary();
+        }
+      })
+      .catch(() => {
+        // Ignore if window state pull is unavailable in browser preview
+      });
+
     return () => {
+      cancelled = true;
       unsubCreated();
       unsubHistory();
       unsubOpen();
+      unsubWindowMode();
       unsubPermission();
     };
   }, [refreshLibrary, refreshStorageAndRecovery]);
+
+  // Reset cross-asset metadata cleanly when switching away from video or image workspace
+  useEffect(() => {
+    if (activeWorkspace?.kind !== "video") {
+      setVideoMeta(DEFAULT_VIDEO_META);
+    }
+    if (activeWorkspace?.kind !== "image") {
+      setStudioMeta(DEFAULT_STUDIO_META);
+    }
+  }, [activeWorkspace?.kind]);
 
   // Load full SnapDocument (image) or VideoProjectDocument (video/gif) whenever activeId changes
   useEffect(() => {
@@ -266,6 +360,27 @@ export function App() {
       cancelled = true;
     };
   }, [activeId]);
+
+  // Esc quickly dismisses floating review mode back to the underlying desktop/browser
+  useEffect(() => {
+    if (windowMode !== "review") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (commandOpen || permissionGuideOpen || videoMeta.hasCutAnchor) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (hasOpenMenuOrDialog()) return;
+      event.preventDefault();
+      void window.desktop?.studio.dismissReview();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [commandOpen, permissionGuideOpen, videoMeta.hasCutAnchor, windowMode]);
 
   // Global ⌘K shortcut when no StudioEditor is currently mounted
   useEffect(() => {
@@ -348,11 +463,12 @@ export function App() {
       if (!window.desktop) return;
       const res = await window.desktop.studio.deleteItem(itemId);
       if (res.ok) {
-        setItems((prev) => {
-          const next = prev.filter((entry) => entry.id !== itemId);
-          setActiveId((curr) => (curr === itemId ? (next[0]?.id ?? null) : curr));
-          return next;
-        });
+        const nextItems = itemsRef.current.filter((entry) => entry.id !== itemId);
+        setItems((prev) => prev.filter((entry) => entry.id !== itemId));
+        setActiveId((curr) => (curr === itemId ? (nextItems[0]?.id ?? null) : curr));
+        setExtractedFrameOrigin((prev) =>
+          prev && (prev.imageItemId === itemId || prev.videoItemId === itemId) ? null : prev,
+        );
         void refreshStorageAndRecovery();
         toast.success("已从本地历史库删除");
       }
@@ -433,6 +549,13 @@ export function App() {
 
   const handleOpenExtractedItem = useCallback(
     (extractedItem: CaptureItemSummary) => {
+      const currentWorkspace = activeWorkspaceRef.current;
+      if (currentWorkspace?.kind === "video") {
+        setExtractedFrameOrigin({
+          imageItemId: extractedItem.id,
+          videoItemId: currentWorkspace.item.id,
+        });
+      }
       setItems((prev) => [
         extractedItem,
         ...prev.filter((existing) => existing.id !== extractedItem.id),
@@ -442,6 +565,28 @@ export function App() {
     },
     [refreshStorageAndRecovery],
   );
+
+  const handleDismissReview = useCallback(() => {
+    void window.desktop?.studio.dismissReview();
+  }, []);
+
+  const handleExpandStandard = useCallback(() => {
+    void window.desktop?.studio.expandStandard();
+  }, []);
+
+  const handleRetakeLastRecording = useCallback(async () => {
+    const desktop = window.desktop;
+    if (!desktop) {
+      toast.error("请在 Electron 桌面端中重新录制");
+      return;
+    }
+    const res = await desktop.recording.retakeLast();
+    if (res.needsPermission) {
+      void desktop.guide.open("intro");
+    } else if (!res.ok && res.error) {
+      toast.error(res.error);
+    }
+  }, []);
 
   const handleOpenPermissionGuide = useCallback(() => {
     if (window.desktop) {
@@ -461,6 +606,13 @@ export function App() {
           break;
         case "record":
           void handleStartRecording(action.format);
+          break;
+        case "record-retake-last":
+          if (videoStudio) {
+            void videoStudio.retakeLast();
+          } else {
+            void handleRetakeLastRecording();
+          }
           break;
         case "auto-redact":
           void studio?.runAutoRedact();
@@ -513,8 +665,17 @@ export function App() {
         case "video-copy-path":
           void videoStudio?.copyVideoPath();
           break;
+        case "video-reveal-in-finder":
+          void videoStudio?.revealInFinder();
+          break;
         case "video-quick-look":
           void videoStudio?.openQuickLook();
+          break;
+        case "window-expand-standard":
+          handleExpandStandard();
+          break;
+        case "window-dismiss-review":
+          handleDismissReview();
           break;
         case "prune-recordings":
           void handlePruneRecordings();
@@ -531,8 +692,11 @@ export function App() {
       }
     },
     [
+      handleDismissReview,
+      handleExpandStandard,
       handleOpenPermissionGuide,
       handlePruneRecordings,
+      handleRetakeLastRecording,
       handleStartCapture,
       handleStartRecording,
       resolved,
@@ -542,9 +706,9 @@ export function App() {
 
   const needsScreenPermission =
     permissions && permissions.platform === "darwin" && permissions.screen !== "granted";
-  const showSidebar =
-    sidebarOpen &&
-    (items.length > 0 || searchQuery.trim().length > 0 || recoverableRecordings.length > 0);
+  const hasLibraryContent =
+    items.length > 0 || searchQuery.trim().length > 0 || recoverableRecordings.length > 0;
+  const showSidebar = sidebarOpen && hasLibraryContent;
 
   const handlePermissionGuideOpenChange = useCallback((open: boolean) => {
     setPermissionGuideOpen(open);
@@ -647,26 +811,58 @@ export function App() {
     };
   }, [needsScreenPermission, permissionGuideOpen]);
 
+  const isReviewMode = windowMode === "review";
+  const useReviewChrome = isReviewMode && (Boolean(activeWorkspace) || loadingDoc);
+  const activeVideoItem = activeWorkspace?.kind === "video" ? activeWorkspace.item : null;
+  const activeImageItem = activeWorkspace?.kind === "image" ? activeWorkspace.item : null;
+  const activeVideoHasAudio = Boolean(
+    activeVideoItem &&
+    (videoMeta.hasAudio || activeVideoItem.hasSystemAudio || activeVideoItem.hasMicAudio),
+  );
+  const activeVideoAudioLabel = activeVideoItem
+    ? videoMeta.isMuted && activeVideoHasAudio
+      ? "静音导出"
+      : activeVideoItem.hasMicAudio && activeVideoItem.hasSystemAudio
+        ? "麦 + 系统音"
+        : activeVideoItem.hasMicAudio
+          ? "麦克风"
+          : activeVideoItem.hasSystemAudio
+            ? "系统音"
+            : activeVideoHasAudio
+              ? "含音轨"
+              : "无音轨"
+    : null;
+  const returnSourceVideoId =
+    useReviewChrome &&
+    activeImageItem &&
+    extractedFrameOrigin?.imageItemId === activeImageItem.id &&
+    items.some((entry) => entry.id === extractedFrameOrigin.videoItemId)
+      ? extractedFrameOrigin.videoItemId
+      : null;
+
   return (
     <MotionProvider>
       <TooltipProvider>
         <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
-          {/* 48px Vercel Pure Black / Solid 1px Hairline Top Shell Bar */}
+          {/* Top Shell Bar (adapts cleanly between Standard Studio & B+C Floating Review Mode) */}
           <header
-            className="flex h-12 shrink-0 items-center justify-between gap-2 border-b bg-card px-3 pl-20"
+            className={cn(
+              "flex shrink-0 items-center justify-between gap-2 border-b bg-card px-3 pl-20",
+              useReviewChrome ? "h-11" : "h-12",
+            )}
             style={{ WebkitAppRegion: "drag" } as CSSProperties}
           >
             <div
               className="flex min-w-0 items-center gap-2"
               style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
             >
-              {items.length > 0 || searchQuery.trim().length > 0 ? (
+              {hasLibraryContent ? (
                 <Tooltip>
                   <TooltipTrigger
                     render={
                       <Button
                         size="icon-sm"
-                        variant="ghost"
+                        variant={sidebarOpen && useReviewChrome ? "secondary" : "ghost"}
                         className="shrink-0"
                         aria-label={sidebarOpen ? "收起历史库" : "展开历史库"}
                         onClick={() => setSidebarOpen((open) => !open)}
@@ -679,125 +875,224 @@ export function App() {
                       </Button>
                     }
                   />
-                  <TooltipContent>{sidebarOpen ? "收起历史库" : "展开历史库"}</TooltipContent>
-                </Tooltip>
-              ) : null}
-
-              <CameraIcon className="size-4 shrink-0 text-foreground" />
-              <span className="truncate text-sm font-semibold tracking-tight">
-                {WORKSPACE_NAME}
-              </span>
-
-              {permissions ? (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <button
-                        type="button"
-                        onClick={handleOpenPermissionGuide}
-                        className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        aria-label="打开 macOS 权限引导"
-                      >
-                        <Badge
-                          variant={needsScreenPermission ? "warning" : "positive"}
-                          className="cursor-pointer whitespace-nowrap transition-opacity hover:opacity-85"
-                        >
-                          {needsScreenPermission ? (
-                            <ShieldAlertIcon data-icon="inline-start" className="size-3" />
-                          ) : (
-                            <ShieldCheckIcon data-icon="inline-start" className="size-3" />
-                          )}
-                          <span className="hidden min-[860px]:inline">
-                            {needsScreenPermission ? "需录屏权限" : "权限就绪"}
-                          </span>
-                        </Badge>
-                      </button>
-                    }
-                  />
                   <TooltipContent>
-                    {needsScreenPermission
-                      ? "点击打开 macOS 权限引导"
-                      : "查看 macOS 权限状态与引导"}
+                    {sidebarOpen ? "收起历史库" : "原地展开历史库（不跳转窗口）"}
                   </TooltipContent>
                 </Tooltip>
               ) : null}
 
-              {permissions?.nativeOcrAvailable ? (
-                <Badge
-                  variant="secondary"
-                  className="hidden shrink-0 whitespace-nowrap font-mono text-[11px] min-[980px]:inline-flex"
-                >
-                  <SparklesIcon data-icon="inline-start" className="size-3" />
-                  Vision OCR
-                </Badge>
-              ) : null}
+              {useReviewChrome ? (
+                activeVideoItem ? (
+                  <>
+                    <span className="size-2 shrink-0 rounded-full bg-positive" aria-hidden="true" />
+                    <span className="truncate text-xs font-semibold tracking-tight text-foreground">
+                      {activeVideoItem.appName ? `${activeVideoItem.appName} 录制` : "录屏快速检视"}
+                    </span>
+                    <Badge
+                      variant="secondary"
+                      className="hidden shrink-0 whitespace-nowrap font-mono text-[10.5px] tabular-nums sm:inline-flex"
+                    >
+                      {activeVideoItem.width}×{activeVideoItem.height} · {activeVideoItem.fps ?? 30}
+                      fps
+                    </Badge>
+                    {activeVideoAudioLabel ? (
+                      <Badge
+                        variant={
+                          activeVideoHasAudio && !videoMeta.isMuted ? "positive" : "secondary"
+                        }
+                        className="hidden shrink-0 whitespace-nowrap font-mono text-[10.5px] md:inline-flex"
+                      >
+                        {activeVideoHasAudio && !videoMeta.isMuted ? (
+                          <Volume2Icon data-icon="inline-start" className="size-3" />
+                        ) : (
+                          <VolumeXIcon data-icon="inline-start" className="size-3" />
+                        )}
+                        <span>{activeVideoAudioLabel}</span>
+                      </Badge>
+                    ) : null}
+                  </>
+                ) : activeImageItem ? (
+                  <>
+                    {returnSourceVideoId ? (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="shrink-0"
+                        onClick={() => {
+                          setActiveId(returnSourceVideoId);
+                          setExtractedFrameOrigin(null);
+                        }}
+                      >
+                        <ArrowLeftIcon data-icon="inline-start" className="size-3" />
+                        <span>返回原录屏</span>
+                      </Button>
+                    ) : null}
+                    <CameraIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span className="truncate text-xs font-semibold tracking-tight text-foreground">
+                      {activeImageItem.appName ? `${activeImageItem.appName} 截图` : "截图快速检视"}
+                    </span>
+                    <Badge
+                      variant="secondary"
+                      className="hidden shrink-0 whitespace-nowrap font-mono text-[10.5px] tabular-nums sm:inline-flex"
+                    >
+                      {activeImageItem.width}×{activeImageItem.height}
+                    </Badge>
+                  </>
+                ) : (
+                  <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                    <Loader2Icon className="size-3.5 shrink-0 animate-spin" />
+                    <span className="truncate">正在载入素材…</span>
+                  </div>
+                )
+              ) : (
+                <>
+                  <CameraIcon className="size-4 shrink-0 text-foreground" />
+                  <span className="truncate text-sm font-semibold tracking-tight">
+                    {WORKSPACE_NAME}
+                  </span>
+
+                  {permissions ? (
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <button
+                            type="button"
+                            onClick={handleOpenPermissionGuide}
+                            className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            aria-label="打开 macOS 权限引导"
+                          >
+                            <Badge
+                              variant={needsScreenPermission ? "warning" : "positive"}
+                              className="cursor-pointer whitespace-nowrap transition-opacity hover:opacity-85"
+                            >
+                              {needsScreenPermission ? (
+                                <ShieldAlertIcon data-icon="inline-start" className="size-3" />
+                              ) : (
+                                <ShieldCheckIcon data-icon="inline-start" className="size-3" />
+                              )}
+                              <span className="hidden min-[860px]:inline">
+                                {needsScreenPermission ? "需录屏权限" : "权限就绪"}
+                              </span>
+                            </Badge>
+                          </button>
+                        }
+                      />
+                      <TooltipContent>
+                        {needsScreenPermission
+                          ? "点击打开 macOS 权限引导"
+                          : "查看 macOS 权限状态与引导"}
+                      </TooltipContent>
+                    </Tooltip>
+                  ) : null}
+
+                  {permissions?.nativeOcrAvailable ? (
+                    <Badge
+                      variant="secondary"
+                      className="hidden shrink-0 whitespace-nowrap font-mono text-[11px] min-[980px]:inline-flex"
+                    >
+                      <SparklesIcon data-icon="inline-start" className="size-3" />
+                      Vision OCR
+                    </Badge>
+                  ) : null}
+                </>
+              )}
             </div>
 
             <div
               className="flex shrink-0 items-center gap-1.5 whitespace-nowrap"
               style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
             >
-              <Button
-                size="sm"
-                disabled={capturing}
-                onClick={() => void handleStartCapture("area")}
-              >
-                <CrosshairIcon data-icon="inline-start" className="size-3.5" />
-                <span className="hidden min-[900px]:inline">区域捕获</span>
-                <span className="min-[900px]:hidden">捕获</span>
-                <Kbd className="border-primary-foreground/25 bg-primary-foreground/15 text-current">
-                  ⌃⇧A
-                </Kbd>
-              </Button>
+              {useReviewChrome ? (
+                <>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={handleExpandStandard}
+                    title="退出置顶浮窗，展开为标准 Studio 主窗"
+                  >
+                    <Maximize2Icon data-icon="inline-start" className="size-3" />
+                    <span>展开标准窗</span>
+                  </Button>
 
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={capturing}
-                onClick={() => void handleStartRecording("mp4")}
-              >
-                <span
-                  className="size-1.5 shrink-0 rounded-full bg-destructive"
-                  aria-hidden="true"
-                />
-                <span>录屏</span>
-                <Kbd className="hidden min-[980px]:inline-flex">⌃⇧V</Kbd>
-              </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={handleDismissReview}
+                    title="隐藏回原工作桌面（素材已自动落盘）"
+                  >
+                    <XIcon data-icon="inline-start" className="size-3" />
+                    <span>收起</span>
+                    <Kbd>Esc</Kbd>
+                  </Button>
 
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={capturing}
-                onClick={() => void handleStartCapture("ocr")}
-              >
-                <ScanTextIcon data-icon="inline-start" className="size-3.5" />
-                <span>OCR</span>
-                <Kbd className="hidden min-[1040px]:inline-flex">⌃⇧O</Kbd>
-              </Button>
+                  <Separator orientation="vertical" className="mx-0.5 h-4" />
+                </>
+              ) : (
+                <>
+                  <Button
+                    size="sm"
+                    disabled={capturing}
+                    onClick={() => void handleStartCapture("area")}
+                  >
+                    <CrosshairIcon data-icon="inline-start" className="size-3.5" />
+                    <span className="hidden min-[900px]:inline">区域捕获</span>
+                    <span className="min-[900px]:hidden">捕获</span>
+                    <Kbd className="border-primary-foreground/25 bg-primary-foreground/15 text-current">
+                      ⌃⇧A
+                    </Kbd>
+                  </Button>
 
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={capturing}
-                className="hidden min-[960px]:inline-flex"
-                onClick={() => void handleStartCapture("fullscreen")}
-              >
-                <Maximize2Icon data-icon="inline-start" className="size-3.5" />
-                <span>全屏</span>
-                <Kbd className="hidden min-[1100px]:inline-flex">⌃⇧F</Kbd>
-              </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={capturing}
+                    onClick={() => void handleStartRecording("mp4")}
+                  >
+                    <span
+                      className="size-1.5 shrink-0 rounded-full bg-destructive"
+                      aria-hidden="true"
+                    />
+                    <span>录屏</span>
+                    <Kbd className="hidden min-[980px]:inline-flex">⌃⇧V</Kbd>
+                  </Button>
 
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => setCommandOpen(true)}
-                aria-label="打开命令面板"
-              >
-                <CommandIcon data-icon="inline-start" className="size-3.5" />
-                <Kbd>⌘K</Kbd>
-              </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={capturing}
+                    onClick={() => void handleStartCapture("ocr")}
+                  >
+                    <ScanTextIcon data-icon="inline-start" className="size-3.5" />
+                    <span>OCR</span>
+                    <Kbd className="hidden min-[1040px]:inline-flex">⌃⇧O</Kbd>
+                  </Button>
 
-              <Separator orientation="vertical" className="mx-0.5 h-5" />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={capturing}
+                    className="hidden min-[960px]:inline-flex"
+                    onClick={() => void handleStartCapture("fullscreen")}
+                  >
+                    <Maximize2Icon data-icon="inline-start" className="size-3.5" />
+                    <span>全屏</span>
+                    <Kbd className="hidden min-[1100px]:inline-flex">⌃⇧F</Kbd>
+                  </Button>
+
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setCommandOpen(true)}
+                    aria-label="打开命令面板"
+                  >
+                    <CommandIcon data-icon="inline-start" className="size-3.5" />
+                    <Kbd>⌘K</Kbd>
+                  </Button>
+
+                  <Separator orientation="vertical" className="mx-0.5 h-5" />
+                </>
+              )}
+
               <ThemeSwitcher value={preference} onValueChange={setPreference} showLabels={false} />
             </div>
           </header>
@@ -861,7 +1156,7 @@ export function App() {
                   }
                   onDocumentSaved={handleDocumentSaved}
                   onOpenExtractedItem={handleOpenExtractedItem}
-                  onOpenCommandPalette={() => setCommandOpen(true)}
+                  onOpenCommandPalette={() => setCommandOpen((open) => !open)}
                   onTriggerCapture={(mode) => void handleStartCapture(mode)}
                   externalCommandRef={studioRef}
                   externalVideoCommandRef={videoStudioRef}
@@ -877,7 +1172,7 @@ export function App() {
                   }}
                 >
                   <Loader2Icon className="size-4 animate-spin" />
-                  <span>正在载入素材工程...</span>
+                  <span>正在载入素材工程…</span>
                 </main>
               ) : (
                 <>
@@ -960,8 +1255,10 @@ export function App() {
             hasRedactions={studioMeta.hasPendingRedactions}
             currentFramePreset={studioMeta.framePreset}
             isVideoMuted={videoMeta.isMuted}
+            hasVideoAudio={videoMeta.hasAudio}
             videoGifDisabled={videoMeta.gifDisabled}
             hasCutAnchor={videoMeta.hasCutAnchor}
+            windowMode={windowMode}
             resolvedTheme={resolved}
             onExecute={handleExecuteCommand}
           />

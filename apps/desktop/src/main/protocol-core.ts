@@ -75,6 +75,10 @@ export class SessionFrameStore {
     }
     return frame;
   }
+
+  getSessionFrameByDisplay(sessionId: string, displayId: number): StoredFrame | null {
+    return this.sessions.get(sessionId)?.get(displayId) ?? null;
+  }
 }
 
 export function isAllowedMediaVariant(value: string): value is MediaVariant {

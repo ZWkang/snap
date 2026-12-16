@@ -298,6 +298,7 @@ export function OverlayApp() {
   const micRafRef = useRef<number | null>(null);
   const startingRecordingRef = useRef(false);
   const prepareRevisionRef = useRef(0);
+  const suppressLostCaptureRef = useRef(false);
 
   const [session, setSession] = useState<OverlayPreparePayload | null>(null);
   const [selection, setSelection] = useState<Rect | null>(null);
@@ -329,6 +330,8 @@ export function OverlayApp() {
   const [startingRecording, setStartingRecording] = useState(false);
   const [preRecordDockSize, setPreRecordDockSize] = useState<Size>(DEFAULT_PRE_RECORD_DOCK_SIZE);
 
+  const sessionRef = useRef<OverlayPreparePayload | null>(null);
+  sessionRef.current = session;
   const snappedWindowRef = useRef<WindowSnapTarget | null>(null);
   snappedWindowRef.current = snappedWindow;
   const recordingTargetKindRef = useRef<"region" | "window" | "fullscreen">("region");
@@ -392,12 +395,15 @@ export function OverlayApp() {
     const pointerId = activePointerIdRef.current;
     if (pointerId === null) return;
     activePointerIdRef.current = null;
+    suppressLostCaptureRef.current = true;
     try {
       if (stageRef.current?.hasPointerCapture(pointerId)) {
         stageRef.current.releasePointerCapture(pointerId);
       }
     } catch {
       // Ignore if pointer already released by browser
+    } finally {
+      suppressLostCaptureRef.current = false;
     }
   }, []);
 
@@ -529,7 +535,7 @@ export function OverlayApp() {
           stopMicTestIfActive();
 
           const canvas = backingCanvasRef.current;
-          if (motionMode || !payload.imageUrl) {
+          if (motionMode) {
             if (bitmapRef.current) {
               bitmapRef.current.close();
               bitmapRef.current = null;
@@ -541,8 +547,14 @@ export function OverlayApp() {
               canvas.height = 0;
             }
           } else {
-            const response = await fetch(payload.imageUrl);
-            const blob = await response.blob();
+            const frame = await desktop.overlay.getSessionFrame(
+              payload.sessionId,
+              payload.displayId,
+            );
+            if (!frame || frame.bytes.byteLength === 0) {
+              throw new Error("未获取到当前显示器的冻结帧");
+            }
+            const blob = new Blob([new Uint8Array(frame.bytes)], { type: frame.mimeType });
             const bitmap = await createImageBitmap(blob);
 
             if (prepareRevisionRef.current !== prepareRev) {
@@ -698,14 +710,44 @@ export function OverlayApp() {
           }
           readyTimerRef.current = window.setTimeout(notifyOnce, 24);
           requestAnimationFrame(notifyOnce);
-        } catch {
-          desktop.overlay.notifyFrameReady(payload.sessionId, payload.displayId);
+        } catch (err) {
+          if (prepareRevisionRef.current === prepareRev) {
+            const message = err instanceof Error ? err.message : "冻结帧解码失败";
+            desktop.overlay.notifyPrepareFailed(payload.sessionId, payload.displayId, message);
+          }
         }
       })();
     });
 
     const unsubReset = desktop.overlay.onReset(() => {
       resetOverlay();
+    });
+
+    const unsubClearSelection = desktop.overlay.onClearSelection((clearPayload) => {
+      const currentSession = sessionRef.current;
+      if (
+        !currentSession ||
+        currentSession.sessionId !== clearPayload.sessionId ||
+        currentSession.displayId === clearPayload.activeDisplayId
+      ) {
+        return;
+      }
+      releaseActivePointerCapture();
+      if (moveRafRef.current !== null) {
+        cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
+      pendingMoveRef.current = null;
+      dragRef.current = { kind: "none" };
+      lastSnapClickRef.current = null;
+      setIsDragging(false);
+      updateSelection(null);
+      updateHoveredWindow(null);
+      setSnappedWindow(null);
+      setDowngradedFromWindow(null);
+      setRecordingTargetKind("region");
+      setOpenPopover(null);
+      setRecordingError(null);
     });
 
     const unsubRecState = desktop.recording.onStateChanged((snapshot) => {
@@ -724,9 +766,12 @@ export function OverlayApp() {
       }
     });
 
+    desktop.overlay.notifyMounted();
+
     return () => {
       unsubPrepare();
       unsubReset();
+      unsubClearSelection();
       unsubRecState();
       unsubMeter();
       stopMicTestIfActive();
@@ -740,7 +785,14 @@ export function OverlayApp() {
         cancelAnimationFrame(moveRafRef.current);
       }
     };
-  }, [resetOverlay, stopMicTestIfActive, teardownLocalMicProbe]);
+  }, [
+    releaseActivePointerCapture,
+    resetOverlay,
+    stopMicTestIfActive,
+    teardownLocalMicProbe,
+    updateHoveredWindow,
+    updateSelection,
+  ]);
 
   useEffect(() => {
     if (!session || !session.isFocusedDisplay || session.intent === "motion") return;
@@ -1009,22 +1061,30 @@ export function OverlayApp() {
   const buildCurrentRecordingTarget = useCallback(
     (rect: Rect | null): RecordingTarget | null => {
       if (!session || !rect || rect.width < 4 || rect.height < 4) return null;
+      const originX = session.displayOrigin?.x ?? 0;
+      const originY = session.displayOrigin?.y ?? 0;
       if (recordingTargetKindRef.current === "fullscreen") {
         return {
           kind: "fullscreen",
           displayId: session.displayId,
           scaleFactor: session.scaleFactor,
-          bounds: { x: 0, y: 0, width: session.width, height: session.height },
+          bounds: { x: originX, y: originY, width: session.width, height: session.height },
         };
       }
       const win = snappedWindowRef.current;
       if (recordingTargetKindRef.current === "window" && win) {
+        const globalWindowBounds: Rect = win.globalBounds ?? {
+          x: Math.round(originX + win.bounds.x),
+          y: Math.round(originY + win.bounds.y),
+          width: Math.round(win.bounds.width),
+          height: Math.round(win.bounds.height),
+        };
         return {
           kind: "window",
           windowId: win.windowId,
           displayId: session.displayId,
           scaleFactor: session.scaleFactor,
-          bounds: win.bounds,
+          bounds: globalWindowBounds,
           appName: win.appName,
           windowTitle: win.title,
         };
@@ -1061,6 +1121,7 @@ export function OverlayApp() {
   const handleSelectFullscreenRecording = useCallback(() => {
     if (!session) return;
     const fullRect: Rect = { x: 0, y: 0, width: session.width, height: session.height };
+    window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
     updateSelection(fullRect);
     updateHoveredWindow(null);
     setSnappedWindow(null);
@@ -1082,6 +1143,7 @@ export function OverlayApp() {
     setDowngradedFromWindow(null);
 
     if (last.kind === "fullscreen") {
+      window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
       updateSelection(bounds);
       setSnappedWindow(null);
       setRecordingTargetKind("fullscreen");
@@ -1093,24 +1155,13 @@ export function OverlayApp() {
       if (matched) {
         const clamped = clampRectToBounds(matched.bounds, bounds);
         const targetWin: WindowSnapTarget = { ...matched, bounds: clamped };
+        window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
         updateSelection(clamped);
         setSnappedWindow(targetWin);
         setRecordingTargetKind("window");
         return;
       }
-      if (last.bounds) {
-        const clamped = clampRectToBounds(last.bounds, bounds);
-        if (
-          clamped.width >= RECORDING_LIMITS.minDimensionPx &&
-          clamped.height >= RECORDING_LIMITS.minDimensionPx
-        ) {
-          updateSelection(clamped);
-          setSnappedWindow(null);
-          setRecordingTargetKind("region");
-          return;
-        }
-      }
-      setRecordingError("上次录制的窗口当前已关闭或不可见");
+      setRecordingError("上次录制的窗口当前已关闭或不在当前屏幕");
       return;
     }
 
@@ -1119,6 +1170,7 @@ export function OverlayApp() {
       clamped.width >= RECORDING_LIMITS.minDimensionPx &&
       clamped.height >= RECORDING_LIMITS.minDimensionPx
     ) {
+      window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
       updateSelection(clamped);
       setSnappedWindow(null);
       setRecordingTargetKind("region");
@@ -1191,6 +1243,7 @@ export function OverlayApp() {
       const prefs = recordingPrefsRef.current;
       const isGif = prefs.format === "gif";
       const result = await desktop.recording.begin({
+        sessionId: session.sessionId,
         target,
         format: prefs.format,
         fps: prefs.fps,
@@ -1528,7 +1581,6 @@ export function OverlayApp() {
   );
 
   const finishDrag = useCallback(() => {
-    releaseActivePointerCapture();
     if (moveRafRef.current !== null) {
       cancelAnimationFrame(moveRafRef.current);
       moveRafRef.current = null;
@@ -1540,13 +1592,20 @@ export function OverlayApp() {
     }
 
     const drag = dragRef.current;
-    if (drag.kind === "none") return;
+    if (drag.kind === "none") {
+      releaseActivePointerCapture();
+      return;
+    }
     dragRef.current = { kind: "none" };
     setIsDragging(false);
+    releaseActivePointerCapture();
 
     if (drag.kind === "select") {
       if (!drag.moved && drag.snapCandidate) {
         const candidate = drag.snapCandidate;
+        if (session) {
+          window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
+        }
         updateSelection(candidate.bounds);
         setSnappedWindow(candidate);
         setDowngradedFromWindow(null);
@@ -1659,6 +1718,7 @@ export function OverlayApp() {
     if (event.button !== 0) return;
 
     capturePointerOnStage(event.pointerId);
+    window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
     const pt: Point = { x: event.clientX, y: event.clientY };
     cursorRef.current = pt;
     setCursor(pt);
@@ -1685,13 +1745,14 @@ export function OverlayApp() {
 
   function handlePointerDownMove(event: PointerEvent<HTMLDivElement>) {
     const currentSelection = selectionRef.current;
-    if (!currentSelection || event.button !== 0) return;
-    if (session?.intent === "motion" && recordingStateRef.current?.phase === "countdown") return;
+    if (!session || !currentSelection || event.button !== 0) return;
+    if (session.intent === "motion" && recordingStateRef.current?.phase === "countdown") return;
     event.stopPropagation();
     if (openPopoverRef.current !== null) {
       handleOpenPopoverChange(null);
     }
     capturePointerOnStage(event.pointerId);
+    window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
     const pt: Point = { x: event.clientX, y: event.clientY };
     dragRef.current = {
       kind: "move",
@@ -1704,23 +1765,24 @@ export function OverlayApp() {
 
   function handlePointerDownHandle(handle: ResizeHandle, event: PointerEvent<HTMLButtonElement>) {
     const currentSelection = selectionRef.current;
-    if (!currentSelection || event.button !== 0) return;
-    if (session?.intent === "motion" && recordingStateRef.current?.phase === "countdown") return;
+    if (!session || !currentSelection || event.button !== 0) return;
+    if (session.intent === "motion" && recordingStateRef.current?.phase === "countdown") return;
     event.stopPropagation();
     if (openPopoverRef.current !== null) {
       handleOpenPopoverChange(null);
     }
     // Single-window anti-silent-downgrade: dragging any resize handle immediately downgrades to region mode
     if (
-      session?.intent === "motion" &&
+      session.intent === "motion" &&
       recordingTargetKindRef.current === "window" &&
       snappedWindowRef.current
     ) {
       downgradeWindowToRegion(snappedWindowRef.current);
-    } else if (session?.intent === "motion" && recordingTargetKindRef.current === "fullscreen") {
+    } else if (session.intent === "motion" && recordingTargetKindRef.current === "fullscreen") {
       setRecordingTargetKind("region");
     }
     capturePointerOnStage(event.pointerId);
+    window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
     const pt: Point = { x: event.clientX, y: event.clientY };
     dragRef.current = { kind: "resize", handle, originCursor: pt, originRect: currentSelection };
     setIsDragging(true);
@@ -1742,6 +1804,29 @@ export function OverlayApp() {
 
   function handlePointerUp() {
     finishDrag();
+  }
+
+  function handlePointerCancel() {
+    if (suppressLostCaptureRef.current) return;
+    releaseActivePointerCapture();
+    if (moveRafRef.current !== null) {
+      cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
+    pendingMoveRef.current = null;
+    if (dragRef.current.kind !== "none") {
+      dragRef.current = { kind: "none" };
+      setIsDragging(false);
+      const current = selectionRef.current;
+      const minValid =
+        sessionRef.current?.intent === "motion" ? RECORDING_LIMITS.minDimensionPx : 4;
+      if (current && (current.width < minValid || current.height < minValid)) {
+        updateSelection(null);
+        setSnappedWindow(null);
+        setDowngradedFromWindow(null);
+        setRecordingTargetKind("region");
+      }
+    }
   }
 
   function handlePointerLeave() {
@@ -1788,16 +1873,43 @@ export function OverlayApp() {
     (activeSnapPreview.bounds.width * activeSnapPreview.bounds.height) / displayArea > 0.8,
   );
 
-  const countdownCutout: Rect | null = isCountdown
+  const isCountdownTargetDisplay = Boolean(
+    isCountdown &&
+    session &&
+    (recordingState?.target?.displayId === undefined ||
+      recordingState.target.displayId === session.displayId),
+  );
+
+  const countdownCutout: Rect | null = isCountdownTargetDisplay
     ? (selection ??
-      (recordingState?.target?.kind === "region"
-        ? recordingState.target.localRect
-        : (recordingState?.target?.bounds ?? {
+      (() => {
+        const target = recordingState?.target;
+        if (target?.kind === "region") {
+          return target.localRect;
+        }
+        if (target?.kind === "window" && target.bounds) {
+          const originX = session?.displayOrigin?.x ?? 0;
+          const originY = session?.displayOrigin?.y ?? 0;
+          const localRect: Rect = {
+            x: Math.round(target.bounds.x - originX),
+            y: Math.round(target.bounds.y - originY),
+            width: Math.round(target.bounds.width),
+            height: Math.round(target.bounds.height),
+          };
+          return clampRectToBounds(localRect, {
             x: 0,
             y: 0,
             width: viewport.width,
             height: viewport.height,
-          })))
+          });
+        }
+        return {
+          x: 0,
+          y: 0,
+          width: viewport.width,
+          height: viewport.height,
+        };
+      })())
     : null;
 
   const scrimCutout: Rect | null = countdownCutout
@@ -1851,12 +1963,7 @@ export function OverlayApp() {
   const hasLastRecordingSelection = Boolean(
     session?.lastRecordingSelection ?? recordingState?.lastSelection,
   );
-  const showCountdownBadge = Boolean(
-    isCountdown &&
-    session &&
-    (recordingState?.target?.displayId === undefined ||
-      recordingState.target.displayId === session.displayId),
-  );
+  const showCountdownBadge = isCountdownTargetDisplay;
   const countdownCenter: Point = countdownCutout
     ? {
         x: Math.round(
@@ -1875,16 +1982,20 @@ export function OverlayApp() {
         className="fixed inset-0 select-none overflow-hidden"
         style={{
           opacity: session ? 1 : 0,
-          cursor: isCountdown
-            ? "default"
-            : hasValidSelection && !isDragging
+          pointerEvents: session ? "auto" : "none",
+          cursor:
+            !session || isCountdown
               ? "default"
-              : "crosshair",
+              : hasValidSelection && !isDragging
+                ? "default"
+                : "crosshair",
         }}
         onContextMenu={(e) => e.preventDefault()}
         onPointerDown={handlePointerDownStage}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onLostPointerCapture={handlePointerCancel}
         onPointerLeave={handlePointerLeave}
       >
         {/* Frozen Fullscreen Backing Canvas (still screenshot mode only) */}
@@ -1975,7 +2086,12 @@ export function OverlayApp() {
                       className="shrink-0 font-mono text-[11px] tabular-nums"
                       style={{ color: "#9a9aa2" }}
                     >
-                      {activeSnapPreview.bounds.width}×{activeSnapPreview.bounds.height}
+                      {isMotionIntent &&
+                      activeSnapPreview.globalBounds &&
+                      (activeSnapPreview.globalBounds.width > activeSnapPreview.bounds.width + 2 ||
+                        activeSnapPreview.globalBounds.height > activeSnapPreview.bounds.height + 2)
+                        ? `跨屏 ${activeSnapPreview.globalBounds.width}×${activeSnapPreview.globalBounds.height}`
+                        : `${activeSnapPreview.bounds.width}×${activeSnapPreview.bounds.height}`}
                     </span>
                   </div>
                 ) : null}
@@ -2239,7 +2355,7 @@ export function OverlayApp() {
                 <div
                   onPointerDown={(e) => e.stopPropagation()}
                   style={{ top: `${topBarOffsetPx}px` }}
-                  className="fixed left-1/2 flex h-8 max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-hidden rounded-lg bg-popover px-2 text-[11px] text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]"
+                  className="fixed left-1/2 z-30 flex h-8 max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-hidden rounded-lg bg-popover px-2 text-[11px] text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]"
                 >
                   <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground">
                     {isOcrMode ? (
@@ -2346,7 +2462,7 @@ export function OverlayApp() {
                     void commitSelection(defaultCommitAction);
                   }
                 }}
-                className="fixed"
+                className="fixed z-10"
                 style={{
                   left: `${selection.x - 1}px`,
                   top: `${selection.y - 1}px`,
@@ -2412,7 +2528,7 @@ export function OverlayApp() {
             {/* Dimension Pill (Solid Black Optical Pill) */}
             {!isCountdown && hasValidSelection && selection && pillPos ? (
               <div
-                className="pointer-events-none fixed flex h-6 items-center gap-1.5 rounded-md px-2 font-mono text-xs font-medium whitespace-nowrap tabular-nums"
+                className="pointer-events-none fixed z-20 flex h-6 items-center gap-1.5 rounded-md px-2 font-mono text-xs font-medium whitespace-nowrap tabular-nums"
                 style={{
                   ...OPTICAL_PILL_STYLE,
                   left: `${pillPos.x}px`,
@@ -2433,7 +2549,12 @@ export function OverlayApp() {
                   </>
                 ) : null}
                 <span>
-                  {selection.width} × {selection.height}
+                  {isMotionIntent &&
+                  snappedWindow?.globalBounds &&
+                  (snappedWindow.globalBounds.width > selection.width + 2 ||
+                    snappedWindow.globalBounds.height > selection.height + 2)
+                    ? `跨屏 ${snappedWindow.globalBounds.width} × ${snappedWindow.globalBounds.height}`
+                    : `${selection.width} × ${selection.height}`}
                 </span>
                 <span style={{ color: "#9a9aa2" }}>@{session.scaleFactor}x</span>
               </div>
@@ -2443,7 +2564,7 @@ export function OverlayApp() {
             {!isMotionIntent && hasValidSelection && selection && stillDockPos ? (
               <div
                 onPointerDown={(e) => e.stopPropagation()}
-                className="fixed flex h-10 max-w-[calc(100vw-24px)] items-center gap-1 overflow-hidden rounded-xl bg-popover p-1 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)] transition-opacity duration-150"
+                className="fixed z-30 flex h-10 max-w-[calc(100vw-24px)] items-center gap-1 overflow-hidden rounded-xl bg-popover p-1 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)] transition-opacity duration-150"
                 style={{
                   left: `${stillDockPos.x}px`,
                   top: `${stillDockPos.y}px`,

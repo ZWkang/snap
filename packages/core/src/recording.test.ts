@@ -10,6 +10,7 @@ import {
   computeKeptSegments,
   createHistoryStack,
   createVideoProjectDocument,
+  estimateVideoExportBytes,
   hasVideoEdits,
   isDiscardConfirmationActive,
   isGifAsset,
@@ -364,6 +365,44 @@ describe("@snap/core recording & generic history contracts", () => {
       expect(state.phase).toBe("idle");
       expect(state.lastSelection).toEqual(regionTarget);
       expect(state.target).toBeNull();
+
+      // 7. Cancelling/failing from selecting or arranging before recording starts must NOT overwrite lastSelection
+      const draftTarget: RecordingTarget = {
+        kind: "region",
+        displayId: 2,
+        localRect: { x: 10, y: 20, width: 200, height: 150 },
+        scaleFactor: 2,
+      };
+      let selectingState = transitionRecordingSession(state, {
+        type: "START_SELECTION",
+        sessionId: "rec-draft",
+        initialTarget: draftTarget,
+      });
+      selectingState = transitionRecordingSession(selectingState, { type: "DISCARD" });
+      expect(selectingState.phase).toBe("idle");
+      expect(selectingState.lastSelection).toEqual(regionTarget);
+
+      let arrangingState = transitionRecordingSession(state, {
+        type: "START_SELECTION",
+        sessionId: "rec-arrange",
+        initialTarget: draftTarget,
+      });
+      arrangingState = transitionRecordingSession(arrangingState, { type: "ENTER_ARRANGING" });
+      arrangingState = transitionRecordingSession(arrangingState, { type: "CANCEL_ARRANGING" });
+      expect(arrangingState.phase).toBe("idle");
+      expect(arrangingState.lastSelection).toEqual(regionTarget);
+
+      let failedSelection = transitionRecordingSession(state, {
+        type: "START_SELECTION",
+        sessionId: "rec-fail-select",
+        initialTarget: draftTarget,
+      });
+      failedSelection = transitionRecordingSession(failedSelection, {
+        type: "FAIL",
+        message: "overlay mount failed",
+      });
+      expect(failedSelection.phase).toBe("failed");
+      expect(failedSelection.lastSelection).toEqual(regionTarget);
     });
 
     test("verifies RECORDING_LIMITS invariants and hotkey debounce/discard guards", () => {
@@ -390,6 +429,236 @@ describe("@snap/core recording & generic history contracts", () => {
       expect(requiresDiscardConfirmation(3000)).toBe(true);
       expect(isDiscardConfirmationActive(5000, 4999)).toBe(true);
       expect(isDiscardConfirmationActive(5000, 5001)).toBe(false);
+    });
+
+    test("estimates export sizes dynamically for original, PR <10MB budget, and GIF duration guards", () => {
+      const base = createVideoProjectDocument({
+        durationMs: 40_000,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: true,
+        hasMicAudio: true,
+        byteSize: 24 * 1024 * 1024,
+      });
+
+      const uneditedOriginal = estimateVideoExportBytes(base, "mp4-original");
+      expect(uneditedOriginal.estimatedBytes).toBe(24 * 1024 * 1024);
+      expect(uneditedOriginal.isOriginalDirectCopy).toBe(true);
+
+      const longPr = estimateVideoExportBytes(base, "mp4-pr-10mb");
+      expect(longPr.estimatedBytes).toBeLessThanOrEqual(RECORDING_LIMITS.prTargetBudgetBytes);
+      expect(longPr.withinPrLimit).toBe(true);
+
+      const longGif = estimateVideoExportBytes(base, "gif-compact");
+      expect(longGif.gifTooLong).toBe(true);
+      expect(longGif.gifWarnLong).toBe(true);
+
+      // Trim & cut down to 12s -> original shrinks proportionally, GIF becomes valid and recommended
+      const trimmed = addCutSegment(setVideoTrim(base, { startMs: 5_000, endMs: 20_000 }), {
+        startMs: 10_000,
+        endMs: 13_000,
+      });
+      const editedOriginal = estimateVideoExportBytes(trimmed, "mp4-original");
+      expect(editedOriginal.effectiveDurationMs).toBe(12_000);
+      expect(editedOriginal.isOriginalDirectCopy).toBe(false);
+      expect(editedOriginal.estimatedBytes).toBeLessThan(uneditedOriginal.estimatedBytes);
+
+      const mutedOriginal = estimateVideoExportBytes(setVideoMuted(trimmed, true), "mp4-original");
+      expect(mutedOriginal.estimatedBytes).toBeLessThan(editedOriginal.estimatedBytes);
+
+      const shortGif = estimateVideoExportBytes(trimmed, "gif-compact");
+      expect(shortGif.gifTooLong).toBe(false);
+      expect(shortGif.gifWarnLong).toBe(false);
+      expect(shortGif.estimatedBytes).toBeGreaterThan(0);
+    });
+
+    test("handles estimateVideoExportBytes boundaries: zero duration, tiny files, GIF thresholds, portrait scaling, long PR floor, and invalid inputs", () => {
+      // 1. Zero duration (native 0ms or cutSegments removing the whole clip)
+      const zeroDoc = createVideoProjectDocument({
+        durationMs: 0,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: true,
+        hasMicAudio: false,
+        byteSize: 500_000,
+      });
+      for (const preset of ["mp4-original", "mp4-pr-10mb", "gif-compact"] as const) {
+        const est = estimateVideoExportBytes(zeroDoc, preset);
+        expect(est.effectiveDurationMs).toBe(0);
+        expect(est.estimatedBytes).toBe(0);
+        expect(est.withinPrLimit).toBe(true);
+        expect(est.gifWarnLong).toBe(false);
+        expect(est.gifTooLong).toBe(false);
+      }
+
+      const fullCutDoc = addCutSegment(
+        createVideoProjectDocument({
+          durationMs: 5_000,
+          width: 1280,
+          height: 720,
+          fps: 30,
+          codec: "h264",
+          hasSystemAudio: false,
+          hasMicAudio: false,
+          byteSize: 2_000_000,
+        }),
+        { startMs: 0, endMs: 5_000 },
+      );
+      for (const preset of ["mp4-original", "mp4-pr-10mb", "gif-compact"] as const) {
+        const est = estimateVideoExportBytes(fullCutDoc, preset);
+        expect(est.effectiveDurationMs).toBe(0);
+        expect(est.estimatedBytes).toBe(0);
+        expect(est.withinPrLimit).toBe(true);
+        expect(est.gifWarnLong).toBe(false);
+        expect(est.gifTooLong).toBe(false);
+      }
+
+      // 2. Tiny source file (< 32KB) must never inflate above sourceBytes on PR or edit
+      const tinyDoc = createVideoProjectDocument({
+        durationMs: 2_000,
+        width: 640,
+        height: 360,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: true,
+        hasMicAudio: false,
+        byteSize: 10_000,
+      });
+      const tinyOrig = estimateVideoExportBytes(tinyDoc, "mp4-original");
+      const tinyPr = estimateVideoExportBytes(tinyDoc, "mp4-pr-10mb");
+      const tinyTrimmed = estimateVideoExportBytes(
+        setVideoTrim(tinyDoc, { startMs: 0, endMs: 1_000 }),
+        "mp4-original",
+      );
+      const tinyMuted = estimateVideoExportBytes(setVideoMuted(tinyDoc, true), "mp4-original");
+      const tinyGif = estimateVideoExportBytes(tinyDoc, "gif-compact");
+      expect(tinyOrig.estimatedBytes).toBe(10_000);
+      expect(tinyPr.estimatedBytes).toBeLessThanOrEqual(tinyOrig.estimatedBytes);
+      expect(tinyTrimmed.estimatedBytes).toBeLessThanOrEqual(tinyOrig.estimatedBytes);
+      expect(tinyMuted.estimatedBytes).toBeLessThanOrEqual(tinyOrig.estimatedBytes);
+      expect(tinyGif.estimatedBytes).toBeGreaterThanOrEqual(24 * 1024);
+
+      // 3. Exact GIF duration thresholds: 15_000 / 15_001 / 20_000 / 30_000 / 30_001
+      const gifThresholdSamples = [
+        { durationMs: 15_000, gifWarnLong: false, gifTooLong: false },
+        { durationMs: 15_001, gifWarnLong: true, gifTooLong: false },
+        { durationMs: 20_000, gifWarnLong: true, gifTooLong: false },
+        { durationMs: 30_000, gifWarnLong: true, gifTooLong: false },
+        { durationMs: 30_001, gifWarnLong: true, gifTooLong: true },
+      ] as const;
+      for (const sample of gifThresholdSamples) {
+        const est = estimateVideoExportBytes(
+          createVideoProjectDocument({
+            durationMs: sample.durationMs,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            codec: "h264",
+            hasSystemAudio: false,
+            hasMicAudio: false,
+          }),
+          "gif-compact",
+        );
+        expect(est).toMatchObject({
+          gifWarnLong: sample.gifWarnLong,
+          gifTooLong: sample.gifTooLong,
+        });
+      }
+
+      // 4. Portrait GIF scaling clamps both width and height <= 720 (same area as landscape)
+      const landscapeGif = estimateVideoExportBytes(
+        createVideoProjectDocument({
+          durationMs: 10_000,
+          width: 1920,
+          height: 1080,
+          fps: 30,
+          codec: "h264",
+          hasSystemAudio: false,
+          hasMicAudio: false,
+        }),
+        "gif-compact",
+      );
+      const portraitGif = estimateVideoExportBytes(
+        createVideoProjectDocument({
+          durationMs: 10_000,
+          width: 1080,
+          height: 1920,
+          fps: 30,
+          codec: "h264",
+          hasSystemAudio: false,
+          hasMicAudio: false,
+        }),
+        "gif-compact",
+      );
+      expect(portraitGif.estimatedBytes).toBe(landscapeGif.estimatedBytes);
+
+      // 5. Long video PR physical floor (> ~7 min with audio) honestly reports withinPrLimit: false
+      const longVideoDoc = createVideoProjectDocument({
+        durationMs: 30 * 60 * 1000,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: true,
+        hasMicAudio: false,
+        byteSize: 200 * 1024 * 1024,
+      });
+      const longPr = estimateVideoExportBytes(longVideoDoc, "mp4-pr-10mb");
+      expect(longPr.estimatedBytes).toBeGreaterThan(RECORDING_LIMITS.prMaxBytes);
+      expect(longPr.withinPrLimit).toBe(false);
+
+      // 40s video aligns with Swift 9_200_000 PR target budget (and 24MB original exceeds PR limit)
+      const mediumDoc = createVideoProjectDocument({
+        durationMs: 40_000,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: true,
+        hasMicAudio: false,
+        byteSize: 24 * 1024 * 1024,
+      });
+      expect(estimateVideoExportBytes(mediumDoc, "mp4-original").withinPrLimit).toBe(false);
+      expect(estimateVideoExportBytes(mediumDoc, "mp4-pr-10mb").estimatedBytes).toBe(9_200_000);
+
+      // 6. Missing / 0 / NaN byteSize heuristic fallback + invalid width/height/fps sanitization
+      const heuristicDoc = createVideoProjectDocument({
+        durationMs: 10_000,
+        width: -1920,
+        height: Number.POSITIVE_INFINITY,
+        fps: Number.NaN,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+        byteSize: Number.NaN,
+      });
+      const heuristicOrig = estimateVideoExportBytes(heuristicDoc, "mp4-original");
+      const heuristicGif = estimateVideoExportBytes(heuristicDoc, "gif-compact");
+      expect(Number.isFinite(heuristicOrig.estimatedBytes)).toBe(true);
+      expect(heuristicOrig.estimatedBytes).toBeGreaterThan(32 * 1024);
+      expect(Number.isFinite(heuristicGif.estimatedBytes)).toBe(true);
+      expect(heuristicGif.estimatedBytes).toBeGreaterThan(24 * 1024);
+
+      // 7. Muting a source with no audio tracks does not artificially apply 0.94 audio discount
+      const silentSrcDoc = createVideoProjectDocument({
+        durationMs: 20_000,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+        byteSize: 8 * 1024 * 1024,
+      });
+      const trimmedNoAudio = setVideoTrim(silentSrcDoc, { startMs: 0, endMs: 10_000 });
+      expect(
+        estimateVideoExportBytes(setVideoMuted(trimmedNoAudio, true), "mp4-original")
+          .estimatedBytes,
+      ).toBe(estimateVideoExportBytes(trimmedNoAudio, "mp4-original").estimatedBytes);
     });
   });
 });

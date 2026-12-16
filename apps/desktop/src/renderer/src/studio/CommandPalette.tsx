@@ -28,6 +28,7 @@ import {
   FileCode2Icon,
   FilmIcon,
   FlameIcon,
+  FolderOpenIcon,
   FrameIcon,
   HardDriveIcon,
   LayersIcon,
@@ -37,6 +38,7 @@ import {
   MoonIcon,
   PinIcon,
   PlayIcon,
+  RotateCcwIcon,
   ScanTextIcon,
   ScissorsIcon,
   ShieldAlertIcon,
@@ -48,11 +50,14 @@ import {
   VideoIcon,
   Volume2Icon,
   VolumeXIcon,
+  XIcon,
 } from "lucide-react";
+import type { StudioWindowMode } from "../../../shared/ipc";
 
 export type StudioCommandAction =
   | { readonly type: "capture"; readonly mode: "area" | "fullscreen" | "ocr" }
   | { readonly type: "record"; readonly format: "mp4" | "gif" }
+  | { readonly type: "record-retake-last" }
   | { readonly type: "auto-redact" }
   | { readonly type: "burn-in" }
   | { readonly type: "ocr"; readonly mode: "smart" | "code" }
@@ -74,7 +79,10 @@ export type StudioCommandAction =
       readonly mode: "save" | "copy";
     }
   | { readonly type: "video-copy-path" }
+  | { readonly type: "video-reveal-in-finder" }
   | { readonly type: "video-quick-look" }
+  | { readonly type: "window-expand-standard" }
+  | { readonly type: "window-dismiss-review" }
   | { readonly type: "prune-recordings" }
   | { readonly type: "toggle-pins" }
   | { readonly type: "open-permission-guide" }
@@ -88,8 +96,10 @@ export interface CommandPaletteProps {
   readonly hasRedactions?: boolean;
   readonly currentFramePreset?: FramePresetId;
   readonly isVideoMuted?: boolean;
+  readonly hasVideoAudio?: boolean;
   readonly videoGifDisabled?: boolean;
   readonly hasCutAnchor?: boolean;
+  readonly windowMode?: StudioWindowMode;
   readonly resolvedTheme?: "light" | "dark";
   readonly onExecute: (action: StudioCommandAction) => void;
 }
@@ -102,8 +112,10 @@ export function CommandPalette({
   hasRedactions = false,
   currentFramePreset = "none",
   isVideoMuted = false,
+  hasVideoAudio = false,
   videoGifDisabled = false,
   hasCutAnchor = false,
+  windowMode = "standard",
   resolvedTheme = "dark",
   onExecute,
 }: CommandPaletteProps) {
@@ -125,8 +137,8 @@ export function CommandPalette({
       <CommandInput
         placeholder={
           isVideoContext
-            ? "搜索命令：录屏、裁剪、静音、抽帧、PR 压缩、GIF..."
-            : "搜索命令：截屏、录屏、脱敏、OCR、包装、复制给 AI..."
+            ? "搜索命令：录屏、裁剪、静音、抽帧、PR 压缩、GIF…"
+            : "搜索命令：截屏、录屏、脱敏、OCR、包装、复制给 AI…"
         }
       />
       <CommandList className="max-h-96">
@@ -159,6 +171,13 @@ export function CommandPalette({
           >
             <FilmIcon className="size-4 shrink-0" />
             <span className="min-w-0 flex-1 truncate">录制 GIF 动图</span>
+          </CommandItem>
+          <CommandItem
+            value="capture-retake-last 同选区重录 重新录制 retake last recording"
+            onSelect={() => runAction({ type: "record-retake-last" })}
+          >
+            <RotateCcwIcon className="size-4 shrink-0" />
+            <span className="min-w-0 flex-1 truncate">同选区重录（沿用上次窗口/区域）</span>
           </CommandItem>
           <CommandItem
             value="capture-fullscreen 全屏捕获 fullscreen"
@@ -230,17 +249,25 @@ export function CommandPalette({
                 </CommandShortcut>
               </CommandItem>
               <CommandItem
+                disabled={!hasVideoAudio}
                 value="video-mute 静音 原声 toggle mute audio"
                 onSelect={() => runAction({ type: "video-toggle-mute" })}
               >
-                {isVideoMuted ? (
-                  <Volume2Icon className="size-4 shrink-0" />
-                ) : (
+                {isVideoMuted || !hasVideoAudio ? (
                   <VolumeXIcon className="size-4 shrink-0" />
+                ) : (
+                  <Volume2Icon className="size-4 shrink-0" />
                 )}
                 <span className="min-w-0 flex-1 truncate">
-                  {isVideoMuted ? "恢复视频原声音轨" : "一键静音（导出移除音轨）"}
+                  {!hasVideoAudio
+                    ? "静音导出（无音频轨道）"
+                    : isVideoMuted
+                      ? "恢复视频原声音轨"
+                      : "一键静音（导出移除音轨）"}
                 </span>
+                <CommandShortcut className="shrink-0">
+                  <Kbd>M</Kbd>
+                </CommandShortcut>
               </CommandItem>
               <CommandItem
                 value="video-extract-studio 抽帧为截图 标注 extract frame studio"
@@ -329,6 +356,13 @@ export function CommandPalette({
               >
                 <Link2Icon className="size-4 shrink-0" />
                 <span className="min-w-0 flex-1 truncate">复制视频本地路径</span>
+              </CommandItem>
+              <CommandItem
+                value="video-reveal-finder 在 Finder 中显示 reveal in finder local file"
+                onSelect={() => runAction({ type: "video-reveal-in-finder" })}
+              >
+                <FolderOpenIcon className="size-4 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">在 Finder 中显示</span>
               </CommandItem>
             </CommandGroup>
           </>
@@ -499,6 +533,27 @@ export function CommandPalette({
         <CommandSeparator />
 
         <CommandGroup heading="工作区与存储 (Workspace & Storage)">
+          {windowMode === "review" ? (
+            <>
+              <CommandItem
+                value="window-expand-standard 展开标准 Studio 主窗 expand standard window"
+                onSelect={() => runAction({ type: "window-expand-standard" })}
+              >
+                <Maximize2Icon className="size-4 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">展开标准 Studio 主窗</span>
+              </CommandItem>
+              <CommandItem
+                value="window-dismiss-review 收起检视浮窗 隐藏浮窗 dismiss review window"
+                onSelect={() => runAction({ type: "window-dismiss-review" })}
+              >
+                <XIcon className="size-4 shrink-0" />
+                <span className="min-w-0 flex-1 truncate">收起检视浮窗</span>
+                <CommandShortcut className="shrink-0">
+                  <Kbd>Esc</Kbd>
+                </CommandShortcut>
+              </CommandItem>
+            </>
+          ) : null}
           <CommandItem
             value="storage-prune 清理过期录屏 释放磁盘空间 prune recordings quota"
             onSelect={() => runAction({ type: "prune-recordings" })}

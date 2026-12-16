@@ -262,6 +262,69 @@ private actor StreamControlSerializer {
   }
 }
 
+/// Determines whether a global `activeSpaceDidChangeNotification` likely affected the
+/// recorded display in multi-display setups (e.g., macOS "Displays have separate Spaces").
+public enum SpaceChangeFilter {
+  public static func shouldEmitSpaceChanged(
+    displayCount: Int,
+    previousVisibleWindows: Set<UInt32>?,
+    currentVisibleWindows: Set<UInt32>?
+  ) -> Bool {
+    if displayCount <= 1 {
+      return true
+    }
+    guard let previous = previousVisibleWindows, let current = currentVisibleWindows else {
+      return true
+    }
+    if !previous.isEmpty && previous == current {
+      return false
+    }
+    return true
+  }
+
+  public static func visibleWindowIds(
+    onDisplayBounds displayBounds: CGRect,
+    excludingWindowIds: Set<UInt32>,
+    excludePid: Int32
+  ) -> Set<UInt32>? {
+    guard !displayBounds.isEmpty else { return nil }
+    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+      return nil
+    }
+    var ids = Set<UInt32>()
+    for info in rawList {
+      let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+      if layer != 0 {
+        continue
+      }
+      let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+      if ownerPid == excludePid {
+        continue
+      }
+      let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+      if alpha <= 0.01 {
+        continue
+      }
+      let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+      if wid == 0 || excludingWindowIds.contains(wid) {
+        continue
+      }
+      guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+            let rect = CGRect(dictionaryRepresentation: boundsDict),
+            rect.width >= 40.0,
+            rect.height >= 40.0
+      else {
+        continue
+      }
+      if rect.intersects(displayBounds) {
+        ids.insert(wid)
+      }
+    }
+    return ids
+  }
+}
+
 /// Manages a live ScreenCaptureKit + VideoToolbox 8-bit H.264 BT.709 fMP4 recording session
 /// controlled via stdin/stdout NDJSON with anti-zombie OrphanGuard, pause/resume PTS alignment,
 /// last-frame static padding, 10Hz metering, audio mixing, window exclusion updates, and Space alerts.
@@ -276,6 +339,8 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   private var stream: SCStream?
   private var streamConfig: SCStreamConfiguration?
   private var targetDisplayId: CGDirectDisplayID?
+  private var targetDisplayBounds: CGRect?
+  private var targetDisplayVisibleWindows: Set<UInt32>?
   private var lockedOutputSize = EvenSize(width: 1280, height: 720)
 
   private var writer: AVAssetWriter?
@@ -422,10 +487,17 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
         throw RecordCommandError.windowNotFound(windowId)
       }
       filter = SCContentFilter(desktopIndependentWindow: scWindow)
+      let effectiveScale: Double
+      if #available(macOS 14.0, *) {
+        let filterScale = Double(filter.pointPixelScale)
+        effectiveScale = filterScale > 0 ? filterScale : scaleFactor
+      } else {
+        effectiveScale = scaleFactor
+      }
       outputSize = EncodingMath.evenPhysicalSize(
         logicalWidth: Double(scWindow.frame.width),
         logicalHeight: Double(scWindow.frame.height),
-        scaleFactor: scaleFactor,
+        scaleFactor: effectiveScale,
         maxWidth: config.maxWidth,
         maxHeight: config.maxHeight
       )
@@ -512,8 +584,19 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       }
     }
 
+    let resolvedDisplayBounds: CGRect? = resolvedDisplayId.map { CGDisplayBounds($0) }
+    let initialVisibleWindows: Set<UInt32>? = resolvedDisplayBounds.flatMap { bounds in
+      SpaceChangeFilter.visibleWindowIds(
+        onDisplayBounds: bounds,
+        excludingWindowIds: initialExclusions.ids,
+        excludePid: ProcessInfo.processInfo.processIdentifier
+      )
+    }
+
     stateLock.withLock {
       self.targetDisplayId = resolvedDisplayId
+      self.targetDisplayBounds = resolvedDisplayBounds
+      self.targetDisplayVisibleWindows = initialVisibleWindows
       self.lockedOutputSize = outputSize
       self.hasSystemAudioActive = wantSystemAudio
       self.hasMicAudioActive = wantMicAudio
@@ -957,10 +1040,37 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       queue: nil
     ) { [weak self] _ in
       guard let self else { return }
-      let active = self.stateLock.withLock { self.isRunning && !self.isFinishing }
-      if active {
-        ThreadSafeIO.shared.emitNDJSON(RecordEventPayload.spaceChanged())
+      let snapshot: (active: Bool, bounds: CGRect?, previous: Set<UInt32>?, excluded: Set<UInt32>) =
+        self.stateLock.withLock {
+          (
+            self.isRunning && !self.isFinishing,
+            self.targetDisplayBounds,
+            self.targetDisplayVisibleWindows,
+            self.timeline.excludeWindowIds
+          )
+        }
+      guard snapshot.active else { return }
+
+      if let bounds = snapshot.bounds {
+        let displayCount = NSScreen.screens.count
+        let current = SpaceChangeFilter.visibleWindowIds(
+          onDisplayBounds: bounds,
+          excludingWindowIds: snapshot.excluded,
+          excludePid: ProcessInfo.processInfo.processIdentifier
+        )
+        self.stateLock.withLock {
+          self.targetDisplayVisibleWindows = current
+        }
+        if !SpaceChangeFilter.shouldEmitSpaceChanged(
+          displayCount: displayCount,
+          previousVisibleWindows: snapshot.previous,
+          currentVisibleWindows: current
+        ) {
+          return
+        }
       }
+
+      ThreadSafeIO.shared.emitNDJSON(RecordEventPayload.spaceChanged())
     }
 
     deviceDisconnectObserver = NotificationCenter.default.addObserver(

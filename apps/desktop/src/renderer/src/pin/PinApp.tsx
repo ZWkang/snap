@@ -1,14 +1,22 @@
 import { Separator, cn, useTheme } from "@snap/design";
 import { CheckIcon, CopyIcon, LockIcon, LockOpenIcon, PencilIcon, XIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent,
+} from "react";
 import type { PinWindowState } from "../../../shared/ipc";
 
-interface AppRegionStyle extends CSSProperties {
-  WebkitAppRegion?: "drag" | "no-drag";
+interface DragSession {
+  readonly pointerId: number;
+  lastScreenX: number;
+  lastScreenY: number;
 }
 
-const DRAG_REGION_STYLE: AppRegionStyle = { WebkitAppRegion: "drag" };
-const NO_DRAG_REGION_STYLE: AppRegionStyle = { WebkitAppRegion: "no-drag" };
+const INTRO_CHROME_DURATION_MS = 1800;
 
 const OPTICAL_PILL_STYLE: CSSProperties = {
   backgroundColor: "var(--surface-optical-pill)",
@@ -60,15 +68,19 @@ export function PinApp() {
 
   const [pinState, setPinState] = useState<PinWindowState | null>(null);
   const [hovered, setHovered] = useState(false);
+  const [introVisible, setIntroVisible] = useState(true);
+  const [dragging, setDragging] = useState(false);
   const [copiedFlash, setCopiedFlash] = useState(false);
   const [readoutText, setReadoutText] = useState<string | null>(null);
   const [windowWidth, setWindowWidth] = useState<number>(() => window.innerWidth);
 
   const pinStateRef = useRef<PinWindowState | null>(null);
+  const dragRef = useRef<DragSession | null>(null);
   const zoomWheelAccumRef = useRef(0);
   const opacityWheelAccumRef = useRef(0);
   const readoutTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const introTimerRef = useRef<number | null>(null);
 
   const flashReadout = useCallback((label: string) => {
     setReadoutText(label);
@@ -145,36 +157,106 @@ export function PinApp() {
 
   const handleClose = useCallback(() => {
     const current = pinStateRef.current;
-    if (!current) return;
-    void window.desktop?.pin.close(current.pinId);
+    if (current) {
+      void window.desktop?.pin.close(current.pinId);
+      return;
+    }
+    void window.desktop?.pin.closeCurrent();
   }, []);
 
-  // Subscribe to pin init and state updates from main process
+  // Subscribe to pin init/state updates and pull initial state to eliminate did-finish-load races
   useEffect(() => {
     const desktop = window.desktop;
     if (!desktop) return;
 
-    const unsubInit = desktop.pin.onInit((state) => {
+    let cancelled = false;
+    const hydrateState = (state: PinWindowState) => {
       pinStateRef.current = state;
       setPinState(state);
       setWindowWidth(window.innerWidth);
+    };
+
+    const unsubInit = desktop.pin.onInit((state) => {
+      hydrateState(state);
     });
 
     const unsubState = desktop.pin.onStateChanged((state) => {
       const prev = pinStateRef.current;
-      pinStateRef.current = state;
-      setPinState(state);
-      setWindowWidth(window.innerWidth);
+      hydrateState(state);
       if (prev && prev.clickThrough !== state.clickThrough) {
         flashReadout(state.clickThrough ? "穿透已开" : "恢复交互");
       }
     });
 
+    void desktop.pin
+      .getInitState()
+      .then((initial) => {
+        if (!cancelled && initial && !pinStateRef.current) {
+          hydrateState(initial);
+        }
+      })
+      .catch(() => {
+        // Ignore if init pull is unavailable in browser preview
+      });
+
+    introTimerRef.current = window.setTimeout(() => {
+      setIntroVisible(false);
+      introTimerRef.current = null;
+    }, INTRO_CHROME_DURATION_MS);
+
     return () => {
+      cancelled = true;
       unsubInit();
       unsubState();
+      if (introTimerRef.current !== null) {
+        window.clearTimeout(introTimerRef.current);
+        introTimerRef.current = null;
+      }
     };
   }, [flashReadout]);
+
+  // Pointer-capture drag controller (avoids -webkit-app-region: drag swallowing hover & button clicks on macOS)
+  const handleDragPointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    setHovered(true);
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer
+    }
+    dragRef.current = {
+      pointerId: event.pointerId,
+      lastScreenX: event.screenX,
+      lastScreenY: event.screenY,
+    };
+    setDragging(true);
+  }, []);
+
+  const handleDragPointerMove = useCallback((event: PointerEvent<HTMLDivElement>) => {
+    setHovered(true);
+    const active = dragRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    const dx = Math.round(event.screenX - active.lastScreenX);
+    const dy = Math.round(event.screenY - active.lastScreenY);
+    if (dx === 0 && dy === 0) return;
+    active.lastScreenX += dx;
+    active.lastScreenY += dy;
+    window.desktop?.pin.moveBy(dx, dy);
+  }, []);
+
+  const handleDragPointerEnd = useCallback((event: PointerEvent<HTMLDivElement>) => {
+    const active = dragRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    dragRef.current = null;
+    setDragging(false);
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore if pointer already released
+    }
+  }, []);
 
   // Cleanup timers on unmount
   useEffect(() => {
@@ -243,17 +325,17 @@ export function PinApp() {
     return () => window.removeEventListener("wheel", handleWheel);
   }, [applyPatch, flashReadout]);
 
-  // Keyboard shortcuts: Esc close, Cmd/Ctrl+C copy, E edit in Studio, 0 reset zoom
+  // Keyboard shortcuts: Esc close (works even before hydration), Cmd/Ctrl+C copy, E edit in Studio, 0 reset zoom
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      const current = pinStateRef.current;
-      if (!current) return;
-
       if (event.key === "Escape") {
         event.preventDefault();
         handleClose();
         return;
       }
+
+      const current = pinStateRef.current;
+      if (!current) return;
 
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "c") {
         event.preventDefault();
@@ -284,20 +366,36 @@ export function PinApp() {
   const isCompact = windowWidth < COMPACT_WIDTH_THRESHOLD;
   const opacityPercent = Math.round(pinState.opacity * 100);
   const isScaled = Math.abs(pinState.zoom - 1) > 0.01;
+  const showChrome = (hovered || introVisible) && !pinState.clickThrough;
 
   return (
     <div
-      className="fixed inset-0 select-none overflow-hidden rounded-lg shadow-[var(--shadow-overlay)]"
+      className={cn(
+        "fixed inset-0 select-none overflow-hidden rounded-lg shadow-[var(--shadow-overlay)]",
+        dragging ? "cursor-grabbing" : "cursor-grab",
+      )}
       onPointerEnter={() => setHovered(true)}
-      onPointerLeave={() => setHovered(false)}
+      onPointerMove={handleDragPointerMove}
+      onPointerDown={handleDragPointerDown}
+      onPointerUp={handleDragPointerEnd}
+      onPointerCancel={handleDragPointerEnd}
+      onPointerLeave={() => {
+        if (!dragRef.current) {
+          setHovered(false);
+          setIntroVisible(false);
+        }
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        setHovered(true);
+      }}
     >
       {/* Borderless draggable screenshot surface */}
       <img
         src={pinState.imageUrl}
         alt=""
         draggable={false}
-        style={DRAG_REGION_STYLE}
-        className="block h-full w-full select-none object-contain"
+        className="pointer-events-none block h-full w-full select-none object-contain"
       />
 
       {/* Crisp 1px inset hairline frame so border stays visible at transparent window edges */}
@@ -305,10 +403,11 @@ export function PinApp() {
 
       {/* Hover PinChrome Pill (32px Solid 1px Hairline) */}
       <div
-        style={NO_DRAG_REGION_STYLE}
+        onPointerDown={(event) => event.stopPropagation()}
+        onPointerMove={(event) => event.stopPropagation()}
         className={cn(
-          "fixed top-2 left-1/2 flex h-8 max-w-[calc(100%-16px)] -translate-x-1/2 items-center gap-0.5 rounded-xl bg-popover p-1 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)] transition-opacity duration-150",
-          hovered ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
+          "fixed top-2 left-1/2 z-20 flex h-8 max-w-[calc(100%-16px)] -translate-x-1/2 cursor-default items-center gap-0.5 rounded-xl bg-popover p-1 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)] transition-opacity duration-150",
+          showChrome ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
         )}
       >
         <button
@@ -395,6 +494,17 @@ export function PinApp() {
           <XIcon className="size-3.5" />
         </button>
       </div>
+
+      {/* Subtle click-through recovery hint so locked pins never feel stuck */}
+      {pinState.clickThrough ? (
+        <div
+          style={OPTICAL_PILL_STYLE}
+          className="pointer-events-none fixed bottom-2 left-1/2 flex h-6 -translate-x-1/2 items-center gap-1 rounded-md px-2 font-mono text-[10px] font-medium whitespace-nowrap tabular-nums opacity-80"
+        >
+          <LockIcon className="size-3 shrink-0" />
+          <span>穿透中 · ⌃⇧T 恢复</span>
+        </div>
+      ) : null}
 
       {/* Centered 28px Solid Optical Readout Pill (700ms zoom/opacity feedback) */}
       {readoutText ? (

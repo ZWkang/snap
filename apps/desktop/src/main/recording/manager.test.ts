@@ -31,7 +31,12 @@ import type {
   TranscodeHelperEvent,
   TranscodeJobHandle,
 } from "./backend";
-import { parseRecordHelperEvent, parseTranscodeHelperEvent } from "./macos-sck-backend";
+import {
+  normalizeTimelinePreviewOptions,
+  parseRecordHelperEvent,
+  parseTimelinePreviewPayload,
+  parseTranscodeHelperEvent,
+} from "./macos-sck-backend";
 import { RecordingManager, type RecordingHost, type RecordingTimerAdapter } from "./manager";
 import { MemoryRecordingPreferencesStore } from "./preferences";
 import { parseCgWindowIdFromMediaSourceId } from "./window-id";
@@ -213,6 +218,7 @@ class MockRecordingBackend implements RecordingBackend {
     readonly emitProgress: (p: number) => void;
     readonly resolveDone: () => Promise<void>;
   } | null = null;
+  getTimelinePreview?: RecordingBackend["getTimelinePreview"];
 
   isAvailable(): boolean {
     return this.available;
@@ -1231,5 +1237,954 @@ describe("RecordingManager full lifecycle & guards", () => {
       ),
       { type: "progress", progress: 1, stage: "muxing" },
     );
+  });
+
+  it("opens unified floating review on stop, caches timeline preview, and supports same-target retake", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-post-review-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      let previewCalls = 0;
+      backend.getTimelinePreview = async () => {
+        previewCalls += 1;
+        return {
+          ok: true,
+          durationMs: 4_500,
+          hasAudio: true,
+          thumbnails: [{ timeMs: 500, dataUrl: "data:image/jpeg;base64,/9j/test" }],
+          waveformPeaks: [0.1, 0.8, 0.4, 0.0],
+        };
+      };
+
+      const hostCtx = createMockHost();
+      const reviewOpenedIds: string[] = [];
+      let reviewHideCount = 0;
+      const reviewHost: RecordingHost = {
+        ...hostCtx.host,
+        openRecordingReview: (itemId) => {
+          reviewOpenedIds.push(itemId);
+        },
+        hideRecordingReview: () => {
+          reviewHideCount += 1;
+        },
+      };
+
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: reviewHost,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: true, captureMicrophone: false, microphoneDeviceId: null },
+      });
+
+      const stopRes = await manager.stop();
+      assert.equal(stopRes.ok, true);
+      assert.ok(stopRes.item);
+      assert.deepEqual(reviewOpenedIds, [stopRes.item.id]);
+      assert.equal(hostCtx.previewPayloads.length, 0);
+
+      // Timeline preview is fetched once and served from cache until invalidated
+      const firstPreview = await manager.getVideoTimelinePreview(stopRes.item.id);
+      const secondPreview = await manager.getVideoTimelinePreview(stopRes.item.id);
+      assert.equal(firstPreview.ok, true);
+      assert.equal(secondPreview.thumbnails.length, 1);
+      assert.equal(previewCalls, 1);
+
+      manager.invalidateTimelinePreview(stopRes.item.id);
+      await manager.getVideoTimelinePreview(stopRes.item.id);
+      assert.equal(previewCalls, 2);
+
+      // Retake reuses lastSelection and hides floating review window before launching
+      const retakeRes = await manager.retakeLastTarget();
+      assert.equal(retakeRes.ok, true);
+      assert.equal(reviewHideCount, 2); // once in startSelection, once in retakeLastTarget
+      assert.equal(manager.getStateSnapshot().phase, "recording");
+      assert.equal(backend.startedConfigs.length, 2);
+      await manager.discard(true);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("sanitizes malformed timeline-preview payloads and clamps CLI preview options", () => {
+    for (const bad of [null, undefined, "oops", 123, []]) {
+      const parsed = parseTimelinePreviewPayload(bad);
+      assert.equal(parsed.ok, false);
+      assert.deepEqual(parsed.thumbnails, []);
+      assert.deepEqual(parsed.waveformPeaks, []);
+      assert.ok(parsed.error);
+    }
+
+    const sanitized = parseTimelinePreviewPayload({
+      ok: true,
+      durationMs: -500,
+      hasAudio: true,
+      thumbnails: [
+        null,
+        { timeMs: Number.NaN, dataUrl: "data:image/jpeg;base64,abc" },
+        { timeMs: Number.POSITIVE_INFINITY, dataUrl: "data:image/jpeg;base64,abc" },
+        { timeMs: 250, dataUrl: 12345 },
+        { timeMs: 250, dataUrl: "" },
+        { timeMs: -40.4, dataUrl: "data:image/jpeg;base64,neg" },
+        { timeMs: 1234.6, dataUrl: "data:image/jpeg;base64,ok" },
+      ],
+      waveformPeaks: [-0.5, 0.25, 1.8, Number.NaN, Number.POSITIVE_INFINITY, "bad", null, 0],
+    });
+
+    assert.equal(sanitized.ok, true);
+    assert.equal(sanitized.durationMs, 0);
+    assert.equal(sanitized.hasAudio, true);
+    assert.deepEqual(sanitized.thumbnails, [
+      { timeMs: 0, dataUrl: "data:image/jpeg;base64,neg" },
+      { timeMs: 1235, dataUrl: "data:image/jpeg;base64,ok" },
+    ]);
+    assert.deepEqual(sanitized.waveformPeaks, [0, 0.25, 1, 0]);
+
+    assert.deepEqual(
+      normalizeTimelinePreviewOptions({ frameCount: 0, peakCount: 500, thumbWidth: 9999 }),
+      { frameCount: 1, peakCount: 200, thumbWidth: 360 },
+    );
+    assert.deepEqual(
+      normalizeTimelinePreviewOptions({ frameCount: -5, peakCount: 1, thumbWidth: 10 }),
+      { frameCount: 1, peakCount: 8, thumbWidth: 64 },
+    );
+    assert.deepEqual(
+      normalizeTimelinePreviewOptions({
+        frameCount: Number.NaN,
+        peakCount: Number.POSITIVE_INFINITY,
+        thumbWidth: Number.NaN,
+      }),
+      { frameCount: 12, peakCount: 80, thumbWidth: 180 },
+    );
+  });
+
+  it("enforces retakeLastTarget preflight ordering, arranging guard, countdown flows, rollback, and target liveness", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-retake-hardening-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      let reviewHideCount = 0;
+      let freeBlocks = 10_000_000;
+      let liveWindows: Array<{
+        windowId: number;
+        appName: string;
+        title: string;
+        bounds: Rect;
+      }> = [
+        {
+          windowId: 777,
+          appName: "Code",
+          title: "snap",
+          bounds: { x: 80, y: 90, width: 800, height: 600 },
+        },
+      ];
+      let liveDisplays = [
+        {
+          id: 1,
+          bounds: { x: 0, y: 0, width: 1440, height: 900 },
+          workArea: { x: 0, y: 24, width: 1440, height: 876 },
+          scaleFactor: 2,
+          isFocused: true,
+        },
+        {
+          id: 2,
+          bounds: { x: 1440, y: 0, width: 1920, height: 1080 },
+          workArea: { x: 1440, y: 24, width: 1920, height: 1056 },
+          scaleFactor: 2,
+          isFocused: false,
+        },
+      ];
+      const openedReviewCalls: Array<{ itemId: string; displayId?: number }> = [];
+      let onShowOverlayHook: (() => Promise<void> | void) | null = null;
+
+      const customHost: RecordingHost = {
+        ...hostCtx.host,
+        getDisplays: () => liveDisplays,
+        listWindows: async () => liveWindows,
+        showMotionOverlay: async (payloads, focusedDisplayId) => {
+          await hostCtx.host.showMotionOverlay(payloads, focusedDisplayId);
+          if (onShowOverlayHook) {
+            await onShowOverlayHook();
+          }
+        },
+        openRecordingReview: (itemId, preferredDisplayId) => {
+          openedReviewCalls.push({ itemId, displayId: preferredDisplayId });
+        },
+        hideRecordingReview: () => {
+          reviewHideCount += 1;
+        },
+      };
+
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: freeBlocks, bsize: 4096 }),
+      });
+      await store.init();
+
+      const prefsStore = new MemoryRecordingPreferencesStore({ countdownSeconds: 3 });
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: prefsStore,
+        host: customHost,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      // 1. Cold start without lastSelection falls back cleanly to startSelection()
+      const coldRes = await manager.retakeLastTarget();
+      assert.equal(coldRes.ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      await manager.cancelSelection();
+
+      // Seed lastSelection on secondary display (id: 2)
+      const secondaryRegion: RecordingTarget = {
+        kind: "region",
+        displayId: 2,
+        localRect: { x: 50, y: 60, width: 640, height: 360 },
+        scaleFactor: 2,
+      };
+      await manager.startSelection();
+      await manager.begin({
+        target: secondaryRegion,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      const stopRes = await manager.stop();
+      assert.equal(stopRes.ok, true);
+      assert.equal(openedReviewCalls.length, 1);
+      assert.equal(openedReviewCalls[0]?.displayId, 2);
+
+      // 2. Arranging phase must block retakeLastTarget without leaking overlay
+      await manager.startSelection();
+      await manager.enterArranging(secondaryRegion);
+      assert.equal(manager.getStateSnapshot().phase, "arranging");
+      hostCtx.overlayVisible = false;
+      const arrangingRetake = await manager.retakeLastTarget();
+      assert.equal(arrangingRetake.ok, false);
+      assert.equal(manager.getStateSnapshot().phase, "arranging");
+      assert.equal(hostCtx.overlayVisible, false);
+      await manager.cancelArranging();
+
+      // 3. Preflight failures MUST return BEFORE hiding review window or presenting overlay
+      const hidesBeforePreflight = reviewHideCount;
+      hostCtx.screenPermission = "denied";
+      const permFail = await manager.retakeLastTarget();
+      assert.equal(permFail.ok, false);
+      assert.equal(permFail.needsPermission, true);
+      assert.equal(reviewHideCount, hidesBeforePreflight);
+      assert.equal(hostCtx.overlayVisible, false);
+      assert.deepEqual(manager.getStateSnapshot().lastSelection, secondaryRegion);
+      hostCtx.screenPermission = "granted";
+
+      freeBlocks = 10; // < 500MB
+      const diskFail = await manager.retakeLastTarget();
+      assert.equal(diskFail.ok, false);
+      assert.equal(reviewHideCount, hidesBeforePreflight);
+      assert.equal(hostCtx.overlayVisible, false);
+      assert.deepEqual(manager.getStateSnapshot().lastSelection, secondaryRegion);
+      freeBlocks = 10_000_000;
+
+      await prefsStore.update({ captureMicrophone: true });
+      hostCtx.micPermission = "denied";
+      const micFail = await manager.retakeLastTarget();
+      assert.equal(micFail.ok, false);
+      assert.equal(micFail.needsPermission, true);
+      assert.equal(reviewHideCount, hidesBeforePreflight);
+      assert.equal(hostCtx.overlayVisible, false);
+      hostCtx.micPermission = "granted";
+      await prefsStore.update({ captureMicrophone: false });
+
+      // 4. Countdown > 0: Escape cancels back to selecting; Ctrl+Shift+V skips straight to recording
+      await prefsStore.update({ countdownSeconds: 3 });
+      const countdownRes = await manager.retakeLastTarget();
+      assert.equal(countdownRes.ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "countdown");
+      assert.equal(hostCtx.overlayVisible, true);
+      const escapeCb = hostCtx.registeredShortcuts.get("Escape");
+      assert.ok(escapeCb, "Escape shortcut registered during retake countdown");
+      escapeCb();
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      await manager.cancelSelection();
+      assert.equal(hostCtx.overlayVisible, false);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+
+      const countdownSkipRes = await manager.retakeLastTarget();
+      assert.equal(countdownSkipRes.ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "countdown");
+      await manager.handleRecordHotkey(); // skip countdown
+      assert.equal(manager.getStateSnapshot().phase, "recording");
+      await manager.discard(true);
+
+      // 5. Rollback after overlay shown when begin() fails (permission revoked mid-overlay)
+      onShowOverlayHook = () => {
+        hostCtx.screenPermission = "denied";
+      };
+      const midFail = await manager.retakeLastTarget();
+      onShowOverlayHook = null;
+      hostCtx.screenPermission = "granted";
+      assert.equal(midFail.ok, false);
+      assert.equal(hostCtx.overlayVisible, false);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.deepEqual(manager.getStateSnapshot().lastSelection, secondaryRegion);
+
+      // 6. Rollback when launchHelperRecording throws
+      await prefsStore.update({ countdownSeconds: 0 });
+      const origStartRecording = backend.startRecording.bind(backend);
+      backend.startRecording = async () => {
+        throw new Error("Simulated helper launch crash");
+      };
+      const launchCrashRes = await manager.retakeLastTarget();
+      backend.startRecording = origStartRecording;
+      assert.equal(launchCrashRes.ok, false);
+      assert.equal(hostCtx.overlayVisible, false);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.deepEqual(manager.getStateSnapshot().lastSelection, secondaryRegion);
+
+      // 7. Re-entrancy guard while retake is in-flight
+      await prefsStore.update({ countdownSeconds: 3 });
+      let releaseOverlay!: () => void;
+      onShowOverlayHook = () =>
+        new Promise<void>((resolve) => {
+          releaseOverlay = resolve;
+        });
+      const firstRetakePromise = manager.retakeLastTarget();
+      await waitForCondition(() => typeof releaseOverlay === "function");
+      const concurrentRetake = await manager.retakeLastTarget();
+      assert.equal(concurrentRetake.ok, false);
+      // Cancel selection while overlay promise is pending -> sessionId check aborts cleanly
+      await manager.cancelSelection();
+      releaseOverlay();
+      onShowOverlayHook = null;
+      const firstRetakeOut = await firstRetakePromise;
+      assert.equal(firstRetakeOut.ok, false);
+      assert.equal(hostCtx.overlayVisible, false);
+
+      // 8. Disconnected display triggers gentle toast and falls back to startSelection()
+      liveDisplays = [liveDisplays[0]!]; // remove displayId 2
+      const toastsBeforeDisconnect = hostCtx.toasts.length;
+      const disconnectedRes = await manager.retakeLastTarget();
+      assert.equal(disconnectedRes.ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      assert.ok(hostCtx.toasts.length > toastsBeforeDisconnect);
+      await manager.cancelSelection();
+
+      // 9. Window target: live window refreshes latest bounds; closed window falls back to startSelection()
+      await prefsStore.update({ countdownSeconds: 0 });
+      const windowTarget: RecordingTarget = {
+        kind: "window",
+        windowId: 777,
+        displayId: 1,
+        scaleFactor: 2,
+        bounds: { x: 80, y: 90, width: 800, height: 600 },
+        appName: "Code",
+        windowTitle: "snap",
+      };
+      await manager.startSelection();
+      await manager.begin({
+        target: windowTarget,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      await manager.stop();
+
+      // Move window bounds before retake -> retake refreshes bounds!
+      liveWindows = [
+        {
+          windowId: 777,
+          appName: "Code",
+          title: "snap-moved",
+          bounds: { x: 240, y: 180, width: 920, height: 680 },
+        },
+      ];
+      const movedRetake = await manager.retakeLastTarget();
+      assert.equal(movedRetake.ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "recording");
+      const activeTarget = manager.getStateSnapshot().target;
+      assert.deepEqual(activeTarget?.kind === "window" ? activeTarget.bounds : null, {
+        x: 240,
+        y: 180,
+        width: 920,
+        height: 680,
+      });
+      await manager.discard(true);
+
+      // Close window -> retake emits info toast and falls back to startSelection()
+      liveWindows = [];
+      const toastsBeforeClose = hostCtx.toasts.length;
+      const closedWindowRes = await manager.retakeLastTarget();
+      assert.equal(closedWindowRes.ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      assert.ok(hostCtx.toasts.length > toastsBeforeClose);
+      await manager.cancelSelection();
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates concurrent getVideoTimelinePreview calls, avoids caching errors, releases refs, enforces 32-entry LRU, and falls back to preview chip when review host absent", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-timeline-lru-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: hostCtx.host, // note: no openRecordingReview hook!
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      // 1. Without host.openRecordingReview, stop() falls back to showPreviewChip
+      await manager.startSelection();
+      await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      const stopRes = await manager.stop();
+      assert.equal(stopRes.ok, true);
+      assert.ok(stopRes.item);
+      assert.equal(hostCtx.previewPayloads.length, 1);
+
+      const videoId = stopRes.item.id;
+
+      // 2. Invalid / non-video ID fails cleanly without touching backend
+      const missingRes = await manager.getVideoTimelinePreview("nonexistent-id");
+      assert.equal(missingRes.ok, false);
+
+      // 3. Backend throw and ok:false / empty-thumbnails responses are NOT cached and release itemRef
+      let callCount = 0;
+      backend.getTimelinePreview = async () => {
+        callCount += 1;
+        throw new Error("Transient decode failure");
+      };
+      const thrownRes = await manager.getVideoTimelinePreview(videoId);
+      assert.equal(thrownRes.ok, false);
+      assert.equal(store.getItemRefCount(videoId), 0);
+
+      backend.getTimelinePreview = async () => {
+        callCount += 1;
+        return {
+          ok: true,
+          durationMs: 4_000,
+          hasAudio: false,
+          thumbnails: [], // empty thumbnails on non-zero video must NOT be cached
+          waveformPeaks: [],
+        };
+      };
+      const emptyThumbRes = await manager.getVideoTimelinePreview(videoId);
+      assert.equal(emptyThumbRes.thumbnails.length, 0);
+      assert.equal(store.getItemRefCount(videoId), 0);
+
+      // 4. Concurrent in-flight calls coalesce into a single backend invocation
+      let releaseSlowPreview!: () => void;
+      backend.getTimelinePreview = async () => {
+        callCount += 1;
+        await new Promise<void>((resolve) => {
+          releaseSlowPreview = resolve;
+        });
+        return {
+          ok: true,
+          durationMs: 4_000,
+          hasAudio: true,
+          thumbnails: [{ timeMs: 500, dataUrl: "data:image/jpeg;base64,ok" }],
+          waveformPeaks: [0.5],
+        };
+      };
+      const p1 = manager.getVideoTimelinePreview(videoId);
+      const p2 = manager.getVideoTimelinePreview(videoId);
+      await waitForCondition(() => typeof releaseSlowPreview === "function");
+      assert.equal(callCount, 3); // 1 throw + 1 empty + 1 coalesced pair
+      assert.equal(store.getItemRefCount(videoId), 1);
+      releaseSlowPreview();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(r1.ok, true);
+      assert.equal(r2.ok, true);
+      assert.equal(store.getItemRefCount(videoId), 0);
+
+      // 5. True 32-entry LRU eviction: touch item 0 before inserting item 32 -> item 1 evicted, item 0 kept!
+      const lruIds: string[] = [];
+      for (let i = 0; i < 33; i += 1) {
+        const rawPath = join(workDir, `lru-${i}.mp4`);
+        await writeFile(rawPath, Buffer.alloc(64, 0x22));
+        const created = await store.createVideoItem({
+          id: `lru-item-${i}`,
+          mediaKind: "video",
+          sourceVideoPath: rawPath,
+          width: 320,
+          height: 180,
+          durationMs: 2_000,
+          fps: 30,
+          codec: "h264",
+          hasSystemAudio: false,
+          hasMicAudio: false,
+        });
+        lruIds.push(created.id);
+      }
+
+      const fetchedIds: string[] = [];
+      backend.getTimelinePreview = async (videoPath) => {
+        fetchedIds.push(videoPath);
+        return {
+          ok: true,
+          durationMs: 2_000,
+          hasAudio: false,
+          thumbnails: [{ timeMs: 200, dataUrl: "data:image/jpeg;base64,lru" }],
+          waveformPeaks: [],
+        };
+      };
+
+      // Populate 32 items (lru-item-0 .. lru-item-31), evicting initial videoId first
+      for (let i = 0; i < 32; i += 1) {
+        const res = await manager.getVideoTimelinePreview(lruIds[i]!);
+        assert.equal(res.ok, true);
+      }
+      assert.equal(fetchedIds.length, 32);
+
+      // Touch lru-item-0 (cache hit!) to promote it to MRU
+      await manager.getVideoTimelinePreview(lruIds[0]!);
+      assert.equal(fetchedIds.length, 32);
+
+      // Insert 33rd item (lru-item-32) -> must evict lru-item-1 (LRU), NOT lru-item-0!
+      await manager.getVideoTimelinePreview(lruIds[32]!);
+      assert.equal(fetchedIds.length, 33);
+
+      // lru-item-0 is still cached (no new fetch)
+      await manager.getVideoTimelinePreview(lruIds[0]!);
+      assert.equal(fetchedIds.length, 33);
+
+      // lru-item-1 was evicted -> triggers a fresh fetch
+      await manager.getVideoTimelinePreview(lruIds[1]!);
+      assert.equal(fetchedIds.length, 34);
+
+      // 6. Deleting an item while getVideoTimelinePreview is in-flight does NOT pollute cache
+      const racePath = join(workDir, "race-delete.mp4");
+      await writeFile(racePath, Buffer.alloc(64, 0x22));
+      const raceItem = await store.createVideoItem({
+        id: "race-delete-item",
+        mediaKind: "video",
+        sourceVideoPath: racePath,
+        width: 320,
+        height: 180,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      let releaseRacePreview!: () => void;
+      backend.getTimelinePreview = async () => {
+        await new Promise<void>((resolve) => {
+          releaseRacePreview = resolve;
+        });
+        return {
+          ok: true,
+          durationMs: 2_000,
+          hasAudio: false,
+          thumbnails: [{ timeMs: 200, dataUrl: "data:image/jpeg;base64,race" }],
+          waveformPeaks: [],
+        };
+      };
+      const racePromise = manager.getVideoTimelinePreview(raceItem.id);
+      await waitForCondition(() => typeof releaseRacePreview === "function");
+      await store.deleteItem(raceItem.id);
+      releaseRacePreview();
+      await racePromise;
+      assert.equal(store.getItemRefCount(raceItem.id), 0);
+      const afterRaceDelete = await manager.getVideoTimelinePreview(raceItem.id);
+      assert.equal(afterRaceDelete.ok, false);
+
+      // 7. pruneStaleCaches clears entries whose items were deleted from libraryStore
+      const deletedId = lruIds[32]!;
+      await store.deleteItem(deletedId);
+      manager.pruneStaleCaches();
+      const afterPrune = await manager.getVideoTimelinePreview(deletedId);
+      assert.equal(afterPrune.ok, false);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks concurrent begin() calls and kills delayed ghost helper if discarded mid-start", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-begin-race-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      let releaseStartRecording!: () => void;
+      const originalStart = backend.startRecording.bind(backend);
+      let startCalls = 0;
+      backend.startRecording = async (config) => {
+        startCalls += 1;
+        await new Promise<void>((resolve) => {
+          releaseStartRecording = resolve;
+        });
+        return originalStart(config);
+      };
+
+      const hostCtx = createMockHost();
+      let releaseMicCheck!: () => void;
+      const gatedHost: RecordingHost = {
+        ...hostCtx.host,
+        requestMicrophoneAccess: async () => {
+          await new Promise<void>((resolve) => {
+            releaseMicCheck = resolve;
+          });
+          return "granted";
+        },
+      };
+
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: gatedHost,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      await manager.startSelection();
+      const sessionId = manager.getStateSnapshot().sessionId!;
+
+      // 1. Concurrent begin() from two screens while mic check awaits -> second rejected immediately
+      const firstBegin = manager.begin({
+        sessionId,
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: true, microphoneDeviceId: null },
+      });
+      await waitForCondition(() => typeof releaseMicCheck === "function");
+
+      const secondBegin = await manager.begin({
+        sessionId,
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(secondBegin.ok, false);
+
+      // 2. Release mic check -> enters backend.startRecording() -> user discards mid-launch
+      releaseMicCheck();
+      await waitForCondition(() => typeof releaseStartRecording === "function");
+      assert.equal(startCalls, 1);
+
+      const discardRes = await manager.discard(true);
+      assert.equal(discardRes.ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+
+      // Now delayed helper resolves -> must be aborted & killed immediately (no ghost recording)
+      releaseStartRecording();
+      const firstResult = await firstBegin;
+      assert.equal(firstResult.ok, false);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(backend.lastSession?.killed, true);
+      assert.equal(
+        backend.lastSession?.commands.some((c) => c.type === "abort"),
+        true,
+      );
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("unifies secondary-display window global bounds, focuses target display, and rejects disconnected displays", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-multidisplay-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      let displays = [
+        {
+          id: 1,
+          bounds: { x: 0, y: 0, width: 1440, height: 900 },
+          workArea: { x: 0, y: 25, width: 1440, height: 875 },
+          scaleFactor: 2,
+          isFocused: true,
+        },
+        {
+          id: 2,
+          bounds: { x: 1440, y: 0, width: 1920, height: 1080 },
+          workArea: { x: 1440, y: 25, width: 1920, height: 1055 },
+          scaleFactor: 1,
+          isFocused: false,
+        },
+      ];
+      const hostCtx = createMockHost();
+      const overlayCalls: Array<{
+        readonly focusedDisplayId: number;
+        readonly payloads: readonly {
+          readonly displayId: number;
+          readonly displayOrigin?: { readonly x: number; readonly y: number };
+          readonly initialSelection?: Rect | null;
+        }[];
+      }> = [];
+      const multiHost: RecordingHost = {
+        ...hostCtx.host,
+        getDisplays: () => displays,
+        listWindows: async () => [
+          {
+            windowId: 777,
+            appName: "Code",
+            title: "Secondary Screen Window",
+            bounds: { x: 1540, y: 120, width: 900, height: 600 },
+          },
+        ],
+        showMotionOverlay: async (payloads, focusedDisplayId) => {
+          overlayCalls.push({ payloads, focusedDisplayId });
+        },
+      };
+
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: multiHost,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      // Bridge a window from secondary display (local x=100, y=120 -> canonical global x=1540, y=120)
+      const bridgeReq: BridgeFromScreenshotRequest = {
+        sessionId: "still-sec-1",
+        displayId: 2,
+        selection: { x: 100, y: 120, width: 900, height: 600 },
+        scaleFactor: 1,
+        windowTarget: {
+          windowId: 777,
+          appName: "Code",
+          title: "Secondary Screen Window",
+          bounds: { x: 100, y: 120, width: 900, height: 600 },
+          globalBounds: { x: 1540, y: 120, width: 900, height: 600 },
+        },
+      };
+      const bridged = await manager.bridgeFromScreenshot(bridgeReq);
+      assert.equal(bridged.ok, true);
+      const targetAfterBridge = manager.getStateSnapshot().target;
+      assert.equal(targetAfterBridge?.kind, "window");
+      assert.deepEqual(targetAfterBridge?.bounds, { x: 1540, y: 120, width: 900, height: 600 });
+
+      // Arranging -> Resume must focus display 2 (not focused cursor display 1) and convert global back to local (x=100)
+      await manager.enterArranging();
+      await manager.resumeFromArranging();
+      const lastOverlay = overlayCalls.at(-1);
+      assert.equal(lastOverlay?.focusedDisplayId, 2);
+      const display2Payload = lastOverlay?.payloads.find((p) => p.displayId === 2);
+      assert.deepEqual(display2Payload?.displayOrigin, { x: 1440, y: 0 });
+      assert.deepEqual(display2Payload?.initialSelection, {
+        x: 100,
+        y: 120,
+        width: 900,
+        height: 600,
+      });
+
+      await manager.cancelSelection();
+
+      // Disconnecting display 2 before launching a region on display 2 must refuse cleanly (no silent jump to display 1)
+      await manager.startSelection();
+      displays = [displays[0]!];
+      const disconnectBegin = await manager.begin({
+        target: {
+          kind: "region",
+          displayId: 2,
+          localRect: { x: 100, y: 100, width: 640, height: 360 },
+          scaleFactor: 1,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(disconnectBegin.ok, false);
+      assert.equal(backend.startedConfigs.length, 0);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports item-scoped retakeLastTarget(itemId), cross-Space window probe, and graceful finalize on stream-stopped", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-mgr-wave3-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      let onScreenWindows: readonly {
+        windowId: number;
+        appName: string;
+        title: string;
+        bounds: Rect;
+      }[] = [];
+      let crossSpaceWindow: {
+        windowId: number;
+        appName: string;
+        title: string;
+        bounds: Rect;
+      } | null = null;
+
+      const wave3Host: RecordingHost = {
+        ...hostCtx.host,
+        listWindows: async () => onScreenWindows,
+        findWindowById: async (windowId) =>
+          crossSpaceWindow && crossSpaceWindow.windowId === windowId ? crossSpaceWindow : null,
+      };
+
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: wave3Host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      // 1. Record Clip A (window 501) and simulate runtime SCStream `stream-stopped` interrupt -> must preserve footage!
+      const windowTargetA: RecordingTarget = {
+        kind: "window",
+        windowId: 501,
+        displayId: 1,
+        scaleFactor: 2,
+        bounds: { x: 50, y: 60, width: 800, height: 500 },
+        appName: "Safari",
+        windowTitle: "Docs",
+      };
+      await manager.startSelection();
+      await manager.begin({
+        target: windowTargetA,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+
+      const handleA = backend.lastSession!;
+      // Swift emits `stream-stopped` error right before `finalizeRecording` emits `stopped`
+      handleA.emit({ type: "error", code: "stream-stopped", message: "Screen stream interrupted" });
+      assert.equal(manager.getStateSnapshot().phase, "finalizing");
+
+      await writeFile(handleA.config.outputPath, Buffer.alloc(1024, 0x33));
+      await writeFile(handleA.config.posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      handleA.emit({
+        type: "stopped",
+        sessionId: handleA.sessionId,
+        outputPath: handleA.config.outputPath,
+        posterPath: handleA.config.posterPath,
+        durationMs: 2_500,
+        width: 800,
+        height: 500,
+        fps: 30,
+        codec: "h264",
+        sizeBytes: 1024,
+        hasSystemAudio: false,
+        hasMicAudio: false,
+        aborted: false,
+      });
+      handleA.finishProcess(0);
+
+      await waitForCondition(() => manager.getStateSnapshot().phase === "idle");
+      const itemsAfterA = store.listItems();
+      assert.equal(itemsAfterA.length, 1);
+      const itemA = itemsAfterA[0]!;
+      assert.equal(itemA.recordingTarget?.kind, "window");
+
+      // 2. Record Clip B (region on display 1), updating global lastSelection to region
+      const regionTargetB: RecordingTarget = {
+        kind: "region",
+        displayId: 1,
+        localRect: { x: 20, y: 30, width: 400, height: 300 },
+        scaleFactor: 2,
+      };
+      await manager.startSelection();
+      await manager.begin({
+        target: regionTargetB,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      await manager.stop();
+      assert.equal(manager.getStateSnapshot().lastSelection?.kind, "region");
+
+      // 3. Retake explicitly for itemA while window 501 is on ANOTHER Space (absent from onScreenWindows, present in findWindowById)
+      onScreenWindows = [];
+      crossSpaceWindow = {
+        windowId: 501,
+        appName: "Safari",
+        title: "Docs",
+        bounds: { x: 80, y: 90, width: 820, height: 520 },
+      };
+      const retakeA = await manager.retakeLastTarget(itemA.id);
+      assert.equal(retakeA.ok, true);
+      const lastTarget = backend.startedConfigs.at(-1)?.target;
+      assert.equal(lastTarget?.kind, "window");
+      if (lastTarget?.kind === "window") {
+        assert.equal(lastTarget.windowId, 501);
+      }
+      await manager.discard(true);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
   });
 });

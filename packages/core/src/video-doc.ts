@@ -1,3 +1,5 @@
+import { RECORDING_LIMITS } from "./recording-session";
+
 export interface VideoTrimRange {
   readonly startMs: number;
   readonly endMs: number;
@@ -37,6 +39,12 @@ export interface CreateVideoProjectOptions {
 }
 
 const MIN_TRIM_DURATION_MS = 100;
+const SWIFT_PR_TARGET_BUDGET_BYTES = 9_200_000;
+const SWIFT_PR_MIN_VIDEO_BPS = 140_000;
+
+function positiveFinite(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
 
 function clampNumber(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -294,4 +302,119 @@ export function hasVideoEdits(doc: VideoProjectDocument): boolean {
     return Math.max(start, end) > Math.min(start, end);
   });
   return hasTrim || hasCuts || doc.audio.mute;
+}
+
+export interface VideoExportEstimate {
+  readonly preset: VideoExportPreset;
+  readonly effectiveDurationMs: number;
+  readonly estimatedBytes: number;
+  readonly withinPrLimit: boolean;
+  readonly gifTooLong: boolean;
+  readonly gifWarnLong: boolean;
+  readonly isOriginalDirectCopy: boolean;
+}
+
+/**
+ * Computes a realistic, deterministic output size estimate in bytes for the
+ * active trim/cut/mute state so users can compare GitHub PR (<10MB), original
+ * MP4, and compact GIF before triggering VideoToolbox / GIF encoding.
+ */
+export function estimateVideoExportBytes(
+  doc: VideoProjectDocument,
+  preset: VideoExportPreset = doc.exportPreset,
+): VideoExportEstimate {
+  const sourceDurationMs = normalizeDurationMs(doc.source.durationMs);
+  const effectiveDurationMs = computeEffectiveDurationMs(doc);
+  const effectiveSec = effectiveDurationMs / 1000;
+  const edited = hasVideoEdits(doc);
+  const hasSourceAudio = Boolean(doc.source.hasSystemAudio || doc.source.hasMicAudio);
+  const hasExportAudio = hasSourceAudio && !doc.audio.mute;
+
+  const width = Math.max(16, Math.round(positiveFinite(doc.source.width, 1280)));
+  const height = Math.max(16, Math.round(positiveFinite(doc.source.height, 720)));
+  const fps = Math.max(1, Math.round(positiveFinite(doc.source.fps, 30)));
+  const sourceBytes =
+    typeof doc.source.byteSize === "number" &&
+    Number.isFinite(doc.source.byteSize) &&
+    doc.source.byteSize > 0
+      ? Math.round(doc.source.byteSize)
+      : 0;
+  const minEditedFloor = Math.min(32 * 1024, sourceBytes || 32 * 1024);
+
+  // Baseline original-quality estimate
+  let originalEstimate = 0;
+  if (effectiveDurationMs <= 0) {
+    originalEstimate = 0;
+  } else if (!edited && sourceBytes > 0) {
+    originalEstimate = sourceBytes;
+  } else if (sourceBytes > 0 && sourceDurationMs > 0) {
+    const ratio = clampNumber(effectiveDurationMs / sourceDurationMs, 0, 1);
+    const muteFactor = hasSourceAudio && doc.audio.mute ? 0.94 : 1;
+    originalEstimate = Math.max(minEditedFloor, Math.round(sourceBytes * ratio * muteFactor));
+  } else {
+    // Fallback heuristic (~4.5 Mbps for 1080p30 screen content)
+    const pixelScale = Math.sqrt((width * height) / (1920 * 1080));
+    const fpsScale = Math.sqrt(fps / 30);
+    const videoBps = clampNumber(4_500_000 * pixelScale * fpsScale, 900_000, 16_000_000);
+    const audioBps = hasExportAudio ? 128_000 : 0;
+    originalEstimate = Math.max(
+      minEditedFloor,
+      Math.round(((videoBps + audioBps) / 8) * effectiveSec),
+    );
+  }
+
+  let estimatedBytes = originalEstimate;
+  if (preset === "mp4-pr-10mb") {
+    if (effectiveDurationMs <= 0) {
+      estimatedBytes = 0;
+    } else {
+      // Align with Swift EncodingMath.defaultPrTargetBytes (9_200_000) and
+      // TranscodeCommand second-pass minimum floor (140kbps video + audio ladder).
+      const prAudioBps = !hasExportAudio
+        ? 0
+        : effectiveSec > 180
+          ? 64_000
+          : effectiveSec > 60
+            ? 96_000
+            : 128_000;
+      const areaScale = clampNumber(Math.sqrt((width * height) / (1920 * 1080)), 0.45, 1.15);
+      const naturalPrBps = 3_600_000 * areaScale + prAudioBps;
+      const naturalPrBytes = Math.round((naturalPrBps / 8) * effectiveSec);
+      const minPrBytes = Math.round(((SWIFT_PR_MIN_VIDEO_BPS + prAudioBps) / 8) * effectiveSec);
+      const budgetedBytes = Math.max(
+        minPrBytes,
+        Math.min(SWIFT_PR_TARGET_BUDGET_BYTES, naturalPrBytes),
+      );
+      const cappedBytes =
+        originalEstimate > 0 ? Math.min(originalEstimate, budgetedBytes) : budgetedBytes;
+      estimatedBytes = Math.max(minEditedFloor, cappedBytes);
+    }
+  } else if (preset === "gif-compact") {
+    if (effectiveDurationMs <= 0) {
+      estimatedBytes = 0;
+    } else {
+      // Align with Swift TranscodeCommand GIF scaling: clamp both width and height <= 720
+      const scale = Math.min(
+        1,
+        RECORDING_LIMITS.gifMaxWidth / width,
+        RECORDING_LIMITS.gifMaxWidth / height,
+      );
+      const scaledWidth = Math.max(16, Math.round(width * scale));
+      const scaledHeight = Math.max(16, Math.round(height * scale));
+      const areaRatio = clampNumber((scaledWidth * scaledHeight) / (720 * 405), 0.35, 1.35);
+      // Empirical MIT Delta GIF density for desktop UI screencasts at 10fps (~170 KB/s at 720p)
+      const bytesPerSec = 170 * 1024 * areaRatio;
+      estimatedBytes = Math.max(24 * 1024, Math.round(bytesPerSec * effectiveSec));
+    }
+  }
+
+  return {
+    preset,
+    effectiveDurationMs,
+    estimatedBytes,
+    withinPrLimit: estimatedBytes <= RECORDING_LIMITS.prMaxBytes,
+    gifTooLong: effectiveDurationMs > RECORDING_LIMITS.gifHardDurationMs,
+    gifWarnLong: effectiveDurationMs > RECORDING_LIMITS.gifWarnDurationMs,
+    isOriginalDirectCopy: preset === "mp4-original" && !edited,
+  };
 }

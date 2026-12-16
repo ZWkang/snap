@@ -696,6 +696,40 @@ public struct ExtractFrameResponsePayload: Codable, Equatable, Sendable {
   }
 }
 
+// MARK: - 10. Timeline Preview (Filmstrip + Audio Waveform)
+
+public struct TimelineThumbnailPayload: Codable, Equatable, Sendable {
+  public let timeMs: Int
+  public let dataUrl: String
+
+  public init(timeMs: Int, dataUrl: String) {
+    self.timeMs = timeMs
+    self.dataUrl = dataUrl
+  }
+}
+
+public struct TimelinePreviewResponsePayload: Codable, Equatable, Sendable {
+  public let ok: Bool
+  public let durationMs: Int
+  public let hasAudio: Bool
+  public let thumbnails: [TimelineThumbnailPayload]
+  public let waveformPeaks: [Double]
+
+  public init(
+    ok: Bool = true,
+    durationMs: Int,
+    hasAudio: Bool,
+    thumbnails: [TimelineThumbnailPayload],
+    waveformPeaks: [Double]
+  ) {
+    self.ok = ok
+    self.durationMs = durationMs
+    self.hasAudio = hasAudio
+    self.thumbnails = thumbnails
+    self.waveformPeaks = waveformPeaks
+  }
+}
+
 // MARK: - Numeric Clamping
 
 public func clampFinite01(_ value: Double) -> Double {

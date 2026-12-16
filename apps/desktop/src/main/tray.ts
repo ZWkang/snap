@@ -12,6 +12,7 @@ export interface TrayCallbacks {
   readonly onResumeArranging: () => void;
   readonly onCancelArranging: () => void;
   readonly onTogglePins: () => void;
+  readonly onCloseAllPins: () => void;
   readonly onTogglePinClickThrough: () => void;
   readonly onOpenStudio: () => void;
   readonly onQuit: () => void;
@@ -76,6 +77,10 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         label: "显隐所有悬浮贴图",
         accelerator: DEFAULT_HOTKEYS.togglePins,
         click: () => callbacks.onTogglePins(),
+      },
+      {
+        label: "关闭所有悬浮贴图",
+        click: () => callbacks.onCloseAllPins(),
       },
       {
         label: "切换当前贴图鼠标穿透",
@@ -155,6 +160,10 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         label: "显隐所有悬浮贴图",
         accelerator: DEFAULT_HOTKEYS.togglePins,
         click: () => callbacks.onTogglePins(),
+      },
+      {
+        label: "关闭所有悬浮贴图",
+        click: () => callbacks.onCloseAllPins(),
       },
       {
         label: "打开 snap Studio 与历史库",

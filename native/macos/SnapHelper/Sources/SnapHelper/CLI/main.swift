@@ -6,7 +6,7 @@ private func usageAndExit() -> Never {
   ThreadSafeIO.shared.writeStderr(
     """
     Usage: snap-helper <command> [args]
-      windows [--exclude-pid <pid>]
+      windows [--exclude-pid <pid>] [--window-id <id>]
       ocr <imagePath>
       devices
       permissions
@@ -15,6 +15,7 @@ private func usageAndExit() -> Never {
       recover <damagedPath> <outputPath> <posterPath>
       transcode --config-file <jsonPath>
       extract-frame <videoPath> <timeMs> <outputPngPath>
+      timeline-preview <videoPath> [--frames <n>] [--peaks <n>] [--thumb-width <px>]
     """
   )
   exit(1)
@@ -50,8 +51,13 @@ let subArgs = Array(cliArgs.dropFirst())
 
 switch command {
 case "windows":
-  let excludePid = WindowsCommand.parseExcludePid(args: subArgs)
-  let windows = WindowsCommand.listWindows(excludePid: excludePid)
+  let windows: [WindowTargetPayload]
+  if let windowId = WindowsCommand.parseWindowId(args: subArgs) {
+    windows = WindowsCommand.findWindow(windowId: windowId).map { [$0] } ?? []
+  } else {
+    let excludePid = WindowsCommand.parseExcludePid(args: subArgs)
+    windows = WindowsCommand.listWindows(excludePid: excludePid)
+  }
   do {
     try ThreadSafeIO.shared.emitJSON(windows)
   } catch {
@@ -205,6 +211,46 @@ case "extract-frame":
         videoPath: videoPath,
         timeMs: timeMs,
         outputPngPath: outputPngPath
+      )
+      try ThreadSafeIO.shared.emitJSON(result)
+      return 0
+    } catch {
+      ThreadSafeIO.shared.writeStderr(error.localizedDescription)
+      return 1
+    }
+  }
+
+case "timeline-preview":
+  guard let videoPath = subArgs.first else {
+    ThreadSafeIO.shared.writeStderr("Usage: snap-helper timeline-preview <videoPath> [--frames <n>] [--peaks <n>] [--thumb-width <px>]")
+    exit(1)
+  }
+  var frameCount = 12
+  var peakCount = 80
+  var thumbWidth = 180
+  var idx = 1
+  while idx < subArgs.count {
+    let flag = subArgs[idx]
+    if flag == "--frames", idx + 1 < subArgs.count, let v = Int(subArgs[idx + 1]) {
+      frameCount = v
+      idx += 2
+    } else if flag == "--peaks", idx + 1 < subArgs.count, let v = Int(subArgs[idx + 1]) {
+      peakCount = v
+      idx += 2
+    } else if flag == "--thumb-width", idx + 1 < subArgs.count, let v = Int(subArgs[idx + 1]) {
+      thumbWidth = v
+      idx += 2
+    } else {
+      idx += 1
+    }
+  }
+  runAsyncMain {
+    do {
+      let result = try await TimelinePreviewCommand.generate(
+        videoPath: videoPath,
+        frameCount: frameCount,
+        peakCount: peakCount,
+        thumbWidth: thumbWidth
       )
       try ThreadSafeIO.shared.emitJSON(result)
       return 0

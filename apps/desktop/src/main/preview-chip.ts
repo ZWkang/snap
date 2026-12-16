@@ -56,7 +56,9 @@ function loadPreviewRenderer(win: BrowserWindow): void {
 export class PreviewChipManager {
   private window: BrowserWindow | null = null;
   private loaded = false;
+  private hydrated = false;
   private pendingPayload: PreviewChipPayload | null = null;
+  private activePayload: PreviewChipPayload | null = null;
   private fallbackDismissTimer: ReturnType<typeof setTimeout> | null = null;
 
   show(payload: PreviewChipPayload): void {
@@ -66,6 +68,17 @@ export class PreviewChipManager {
 
     this.clearFallbackTimer();
     const normalizedPayload = this.normalizePayload(payload);
+    this.activePayload = normalizedPayload;
+
+    // Watchdog: if the preview renderer fails to hydrate/dismiss within fallback window, auto-hide
+    const fallbackMs = this.getDefaultDisplayDurationMs(normalizedPayload);
+    if (fallbackMs > 0) {
+      this.fallbackDismissTimer = setTimeout(() => {
+        if (!this.hydrated) {
+          this.dismiss();
+        }
+      }, fallbackMs + 2_500);
+    }
 
     if (!this.loaded) {
       this.pendingPayload = normalizedPayload;
@@ -84,9 +97,17 @@ export class PreviewChipManager {
     win.showInactive();
   }
 
+  getActivePayload(): PreviewChipPayload | null {
+    this.hydrated = true;
+    this.loaded = true;
+    this.clearFallbackTimer();
+    return this.activePayload ?? this.pendingPayload;
+  }
+
   dismiss(): void {
     this.clearFallbackTimer();
     this.pendingPayload = null;
+    this.activePayload = null;
     if (this.window && !this.window.isDestroyed()) {
       this.window.hide();
     }
@@ -142,7 +163,9 @@ export class PreviewChipManager {
   destroy(): void {
     this.clearFallbackTimer();
     this.pendingPayload = null;
+    this.activePayload = null;
     this.loaded = false;
+    this.hydrated = false;
     if (this.window && !this.window.isDestroyed()) {
       this.window.destroy();
     }
@@ -194,6 +217,7 @@ export class PreviewChipManager {
       maximizable: false,
       fullscreenable: false,
       hasShadow: false,
+      acceptFirstMouse: true,
       show: false,
       webPreferences: {
         preload: fileURLToPath(new URL("../preload/index.cjs", import.meta.url)),
@@ -212,6 +236,7 @@ export class PreviewChipManager {
     }
 
     this.loaded = false;
+    this.hydrated = false;
     this.window = win;
 
     win.webContents.once("did-finish-load", () => {
@@ -234,7 +259,9 @@ export class PreviewChipManager {
         this.clearFallbackTimer();
         this.window = null;
         this.loaded = false;
+        this.hydrated = false;
         this.pendingPayload = null;
+        this.activePayload = null;
       }
     });
 
