@@ -216,9 +216,16 @@ export interface TranscodeJobHandle {
   readonly done: Promise<Extract<TranscodeHelperEvent, { readonly type: "done" }>>;
 }
 
+export interface RecordingBackendCapabilities {
+  readonly supportsWindowCapture?: boolean;
+  readonly supportsLiveMute?: boolean;
+  readonly hidesCursorInRaw?: boolean;
+}
+
 export interface RecordingBackend {
   isAvailable(): boolean;
   getUnavailableReason?(): string;
+  getCapabilities?(): RecordingBackendCapabilities;
   getPermissions(): Promise<NativeRecordingPermissions>;
   listAudioDevices(): Promise<AudioDevicesSnapshot>;
   startRecording(config: RecordHelperConfig): Promise<RecordingSessionHandle>;

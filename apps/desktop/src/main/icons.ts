@@ -86,6 +86,13 @@ function viewfinderCoverage(
   return Math.max(0, Math.min(1, 0.5 - minDist));
 }
 
+function shouldUseDarkTraySurface(): boolean {
+  if (process.platform === "win32") {
+    return nativeTheme.shouldUseDarkColorsForSystemIntegratedUI;
+  }
+  return nativeTheme.shouldUseDarkColors;
+}
+
 /**
  * Crisp 18x18pt (@2x Retina 36x36px) viewfinder icon for the menu bar / system tray.
  * On macOS uses a monochrome Template image; on Windows/Linux adapts stroke color to system theme.
@@ -95,7 +102,7 @@ export function createTrayIcon(): Electron.NativeImage {
   const size = 36;
   const buffer = Buffer.alloc(size * size * 4);
   const isMac = process.platform === "darwin";
-  const fg = isMac ? 0 : nativeTheme.shouldUseDarkColors ? 245 : 24;
+  const fg = isMac ? 0 : shouldUseDarkTraySurface() ? 245 : 24;
 
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
@@ -129,7 +136,7 @@ export function createTrayIcon(): Electron.NativeImage {
 export function createRecordingTrayIcon(paused = false): Electron.NativeImage {
   const size = 36;
   const buffer = Buffer.alloc(size * size * 4);
-  const darkMenuBar = nativeTheme.shouldUseDarkColors;
+  const darkMenuBar = shouldUseDarkTraySurface();
   const fg = darkMenuBar ? 250 : 18;
   const halo = darkMenuBar ? 12 : 250;
 

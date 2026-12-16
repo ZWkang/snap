@@ -1,13 +1,18 @@
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { copyFile, cp, mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const DESKTOP_DIR = join(REPO_ROOT, "apps", "desktop");
 const DEFAULT_DESKTOP_OUT_DIR = join(DESKTOP_DIR, "out");
 const DEFAULT_DESKTOP_BIN_DIR = join(DESKTOP_DIR, "resources", "bin");
 const DEFAULT_DIST_DIR = join(DESKTOP_DIR, "dist");
-const DEFAULT_ELECTRON_DIST_DIR = join(DESKTOP_DIR, "node_modules", "electron", "dist");
+const DEFAULT_ELECTRON_PACKAGE_DIR = join(DESKTOP_DIR, "node_modules", "electron");
+const DEFAULT_ELECTRON_DIST_DIR = join(DEFAULT_ELECTRON_PACKAGE_DIR, "dist");
 
 const APP_NAME = "snap";
 const APP_VERSION = "0.1.0";
@@ -20,6 +25,7 @@ export interface PackageWindowsAppOptions {
   readonly desktopBinDir?: string;
   readonly distDir?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly ensureElectron?: () => Promise<void>;
 }
 
 export interface PackageWindowsAppResult {
@@ -44,6 +50,29 @@ function resolveOptionalBinary(
   return null;
 }
 
+async function runDefaultElectronInstall(
+  electronDistDir: string,
+  arch: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<void> {
+  const installScript = join(dirname(electronDistDir), "install.js");
+  if (!existsSync(installScript)) {
+    throw new Error(
+      `Windows Electron runtime not found at ${electronDistDir} and install script missing at ${installScript}`,
+    );
+  }
+  await execFileAsync(process.execPath, [installScript], {
+    cwd: DESKTOP_DIR,
+    env: {
+      ...process.env,
+      ...env,
+      ELECTRON_INSTALL_PLATFORM: "win32",
+      ELECTRON_INSTALL_ARCH: arch,
+    },
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
 export async function packageWindowsApp(
   options: PackageWindowsAppOptions = {},
 ): Promise<PackageWindowsAppResult> {
@@ -59,8 +88,19 @@ export async function packageWindowsApp(
   const distDir = options.distDir ?? DEFAULT_DIST_DIR;
   const env = options.env ?? process.env;
 
-  if (!existsSync(join(electronDistDir, "electron.exe"))) {
-    throw new Error(`Windows Electron runtime not found at ${electronDistDir}`);
+  const electronExePath = join(electronDistDir, "electron.exe");
+  if (!existsSync(electronExePath)) {
+    if (options.ensureElectron) {
+      await options.ensureElectron();
+    } else if (existsSync(join(dirname(electronDistDir), "install.js"))) {
+      await runDefaultElectronInstall(electronDistDir, arch, env);
+    }
+  }
+
+  if (!existsSync(electronExePath)) {
+    throw new Error(
+      `Windows Electron runtime not found at ${electronDistDir}. Run \`bun --filter @snap/desktop exec install-electron\` first.`,
+    );
   }
   if (!existsSync(join(desktopOutDir, "main", "index.js"))) {
     throw new Error("Built desktop output not found. Run `bun run desktop:build` first.");
@@ -97,13 +137,34 @@ export async function packageWindowsApp(
     );
 
     const bundledBinaries: string[] = [];
-    const optionalBins: readonly (readonly [string, string | undefined])[] = [
-      ["ffmpeg.exe", env.SNAP_FFMPEG_PATH],
-      ["ffprobe.exe", env.SNAP_FFPROBE_PATH],
-    ];
+    let ffmpegSource = resolveOptionalBinary(env.SNAP_FFMPEG_PATH, desktopBinDir, "ffmpeg.exe");
+    let ffprobeSource = resolveOptionalBinary(env.SNAP_FFPROBE_PATH, desktopBinDir, "ffprobe.exe");
+    if (ffmpegSource && !ffprobeSource) {
+      const siblingProbe = join(dirname(ffmpegSource), "ffprobe.exe");
+      if (existsSync(siblingProbe)) {
+        ffprobeSource = siblingProbe;
+      }
+    }
+    if (ffprobeSource && !ffmpegSource) {
+      const siblingFfmpeg = join(dirname(ffprobeSource), "ffmpeg.exe");
+      if (existsSync(siblingFfmpeg)) {
+        ffmpegSource = siblingFfmpeg;
+      }
+    }
+    if (Boolean(ffmpegSource) !== Boolean(ffprobeSource)) {
+      const found = ffmpegSource ? "ffmpeg.exe" : "ffprobe.exe";
+      const missing = ffmpegSource ? "ffprobe.exe" : "ffmpeg.exe";
+      throw new Error(
+        `Bundled FFmpeg tools must include both ffmpeg.exe and ffprobe.exe (found ${found}, missing ${missing}).`,
+      );
+    }
+
     const targetBinDir = join(resourcesDir, "bin");
-    for (const [fileName, envOverride] of optionalBins) {
-      const source = resolveOptionalBinary(envOverride, desktopBinDir, fileName);
+    const resolvedBins: readonly (readonly [string, string | null])[] = [
+      ["ffmpeg.exe", ffmpegSource],
+      ["ffprobe.exe", ffprobeSource],
+    ];
+    for (const [fileName, source] of resolvedBins) {
       if (source) {
         await mkdir(targetBinDir, { recursive: true });
         await copyFile(source, join(targetBinDir, fileName));
@@ -133,7 +194,7 @@ if (import.meta.main) {
         console.log(`[desktop:win] Bundled binaries: ${result.bundledBinaries.join(", ")}`);
       } else {
         console.log(
-          "[desktop:win] ffmpeg.exe not bundled (place ffmpeg.exe/ffprobe.exe in apps/desktop/resources/bin or set SNAP_FFMPEG_PATH to bundle them; otherwise runtime uses system PATH).",
+          "[desktop:win] ffmpeg.exe/ffprobe.exe not bundled (place both in apps/desktop/resources/bin or set SNAP_FFMPEG_PATH / SNAP_FFPROBE_PATH to bundle them; otherwise runtime uses system PATH).",
         );
       }
     })

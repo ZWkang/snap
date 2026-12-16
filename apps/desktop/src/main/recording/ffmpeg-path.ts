@@ -10,6 +10,7 @@ export interface FfmpegSearchOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly resourcesPath?: string | null;
   readonly cwd?: string;
+  readonly isPackaged?: boolean;
   readonly isExecutable?: (candidatePath: string) => boolean;
 }
 
@@ -57,13 +58,15 @@ export function listFfmpegSearchPaths(
     pushCandidate(join(resourcesPath, "bin", fileName));
   }
 
-  const moduleDir = dirname(fileURLToPath(import.meta.url));
-  pushCandidate(resolve(moduleDir, "..", "..", "resources", "bin", fileName));
-  pushCandidate(resolve(moduleDir, "..", "..", "..", "resources", "bin", fileName));
+  if (!options.isPackaged) {
+    const moduleDir = dirname(fileURLToPath(import.meta.url));
+    pushCandidate(resolve(moduleDir, "..", "..", "resources", "bin", fileName));
+    pushCandidate(resolve(moduleDir, "..", "..", "..", "resources", "bin", fileName));
 
-  const cwd = options.cwd ?? process.cwd();
-  pushCandidate(resolve(cwd, "apps", "desktop", "resources", "bin", fileName));
-  pushCandidate(resolve(cwd, "resources", "bin", fileName));
+    const cwd = options.cwd ?? process.cwd();
+    pushCandidate(resolve(cwd, "apps", "desktop", "resources", "bin", fileName));
+    pushCandidate(resolve(cwd, "resources", "bin", fileName));
+  }
 
   const pathEnv = env.PATH ?? env.Path ?? "";
   const pathDelimiter = platform === "win32" ? ";" : delimiter;

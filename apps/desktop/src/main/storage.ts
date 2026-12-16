@@ -1975,22 +1975,62 @@ export class CaptureLibraryStore implements MediaFileResolver {
       if (!isSafeItemId(entry)) continue;
       if (activeStagingIds?.has(entry)) continue;
 
-      const rawPath = join(stagingRoot, entry, "raw.mp4");
+      const stagingDir = join(stagingRoot, entry);
+      const rawPath = join(stagingDir, "raw.mp4");
+      let matched = false;
       try {
         const fileStats = await stat(rawPath);
-        if (!fileStats.isFile() || fileStats.size <= 0) continue;
-        const createdDate =
-          Number.isFinite(fileStats.birthtimeMs) && fileStats.birthtimeMs > 0
-            ? new Date(fileStats.birthtimeMs)
-            : new Date(fileStats.mtimeMs);
-        results.push({
-          id: entry,
-          stagingPath: rawPath,
-          createdAt: createdDate.toISOString(),
-          byteSize: fileStats.size,
-        });
+        if (fileStats.isFile() && fileStats.size > 0) {
+          const createdDate =
+            Number.isFinite(fileStats.birthtimeMs) && fileStats.birthtimeMs > 0
+              ? new Date(fileStats.birthtimeMs)
+              : new Date(fileStats.mtimeMs);
+          results.push({
+            id: entry,
+            stagingPath: rawPath,
+            createdAt: createdDate.toISOString(),
+            byteSize: fileStats.size,
+          });
+          matched = true;
+        }
       } catch {
-        // Ignore staging dirs without a valid raw.mp4
+        // Check Windows segment directory below if raw.mp4 is absent
+      }
+
+      if (matched) continue;
+
+      const winPartsDir = join(stagingDir, "win-parts");
+      try {
+        const partFiles = (await readdir(winPartsDir))
+          .filter((name) => /^part-\d+\.mp4$/i.test(name))
+          .toSorted();
+        let totalBytes = 0;
+        let earliestMs = Number.POSITIVE_INFINITY;
+        for (const fileName of partFiles) {
+          try {
+            const st = await stat(join(winPartsDir, fileName));
+            if (!st.isFile() || st.size <= 0) continue;
+            totalBytes += st.size;
+            const ts =
+              Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs;
+            if (ts < earliestMs) {
+              earliestMs = ts;
+            }
+          } catch {
+            // Skip unreadable segment entry
+          }
+        }
+        if (totalBytes > 0) {
+          const createdDate = Number.isFinite(earliestMs) ? new Date(earliestMs) : new Date();
+          results.push({
+            id: entry,
+            stagingPath: winPartsDir,
+            createdAt: createdDate.toISOString(),
+            byteSize: totalBytes,
+          });
+        }
+      } catch {
+        // Ignore staging dirs without valid raw.mp4 or win-parts segments
       }
     }
 

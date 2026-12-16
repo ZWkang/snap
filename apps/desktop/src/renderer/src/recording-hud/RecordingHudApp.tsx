@@ -35,7 +35,7 @@ import type {
   RecordingToastPayload,
 } from "../../../shared/ipc";
 import { formatDurationClock } from "../lib/format-media";
-import { formatKey } from "../lib/platform";
+import { IS_MAC, formatKey } from "../lib/platform";
 
 const DRAG_MOVE_THRESHOLD_PX = 3;
 const DEFAULT_TOAST_DURATION_MS = 3500;
@@ -441,12 +441,19 @@ export function RecordingHudApp() {
                   {snapshot.audio.captureMicrophone ? (
                     <button
                       type="button"
-                      title={snapshot.audio.micMuted ? "取消麦克风静音" : "静音麦克风"}
+                      disabled={!IS_MAC}
+                      title={
+                        !IS_MAC
+                          ? "Windows 暂不支持录制中动态静音"
+                          : snapshot.audio.micMuted
+                            ? "取消麦克风静音"
+                            : "静音麦克风"
+                      }
                       aria-label={snapshot.audio.micMuted ? "取消麦克风静音" : "静音麦克风"}
                       aria-pressed={snapshot.audio.micMuted}
                       onClick={() => void window.desktop?.recording.toggleMicMute()}
                       className={cn(
-                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted",
+                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50",
                         snapshot.audio.micMuted
                           ? "text-destructive"
                           : "text-muted-foreground hover:text-foreground",
@@ -467,12 +474,19 @@ export function RecordingHudApp() {
                   {snapshot.audio.captureSystemAudio ? (
                     <button
                       type="button"
-                      title={snapshot.audio.sysAudioMuted ? "取消系统音静音" : "静音系统音"}
+                      disabled={!IS_MAC}
+                      title={
+                        !IS_MAC
+                          ? "Windows 暂不支持录制中动态静音"
+                          : snapshot.audio.sysAudioMuted
+                            ? "取消系统音静音"
+                            : "静音系统音"
+                      }
                       aria-label={snapshot.audio.sysAudioMuted ? "取消系统音静音" : "静音系统音"}
                       aria-pressed={snapshot.audio.sysAudioMuted}
                       onClick={() => void window.desktop?.recording.toggleSysAudioMute()}
                       className={cn(
-                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted",
+                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50",
                         snapshot.audio.sysAudioMuted
                           ? "text-destructive"
                           : "text-muted-foreground hover:text-foreground",

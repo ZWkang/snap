@@ -156,4 +156,85 @@ describe("WindowsNativeBridge", () => {
     const invalid = await copyWindowsFileToClipboard("C:\\bad\0path.mp4", { platform: "win32" });
     assert.equal(invalid.ok, false);
   });
+
+  it("rejects empty or non-ok PowerShell outputs for clipboard and OCR, and enforces strict PS error handling", async () => {
+    const scriptsSeen: string[] = [];
+    const emptyClip = await copyWindowsFileToClipboard("C:\\demo\\a.mp4", {
+      platform: "win32",
+      runPowerShell: async (script) => {
+        scriptsSeen.push(script);
+        return "";
+      },
+    });
+    assert.equal(emptyClip.ok, false);
+    assert.ok(scriptsSeen[0]?.includes("$ErrorActionPreference = 'Stop'"));
+
+    const falseClip = await copyWindowsFileToClipboard("C:\\demo\\a.mp4", {
+      platform: "win32",
+      runPowerShell: async () => '{"ok":false,"error":"clipboard busy"}',
+    });
+    assert.equal(falseClip.ok, false);
+    assert.ok(falseClip.error?.includes("clipboard busy"));
+
+    const dir = await mkdtemp(join(tmpdir(), "snap-win-ocr-strict-"));
+    try {
+      const makeBridge = (ocrStdout: string) =>
+        new WindowsNativeBridge({
+          platform: "win32",
+          tempDir: dir,
+          runPowerShell: async (script, options) => {
+            scriptsSeen.push(script);
+            if (!options.env?.SNAP_OCR_IMAGE_PATH) {
+              return JSON.stringify({ available: true });
+            }
+            return ocrStdout;
+          },
+        });
+
+      const emptyOcr = await makeBridge("").recognizeImageBuffer(Buffer.from("png"));
+      assert.equal(emptyOcr.ok, false);
+
+      const badShapeOcr = await makeBridge('{"error":"boom"}').recognizeImageBuffer(
+        Buffer.from("png"),
+      );
+      assert.equal(badShapeOcr.ok, false);
+      assert.ok(badShapeOcr.error?.includes("boom"));
+
+      const legitimateBlankOcr = await makeBridge('{"lines":[]}').recognizeImageBuffer(
+        Buffer.from("png"),
+      );
+      assert.equal(legitimateBlankOcr.ok, true);
+      assert.equal(legitimateBlankOcr.fullText, "");
+      assert.deepEqual(legitimateBlankOcr.lines, []);
+      assert.ok(scriptsSeen.every((s) => s.includes("$ErrorActionPreference = 'Stop'")));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries OCR probe after transient failure while deduplicating concurrent probes", async () => {
+    let calls = 0;
+    const bridge = new WindowsNativeBridge({
+      platform: "win32",
+      runPowerShell: async () => {
+        calls += 1;
+        await new Promise((r) => setTimeout(r, 10));
+        if (calls === 1) {
+          throw new Error("probe timed out");
+        }
+        return JSON.stringify({ available: true });
+      },
+    });
+
+    const [firstA, firstB] = await Promise.all([bridge.ensureReady(), bridge.ensureReady()]);
+    assert.equal(firstA, false);
+    assert.equal(firstB, false);
+    assert.equal(calls, 1);
+
+    assert.equal(await bridge.ensureReady(), true);
+    assert.equal(calls, 2);
+    // Cached once ready
+    assert.equal(await bridge.ensureReady(), true);
+    assert.equal(calls, 2);
+  });
 });

@@ -111,6 +111,7 @@ export function convertPhysicalRectToDipFallback(
 }
 
 const WINDOWS_ENUM_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
@@ -288,104 +289,122 @@ $payload | ConvertTo-Json -Compress -Depth 6
 `;
 
 const WINDOWS_OCR_PROBE_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if ($null -eq $engine) {
-  '{"available":false,"error":"No Windows OCR language pack installed"}'
-} else {
-  '{"available":true}'
+try {
+  $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  if ($null -eq $engine) {
+    '{"available":false,"error":"No Windows OCR language pack installed"}'
+  } else {
+    '{"available":true}'
+  }
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
 }
 `;
 
 const WINDOWS_OCR_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-
-$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime]
-
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq ('IAsyncOperation' + [char]96 + '1')
-})[0]
-
-function Await-WinRt($WinRtTask, $ResultType) {
-  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
-  $netTask = $asTask.Invoke($null, @($WinRtTask))
-  $netTask.Wait(-1) | Out-Null
-  return $netTask.Result
-}
-
-$imgPath = $env:SNAP_OCR_IMAGE_PATH
-if (-not $imgPath -or -not (Test-Path -LiteralPath $imgPath)) {
-  throw "OCR image path does not exist"
-}
-
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if ($null -eq $engine) {
-  throw "Windows OCR language pack is not installed"
-}
-
-$file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
-$stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
 try {
-  $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-  $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-  try {
-    $imgW = [double]$bitmap.PixelWidth
-    $imgH = [double]$bitmap.PixelHeight
-    $ocrResult = Await-WinRt ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-    $linesOut = New-Object System.Collections.ArrayList
-    foreach ($line in $ocrResult.Lines) {
-      $text = ($line.Text -as [string]).Trim()
-      if (-not $text) { continue }
-      $minX = [double]::PositiveInfinity
-      $minY = [double]::PositiveInfinity
-      $maxX = 0.0
-      $maxY = 0.0
-      foreach ($word in $line.Words) {
-        $r = $word.BoundingRect
-        if ($r.X -lt $minX) { $minX = $r.X }
-        if ($r.Y -lt $minY) { $minY = $r.Y }
-        if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
-        if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
-      }
-      if ([double]::IsInfinity($minX) -or $imgW -le 0 -or $imgH -le 0) { continue }
-      $x = [Math]::Max(0.0, [Math]::Min(1.0, $minX / $imgW))
-      $y = [Math]::Max(0.0, [Math]::Min(1.0, $minY / $imgH))
-      $w = [Math]::Max(0.0, [Math]::Min(1.0 - $x, ($maxX - $minX) / $imgW))
-      $h = [Math]::Max(0.0, [Math]::Min(1.0 - $y, ($maxY - $minY) / $imgH))
-      [void]$linesOut.Add(@{
-        text = $text
-        box = @{ x = $x; y = $y; width = $w; height = $h }
-        confidence = 0.95
-      })
-    }
-    @{ lines = @($linesOut) } | ConvertTo-Json -Compress -Depth 6
-  } finally {
-    $bitmap.Dispose()
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+
+  $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+  $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+  $null = [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType=WindowsRuntime]
+
+  $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq ('IAsyncOperation' + [char]96 + '1')
+  })[0]
+
+  function Await-WinRt($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    return $netTask.Result
   }
-} finally {
-  $stream.Dispose()
+
+  $imgPath = $env:SNAP_OCR_IMAGE_PATH
+  if (-not $imgPath -or -not (Test-Path -LiteralPath $imgPath)) {
+    throw "OCR image path does not exist"
+  }
+
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+  if ($null -eq $engine) {
+    throw "Windows OCR language pack is not installed"
+  }
+
+  $file = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
+  $stream = Await-WinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+  try {
+    $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    try {
+      $imgW = [double]$bitmap.PixelWidth
+      $imgH = [double]$bitmap.PixelHeight
+      $ocrResult = Await-WinRt ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+      $linesOut = New-Object System.Collections.ArrayList
+      foreach ($line in $ocrResult.Lines) {
+        $text = ($line.Text -as [string]).Trim()
+        if (-not $text) { continue }
+        $minX = [double]::PositiveInfinity
+        $minY = [double]::PositiveInfinity
+        $maxX = 0.0
+        $maxY = 0.0
+        foreach ($word in $line.Words) {
+          $r = $word.BoundingRect
+          if ($r.X -lt $minX) { $minX = $r.X }
+          if ($r.Y -lt $minY) { $minY = $r.Y }
+          if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
+          if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+        }
+        if ([double]::IsInfinity($minX) -or $imgW -le 0 -or $imgH -le 0) { continue }
+        $x = [Math]::Max(0.0, [Math]::Min(1.0, $minX / $imgW))
+        $y = [Math]::Max(0.0, [Math]::Min(1.0, $minY / $imgH))
+        $w = [Math]::Max(0.0, [Math]::Min(1.0 - $x, ($maxX - $minX) / $imgW))
+        $h = [Math]::Max(0.0, [Math]::Min(1.0 - $y, ($maxY - $minY) / $imgH))
+        [void]$linesOut.Add(@{
+          text = $text
+          box = @{ x = $x; y = $y; width = $w; height = $h }
+          confidence = 0.95
+        })
+      }
+      @{ lines = @($linesOut) } | ConvertTo-Json -Compress -Depth 6
+    } finally {
+      $bitmap.Dispose()
+    }
+  } finally {
+    $stream.Dispose()
+  }
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
 }
 `;
 
 const WINDOWS_CLIPBOARD_FILE_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$targetPath = $env:SNAP_CLIPBOARD_PATH
-if (-not $targetPath -or -not (Test-Path -LiteralPath $targetPath)) {
-  throw "File does not exist"
+try {
+  Add-Type -AssemblyName System.Windows.Forms
+  $targetPath = $env:SNAP_CLIPBOARD_PATH
+  if (-not $targetPath -or -not (Test-Path -LiteralPath $targetPath)) {
+    throw "File does not exist"
+  }
+  $files = New-Object System.Collections.Specialized.StringCollection
+  [void]$files.Add((Resolve-Path -LiteralPath $targetPath).ProviderPath)
+  [System.Windows.Forms.Clipboard]::SetFileDropList($files)
+  '{"ok":true}'
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
 }
-$files = New-Object System.Collections.Specialized.StringCollection
-[void]$files.Add((Resolve-Path -LiteralPath $targetPath).ProviderPath)
-[System.Windows.Forms.Clipboard]::SetFileDropList($files)
-'{"ok":true}'
 `;
 
 function extractWindowArray(parsed: unknown): unknown {
@@ -398,15 +417,21 @@ function extractWindowArray(parsed: unknown): unknown {
   return [];
 }
 
-function extractOcrContainer(parsed: unknown): unknown {
-  if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-    const record = parsed as Record<string, unknown>;
-    if (Array.isArray(record.lines)) return record;
-    if (record.lines && typeof record.lines === "object") {
-      return { lines: [record.lines] };
-    }
+function extractOcrContainer(parsed: unknown): { readonly lines: readonly unknown[] } | null {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
   }
-  return { lines: [] };
+  const record = parsed as Record<string, unknown>;
+  if (!("lines" in record)) {
+    return null;
+  }
+  if (Array.isArray(record.lines)) {
+    return { lines: record.lines };
+  }
+  if (record.lines && typeof record.lines === "object") {
+    return { lines: [record.lines] };
+  }
+  return null;
 }
 
 export async function copyWindowsFileToClipboard(
@@ -425,12 +450,31 @@ export async function copyWindowsFileToClipboard(
   }
   const runPowerShell = options.runPowerShell ?? createDefaultPowerShellRunner();
   try {
-    await runPowerShell(WINDOWS_CLIPBOARD_FILE_SCRIPT, {
+    const stdout = await runPowerShell(WINDOWS_CLIPBOARD_FILE_SCRIPT, {
       timeoutMs: CLIPBOARD_TIMEOUT_MS,
       sta: true,
       env: { SNAP_CLIPBOARD_PATH: filePath },
     });
-    return { ok: true };
+    const trimmed = stdout.trim();
+    if (!trimmed) {
+      return { ok: false, error: "Windows 剪贴板脚本未返回结果" };
+    }
+    const parsed: unknown = JSON.parse(trimmed);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).ok === true
+    ) {
+      return { ok: true };
+    }
+    const detail =
+      typeof parsed === "object" &&
+      parsed !== null &&
+      typeof (parsed as Record<string, unknown>).error === "string"
+        ? ((parsed as Record<string, unknown>).error as string)
+        : "写入 Windows 文件剪贴板未返回成功确认";
+    return { ok: false, error: detail };
   } catch (error) {
     return {
       ok: false,
@@ -467,8 +511,8 @@ export class WindowsNativeBridge implements PlatformNativeBridge {
     if (this.platform !== "win32") {
       return false;
     }
-    if (this.ocrAvailable !== null) {
-      return this.ocrAvailable;
+    if (this.ocrAvailable === true) {
+      return true;
     }
     if (this.probePromise) {
       return this.probePromise;
@@ -605,14 +649,31 @@ export class WindowsNativeBridge implements PlatformNativeBridge {
       const trimmed = stdout.trim();
       if (!trimmed) {
         return {
-          ok: true,
+          ok: false,
           engine: "windows-ocr",
           fullText: "",
           lines: [],
+          error: "Windows OCR 脚本未返回有效结果",
         };
       }
       const parsed: unknown = JSON.parse(trimmed);
-      const parsedLines = parseOcrLines(extractOcrContainer(parsed));
+      const container = extractOcrContainer(parsed);
+      if (!container) {
+        const detail =
+          typeof parsed === "object" &&
+          parsed !== null &&
+          typeof (parsed as Record<string, unknown>).error === "string"
+            ? ((parsed as Record<string, unknown>).error as string)
+            : "Windows OCR 返回了无效的 JSON 结构";
+        return {
+          ok: false,
+          engine: "windows-ocr",
+          fullText: "",
+          lines: [],
+          error: detail,
+        };
+      }
+      const parsedLines = parseOcrLines(container);
       const rows = groupLinesIntoRows(parsedLines);
       const orderedLines = rows.flat();
       const fullText = formatOcrText(rows, mode);

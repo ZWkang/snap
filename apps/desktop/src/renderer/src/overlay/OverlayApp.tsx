@@ -50,7 +50,7 @@ import type {
   WindowSnapTarget,
 } from "../../../shared/ipc";
 import { PreRecordDock, type PreRecordPopoverKind } from "./PreRecordDock";
-import { formatKey } from "../lib/platform";
+import { IS_MAC, formatKey } from "../lib/platform";
 
 const LOUPE_COLS = 15;
 const LOUPE_ROWS = 11;
@@ -681,8 +681,8 @@ export function OverlayApp() {
                           title: restoredTarget.windowTitle ?? state.targetWindowTitle ?? "",
                           bounds: validInitSelection,
                         };
-                    setSnappedWindow(restoredWindow);
-                    setRecordingTargetKind("window");
+                    setSnappedWindow(IS_MAC ? restoredWindow : null);
+                    setRecordingTargetKind(IS_MAC ? "window" : "region");
                   } else if (restoredTarget.kind === "fullscreen") {
                     setSnappedWindow(null);
                     setRecordingTargetKind("fullscreen");
@@ -1113,8 +1113,8 @@ export function OverlayApp() {
     const clamped = clampRectToBounds(downgradedFromWindow.bounds, bounds);
     const restored: WindowSnapTarget = { ...downgradedFromWindow, bounds: clamped };
     updateSelection(clamped);
-    setSnappedWindow(restored);
-    setRecordingTargetKind("window");
+    setSnappedWindow(IS_MAC ? restored : null);
+    setRecordingTargetKind(IS_MAC ? "window" : "region");
     setDowngradedFromWindow(null);
     setRecordingError(null);
   }, [downgradedFromWindow, session, updateSelection]);
@@ -1158,8 +1158,8 @@ export function OverlayApp() {
         const targetWin: WindowSnapTarget = { ...matched, bounds: clamped };
         window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
         updateSelection(clamped);
-        setSnappedWindow(targetWin);
-        setRecordingTargetKind("window");
+        setSnappedWindow(IS_MAC ? targetWin : null);
+        setRecordingTargetKind(IS_MAC ? "window" : "region");
         return;
       }
       setRecordingError("上次录制的窗口当前已关闭或不在当前屏幕");
@@ -1607,9 +1607,10 @@ export function OverlayApp() {
           window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
         }
         updateSelection(candidate.bounds);
-        setSnappedWindow(candidate);
+        const allowMotionWindowTarget = session?.intent !== "motion" || IS_MAC;
+        setSnappedWindow(allowMotionWindowTarget ? candidate : null);
         setDowngradedFromWindow(null);
-        setRecordingTargetKind("window");
+        setRecordingTargetKind(allowMotionWindowTarget ? "window" : "region");
         updateHoveredWindow(null);
         if (session?.intent !== "motion" && session?.initialAction === "ocr") {
           void commitSelection("ocr", candidate.bounds, candidate);

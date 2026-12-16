@@ -670,6 +670,9 @@ export function synthesizeInitialVideoDocument(
   const globalEffects = createVideoGlobalEffectsForPreset(preset, {
     backdropPreset: preset === "raw" ? "none" : defaultEffects.backdropPreset,
     hasTelemetry: hasTelemetry || Boolean(source.cursorHiddenInRaw),
+    ...(source.cursorHiddenInRaw === false && telemetry.cursorSamples.length === 0
+      ? { cursorMode: "hidden" }
+      : {}),
     cursorEnhanced: preset === "raw" ? false : defaultEffects.cursorEnhanced,
     clickRipple: preset === "raw" ? false : defaultEffects.clickRipple,
   });

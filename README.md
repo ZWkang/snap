@@ -8,14 +8,14 @@ A local-first desktop screenshot, annotation, screen recording, and video studio
 - **Image Studio & Floating Pins**: Non-destructive vector annotations (rectangles, ellipses, lines, curved arrows, freehand/highlighter, inline WYSIWYG text, step counters, spotlight, and solid/mosaic/blur redaction with permanent burn-in), framing presets, local capture library, and always-on-top pin windows with opacity and click-through controls.
 - **Screen Recording**:
   - **macOS**: Native `ScreenCaptureKit` MP4 / GIF recording (30 or 60 fps) with system audio & microphone mixing, highlight markers, and crash recovery.
-  - **Windows**: `ffmpeg` (`gdigrab` + DirectShow audio) fragmented MP4 / GIF recording, pause/resume segment concat, cursor telemetry, and crash recovery (degrades gracefully if `ffmpeg` is not installed).
+  - **Windows**: `ffmpeg` (`gdigrab` + DirectShow audio) region & fullscreen fragmented MP4 / GIF recording, pause/resume segment concat, native cursor capture, highlight markers, and crash recovery (degrades gracefully if `ffmpeg` / `ffprobe` is not installed).
 - **Video Studio**: Multi-clip timeline (split, `0.5x`–`4x` playback speed, per-clip mute and fade-in), timed redactions, backdrop framing, still-frame extraction, and export presets (`mp4-original`, `mp4-pr-10mb`, `gif-compact`); macOS additionally supports GPU-composited cursor smoothing, click ripples, auto/manual zoom blocks, and vector callouts.
 
 ## Requirements
 
 - [Bun](https://bun.sh) (CI uses `1.4.2`)
 - **macOS**: macOS 13+ (Ventura or later) + Xcode Command Line Tools / Swift 6.0+ (for `native/macos/SnapHelper`)
-- **Windows**: Windows 10/11 (PowerShell 5.1 built-in for window snapping, WinRT OCR, and file clipboard) + optional `ffmpeg` / `ffprobe` in `PATH` (or `SNAP_FFMPEG_PATH` / `apps/desktop/resources/bin/ffmpeg.exe`) for screen recording and Video Studio export
+- **Windows**: Windows 10/11 (PowerShell 5.1 built-in for window snapping, WinRT OCR, and file clipboard) + optional `ffmpeg` / `ffprobe` pair in `PATH` (or `SNAP_FFMPEG_PATH` + `SNAP_FFPROBE_PATH` / `apps/desktop/resources/bin/`) for screen recording and Video Studio export
 
 ## Getting Started
 

@@ -171,6 +171,7 @@ interface ActiveHelperSession {
   stopping: boolean;
   aborting: boolean;
   resolvedStop: boolean;
+  pauseResumeInFlight: boolean;
   pendingPauseReason: "user" | "space-changed" | null;
   stopWaiters: Array<(event: StoppedRecordEvent | null) => void>;
 }
@@ -747,31 +748,33 @@ export class RecordingManager {
       }
 
       const sourceDisplay = this.host.getDisplays().find((d) => d.id === request.displayId);
-      const initialTarget: RecordingTarget = request.windowTarget
-        ? {
-            kind: "window",
-            windowId: request.windowTarget.windowId,
-            displayId: request.displayId,
-            scaleFactor: request.scaleFactor,
-            bounds:
-              request.windowTarget.globalBounds ??
-              (sourceDisplay
-                ? {
-                    x: Math.round(sourceDisplay.bounds.x + request.windowTarget.bounds.x),
-                    y: Math.round(sourceDisplay.bounds.y + request.windowTarget.bounds.y),
-                    width: Math.round(request.windowTarget.bounds.width),
-                    height: Math.round(request.windowTarget.bounds.height),
-                  }
-                : request.windowTarget.bounds),
-            appName: request.windowTarget.appName,
-            windowTitle: request.windowTarget.title,
-          }
-        : {
-            kind: "region",
-            displayId: request.displayId,
-            localRect: request.selection,
-            scaleFactor: request.scaleFactor,
-          };
+      const allowWindowTarget = this.backend.getCapabilities?.().supportsWindowCapture !== false;
+      const initialTarget: RecordingTarget =
+        allowWindowTarget && request.windowTarget
+          ? {
+              kind: "window",
+              windowId: request.windowTarget.windowId,
+              displayId: request.displayId,
+              scaleFactor: request.scaleFactor,
+              bounds:
+                request.windowTarget.globalBounds ??
+                (sourceDisplay
+                  ? {
+                      x: Math.round(sourceDisplay.bounds.x + request.windowTarget.bounds.x),
+                      y: Math.round(sourceDisplay.bounds.y + request.windowTarget.bounds.y),
+                      width: Math.round(request.windowTarget.bounds.width),
+                      height: Math.round(request.windowTarget.bounds.height),
+                    }
+                  : request.windowTarget.bounds),
+              appName: request.windowTarget.appName,
+              windowTitle: request.windowTarget.title,
+            }
+          : {
+              kind: "region",
+              displayId: request.displayId,
+              localRect: request.selection,
+              scaleFactor: request.scaleFactor,
+            };
 
       this.dispatch({
         type: "START_SELECTION",
@@ -943,6 +946,15 @@ export class RecordingManager {
         return { ok: false, error };
       }
 
+      if (
+        request.target.kind === "window" &&
+        this.backend.getCapabilities?.().supportsWindowCapture === false
+      ) {
+        const error = "当前平台暂不支持防遮挡单窗口录屏，请选择区域或全屏录屏";
+        this.emitToast({ tone: "warning", title: "不支持单窗口录屏", detail: error });
+        return { ok: false, error };
+      }
+
       const diskCheck = await this.checkDiskBeforeStart();
       if (!diskCheck.ok) {
         return diskCheck;
@@ -1024,16 +1036,19 @@ export class RecordingManager {
 
   async pause(reason: "user" | "space-changed" = "user"): Promise<{ ok: boolean }> {
     const session = this.activeSession;
-    if (this.state.phase !== "recording" || !session) {
+    if (this.state.phase !== "recording" || !session || session.pauseResumeInFlight) {
       return { ok: false };
     }
+    session.pauseResumeInFlight = true;
     session.pendingPauseReason = reason;
     try {
       await session.handle.sendCommand({ type: "pause" });
     } catch {
       session.pendingPauseReason = null;
+      session.pauseResumeInFlight = false;
       return { ok: false };
     }
+    session.pauseResumeInFlight = false;
     if (this.disposed || this.activeSession !== session) {
       session.pendingPauseReason = null;
       return { ok: false };
@@ -1056,14 +1071,17 @@ export class RecordingManager {
 
   async resume(): Promise<{ ok: boolean }> {
     const session = this.activeSession;
-    if (this.state.phase !== "paused" || !session) {
+    if (this.state.phase !== "paused" || !session || session.pauseResumeInFlight) {
       return { ok: false };
     }
+    session.pauseResumeInFlight = true;
     try {
       await session.handle.sendCommand({ type: "resume" });
     } catch {
+      session.pauseResumeInFlight = false;
       return { ok: false };
     }
+    session.pauseResumeInFlight = false;
     if (this.disposed || this.activeSession !== session) {
       return { ok: false };
     }
@@ -1088,7 +1106,12 @@ export class RecordingManager {
           type: "set-mic-muted",
           muted: nextMuted,
         });
-      } catch {
+      } catch (error) {
+        this.emitToast({
+          tone: "warning",
+          title: "无法切换麦克风静音",
+          detail: error instanceof Error ? error.message : "当前平台不支持录制中动态静音",
+        });
         return { ok: false, muted: this.state.audio.micMuted };
       }
     }
@@ -1105,7 +1128,12 @@ export class RecordingManager {
           type: "set-sys-audio-muted",
           muted: nextMuted,
         });
-      } catch {
+      } catch (error) {
+        this.emitToast({
+          tone: "warning",
+          title: "无法切换系统声音静音",
+          detail: error instanceof Error ? error.message : "当前平台不支持录制中动态静音",
+        });
         return { ok: false, muted: this.state.audio.sysAudioMuted };
       }
     }
@@ -1375,6 +1403,15 @@ export class RecordingManager {
       if (!this.backend.isAvailable()) {
         const error = this.getBackendUnavailableMessage("录屏组件不可用");
         this.emitToast({ tone: "error", title: "无法开始录屏", detail: error });
+        return { ok: false, error };
+      }
+
+      if (
+        rawTarget.kind === "window" &&
+        this.backend.getCapabilities?.().supportsWindowCapture === false
+      ) {
+        const error = "当前平台暂不支持防遮挡单窗口录屏，请选择区域或全屏录屏";
+        this.emitToast({ tone: "warning", title: "不支持单窗口录屏", detail: error });
         return { ok: false, error };
       }
 
@@ -2193,6 +2230,7 @@ export class RecordingManager {
         recoveredTelemetryPath = null;
       }
 
+      const hidesCursorInRaw = this.backend.getCapabilities?.().hidesCursorInRaw ?? true;
       const recoveredSource: VideoProjectSource = {
         durationMs: res.durationMs ?? 0,
         width: res.width ?? 1280,
@@ -2202,7 +2240,7 @@ export class RecordingManager {
         hasSystemAudio: false,
         hasMicAudio: false,
         byteSize: res.sizeBytes,
-        cursorHiddenInRaw: Boolean(recoveredTelemetryPath),
+        cursorHiddenInRaw: hidesCursorInRaw && Boolean(recoveredTelemetryPath),
       };
       const recoveredInitialDoc = recoveredTelemetryPath
         ? synthesizeInitialVideoDocument(
@@ -2596,12 +2634,13 @@ export class RecordingManager {
     }
     this.activeStagingIds.add(staging.stagingId);
 
+    const hidesCursorInRaw = this.backend.getCapabilities?.().hidesCursorInRaw ?? true;
     const helperConfig: RecordHelperConfig = {
       sessionId,
       outputPath: staging.rawVideoPath,
       posterPath: staging.posterPath,
       telemetryPath: staging.telemetryPath,
-      hideSystemCursor: true,
+      hideSystemCursor: hidesCursorInRaw,
       target: toRecordHelperTarget(effectiveTarget),
       excludeWindowIds,
       fps: this.state.fps,
@@ -2637,6 +2676,7 @@ export class RecordingManager {
         stopping: false,
         aborting: false,
         resolvedStop: false,
+        pauseResumeInFlight: false,
         pendingPauseReason: null,
         stopWaiters: [],
       };
@@ -3087,6 +3127,7 @@ export class RecordingManager {
             }
           : {};
 
+      const hidesCursorInRaw = this.backend.getCapabilities?.().hidesCursorInRaw ?? true;
       const docSource: VideoProjectSource = {
         durationMs: stopped.durationMs,
         width: stopped.width,
@@ -3096,7 +3137,7 @@ export class RecordingManager {
         hasSystemAudio: stopped.hasSystemAudio,
         hasMicAudio: stopped.hasMicAudio,
         byteSize: stopped.sizeBytes,
-        cursorHiddenInRaw: true,
+        cursorHiddenInRaw: hidesCursorInRaw,
         ...targetMeta,
       };
       const prefs = this.preferencesStore.get();

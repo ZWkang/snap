@@ -141,24 +141,26 @@ const nativeBridge = createPlatformNativeBridge(process.platform, {
   },
 });
 const recordingBackend = createRecordingBackend(process.platform, {
+  searchOptions: { isPackaged: app.isPackaged },
   getCursorScreenPoint: () => screen.getCursorScreenPoint(),
   resolveCaptureGeometry: async (target) => {
+    if (target.kind === "window") {
+      return null;
+    }
     const displays = screen.getAllDisplays();
     const display = displays.find((d) => d.id === target.displayId) ?? screen.getPrimaryDisplay();
-    let logicalRect: Rect;
-    if (target.kind === "region") {
-      logicalRect = {
-        x: display.bounds.x + target.localRect.x,
-        y: display.bounds.y + target.localRect.y,
-        width: target.localRect.width,
-        height: target.localRect.height,
-      };
-    } else if (target.kind === "window") {
-      const winTarget = await nativeBridge.findWindowById(target.windowId);
-      logicalRect = winTarget?.bounds ?? display.bounds;
-    } else {
-      logicalRect = display.bounds;
+    if (!display) {
+      return null;
     }
+    const logicalRect: Rect =
+      target.kind === "region"
+        ? {
+            x: display.bounds.x + target.localRect.x,
+            y: display.bounds.y + target.localRect.y,
+            width: target.localRect.width,
+            height: target.localRect.height,
+          }
+        : display.bounds;
     try {
       const physical = screen.dipToScreenRect(null, {
         x: Math.round(logicalRect.x),
