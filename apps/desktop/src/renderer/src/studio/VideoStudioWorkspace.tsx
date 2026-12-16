@@ -28,6 +28,7 @@ import {
   sourceTimeToTimelineMs,
   splitVideoClip,
   stageToSourceNorm,
+  stageToSourcePixel,
   timelineMsToSourceTime,
   trimVideoClip,
   undoHistory,
@@ -74,6 +75,11 @@ import {
 } from "./VideoInspectorPanel";
 import { VideoTimelineV2, type VideoTimelineSelection } from "./VideoTimelineV2";
 import { VideoCanvasStageRenderer } from "./video-canvas-renderer";
+import {
+  applyCalloutStageDrag,
+  hitTestCalloutAnnotation,
+  type CalloutStageDragKind,
+} from "./video-timeline-math";
 
 export interface VideoStudioHandle {
   readonly togglePlay: () => void;
@@ -143,6 +149,14 @@ type StagePointerDrag =
       readonly effectId: string;
       readonly origRect: Rect;
       readonly startNorm: Point;
+      readonly coalesceKey: string;
+    }
+  | {
+      readonly kind: CalloutStageDragKind;
+      readonly pointerId: number;
+      readonly effectId: string;
+      readonly origAnnotation: CalloutAnnotationNode;
+      readonly startSrcPt: Point;
       readonly coalesceKey: string;
     };
 
@@ -421,12 +435,19 @@ export function VideoStudioWorkspace({
   }, [item.id]);
 
   const commitDoc = useCallback(
-    (updater: (prev: VideoProjectDocument) => VideoProjectDocument, coalesceKey?: string) => {
+    (
+      updater: (prev: VideoProjectDocument) => VideoProjectDocument,
+      coalesce?: string | { readonly coalesceKey?: string; readonly coalesceWindowMs?: number },
+    ) => {
+      const coalesceKey = typeof coalesce === "string" ? coalesce : coalesce?.coalesceKey;
+      const coalesceWindowMs =
+        typeof coalesce === "string" ? undefined : coalesce?.coalesceWindowMs;
       setHistory((prev) => {
         const next = updater(prev.present);
         if (next === prev.present) return prev;
         return pushHistoryState(prev, next, {
           coalesceKey,
+          coalesceWindowMs,
           timestamp: Date.now(),
         });
       });
@@ -713,7 +734,7 @@ export function VideoStudioWorkspace({
             halo: true,
             position: { x: Math.round(w * 0.36), y: Math.round(h * 0.22) },
             text: "重点说明",
-            fontSize: 18,
+            fontSize: Math.round(clamp(w / 52, 18, 36)),
             fontFamily: "sans",
             withPill: true,
           };
@@ -751,7 +772,7 @@ export function VideoStudioWorkspace({
           enabled: true,
           origin: "manual",
           annotation,
-          fadeMs: 180,
+          fadeMs: 0,
         };
       }
 
@@ -949,6 +970,7 @@ export function VideoStudioWorkspace({
         smoothedTrackRef.current,
       );
       const norm = stageToSourceNorm(stagePt.x, stagePt.y, frame.stage, frame.camera);
+      const srcPt = stageToSourcePixel(stagePt.x, stagePt.y, frame.stage, frame.camera);
 
       const eff = selectedEffectRef.current;
       if (
@@ -1010,6 +1032,54 @@ export function VideoStudioWorkspace({
             return;
           }
         }
+
+        if (eff.kind === "callout") {
+          const dragKind = hitTestCalloutAnnotation(
+            eff.annotation,
+            srcPt,
+            frame.stage.sourceWidth,
+            frame.stage.sourceHeight,
+          );
+          if (dragKind) {
+            const coalesceKey = `callout-${eff.id}-${Date.now()}`;
+            stageDragRef.current = {
+              kind: dragKind,
+              pointerId: e.pointerId,
+              effectId: eff.id,
+              origAnnotation: eff.annotation,
+              startSrcPt: srcPt,
+              coalesceKey,
+            };
+            e.currentTarget.setPointerCapture(e.pointerId);
+            return;
+          }
+        }
+      }
+
+      // Clicking directly on any visible callout selects & drags it instead of toggling playback
+      for (let i = frame.callouts.length - 1; i >= 0; i -= 1) {
+        const candidate = frame.callouts[i]!.block;
+        const dragKind = hitTestCalloutAnnotation(
+          candidate.annotation,
+          srcPt,
+          frame.stage.sourceWidth,
+          frame.stage.sourceHeight,
+        );
+        if (dragKind) {
+          setSelection({ kind: "effect", effectId: candidate.id });
+          setEffectsPanelOpen(true);
+          const coalesceKey = `callout-${candidate.id}-${Date.now()}`;
+          stageDragRef.current = {
+            kind: dragKind,
+            pointerId: e.pointerId,
+            effectId: candidate.id,
+            origAnnotation: candidate.annotation,
+            startSrcPt: srcPt,
+            coalesceKey,
+          };
+          e.currentTarget.setPointerCapture(e.pointerId);
+          return;
+        }
       }
 
       // Clicking stage when no effect handle hit toggles play/pause
@@ -1039,6 +1109,29 @@ export function VideoStudioWorkspace({
           (prev) =>
             updateVideoEffect(prev, drag.effectId, (eff) =>
               eff.kind === "zoom" ? { ...eff, focusMode: "fixed-point", anchor: norm } : eff,
+            ),
+          drag.coalesceKey,
+        );
+        return;
+      }
+
+      if ("origAnnotation" in drag) {
+        const srcPt = stageToSourcePixel(stagePt.x, stagePt.y, frame.stage, frame.camera);
+        const deltaSrc = {
+          x: srcPt.x - drag.startSrcPt.x,
+          y: srcPt.y - drag.startSrcPt.y,
+        };
+        const nextAnnotation = applyCalloutStageDrag(
+          drag.origAnnotation,
+          drag.kind,
+          deltaSrc,
+          frame.stage.sourceWidth,
+          frame.stage.sourceHeight,
+        );
+        commitDoc(
+          (prev) =>
+            updateVideoEffect(prev, drag.effectId, (eff) =>
+              eff.kind === "callout" ? { ...eff, annotation: nextAnnotation } : eff,
             ),
           drag.coalesceKey,
         );
@@ -1454,7 +1547,9 @@ export function VideoStudioWorkspace({
                   "max-h-full max-w-full rounded-lg border border-border/50 object-contain shadow-[var(--shadow-overlay)]",
                   selectedEffect?.kind === "zoom"
                     ? "cursor-crosshair"
-                    : selectedEffect?.kind === "redact" || selectedEffect?.kind === "spotlight"
+                    : selectedEffect?.kind === "redact" ||
+                        selectedEffect?.kind === "spotlight" ||
+                        selectedEffect?.kind === "callout"
                       ? "cursor-move"
                       : "cursor-pointer",
                 )}
@@ -1569,8 +1664,8 @@ export function VideoStudioWorkspace({
             commitDoc((prev) => deleteVideoClip(prev, clipId));
             setSelection({ kind: "global" });
           }}
-          onUpdateEffect={(effectId, updater) => {
-            commitDoc((prev) => updateVideoEffect(prev, effectId, updater));
+          onUpdateEffect={(effectId, updater, historyOptions) => {
+            commitDoc((prev) => updateVideoEffect(prev, effectId, updater), historyOptions);
           }}
           onDeleteEffect={(effectId) => {
             commitDoc((prev) => removeVideoEffect(prev, effectId));

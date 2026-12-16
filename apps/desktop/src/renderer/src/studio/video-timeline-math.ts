@@ -1,6 +1,9 @@
 import {
   CLIP_FADE_IN_DURATION_MS,
   computeVideoTimelineLayout,
+  type CalloutAnnotationNode,
+  type Point,
+  type Rect,
   type VideoClip,
   type VideoCursorMode,
   type VideoEffectBlock,
@@ -494,4 +497,321 @@ export function resolveVideoCursorCapability(
       detail: "原始视频已隐藏系统光标，但当前缺少光标轨迹，暂无法开启「平滑增强」或「原样坐标」。",
     },
   };
+}
+
+export type CalloutStageDragKind =
+  | "callout-move"
+  | "callout-arrow-start"
+  | "callout-arrow-end"
+  | "callout-rect-nw"
+  | "callout-rect-ne"
+  | "callout-rect-sw"
+  | "callout-rect-se";
+
+function pointDistanceSq(a: Point, b: Point): number {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  return dx * dx + dy * dy;
+}
+
+function pointToSegmentDistance(pt: Point, a: Point, b: Point): number {
+  const vx = b.x - a.x;
+  const vy = b.y - a.y;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq <= 1e-6) return Math.hypot(pt.x - a.x, pt.y - a.y);
+  const t = clampNumber(((pt.x - a.x) * vx + (pt.y - a.y) * vy) / lenSq, 0, 1);
+  return Math.hypot(pt.x - (a.x + vx * t), pt.y - (a.y + vy * t));
+}
+
+/**
+ * Estimates a callout annotation's visual bounding box in source-video pixels (DOM-free).
+ * Used for hit-testing, inspector position summaries, and centering across all callout shapes.
+ */
+export function estimateCalloutSourceBounds(ann: CalloutAnnotationNode): Rect {
+  switch (ann.type) {
+    case "rect":
+    case "ellipse":
+      return {
+        x: ann.rect.x,
+        y: ann.rect.y,
+        width: Math.max(1, ann.rect.width),
+        height: Math.max(1, ann.rect.height),
+      };
+    case "arrow":
+    case "line": {
+      const minX = Math.min(ann.start.x, ann.end.x);
+      const minY = Math.min(ann.start.y, ann.end.y);
+      return {
+        x: minX,
+        y: minY,
+        width: Math.max(1, Math.abs(ann.end.x - ann.start.x)),
+        height: Math.max(1, Math.abs(ann.end.y - ann.start.y)),
+      };
+    }
+    case "step": {
+      const radius = 15;
+      return {
+        x: ann.position.x - radius,
+        y: ann.position.y - radius,
+        width: radius * 2,
+        height: radius * 2,
+      };
+    }
+    case "text": {
+      const fontSize = Math.max(11, ann.fontSize || 18);
+      const text = ann.text || " ";
+      let textW = 0;
+      for (const ch of text) {
+        textW += ch.charCodeAt(0) > 255 ? fontSize : fontSize * 0.62;
+      }
+      const padX = ann.withPill ? 8 : 0;
+      const padY = ann.withPill ? 4 : 0;
+      return {
+        x: ann.position.x,
+        y: ann.position.y,
+        width: Math.max(24, Math.ceil(textW) + padX * 2),
+        height: Math.max(18, Math.ceil(fontSize * 1.25) + padY * 2),
+      };
+    }
+    case "freehand": {
+      if (ann.points.length === 0) {
+        return { x: 0, y: 0, width: 1, height: 1 };
+      }
+      let minX = Number.POSITIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      for (const pt of ann.points) {
+        if (pt.x < minX) minX = pt.x;
+        if (pt.y < minY) minY = pt.y;
+        if (pt.x > maxX) maxX = pt.x;
+        if (pt.y > maxY) maxY = pt.y;
+      }
+      return {
+        x: minX,
+        y: minY,
+        width: Math.max(1, maxX - minX),
+        height: Math.max(1, maxY - minY),
+      };
+    }
+  }
+}
+
+/**
+ * Hit-tests a callout annotation in source-video pixel space with generous pointer padding
+ * so even small text labels and arrow endpoints are easy to grab without accidentally toggling playback.
+ */
+export function hitTestCalloutAnnotation(
+  ann: CalloutAnnotationNode,
+  srcPt: Point,
+  sourceWidth: number,
+  sourceHeight: number,
+): CalloutStageDragKind | null {
+  const safeW = Math.max(16, sourceWidth);
+  const safeH = Math.max(16, sourceHeight);
+  const baseUnit = Math.max(safeW, safeH);
+  const handleTol = Math.max(16, Math.round(baseUnit * 0.018));
+  const bodyPad = Math.max(14, Math.round(baseUnit * 0.014));
+
+  if (ann.type === "arrow" || ann.type === "line") {
+    const tolSq = handleTol * handleTol;
+    const distEndSq = pointDistanceSq(srcPt, ann.end);
+    const distStartSq = pointDistanceSq(srcPt, ann.start);
+    if (distEndSq <= tolSq && distEndSq <= distStartSq) {
+      return "callout-arrow-end";
+    }
+    if (distStartSq <= tolSq) {
+      return "callout-arrow-start";
+    }
+    if (pointToSegmentDistance(srcPt, ann.start, ann.end) <= Math.max(12, bodyPad)) {
+      return "callout-move";
+    }
+    return null;
+  }
+
+  if (ann.type === "rect" || ann.type === "ellipse") {
+    const r = ann.rect;
+    const nearL = Math.abs(srcPt.x - r.x) <= handleTol;
+    const nearR = Math.abs(srcPt.x - (r.x + r.width)) <= handleTol;
+    const nearT = Math.abs(srcPt.y - r.y) <= handleTol;
+    const nearB = Math.abs(srcPt.y - (r.y + r.height)) <= handleTol;
+    if (nearL && nearT) return "callout-rect-nw";
+    if (nearR && nearT) return "callout-rect-ne";
+    if (nearL && nearB) return "callout-rect-sw";
+    if (nearR && nearB) return "callout-rect-se";
+
+    const inside =
+      srcPt.x >= r.x - bodyPad &&
+      srcPt.x <= r.x + r.width + bodyPad &&
+      srcPt.y >= r.y - bodyPad &&
+      srcPt.y <= r.y + r.height + bodyPad;
+    return inside ? "callout-move" : null;
+  }
+
+  const bounds = estimateCalloutSourceBounds(ann);
+  const inside =
+    srcPt.x >= bounds.x - bodyPad &&
+    srcPt.x <= bounds.x + bounds.width + bodyPad &&
+    srcPt.y >= bounds.y - bodyPad &&
+    srcPt.y <= bounds.y + bounds.height + bodyPad;
+  return inside ? "callout-move" : null;
+}
+
+/**
+ * Applies a source-pixel drag delta to a callout annotation, clamping inside video bounds.
+ */
+export function applyCalloutStageDrag(
+  orig: CalloutAnnotationNode,
+  dragKind: CalloutStageDragKind,
+  deltaSrc: Point,
+  sourceWidth: number,
+  sourceHeight: number,
+): CalloutAnnotationNode {
+  const maxW = Math.max(16, sourceWidth);
+  const maxH = Math.max(16, sourceHeight);
+
+  if (orig.type === "text") {
+    const bounds = estimateCalloutSourceBounds(orig);
+    const maxX = Math.max(0, maxW - Math.min(bounds.width, maxW));
+    const maxY = Math.max(0, maxH - Math.min(bounds.height, maxH));
+    return {
+      ...orig,
+      position: {
+        x: Math.round(clampNumber(orig.position.x + deltaSrc.x, 0, maxX)),
+        y: Math.round(clampNumber(orig.position.y + deltaSrc.y, 0, maxY)),
+      },
+    };
+  }
+
+  if (orig.type === "step") {
+    const margin = 14;
+    return {
+      ...orig,
+      position: {
+        x: Math.round(
+          clampNumber(orig.position.x + deltaSrc.x, margin, Math.max(margin, maxW - margin)),
+        ),
+        y: Math.round(
+          clampNumber(orig.position.y + deltaSrc.y, margin, Math.max(margin, maxH - margin)),
+        ),
+      },
+    };
+  }
+
+  if (orig.type === "arrow" || orig.type === "line") {
+    if (dragKind === "callout-arrow-start") {
+      return {
+        ...orig,
+        start: {
+          x: Math.round(clampNumber(orig.start.x + deltaSrc.x, 0, maxW)),
+          y: Math.round(clampNumber(orig.start.y + deltaSrc.y, 0, maxH)),
+        },
+      };
+    }
+    if (dragKind === "callout-arrow-end") {
+      return {
+        ...orig,
+        end: {
+          x: Math.round(clampNumber(orig.end.x + deltaSrc.x, 0, maxW)),
+          y: Math.round(clampNumber(orig.end.y + deltaSrc.y, 0, maxH)),
+        },
+      };
+    }
+    const minX = Math.min(orig.start.x, orig.end.x);
+    const maxX = Math.max(orig.start.x, orig.end.x);
+    const minY = Math.min(orig.start.y, orig.end.y);
+    const maxY = Math.max(orig.start.y, orig.end.y);
+    const clampedDx = clampNumber(deltaSrc.x, -minX, maxW - maxX);
+    const clampedDy = clampNumber(deltaSrc.y, -minY, maxH - maxY);
+    return {
+      ...orig,
+      start: {
+        x: Math.round(orig.start.x + clampedDx),
+        y: Math.round(orig.start.y + clampedDy),
+      },
+      end: {
+        x: Math.round(orig.end.x + clampedDx),
+        y: Math.round(orig.end.y + clampedDy),
+      },
+    };
+  }
+
+  if (orig.type === "rect" || orig.type === "ellipse") {
+    const o = orig.rect;
+    const minSize = 16;
+    let nextRect: Rect = o;
+    if (dragKind === "callout-move") {
+      nextRect = {
+        x: Math.round(clampNumber(o.x + deltaSrc.x, 0, Math.max(0, maxW - o.width))),
+        y: Math.round(clampNumber(o.y + deltaSrc.y, 0, Math.max(0, maxH - o.height))),
+        width: o.width,
+        height: o.height,
+      };
+    } else if (dragKind === "callout-rect-se") {
+      nextRect = {
+        x: o.x,
+        y: o.y,
+        width: Math.round(
+          clampNumber(o.width + deltaSrc.x, minSize, Math.max(minSize, maxW - o.x)),
+        ),
+        height: Math.round(
+          clampNumber(o.height + deltaSrc.y, minSize, Math.max(minSize, maxH - o.y)),
+        ),
+      };
+    } else if (dragKind === "callout-rect-nw") {
+      const right = o.x + o.width;
+      const bottom = o.y + o.height;
+      const nx = Math.round(clampNumber(o.x + deltaSrc.x, 0, Math.max(0, right - minSize)));
+      const ny = Math.round(clampNumber(o.y + deltaSrc.y, 0, Math.max(0, bottom - minSize)));
+      nextRect = {
+        x: nx,
+        y: ny,
+        width: Math.max(minSize, right - nx),
+        height: Math.max(minSize, bottom - ny),
+      };
+    } else if (dragKind === "callout-rect-ne") {
+      const bottom = o.y + o.height;
+      const ny = Math.round(clampNumber(o.y + deltaSrc.y, 0, Math.max(0, bottom - minSize)));
+      nextRect = {
+        x: o.x,
+        y: ny,
+        width: Math.round(
+          clampNumber(o.width + deltaSrc.x, minSize, Math.max(minSize, maxW - o.x)),
+        ),
+        height: Math.max(minSize, bottom - ny),
+      };
+    } else if (dragKind === "callout-rect-sw") {
+      const right = o.x + o.width;
+      const nx = Math.round(clampNumber(o.x + deltaSrc.x, 0, Math.max(0, right - minSize)));
+      nextRect = {
+        x: nx,
+        y: o.y,
+        width: Math.max(minSize, right - nx),
+        height: Math.round(
+          clampNumber(o.height + deltaSrc.y, minSize, Math.max(minSize, maxH - o.y)),
+        ),
+      };
+    }
+    return { ...orig, rect: nextRect };
+  }
+
+  return orig;
+}
+
+/**
+ * Centers any callout annotation inside the source video frame.
+ */
+export function centerCalloutAnnotation(
+  ann: CalloutAnnotationNode,
+  sourceWidth: number,
+  sourceHeight: number,
+): CalloutAnnotationNode {
+  const maxW = Math.max(16, sourceWidth);
+  const maxH = Math.max(16, sourceHeight);
+  const bounds = estimateCalloutSourceBounds(ann);
+  const targetX = Math.round((maxW - bounds.width) / 2);
+  const targetY = Math.round((maxH - bounds.height) / 2);
+  const dx = targetX - bounds.x;
+  const dy = targetY - bounds.y;
+  return applyCalloutStageDrag(ann, "callout-move", { x: dx, y: dy }, maxW, maxH);
 }

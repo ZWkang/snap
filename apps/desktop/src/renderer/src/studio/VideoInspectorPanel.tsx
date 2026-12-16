@@ -84,7 +84,9 @@ import { formatByteSizeCompact, formatDurationPrecise } from "../lib/format-medi
 import type { VideoTimelineSelection } from "./VideoTimelineV2";
 import {
   CLIP_FADE_IN_DURATION_MS,
+  centerCalloutAnnotation,
   computeNudgedEffectSourceEndMs,
+  estimateCalloutSourceBounds,
   resolveClipTimeBasis,
   resolveEffectTimeBasis,
   resolveVideoCursorCapability,
@@ -1138,6 +1140,10 @@ export interface VideoInspectorPanelProps {
   readonly onUpdateEffect: (
     effectId: string,
     updater: (effect: VideoEffectBlock) => VideoEffectBlock,
+    historyOptions?: {
+      readonly coalesceKey?: string;
+      readonly coalesceWindowMs?: number;
+    },
   ) => void;
   readonly onDeleteEffect: (effectId: string) => void;
 }
@@ -1579,9 +1585,13 @@ export function VideoInspectorPanel({
               ) : (
                 <CalloutInspectorBody
                   effect={selectedEffect}
+                  sourceWidth={doc.source.width || 1280}
+                  sourceHeight={doc.source.height || 720}
                   calloutToolKind={calloutToolKind}
                   onAddCalloutKind={onAddCalloutKind}
-                  onUpdate={(updater) => onUpdateEffect(selectedEffect.id, updater)}
+                  onUpdate={(updater, historyOptions) =>
+                    onUpdateEffect(selectedEffect.id, updater, historyOptions)
+                  }
                 />
               )}
             </div>
@@ -2016,18 +2026,60 @@ const CALLOUT_QUICK_TOOLS: readonly {
   { id: "step", label: "步骤", icon: ListOrderedIcon },
 ];
 
+type EffectUpdateHistoryOptions = {
+  readonly coalesceKey?: string;
+  readonly coalesceWindowMs?: number;
+};
+
+let calloutTextEditSessionSeq = 0;
+let activeCalloutTextEdit: { readonly effectId: string; readonly key: string } | null = null;
+
+function getOrStartCalloutTextEditKey(effectId: string): string {
+  if (activeCalloutTextEdit && activeCalloutTextEdit.effectId === effectId) {
+    return activeCalloutTextEdit.key;
+  }
+  calloutTextEditSessionSeq += 1;
+  const key = `callout-text:${effectId}:${calloutTextEditSessionSeq}`;
+  activeCalloutTextEdit = { effectId, key };
+  return key;
+}
+
+function resetCalloutTextEditKey(effectId?: string): void {
+  if (!effectId || activeCalloutTextEdit?.effectId === effectId) {
+    activeCalloutTextEdit = null;
+  }
+}
+
 function CalloutInspectorBody({
   effect,
+  sourceWidth,
+  sourceHeight,
   calloutToolKind,
   onAddCalloutKind,
   onUpdate,
 }: {
   readonly effect: CalloutEffectBlock;
+  readonly sourceWidth: number;
+  readonly sourceHeight: number;
   readonly calloutToolKind: CalloutQuickKind;
   readonly onAddCalloutKind: (kind: CalloutQuickKind) => void;
-  readonly onUpdate: (updater: (prev: VideoEffectBlock) => VideoEffectBlock) => void;
+  readonly onUpdate: (
+    updater: (prev: VideoEffectBlock) => VideoEffectBlock,
+    historyOptions?: EffectUpdateHistoryOptions,
+  ) => void;
 }) {
   const ann = effect.annotation;
+  const safeW = Math.max(16, sourceWidth);
+  const safeH = Math.max(16, sourceHeight);
+  const bounds = estimateCalloutSourceBounds(ann);
+  const posXPercent = Math.round(((bounds.x + bounds.width / 2) / safeW) * 100);
+  const posYPercent = Math.round(((bounds.y + bounds.height / 2) / safeH) * 100);
+  const stageDragHint =
+    ann.type === "arrow" || ann.type === "line"
+      ? "在画面直接拖拽箭头平移，或拖拽两端圆点调整方向与长度。"
+      : ann.type === "rect" || ann.type === "ellipse"
+        ? "在画面直接拖拽方框或四角手柄即可调整位置与大小。"
+        : "在画面直接拖拽虚线框即可调整位置。";
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-col gap-1.5">
@@ -2088,22 +2140,61 @@ function CalloutInspectorBody({
       </div>
 
       {ann.type === "text" ? (
-        <div className="flex flex-col gap-1">
-          <span className="text-[11px] text-muted-foreground">注释内容</span>
-          <input
-            type="text"
-            value={ann.text}
-            onChange={(e) => {
-              const text = e.target.value;
-              onUpdate((prev) =>
-                prev.kind === "callout" && prev.annotation.type === "text"
-                  ? { ...prev, annotation: { ...prev.annotation, text } }
-                  : prev,
-              );
-            }}
-            className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-foreground"
-          />
-        </div>
+        <>
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] text-muted-foreground">注释内容</span>
+            <input
+              type="text"
+              value={ann.text}
+              onFocus={() => {
+                resetCalloutTextEditKey(effect.id);
+                getOrStartCalloutTextEditKey(effect.id);
+              }}
+              onBlur={() => {
+                resetCalloutTextEditKey(effect.id);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  resetCalloutTextEditKey(effect.id);
+                }
+              }}
+              onChange={(e) => {
+                const text = e.target.value;
+                onUpdate(
+                  (prev) =>
+                    prev.kind === "callout" && prev.annotation.type === "text"
+                      ? { ...prev, annotation: { ...prev.annotation, text } }
+                      : prev,
+                  {
+                    coalesceKey: getOrStartCalloutTextEditKey(effect.id),
+                    coalesceWindowMs: Number.POSITIVE_INFINITY,
+                  },
+                );
+              }}
+              className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-foreground"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] text-muted-foreground">文字字号</span>
+            <SegmentedRow
+              ariaLabel="文字标注字号"
+              options={[
+                { id: 18, label: "小" },
+                { id: 28, label: "中" },
+                { id: 40, label: "大" },
+              ]}
+              value={ann.fontSize <= 22 ? 18 : ann.fontSize >= 34 ? 40 : 28}
+              onChange={(fontSize) =>
+                onUpdate((prev) =>
+                  prev.kind === "callout" && prev.annotation.type === "text"
+                    ? { ...prev, annotation: { ...prev.annotation, fontSize } }
+                    : prev,
+                )
+              }
+            />
+          </div>
+        </>
       ) : null}
 
       {ann.type === "step" ? (
@@ -2116,10 +2207,12 @@ function CalloutInspectorBody({
             value={ann.stepNumber}
             onChange={(e) => {
               const stepNumber = Math.max(1, Math.min(99, Number(e.target.value) || 1));
-              onUpdate((prev) =>
-                prev.kind === "callout" && prev.annotation.type === "step"
-                  ? { ...prev, annotation: { ...prev.annotation, stepNumber } }
-                  : prev,
+              onUpdate(
+                (prev) =>
+                  prev.kind === "callout" && prev.annotation.type === "step"
+                    ? { ...prev, annotation: { ...prev.annotation, stepNumber } }
+                    : prev,
+                { coalesceKey: `callout-step:${effect.id}`, coalesceWindowMs: 1200 },
               );
             }}
             className="h-7 w-20 rounded-md border border-border bg-background px-2 font-mono text-xs text-foreground outline-none focus:border-foreground"
@@ -2127,24 +2220,61 @@ function CalloutInspectorBody({
         </div>
       ) : null}
 
-      <div className="flex flex-col gap-1">
-        <span className="text-[11px] text-muted-foreground">线宽</span>
-        <SegmentedRow
-          ariaLabel="标注线宽"
-          options={[
-            { id: 2, label: "细" },
-            { id: 3.5, label: "中" },
-            { id: 5, label: "粗" },
-          ]}
-          value={ann.strokeWidth <= 2.5 ? 2 : ann.strokeWidth >= 4.5 ? 5 : 3.5}
-          onChange={(strokeWidth) =>
-            onUpdate((prev) =>
-              prev.kind === "callout"
-                ? { ...prev, annotation: { ...prev.annotation, strokeWidth } }
-                : prev,
-            )
-          }
-        />
+      {ann.type !== "text" ? (
+        <div className="flex flex-col gap-1">
+          <span className="text-[11px] text-muted-foreground">线宽</span>
+          <SegmentedRow
+            ariaLabel="标注线宽"
+            options={[
+              { id: 2, label: "细" },
+              { id: 3.5, label: "中" },
+              { id: 5, label: "粗" },
+            ]}
+            value={ann.strokeWidth <= 2.5 ? 2 : ann.strokeWidth >= 4.5 ? 5 : 3.5}
+            onChange={(strokeWidth) =>
+              onUpdate((prev) =>
+                prev.kind === "callout"
+                  ? { ...prev, annotation: { ...prev.annotation, strokeWidth } }
+                  : prev,
+              )
+            }
+          />
+        </div>
+      ) : null}
+
+      <div className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-card/70 p-2">
+        <div className="flex items-center justify-between gap-1">
+          <span className="text-[10.5px] text-muted-foreground">标注位置</span>
+          <button
+            type="button"
+            onClick={() =>
+              onUpdate((prev) =>
+                prev.kind === "callout"
+                  ? {
+                      ...prev,
+                      annotation: centerCalloutAnnotation(prev.annotation, safeW, safeH),
+                    }
+                  : prev,
+              )
+            }
+            className="inline-flex h-5 items-center gap-1 rounded border border-border/75 bg-background px-1.5 text-[10px] text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+            title="将标注居中到画面中心"
+          >
+            <AlignCenterIcon className="size-2.5" />
+            <span>居中</span>
+          </button>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+          <div className="flex items-center justify-between rounded bg-background/70 px-1.5 py-0.5">
+            <span>X</span>
+            <span className="text-foreground">{posXPercent}%</span>
+          </div>
+          <div className="flex items-center justify-between rounded bg-background/70 px-1.5 py-0.5">
+            <span>Y</span>
+            <span className="text-foreground">{posYPercent}%</span>
+          </div>
+        </div>
+        <p className="text-[10px] leading-relaxed text-muted-foreground">{stageDragHint}</p>
       </div>
     </div>
   );

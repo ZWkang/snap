@@ -597,6 +597,99 @@ export class VideoCanvasStageRenderer {
             ctx.fillRect(cx - hs / 2, cy - hs / 2, hs, hs);
           }
           ctx.restore();
+        } else if (selectedEffect.kind === "callout") {
+          const ann = selectedEffect.annotation;
+          const evaluatedOpacity =
+            frame.callouts.find((c) => c.block.id === selectedEffect.id)?.opacity ?? 0;
+
+          // If a legacy/faded callout is paused on its fade boundary (opacity ~0), render a subtle editor-only ghost
+          if (selectedEffect.enabled && evaluatedOpacity < 0.25) {
+            ctx.save();
+            ctx.globalAlpha = 0.45;
+            drawCalloutAnnotation(ctx, ann, frame, stageScale);
+            ctx.restore();
+          }
+
+          const mapPt = (pt: Point): Point => sourcePixelToStage(pt.x, pt.y, stage, camera);
+          ctx.save();
+          if (ann.type === "arrow" || ann.type === "line") {
+            const p0 = mapPt(ann.start);
+            const p1 = mapPt(ann.end);
+            const handleR = 5.5 * uiUnit;
+            for (const pt of [p0, p1] as const) {
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, handleR, 0, Math.PI * 2);
+              ctx.fillStyle = "#ffffff";
+              ctx.fill();
+              ctx.lineWidth = 2 * uiUnit;
+              ctx.strokeStyle = "#18181b";
+              ctx.stroke();
+            }
+          } else if (ann.type === "rect" || ann.type === "ellipse") {
+            const tl = mapPt({ x: ann.rect.x, y: ann.rect.y });
+            const br = mapPt({
+              x: ann.rect.x + ann.rect.width,
+              y: ann.rect.y + ann.rect.height,
+            });
+            const pad = 4 * uiUnit;
+            const bx = tl.x - pad;
+            const by = tl.y - pad;
+            const bw = Math.max(1, br.x - tl.x) + pad * 2;
+            const bh = Math.max(1, br.y - tl.y) + pad * 2;
+            ctx.strokeStyle = "rgba(255,255,255,0.92)";
+            ctx.lineWidth = 1.6 * uiUnit;
+            ctx.setLineDash([5 * uiUnit, 3.5 * uiUnit]);
+            ctx.strokeRect(bx, by, bw, bh);
+            ctx.setLineDash([]);
+            const hs = 6 * uiUnit;
+            for (const [cx, cy] of [
+              [tl.x, tl.y],
+              [br.x, tl.y],
+              [tl.x, br.y],
+              [br.x, br.y],
+            ] as const) {
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(cx - hs / 2, cy - hs / 2, hs, hs);
+              ctx.strokeStyle = "#18181b";
+              ctx.lineWidth = 1.2 * uiUnit;
+              ctx.strokeRect(cx - hs / 2, cy - hs / 2, hs, hs);
+            }
+          } else if (ann.type === "step") {
+            const c = mapPt(ann.position);
+            const r = 13 * stageScale + 5 * uiUnit;
+            ctx.strokeStyle = "rgba(255,255,255,0.92)";
+            ctx.lineWidth = 1.6 * uiUnit;
+            ctx.setLineDash([4 * uiUnit, 3 * uiUnit]);
+            ctx.beginPath();
+            ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          } else if (ann.type === "text") {
+            const pt = mapPt(ann.position);
+            const fontSize = Math.max(11, Math.round(ann.fontSize * stageScale));
+            const fontStack = ann.fontFamily === "mono" ? MONO_FONT_STACK : SANS_FONT_STACK;
+            ctx.font = `600 ${fontSize}px ${fontStack}`;
+            const measuredW = Math.max(24 * stageScale, ctx.measureText(ann.text || " ").width);
+            const textH = fontSize * 1.25;
+            const padX = ann.withPill ? 8 * stageScale : 0;
+            const padY = ann.withPill ? 4 * stageScale : 0;
+            const boxW = measuredW + padX * 2;
+            const boxH = textH + padY * 2;
+            const outlinePad = 4 * uiUnit;
+            const bx = pt.x - outlinePad;
+            const by = pt.y - outlinePad;
+            const bw = boxW + outlinePad * 2;
+            const bh = boxH + outlinePad * 2;
+            ctx.strokeStyle = "rgba(24,24,27,0.75)";
+            ctx.lineWidth = 3 * uiUnit;
+            ctx.setLineDash([5 * uiUnit, 3.5 * uiUnit]);
+            ctx.strokeRect(bx, by, bw, bh);
+            ctx.strokeStyle = "rgba(255,255,255,0.95)";
+            ctx.lineWidth = 1.5 * uiUnit;
+            ctx.strokeRect(bx, by, bw, bh);
+            ctx.setLineDash([]);
+          }
+          ctx.restore();
         }
       }
     }

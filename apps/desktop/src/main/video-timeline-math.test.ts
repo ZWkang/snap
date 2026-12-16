@@ -3,17 +3,24 @@ import { describe, it } from "node:test";
 import {
   EMPTY_VIDEO_TELEMETRY,
   addVideoEffect,
+  createHistoryStack,
   createVideoProjectDocument,
   evaluateVideoFrame,
+  pushHistoryState,
   setVideoClipSpeed,
   setVideoGlobalEffects,
   splitVideoClip,
   timelineMsToSourceTime,
   trimVideoClip,
+  undoHistory,
+  updateVideoEffect,
+  type CalloutAnnotationNode,
   type CalloutEffectBlock,
   type VideoTelemetryData,
 } from "@snap/core";
 import {
+  applyCalloutStageDrag,
+  centerCalloutAnnotation,
   computeDraggedEffectSourceRange,
   computeEffectHandleLayout,
   computeNudgedEffectSourceEndMs,
@@ -21,7 +28,9 @@ import {
   computeTrackWidthPx,
   computeTrimmedClipSourceRange,
   computeZoomAnchoredScrollLeft,
+  estimateCalloutSourceBounds,
   getPlayheadVisibility,
+  hitTestCalloutAnnotation,
   resolveClipTimeBasis,
   resolveEffectTimeBasis,
   resolveVideoCursorCapability,
@@ -419,5 +428,139 @@ describe("video-timeline-math", () => {
     assert.equal(noTrackCap.disabledModes.has("hidden"), false);
     assert.equal(noTrackCap.pillLabel, "隐藏光标");
     assert.equal(noTrackCap.notice?.tone, "info");
+  });
+
+  it("renders newly added callouts immediately at start frame, coalesces continuous text edits into one undo step, and supports stage hit-test & drag", () => {
+    // 1. Reproduce start-frame visibility: fadeMs=180 was invisible at exact 2.0s start; fadeMs=0 is immediately visible at 2.0s
+    let doc = createVideoProjectDocument({
+      width: 1440,
+      height: 900,
+      durationMs: 3_858,
+      fps: 30,
+      codec: "h264",
+      hasSystemAudio: false,
+      hasMicAudio: false,
+    });
+    const clipId = doc.clips[0]!.id;
+
+    const fadedLegacyCallout: CalloutEffectBlock = {
+      id: "callout-faded",
+      kind: "callout",
+      clipId,
+      sourceStartMs: 2_000,
+      sourceEndMs: 3_858,
+      enabled: true,
+      origin: "manual",
+      fadeMs: 180,
+      annotation: {
+        id: "ann-faded",
+        type: "arrow",
+        ink: "crimson",
+        strokeWidth: 3.5,
+        halo: true,
+        start: { x: 460, y: 560 },
+        end: { x: 750, y: 410 },
+      },
+    };
+    const fadedDoc = addVideoEffect(doc, fadedLegacyCallout);
+    assert.equal(evaluateVideoFrame(fadedDoc, EMPTY_VIDEO_TELEMETRY, 2_000).callouts.length, 0);
+    assert.equal(evaluateVideoFrame(fadedDoc, EMPTY_VIDEO_TELEMETRY, 2_500).callouts.length, 1);
+
+    const immediateTextCallout: CalloutEffectBlock = {
+      id: "callout-text",
+      kind: "callout",
+      clipId,
+      sourceStartMs: 2_000,
+      sourceEndMs: 3_858,
+      enabled: true,
+      origin: "manual",
+      fadeMs: 0,
+      annotation: {
+        id: "ann-text",
+        type: "text",
+        ink: "obsidian",
+        strokeWidth: 2,
+        halo: true,
+        position: { x: 520, y: 200 },
+        text: "重点说明",
+        fontSize: 28,
+        fontFamily: "sans",
+        withPill: true,
+      },
+    };
+    doc = addVideoEffect(doc, immediateTextCallout);
+    const frameAtStart = evaluateVideoFrame(doc, EMPTY_VIDEO_TELEMETRY, 2_000);
+    assert.equal(frameAtStart.callouts.length, 1);
+    assert.equal(frameAtStart.callouts[0]?.opacity, 1);
+
+    // 2. Continuous text editing ("测试文字") coalesces into a single undo step even across IME pauses
+    let history = createHistoryStack(doc);
+    const sessionKey = "callout-text:callout-text:1";
+    const typingSteps = ["测", "测试", "测试文", "测试文字"];
+    let t = 1_000;
+    for (const nextText of typingSteps) {
+      t += 900; // simulate slower Chinese IME commit pauses (>400ms default window)
+      const nextDoc = updateVideoEffect(history.present, "callout-text", (eff) =>
+        eff.kind === "callout" && eff.annotation.type === "text"
+          ? { ...eff, annotation: { ...eff.annotation, text: nextText } }
+          : eff,
+      );
+      history = pushHistoryState(history, nextDoc, {
+        coalesceKey: sessionKey,
+        coalesceWindowMs: Number.POSITIVE_INFINITY,
+        timestamp: t,
+      });
+    }
+    assert.equal(history.past.length, 1);
+    const afterOneUndo = undoHistory(history);
+    const restoredEff = afterOneUndo.present.effects.find((e) => e.id === "callout-text");
+    assert.ok(
+      restoredEff && restoredEff.kind === "callout" && restoredEff.annotation.type === "text",
+    );
+    assert.equal(restoredEff.annotation.text, "重点说明");
+
+    // 3. Stage hit-testing, direct drag, arrow endpoint resize, and centering work cleanly
+    const textAnn = immediateTextCallout.annotation;
+    const textBounds = estimateCalloutSourceBounds(textAnn);
+    const textHit = hitTestCalloutAnnotation(
+      textAnn,
+      { x: textBounds.x + textBounds.width / 2, y: textBounds.y + textBounds.height / 2 },
+      1440,
+      900,
+    );
+    assert.equal(textHit, "callout-move");
+    const movedText = applyCalloutStageDrag(textAnn, "callout-move", { x: 120, y: -40 }, 1440, 900);
+    assert.equal(movedText.type, "text");
+    if (movedText.type === "text") {
+      assert.deepEqual(movedText.position, { x: 640, y: 160 });
+    }
+
+    const arrowAnn: CalloutAnnotationNode = fadedLegacyCallout.annotation;
+    assert.equal(
+      hitTestCalloutAnnotation(arrowAnn, { x: 752, y: 412 }, 1440, 900),
+      "callout-arrow-end",
+    );
+    assert.equal(
+      hitTestCalloutAnnotation(arrowAnn, { x: 462, y: 558 }, 1440, 900),
+      "callout-arrow-start",
+    );
+    assert.equal(hitTestCalloutAnnotation(arrowAnn, { x: 605, y: 485 }, 1440, 900), "callout-move");
+    const aimedArrow = applyCalloutStageDrag(
+      arrowAnn,
+      "callout-arrow-end",
+      { x: 50, y: -30 },
+      1440,
+      900,
+    );
+    assert.equal(aimedArrow.type, "arrow");
+    if (aimedArrow.type === "arrow") {
+      assert.deepEqual(aimedArrow.start, { x: 460, y: 560 });
+      assert.deepEqual(aimedArrow.end, { x: 800, y: 380 });
+    }
+
+    const centeredText = centerCalloutAnnotation(textAnn, 1440, 900);
+    const centeredBounds = estimateCalloutSourceBounds(centeredText);
+    assert.ok(Math.abs(centeredBounds.x + centeredBounds.width / 2 - 720) <= 2);
+    assert.ok(Math.abs(centeredBounds.y + centeredBounds.height / 2 - 450) <= 2);
   });
 });
