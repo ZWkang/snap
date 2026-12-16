@@ -16,6 +16,11 @@ import {
   type TextAnnotationNode,
 } from "@snap/core";
 import {
+  computeArrowBounds,
+  computeArrowControlPoint,
+  translateVectorNode,
+} from "./arrow-geometry";
+import {
   TEXT_MONO_FONT_STACK,
   TEXT_PILL_RADIUS,
   computeTextVisualBounds,
@@ -432,17 +437,6 @@ function drawLineNode(ctx: CanvasRenderingContext2D, node: LineAnnotationNode): 
   ctx.lineWidth = node.strokeWidth;
   ctx.stroke();
   ctx.restore();
-}
-
-function computeArrowControlPoint(start: Point, end: Point, curveOffset: number): Point {
-  const mx = (start.x + end.x) / 2;
-  const my = (start.y + end.y) / 2;
-  const dx = end.x - start.x;
-  const dy = end.y - start.y;
-  const len = Math.hypot(dx, dy) || 1;
-  const nx = -dy / len;
-  const ny = dx / len;
-  return { x: mx + nx * curveOffset, y: my + ny * curveOffset };
 }
 
 function drawArrowNode(ctx: CanvasRenderingContext2D, node: ArrowAnnotationNode): void {
@@ -950,18 +944,9 @@ export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
     case "spotlight":
       return node.rect;
     case "line":
-    case "arrow": {
-      const minX = Math.min(node.start.x, node.end.x);
-      const minY = Math.min(node.start.y, node.end.y);
-      const maxX = Math.max(node.start.x, node.end.x);
-      const maxY = Math.max(node.start.y, node.end.y);
-      return {
-        x: minX - 6,
-        y: minY - 6,
-        width: Math.max(12, maxX - minX + 12),
-        height: Math.max(12, maxY - minY + 12),
-      };
-    }
+      return computeArrowBounds(node.start, node.end, 0, 6);
+    case "arrow":
+      return computeArrowBounds(node.start, node.end, node.curveOffset ?? 0, 6);
     case "freehand": {
       if (node.points.length === 0) return { x: 0, y: 0, width: 0, height: 0 };
       let minX = Number.POSITIVE_INFINITY;
@@ -1022,11 +1007,7 @@ export function translateAnnotationNode(
       };
     case "line":
     case "arrow":
-      return {
-        ...node,
-        start: { x: Math.round(node.start.x + dx), y: Math.round(node.start.y + dy) },
-        end: { x: Math.round(node.end.x + dx), y: Math.round(node.end.y + dy) },
-      };
+      return translateVectorNode(node, dx, dy);
     case "freehand":
       return {
         ...node,

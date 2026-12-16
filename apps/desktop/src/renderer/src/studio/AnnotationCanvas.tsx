@@ -23,7 +23,7 @@ import {
   type TextAnnotationNode,
 } from "@snap/core";
 import { cn } from "@snap/design";
-import { ShieldAlertIcon, XIcon } from "lucide-react";
+import { RotateCwIcon, ShieldAlertIcon, XIcon } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -34,6 +34,17 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import {
+  ARROW_CURVE_HANDLE_MIN_SCREEN_LEN,
+  computeArrowCurveApex,
+  computeArrowCurveOffsetFromPoint,
+  computeArrowEndpointUpdate,
+  computeArrowRotationUpdate,
+  computeRotateHandlePosition,
+  distanceToArrowShaft,
+  normalizeAngleDegrees,
+  pointToSegmentDistance,
+} from "./arrow-geometry";
 import {
   computeBackdropLayout,
   getAnnotationNodeBounds,
@@ -99,6 +110,20 @@ interface TextEditorState {
   readonly halo: boolean;
 }
 
+type VectorHandleKind = "start" | "end" | "curve" | "rotate";
+type EditableVectorNode = ArrowAnnotationNode | LineAnnotationNode;
+
+interface VectorHandleSession {
+  readonly handle: VectorHandleKind;
+  readonly nodeId: string;
+  readonly pointerId: number;
+  readonly originNode: EditableVectorNode;
+  readonly originPointerAngle: number;
+  readonly rotateSide: 1 | -1;
+  changed: boolean;
+  latestNode: EditableVectorNode;
+}
+
 type PointerSession =
   | { readonly kind: "idle" }
   | {
@@ -128,23 +153,15 @@ function createNodeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function pointToSegmentDistance(p: Point, a: Point, b: Point): number {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < 0.001) return Math.hypot(p.x - a.x, p.y - a.y);
-  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
-  const projX = a.x + t * dx;
-  const projY = a.y + t * dy;
-  return Math.hypot(p.x - projX, p.y - projY);
-}
-
 function hitTestNode(node: AnnotationNode, pt: Point): boolean {
   const tolerance = 8;
-  if (node.type === "line" || node.type === "arrow") {
-    return (
-      pointToSegmentDistance(pt, node.start, node.end) <= Math.max(tolerance, node.strokeWidth + 6)
-    );
+  if (node.type === "arrow") {
+    const threshold = Math.max(10, node.strokeWidth + 7);
+    return distanceToArrowShaft(pt, node.start, node.end, node.curveOffset ?? 0) <= threshold;
+  }
+  if (node.type === "line") {
+    const threshold = Math.max(10, node.strokeWidth + 7);
+    return pointToSegmentDistance(pt, node.start, node.end) <= threshold;
   }
   if (node.type === "freehand") {
     const threshold = node.highlighter
@@ -347,8 +364,16 @@ export function AnnotationCanvas({
   const textCancelledRef = useRef(false);
 
   const [draftNode, setDraftNode] = useState<AnnotationNode | null>(null);
+  const [draftEditNode, setDraftEditNode] = useState<EditableVectorNode | null>(null);
+  const [activeVectorHandle, setActiveVectorHandle] = useState<VectorHandleKind | null>(null);
+  const [handleReadout, setHandleReadout] = useState<{
+    readonly label: string;
+    readonly left: number;
+    readonly top: number;
+  } | null>(null);
   const [draftCrop, setDraftCrop] = useState<Rect | null>(null);
   const [textEditor, setTextEditor] = useState<TextEditorState | null>(null);
+  const vectorHandleSessionRef = useRef<VectorHandleSession | null>(null);
 
   const scale = Math.max(0.25, zoom / 100);
   const crop = useMemo(() => getEffectiveCropRect(doc), [doc]);
@@ -356,11 +381,27 @@ export function AnnotationCanvas({
   const displayWidth = Math.max(1, Math.round(layout.canvasWidth * scale));
   const displayHeight = Math.max(1, Math.round(layout.canvasHeight * scale));
 
+  // Clear any in-flight vector handle draft if selection changes externally (e.g., Escape or Undo)
+  useEffect(() => {
+    if (
+      vectorHandleSessionRef.current &&
+      vectorHandleSessionRef.current.nodeId !== selectedNodeId
+    ) {
+      vectorHandleSessionRef.current = null;
+      setDraftEditNode(null);
+      setActiveVectorHandle(null);
+      setHandleReadout(null);
+    }
+  }, [selectedNodeId]);
+
   const previewDoc = useMemo(() => {
-    const baseDoc = textEditor?.nodeId ? removeAnnotationNode(doc, textEditor.nodeId) : doc;
+    let baseDoc = textEditor?.nodeId ? removeAnnotationNode(doc, textEditor.nodeId) : doc;
+    if (draftEditNode && baseDoc.nodes[draftEditNode.id]) {
+      baseDoc = updateAnnotationNode(baseDoc, draftEditNode.id, () => draftEditNode);
+    }
     if (!draftNode) return baseDoc;
     return addAnnotationNode(baseDoc, draftNode);
-  }, [doc, draftNode, textEditor?.nodeId]);
+  }, [doc, draftEditNode, draftNode, textEditor?.nodeId]);
 
   // Focus text input whenever inline editor opens
   useEffect(() => {
@@ -424,6 +465,14 @@ export function AnnotationCanvas({
         y: canvasLogicalY - layout.imageOffsetY + crop.y,
       };
     },
+    [crop.x, crop.y, layout.imageOffsetX, layout.imageOffsetY, scale],
+  );
+
+  const toOverlayPoint = useCallback(
+    (docPt: Point): { readonly x: number; readonly y: number } => ({
+      x: (docPt.x - crop.x + layout.imageOffsetX) * scale,
+      y: (docPt.y - crop.y + layout.imageOffsetY) * scale,
+    }),
     [crop.x, crop.y, layout.imageOffsetX, layout.imageOffsetY, scale],
   );
 
@@ -727,11 +776,259 @@ export function AnnotationCanvas({
     [commitTextEditor, textEditor],
   );
 
+  const handleVectorHandlePointerDown = useCallback(
+    (
+      event: ReactPointerEvent<HTMLButtonElement>,
+      node: EditableVectorNode,
+      handle: VectorHandleKind,
+    ) => {
+      if (event.button !== 0 || !image) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      const pt = toDocPoint(event.clientX, event.clientY);
+      const midX = (node.start.x + node.end.x) / 2;
+      const midY = (node.start.y + node.end.y) / 2;
+      const curveOffset = node.type === "arrow" ? (node.curveOffset ?? 0) : 0;
+      const rotatePlacement = computeRotateHandlePosition(
+        node.start,
+        node.end,
+        curveOffset,
+        scale,
+        { cropTop: crop.y },
+      );
+
+      vectorHandleSessionRef.current = {
+        handle,
+        nodeId: node.id,
+        pointerId: event.pointerId,
+        originNode: node,
+        originPointerAngle: Math.atan2(pt.y - midY, pt.x - midX),
+        rotateSide: rotatePlacement.side,
+        changed: false,
+        latestNode: node,
+      };
+      setActiveVectorHandle(handle);
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore synthetic pointer events without active pointer capture
+      }
+    },
+    [crop.y, image, scale, toDocPoint],
+  );
+
+  const handleVectorHandlePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      const session = vectorHandleSessionRef.current;
+      if (!session || session.pointerId !== event.pointerId) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      const pt = toDocPoint(event.clientX, event.clientY);
+      const origin = session.originNode;
+      let nextNode: EditableVectorNode = origin;
+      let label = "";
+      let anchorDocPt: Point = pt;
+
+      if (session.handle === "start") {
+        const nextStart = computeArrowEndpointUpdate(origin.end, pt, {
+          snapAngle: event.shiftKey,
+        });
+        nextNode = { ...origin, start: nextStart };
+        const len = Math.round(Math.hypot(origin.end.x - nextStart.x, origin.end.y - nextStart.y));
+        const deg = normalizeAngleDegrees(
+          Math.atan2(origin.end.y - nextStart.y, origin.end.x - nextStart.x),
+        );
+        label = `${len}px · ${deg}°`;
+        anchorDocPt = nextStart;
+      } else if (session.handle === "end") {
+        const nextEnd = computeArrowEndpointUpdate(origin.start, pt, {
+          snapAngle: event.shiftKey,
+        });
+        nextNode = { ...origin, end: nextEnd };
+        const len = Math.round(Math.hypot(nextEnd.x - origin.start.x, nextEnd.y - origin.start.y));
+        const deg = normalizeAngleDegrees(
+          Math.atan2(nextEnd.y - origin.start.y, nextEnd.x - origin.start.x),
+        );
+        label = `${len}px · ${deg}°`;
+        anchorDocPt = nextEnd;
+      } else if (session.handle === "curve" && origin.type === "arrow") {
+        const nextCurve = computeArrowCurveOffsetFromPoint(origin.start, origin.end, pt);
+        nextNode = { ...origin, curveOffset: nextCurve };
+        anchorDocPt = computeArrowCurveApex(origin.start, origin.end, nextCurve);
+        label = nextCurve === 0 ? "直线" : `弯曲 ${Math.round(Math.abs(nextCurve) / 2)}px`;
+      } else if (session.handle === "rotate") {
+        const midX = (origin.start.x + origin.end.x) / 2;
+        const midY = (origin.start.y + origin.end.y) / 2;
+        const pointerAngle = Math.atan2(pt.y - midY, pt.x - midX);
+        const rotated = computeArrowRotationUpdate(
+          origin.start,
+          origin.end,
+          pointerAngle,
+          session.originPointerAngle,
+          { snapAngle: event.shiftKey },
+        );
+        nextNode = { ...origin, start: rotated.start, end: rotated.end };
+        const curveOffset = nextNode.type === "arrow" ? (nextNode.curveOffset ?? 0) : 0;
+        anchorDocPt = computeRotateHandlePosition(
+          nextNode.start,
+          nextNode.end,
+          curveOffset,
+          scale,
+          {
+            preferredSide: session.rotateSide,
+          },
+        ).point;
+        label = `${rotated.angleDeg}°`;
+      }
+
+      const originCurve = origin.type === "arrow" ? (origin.curveOffset ?? 0) : 0;
+      const nextCurve = nextNode.type === "arrow" ? (nextNode.curveOffset ?? 0) : 0;
+      const changed =
+        nextNode.start.x !== origin.start.x ||
+        nextNode.start.y !== origin.start.y ||
+        nextNode.end.x !== origin.end.x ||
+        nextNode.end.y !== origin.end.y ||
+        nextCurve !== originCurve;
+
+      session.changed = changed;
+      session.latestNode = nextNode;
+      setDraftEditNode(nextNode);
+      const overlayPt = toOverlayPoint(anchorDocPt);
+      setHandleReadout({ label, left: overlayPt.x, top: overlayPt.y });
+    },
+    [scale, toDocPoint, toOverlayPoint],
+  );
+
+  const finishVectorHandleSession = useCallback(
+    (commit: boolean, target?: HTMLButtonElement, pointerId?: number) => {
+      const session = vectorHandleSessionRef.current;
+      if (!session) return;
+      if (pointerId !== undefined && session.pointerId !== pointerId) return;
+
+      vectorHandleSessionRef.current = null;
+      if (target && target.hasPointerCapture(session.pointerId)) {
+        try {
+          target.releasePointerCapture(session.pointerId);
+        } catch {
+          // Ignore if pointer capture already ended
+        }
+      }
+      setActiveVectorHandle(null);
+      setHandleReadout(null);
+      setDraftEditNode(null);
+
+      if (commit && session.changed && doc.nodes[session.nodeId]) {
+        onCommitDocument(updateAnnotationNode(doc, session.nodeId, () => session.latestNode));
+      }
+    },
+    [doc, onCommitDocument],
+  );
+
+  const handleVectorHandlePointerUp = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (
+        !vectorHandleSessionRef.current ||
+        vectorHandleSessionRef.current.pointerId !== event.pointerId
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      finishVectorHandleSession(true, event.currentTarget, event.pointerId);
+    },
+    [finishVectorHandleSession],
+  );
+
+  const handleVectorHandlePointerCancel = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (
+        !vectorHandleSessionRef.current ||
+        vectorHandleSessionRef.current.pointerId !== event.pointerId
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      finishVectorHandleSession(false, event.currentTarget, event.pointerId);
+    },
+    [finishVectorHandleSession],
+  );
+
+  const handleResetArrowCurve = useCallback(
+    (event: ReactMouseEvent<HTMLButtonElement>, node: EditableVectorNode) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (node.type !== "arrow" || Math.abs(node.curveOffset ?? 0) <= 0.5) return;
+      onCommitDocument(
+        updateAnnotationNode(doc, node.id, (existing) =>
+          existing.type === "arrow" ? { ...existing, curveOffset: 0 } : existing,
+        ),
+      );
+    },
+    [doc, onCommitDocument],
+  );
+
   const selectedNode = selectedNodeId ? (doc.nodes[selectedNodeId] ?? null) : null;
+  const activeSelectedNode =
+    selectedNode && draftEditNode && draftEditNode.id === selectedNode.id
+      ? draftEditNode
+      : selectedNode;
+  const selectedVectorNode: EditableVectorNode | null =
+    activeSelectedNode &&
+    (activeSelectedNode.type === "arrow" || activeSelectedNode.type === "line")
+      ? activeSelectedNode
+      : null;
+
   const selectedBox = useMemo(() => {
-    if (!selectedNode) return null;
-    return toOverlayRect(getAnnotationNodeBounds(selectedNode));
-  }, [selectedNode, toOverlayRect]);
+    if (!activeSelectedNode || selectedVectorNode) return null;
+    return toOverlayRect(getAnnotationNodeBounds(activeSelectedNode));
+  }, [activeSelectedNode, selectedVectorNode, toOverlayRect]);
+
+  const vectorOverlay = useMemo(() => {
+    if (!selectedVectorNode) return null;
+    const isArrow = selectedVectorNode.type === "arrow";
+    const curveOffset = isArrow ? (selectedVectorNode.curveOffset ?? 0) : 0;
+    const startPx = toOverlayPoint(selectedVectorNode.start);
+    const endPx = toOverlayPoint(selectedVectorNode.end);
+    const screenLen = Math.hypot(endPx.x - startPx.x, endPx.y - startPx.y);
+    const apexDoc = computeArrowCurveApex(
+      selectedVectorNode.start,
+      selectedVectorNode.end,
+      curveOffset,
+    );
+    const apexPx = toOverlayPoint(apexDoc);
+    const preferredSide =
+      vectorHandleSessionRef.current?.nodeId === selectedVectorNode.id
+        ? vectorHandleSessionRef.current.rotateSide
+        : undefined;
+    const rotatePlacement = computeRotateHandlePosition(
+      selectedVectorNode.start,
+      selectedVectorNode.end,
+      curveOffset,
+      scale,
+      { preferredSide, cropTop: crop.y },
+    );
+    const rotateAnchorPx = toOverlayPoint(rotatePlacement.anchor);
+    const rotatePointPx = toOverlayPoint(rotatePlacement.point);
+    const showCurveHandle =
+      isArrow && (screenLen >= ARROW_CURVE_HANDLE_MIN_SCREEN_LEN || activeVectorHandle === "curve");
+    const showRotateHandle = activeVectorHandle !== "curve";
+
+    return {
+      node: selectedVectorNode,
+      isArrow,
+      isCurved: Math.abs(curveOffset) > 0.5,
+      startPx,
+      endPx,
+      apexPx,
+      rotateAnchorPx,
+      rotatePointPx,
+      showCurveHandle,
+      showRotateHandle,
+    };
+  }, [activeVectorHandle, crop.y, scale, selectedVectorNode, toOverlayPoint]);
 
   const draftCropOverlay = useMemo(() => {
     if (!draftCrop || draftCrop.width < 2 || draftCrop.height < 2) return null;
@@ -780,7 +1077,187 @@ export function AnnotationCanvas({
         style={{ width: displayWidth, height: displayHeight }}
       />
 
-      {/* Selected Node Bounding Frame */}
+      {/* Interactive Vector Handles for Selected Arrow / Line (Endpoint, Curve Bend & Rotation) */}
+      {vectorOverlay && !textEditor ? (
+        <>
+          <svg
+            aria-hidden="true"
+            width={displayWidth}
+            height={displayHeight}
+            className="pointer-events-none absolute inset-0 z-10 overflow-visible"
+          >
+            {vectorOverlay.isCurved ? (
+              <path
+                d={`M ${vectorOverlay.startPx.x} ${vectorOverlay.startPx.y} L ${vectorOverlay.apexPx.x} ${vectorOverlay.apexPx.y} L ${vectorOverlay.endPx.x} ${vectorOverlay.endPx.y}`}
+                fill="none"
+                stroke="var(--foreground)"
+                strokeOpacity={0.35}
+                strokeWidth={1}
+                strokeDasharray="3 3"
+              />
+            ) : null}
+            {vectorOverlay.showRotateHandle ? (
+              <line
+                x1={vectorOverlay.rotateAnchorPx.x}
+                y1={vectorOverlay.rotateAnchorPx.y}
+                x2={vectorOverlay.rotatePointPx.x}
+                y2={vectorOverlay.rotatePointPx.y}
+                stroke="var(--foreground)"
+                strokeOpacity={0.5}
+                strokeWidth={1.25}
+                strokeDasharray="2.5 2.5"
+              />
+            ) : null}
+          </svg>
+
+          {/* Curve / Bend Midpoint Handle (Arrows Only, Double-Click to Straighten) */}
+          {vectorOverlay.showCurveHandle ? (
+            <button
+              type="button"
+              aria-label="拖动弯曲箭头（双击拉直）"
+              title="拖动弯曲箭头 · 双击拉直"
+              onPointerDown={(e) => handleVectorHandlePointerDown(e, vectorOverlay.node, "curve")}
+              onPointerMove={handleVectorHandlePointerMove}
+              onPointerUp={handleVectorHandlePointerUp}
+              onPointerCancel={handleVectorHandlePointerCancel}
+              onLostPointerCapture={() => finishVectorHandleSession(true)}
+              onDoubleClick={(e) => handleResetArrowCurve(e, vectorOverlay.node)}
+              className={cn(
+                "group absolute z-[15] flex size-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full touch-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                activeVectorHandle === "curve" ? "cursor-grabbing" : "cursor-grab",
+              )}
+              style={{
+                left: vectorOverlay.apexPx.x,
+                top: vectorOverlay.apexPx.y,
+              }}
+            >
+              <span
+                className={cn(
+                  "block size-2.5 rotate-45 rounded-[2px] border-[1.5px] shadow-xs transition-transform group-hover:scale-125",
+                  vectorOverlay.isCurved || activeVectorHandle === "curve"
+                    ? "border-foreground bg-primary"
+                    : "border-foreground bg-background",
+                )}
+              />
+            </button>
+          ) : null}
+
+          {/* Dedicated Rotation Handle (Rotates Around Center Preserving Length & Curvature) */}
+          {vectorOverlay.showRotateHandle ? (
+            <button
+              type="button"
+              aria-label="拖动围绕中心旋转（按住 Shift 吸附 15°）"
+              title="拖动旋转（按住 Shift 吸附 15°）"
+              onPointerDown={(e) => handleVectorHandlePointerDown(e, vectorOverlay.node, "rotate")}
+              onPointerMove={handleVectorHandlePointerMove}
+              onPointerUp={handleVectorHandlePointerUp}
+              onPointerCancel={handleVectorHandlePointerCancel}
+              onLostPointerCapture={() => finishVectorHandleSession(true)}
+              className={cn(
+                "group absolute z-[15] flex size-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full touch-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                activeVectorHandle === "rotate" ? "cursor-grabbing" : "cursor-grab",
+              )}
+              style={{
+                left: vectorOverlay.rotatePointPx.x,
+                top: vectorOverlay.rotatePointPx.y,
+              }}
+            >
+              <span
+                className={cn(
+                  "inline-flex size-5 items-center justify-center rounded-full border bg-background/95 text-foreground shadow-xs transition-transform group-hover:scale-110",
+                  activeVectorHandle === "rotate"
+                    ? "border-foreground ring-2 ring-ring/40"
+                    : "border-foreground/75",
+                )}
+              >
+                <RotateCwIcon className="size-3" />
+              </span>
+            </button>
+          ) : null}
+
+          {/* Start (Tail) Endpoint Handle */}
+          <button
+            type="button"
+            aria-label={
+              vectorOverlay.isArrow
+                ? "拖动调整箭尾位置（按住 Shift 吸附 15°）"
+                : "拖动调整起点（按住 Shift 吸附 15°）"
+            }
+            title={
+              vectorOverlay.isArrow
+                ? "拖动调整箭尾（按住 Shift 吸附 15°）"
+                : "拖动调整起点（按住 Shift 吸附 15°）"
+            }
+            onPointerDown={(e) => handleVectorHandlePointerDown(e, vectorOverlay.node, "start")}
+            onPointerMove={handleVectorHandlePointerMove}
+            onPointerUp={handleVectorHandlePointerUp}
+            onPointerCancel={handleVectorHandlePointerCancel}
+            onLostPointerCapture={() => finishVectorHandleSession(true)}
+            className="group absolute z-20 flex size-7 -translate-x-1/2 -translate-y-1/2 cursor-move items-center justify-center rounded-full touch-none outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            style={{
+              left: vectorOverlay.startPx.x,
+              top: vectorOverlay.startPx.y,
+            }}
+          >
+            <span
+              className={cn(
+                "block size-2.5 rounded-full border-[1.5px] border-foreground bg-background shadow-xs transition-transform group-hover:scale-125",
+                activeVectorHandle === "start" && "scale-125 ring-2 ring-ring/40",
+              )}
+            />
+          </button>
+
+          {/* End (Tip) Endpoint Handle */}
+          <button
+            type="button"
+            aria-label={
+              vectorOverlay.isArrow
+                ? "拖动调整箭头长度与方向（按住 Shift 吸附 15°）"
+                : "拖动调整终点（按住 Shift 吸附 15°）"
+            }
+            title={
+              vectorOverlay.isArrow
+                ? "拖动调整长度与方向（按住 Shift 吸附 15°）"
+                : "拖动调整终点（按住 Shift 吸附 15°）"
+            }
+            onPointerDown={(e) => handleVectorHandlePointerDown(e, vectorOverlay.node, "end")}
+            onPointerMove={handleVectorHandlePointerMove}
+            onPointerUp={handleVectorHandlePointerUp}
+            onPointerCancel={handleVectorHandlePointerCancel}
+            onLostPointerCapture={() => finishVectorHandleSession(true)}
+            className="group absolute z-20 flex size-7 -translate-x-1/2 -translate-y-1/2 cursor-move items-center justify-center rounded-full touch-none outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            style={{
+              left: vectorOverlay.endPx.x,
+              top: vectorOverlay.endPx.y,
+            }}
+          >
+            <span
+              className={cn(
+                "inline-flex size-3 items-center justify-center rounded-full border-[1.5px] border-foreground bg-background shadow-xs transition-transform group-hover:scale-125",
+                activeVectorHandle === "end" && "scale-125 ring-2 ring-ring/40",
+              )}
+            >
+              <span className="size-1 rounded-full bg-foreground" />
+            </span>
+          </button>
+
+          {/* Compact Live Readout Pill (Shown Only During Active Handle Drag) */}
+          {handleReadout ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute z-30 -translate-x-1/2 -translate-y-full rounded-sm border bg-popover px-1.5 py-0.5 font-mono text-[10px] font-medium text-popover-foreground tabular-nums whitespace-nowrap shadow-[var(--shadow-card)]"
+              style={{
+                left: handleReadout.left,
+                top: Math.max(22, handleReadout.top - 16),
+              }}
+            >
+              {handleReadout.label}
+            </div>
+          ) : null}
+        </>
+      ) : null}
+
+      {/* Selected Node Bounding Frame (Non-Vector Shapes) */}
       {selectedBox && !textEditor ? (
         <div
           aria-hidden="true"
