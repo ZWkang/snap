@@ -121,7 +121,26 @@ const pinManager = new PinManager();
 const previewChipManager = new PreviewChipManager();
 const recordingBorderWindow = new RecordingBorderWindow();
 const recordingHudWindow = new RecordingHudWindow();
-const nativeBridge = createPlatformNativeBridge();
+const nativeBridge = createPlatformNativeBridge(process.platform, {
+  convertPhysicalRectToDip: (physicalRect) => {
+    try {
+      const converted = screen.screenToDipRect(null, {
+        x: Math.round(physicalRect.x),
+        y: Math.round(physicalRect.y),
+        width: Math.max(1, Math.round(physicalRect.width)),
+        height: Math.max(1, Math.round(physicalRect.height)),
+      });
+      return {
+        x: converted.x,
+        y: converted.y,
+        width: converted.width,
+        height: converted.height,
+      };
+    } catch {
+      return physicalRect;
+    }
+  },
+});
 
 let studioWindow: BrowserWindow | null = null;
 let studioWindowBoundsState: StudioWindowBoundsState = INITIAL_STUDIO_WINDOW_BOUNDS_STATE;

@@ -1,6 +1,12 @@
+import type { Rect } from "@snap/core";
 import type { OcrResult, WindowSnapTarget } from "../../shared/ipc";
 import { MacOsNativeBridge } from "../macos-native";
 import type { ClipboardFileHelperResult } from "../recording/backend";
+import { WindowsNativeBridge } from "./windows-native";
+
+export interface PlatformNativeBridgeOptions {
+  readonly convertPhysicalRectToDip?: (physicalRect: Rect) => Rect;
+}
 
 export interface PlatformNativeBridge {
   isOcrAvailable(): boolean;
@@ -47,9 +53,16 @@ export class FallbackNativeBridge implements PlatformNativeBridge {
 
 export function createPlatformNativeBridge(
   platform: NodeJS.Platform = process.platform,
+  options: PlatformNativeBridgeOptions = {},
 ): PlatformNativeBridge {
   if (platform === "darwin") {
     return new MacOsNativeBridge();
+  }
+  if (platform === "win32") {
+    return new WindowsNativeBridge({
+      platform,
+      convertPhysicalRectToDip: options.convertPhysicalRectToDip,
+    });
   }
   return new FallbackNativeBridge(platform);
 }
