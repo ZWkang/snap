@@ -7,6 +7,7 @@ import {
   EmptyMedia,
   EmptyTitle,
   Input,
+  SlidingTabs,
   Spinner,
   Tooltip,
   TooltipContent,
@@ -27,7 +28,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type {
   CaptureItemSummary,
   RecoverableRecordingInfo,
@@ -116,6 +117,7 @@ export function LibrarySidebar({
   onDiscardRecoverable,
 }: LibrarySidebarProps) {
   const [filter, setFilter] = useState<FilterMode>("all");
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const counts = useMemo(() => {
     let image = 0;
@@ -133,6 +135,20 @@ export function LibrarySidebar({
     }
     return { all: items.length, image, video, starred };
   }, [items]);
+
+  const filterTabItems = useMemo(
+    () =>
+      FILTER_TABS.map((tab) => ({
+        value: tab.id,
+        label: tab.label,
+        tooltip: (
+          <span className="font-mono tabular-nums">
+            {tab.label} ({counts[tab.id]})
+          </span>
+        ),
+      })),
+    [counts],
+  );
 
   const visibleItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -219,64 +235,55 @@ export function LibrarySidebar({
 
       {/* Search + 4 Equal-Width Segmented Filters */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-sidebar-border p-2.5">
-        <div className="relative flex min-w-0 items-center">
-          <SearchIcon className="pointer-events-none absolute left-2.5 size-3.5 shrink-0 text-muted-foreground" />
+        <div className="group/search relative flex min-w-0 items-center">
+          <SearchIcon
+            strokeWidth={1.85}
+            className="pointer-events-none absolute left-2.5 size-3 shrink-0 text-muted-foreground/75 transition-colors group-focus-within/search:text-foreground"
+          />
           <Input
+            ref={searchInputRef}
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="搜索应用、文字或格式…"
+            onKeyDown={(e) => {
+              if (e.key !== "Escape") return;
+              e.preventDefault();
+              e.stopPropagation();
+              if (searchQuery) {
+                onSearchChange("");
+              } else {
+                e.currentTarget.blur();
+              }
+            }}
+            placeholder="搜索应用、文字或格式"
             aria-label="搜索捕获库"
-            className="h-7 bg-background pr-7 pl-7 text-xs"
+            className={cn(
+              "h-7 rounded-[7px] border-black/[0.08] bg-card pl-7 text-xs text-foreground shadow-[0_1px_1.5px_rgba(0,0,0,0.03)] transition-[background-color,border-color,box-shadow] placeholder:text-muted-foreground hover:border-black/[0.14] focus-visible:border-black/[0.24] focus-visible:ring-2 focus-visible:ring-ring/15 dark:border-white/[0.09] dark:bg-white/[0.045] dark:shadow-[inset_0_1px_1px_rgba(0,0,0,0.4)] dark:hover:border-white/[0.16] dark:hover:bg-white/[0.06] dark:focus-visible:border-white/[0.24] dark:focus-visible:bg-white/[0.07] dark:focus-visible:ring-white/[0.08]",
+              searchQuery ? "pr-7" : "pr-2.5",
+            )}
           />
           {searchQuery ? (
             <button
               type="button"
               aria-label="清除搜索"
-              onClick={() => onSearchChange("")}
-              className="absolute right-1.5 inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
+              onClick={() => {
+                onSearchChange("");
+                searchInputRef.current?.focus();
+              }}
+              className="absolute right-1.5 inline-flex size-4 items-center justify-center rounded-[4px] text-muted-foreground/80 transition-colors hover:bg-muted hover:text-foreground active:scale-95"
             >
-              <XIcon className="size-3" />
+              <XIcon className="size-3" strokeWidth={2} />
             </button>
           ) : null}
         </div>
 
-        <div
-          role="tablist"
+        <SlidingTabs
+          size="compact"
+          fullWidth
+          value={filter}
+          onValueChange={setFilter}
           aria-label="素材类型筛选"
-          className="grid grid-cols-4 gap-0.5 rounded-lg border border-sidebar-border bg-background/60 p-0.5"
-        >
-          {FILTER_TABS.map((tab) => {
-            const active = filter === tab.id;
-            const count = counts[tab.id];
-            return (
-              <Tooltip key={tab.id}>
-                <TooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setFilter(tab.id)}
-                      className={cn(
-                        "inline-flex h-6 min-w-0 items-center justify-center rounded-md px-1 text-[11px] font-medium whitespace-nowrap transition-colors",
-                        active
-                          ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      <span className="truncate">{tab.label}</span>
-                    </button>
-                  }
-                />
-                <TooltipContent>
-                  <span className="font-mono tabular-nums">
-                    {tab.label} ({count})
-                  </span>
-                </TooltipContent>
-              </Tooltip>
-            );
-          })}
-        </div>
+          items={filterTabItems}
+        />
       </div>
 
       {/* Capture Cards List */}
