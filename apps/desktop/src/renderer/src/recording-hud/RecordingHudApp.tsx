@@ -92,21 +92,26 @@ export function RecordingHudApp() {
         readonly sessionId?: string;
         readonly expiresAtMs?: number;
         readonly seq?: number;
+        readonly deliverySeq?: number;
       },
     ) => {
       const currentQueue = toastQueueRef.current;
-      if (options?.seq !== undefined && !currentQueue.some((entry) => entry.seq === options.seq)) {
+      const matchedEntry =
+        options?.seq !== undefined
+          ? currentQueue.find((entry) => entry.seq === options.seq)
+          : currentQueue.find((entry) => entry.id === id);
+      if (options?.seq !== undefined && !matchedEntry) {
         return;
       }
-      const hadMatchingEntry = currentQueue.some((entry) => entry.id === id);
+      const targetDeliverySeq = options?.deliverySeq ?? matchedEntry?.deliverySeq;
       setToastQueue((prev) => {
         if (options?.seq !== undefined && !prev.some((entry) => entry.seq === options.seq)) {
           return prev;
         }
-        return dismissHudToast(prev, id, Date.now());
+        return dismissHudToast(prev, id, Date.now(), targetDeliverySeq);
       });
-      if (hadMatchingEntry) {
-        window.desktop?.recording.hudDismissToast(id);
+      if (matchedEntry) {
+        window.desktop?.recording.hudDismissToast(id, targetDeliverySeq);
       }
       if (id === "discard-confirm") {
         const targetExpiresAt = options?.expiresAtMs;
@@ -157,10 +162,12 @@ export function RecordingHudApp() {
     if (!activeToast || activeToast.durationMs <= 0) return;
     const activeId = activeToast.id;
     const activeSeq = activeToast.seq;
+    const activeDeliverySeq = activeToast.deliverySeq;
     const activeSessionId = activeToast.sessionId;
     const activeExpiresAtMs = activeToast.expiresAtMs;
     const dismissOptions = {
       seq: activeSeq,
+      ...(activeDeliverySeq !== undefined ? { deliverySeq: activeDeliverySeq } : {}),
       ...(activeSessionId !== undefined ? { sessionId: activeSessionId } : {}),
       ...(activeExpiresAtMs !== undefined ? { expiresAtMs: activeExpiresAtMs } : {}),
     };
@@ -178,6 +185,7 @@ export function RecordingHudApp() {
   }, [
     activeToast?.id,
     activeToast?.seq,
+    activeToast?.deliverySeq,
     activeToast?.sessionId,
     activeToast?.durationMs,
     activeToast?.expiresAtMs,
@@ -365,6 +373,7 @@ export function RecordingHudApp() {
       dismissToast(toastItem.id, {
         cancelDiscardConfirm: action.id !== "confirm-discard",
         seq: toastItem.seq,
+        ...(toastItem.deliverySeq !== undefined ? { deliverySeq: toastItem.deliverySeq } : {}),
         ...(toastItem.sessionId !== undefined ? { sessionId: toastItem.sessionId } : {}),
         ...(toastItem.expiresAtMs !== undefined ? { expiresAtMs: toastItem.expiresAtMs } : {}),
       });
@@ -864,6 +873,9 @@ export function RecordingHudApp() {
               onClick={() =>
                 dismissToast(activeToast.id, {
                   seq: activeToast.seq,
+                  ...(activeToast.deliverySeq !== undefined
+                    ? { deliverySeq: activeToast.deliverySeq }
+                    : {}),
                   ...(activeToast.sessionId !== undefined
                     ? { sessionId: activeToast.sessionId }
                     : {}),

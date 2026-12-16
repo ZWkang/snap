@@ -204,6 +204,62 @@ final class SnapHelperTests: XCTestCase {
     XCTAssertTrue(
       TranscodeCommand.resolveClips(config: fullyCutV1Config, totalDurationMs: 2_000).isEmpty
     )
+
+    // Round-16 P2-6: 1.0ms clips & kept segments MUST be accepted while < 1.0ms are rejected.
+    let oneMsExplicitConfig = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      clips: [
+        TranscodeClipSpec(
+          id: "c1",
+          sourceStartMs: 1_001,
+          sourceEndMs: 1_002,
+          speed: 1.0,
+          mute: false,
+          transitionIn: nil
+        )
+      ]
+    )
+    XCTAssertEqual(
+      TranscodeCommand.resolveClips(config: oneMsExplicitConfig, totalDurationMs: 2_000).count,
+      1
+    )
+
+    let subMsExplicitConfig = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      clips: [
+        TranscodeClipSpec(
+          id: "c-sub",
+          sourceStartMs: 0,
+          sourceEndMs: 0.999,
+          speed: 1.0,
+          mute: false,
+          transitionIn: nil
+        )
+      ]
+    )
+    XCTAssertTrue(
+      TranscodeCommand.resolveClips(config: subMsExplicitConfig, totalDurationMs: 2_000).isEmpty
+    )
+
+    XCTAssertEqual(
+      EncodingMath.computeKeptSegments(
+        durationMs: 1.0,
+        trim: TimeRangeMs(startMs: 0, endMs: 1.0),
+        cutSegments: nil
+      ).count,
+      1
+    )
+    XCTAssertTrue(
+      EncodingMath.computeKeptSegments(
+        durationMs: 0.999,
+        trim: TimeRangeMs(startMs: 0, endMs: 0.999),
+        cutSegments: nil
+      ).isEmpty
+    )
   }
 
   // MARK: - 3. Pure Swift Differential GIF89a Encoder Tests

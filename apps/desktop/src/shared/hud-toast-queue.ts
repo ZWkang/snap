@@ -85,8 +85,15 @@ export function dismissHudToast(
   queue: readonly HudToastEntry[],
   id: string,
   nowMs?: number,
+  deliverySeq?: number,
 ): readonly HudToastEntry[] {
-  const withoutId = queue.filter((item) => item.id !== id);
+  const withoutId = queue.filter((item) => {
+    if (item.id !== id) return true;
+    if (deliverySeq !== undefined && item.deliverySeq !== deliverySeq) {
+      return true;
+    }
+    return false;
+  });
   return nowMs !== undefined ? pruneExpiredHudToasts(withoutId, nowMs) : withoutId;
 }
 

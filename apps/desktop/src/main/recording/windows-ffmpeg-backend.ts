@@ -704,19 +704,35 @@ function resolveEffectiveClips(
   config: TranscodeHelperConfig,
   durationMs: number,
 ): readonly VideoClip[] {
+  const safeDurationMs = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
   // Never fall back to legacy trim/cut or full uncut raw video when `clips` is explicitly provided
-  // (including `clips: []` for an empty timeline): fail closed in buildWindowsTranscodeArgs().
+  // (including `clips: []` or out-of-bounds clips): clamp to actual source duration and keep every
+  // positive >= 1ms clip so 1ms redacted split clips (e.g. [1001, 1002)) never lose privacy masks.
   if (config.clips !== undefined) {
-    return config.clips.filter(
-      (clip) =>
-        Number.isFinite(clip.sourceStartMs) &&
-        Number.isFinite(clip.sourceEndMs) &&
-        clip.sourceEndMs - clip.sourceStartMs > 1,
-    );
+    const clamped: VideoClip[] = [];
+    for (const clip of config.clips) {
+      if (!Number.isFinite(clip.sourceStartMs) || !Number.isFinite(clip.sourceEndMs)) {
+        continue;
+      }
+      const startMs = Math.max(0, Math.min(safeDurationMs, clip.sourceStartMs));
+      const endMs = Math.max(startMs, Math.min(safeDurationMs, clip.sourceEndMs));
+      if (endMs - startMs < 1) {
+        continue;
+      }
+      clamped.push({
+        ...clip,
+        sourceStartMs: startMs,
+        sourceEndMs: endMs,
+      });
+    }
+    return clamped;
   }
-  const trimStart = Math.max(0, Math.min(durationMs, config.trim?.startMs ?? 0));
-  const trimEnd = Math.max(trimStart, Math.min(durationMs, config.trim?.endMs ?? durationMs));
-  if (trimEnd - trimStart <= 1) {
+  const trimStart = Math.max(0, Math.min(safeDurationMs, config.trim?.startMs ?? 0));
+  const trimEnd = Math.max(
+    trimStart,
+    Math.min(safeDurationMs, config.trim?.endMs ?? safeDurationMs),
+  );
+  if (trimEnd - trimStart < 1) {
     return [];
   }
   const cuts = (config.cutSegments ?? [])
@@ -729,7 +745,7 @@ function resolveEffectiveClips(
   for (const cut of cuts) {
     const cs = Math.max(trimStart, Math.min(trimEnd, cut.startMs));
     const ce = Math.max(cs, Math.min(trimEnd, cut.endMs));
-    if (cs - cursor > 1) {
+    if (cs - cursor >= 1) {
       clips.push({
         id: `seg-${idx++}`,
         sourceStartMs: cursor,
@@ -740,7 +756,7 @@ function resolveEffectiveClips(
     }
     cursor = Math.max(cursor, ce);
   }
-  if (trimEnd - cursor > 1) {
+  if (trimEnd - cursor >= 1) {
     clips.push({
       id: `seg-${idx++}`,
       sourceStartMs: cursor,
@@ -826,10 +842,13 @@ export function buildWindowsTranscodeArgs(
     // Then normalize to CFR with microsecond `AVTB` timebase so long held VFR frames spanning into
     // a redaction start (e.g. 1000..1520ms with redaction at 1100ms) are split and masked post-fps.
     const activeClipById = new Map<string, VideoClip>(clips.map((c) => [c.id, c]));
-    const activeRedacts = (config.effects ?? []).filter(
-      (effect): effect is RedactEffectBlock =>
-        effect.enabled && effect.kind === "redact" && activeClipById.has(effect.clipId),
+    const enabledRedacts = (config.effects ?? []).filter(
+      (effect): effect is RedactEffectBlock => effect.enabled && effect.kind === "redact",
     );
+    if (enabledRedacts.some((effect) => !activeClipById.has(effect.clipId))) {
+      throw new Error("存在无法匹配到有效时间线片段的隐私遮罩，已中止导出");
+    }
+    const activeRedacts = enabledRedacts;
     const hasOverlappingSourceClips = clips.some((a, idxA) =>
       clips.some(
         (b, idxB) =>
@@ -918,10 +937,12 @@ export function buildWindowsTranscodeArgs(
   let totalOutputSec = 0;
   for (let i = 0; i < clips.length; i += 1) {
     const clip = clips[i]!;
-    const startSec = Math.max(0, clip.sourceStartMs / 1000);
-    const endSec = Math.max(startSec + 0.05, clip.sourceEndMs / 1000);
+    const startSec = Math.max(0, Math.min(source.durationMs / 1000, clip.sourceStartMs / 1000));
+    // Strictly respect the user's trimmed clip end (never expand to a 50ms floor that would
+    // expose frames after clip.sourceEndMs).
+    const endSec = Math.max(startSec, Math.min(source.durationMs / 1000, clip.sourceEndMs / 1000));
     const speed = clip.speed > 0 ? clip.speed : 1;
-    const clipOutputSec = (endSec - startSec) / speed;
+    const clipOutputSec = Math.max(0.001, (endSec - startSec) / speed);
     totalOutputSec += clipOutputSec;
 
     const clipVideoInput = hasActiveRedactions ? `vnorm${i}` : "0:v";
@@ -1194,6 +1215,21 @@ export interface WindowsPartsMeta {
   readonly expectedDurationMs: number;
   readonly abnormalStop?: boolean;
   readonly stopErrorDetail?: string;
+  readonly confirmedParts?: readonly string[];
+  readonly unconfirmedParts?: readonly string[];
+}
+
+function parsePartNameList(value: unknown): readonly string[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string" || !/^part-\d+\.mp4$/i.test(entry)) {
+      return null;
+    }
+    out.push(entry);
+  }
+  return out;
 }
 
 function parsePartsMetaJson(raw: string): WindowsPartsMeta | null {
@@ -1221,6 +1257,11 @@ function parsePartsMetaJson(raw: string): WindowsPartsMeta | null {
     if (rec.stopErrorDetail !== undefined && typeof rec.stopErrorDetail !== "string") {
       return null;
     }
+    const confirmedParts = parsePartNameList(rec.confirmedParts);
+    const unconfirmedParts = parsePartNameList(rec.unconfirmedParts);
+    if (confirmedParts === null || unconfirmedParts === null) {
+      return null;
+    }
     return {
       expectedSegmentCount: rec.expectedSegmentCount,
       expectedDurationMs: Math.round(rec.expectedDurationMs),
@@ -1228,6 +1269,8 @@ function parsePartsMetaJson(raw: string): WindowsPartsMeta | null {
       ...(typeof rec.stopErrorDetail === "string" && rec.stopErrorDetail.length > 0
         ? { stopErrorDetail: rec.stopErrorDetail }
         : {}),
+      ...(rec.confirmedParts !== undefined ? { confirmedParts } : {}),
+      ...(rec.unconfirmedParts !== undefined ? { unconfirmedParts } : {}),
     };
   } catch {
     return null;
@@ -1291,11 +1334,23 @@ async function readWindowsPartsMeta(partsDir: string): Promise<WindowsPartsMeta 
     abnormalMeta?.abnormalStop,
   );
   const stopErrorDetail = abnormalMeta?.stopErrorDetail ?? progressMeta?.stopErrorDetail;
+  const confirmedMerged = new Set<string>();
+  for (const name of progressMeta?.confirmedParts ?? []) confirmedMerged.add(name);
+  for (const name of abnormalMeta?.confirmedParts ?? []) confirmedMerged.add(name);
+  const unconfirmedMerged = new Set<string>();
+  for (const name of progressMeta?.unconfirmedParts ?? []) unconfirmedMerged.add(name);
+  for (const name of abnormalMeta?.unconfirmedParts ?? []) unconfirmedMerged.add(name);
+  const hasConfirmedField =
+    progressMeta?.confirmedParts !== undefined || abnormalMeta?.confirmedParts !== undefined;
   return {
     expectedSegmentCount,
     expectedDurationMs,
     ...(abnormalStop ? { abnormalStop: true } : {}),
     ...(stopErrorDetail ? { stopErrorDetail } : {}),
+    ...(hasConfirmedField ? { confirmedParts: Array.from(confirmedMerged).toSorted() } : {}),
+    ...(unconfirmedMerged.size > 0
+      ? { unconfirmedParts: Array.from(unconfirmedMerged).toSorted() }
+      : {}),
   };
 }
 
@@ -1311,18 +1366,61 @@ async function scanWinPartFiles(partsDir: string): Promise<{
   } catch {
     return { files: [], hasMissingOrEmptySegments: false, meta };
   }
+  const unconfirmedLower = new Set(
+    (meta?.unconfirmedParts ?? []).map((name) => name.toLowerCase()),
+  );
+  const unconfirmedIndices = new Set<number>();
+  for (const name of meta?.unconfirmedParts ?? []) {
+    const m = /^part-(\d+)\.mp4$/i.exec(name);
+    if (m?.[1]) {
+      const idx = Number.parseInt(m[1], 10);
+      if (Number.isFinite(idx) && idx >= 0) {
+        unconfirmedIndices.add(idx);
+      }
+    }
+  }
+  for (const name of entries) {
+    const isoMatch = /^unconfirmed-resume-part-(\d+)\.mp4$/i.exec(name);
+    if (isoMatch?.[1]) {
+      const idx = Number.parseInt(isoMatch[1], 10);
+      if (Number.isFinite(idx) && idx >= 0) {
+        unconfirmedIndices.add(idx);
+      }
+    }
+  }
+
+  const confirmedLower = new Set((meta?.confirmedParts ?? []).map((name) => name.toLowerCase()));
+  let maxConfirmedIndex = -1;
+  for (const name of meta?.confirmedParts ?? []) {
+    const m = /^part-(\d+)\.mp4$/i.exec(name);
+    if (m?.[1]) {
+      const idx = Number.parseInt(m[1], 10);
+      if (Number.isFinite(idx) && idx > maxConfirmedIndex) {
+        maxConfirmedIndex = idx;
+      }
+    }
+  }
   const parsedParts: Array<{ readonly index: number; readonly name: string }> = [];
   for (const name of entries) {
     const match = /^part-(\d+)\.mp4$/i.exec(name);
     if (!match?.[1]) continue;
     const index = Number.parseInt(match[1], 10);
-    if (Number.isFinite(index) && index >= 0) {
-      parsedParts.push({ index, name });
+    if (!Number.isFinite(index) || index < 0) continue;
+    const nameLower = name.toLowerCase();
+    if (
+      unconfirmedLower.has(nameLower) ||
+      (maxConfirmedIndex >= 0 && index < maxConfirmedIndex && !confirmedLower.has(nameLower))
+    ) {
+      // Failed pre-first-frame resume part explicitly recorded as unconfirmed (e.g. rename hit
+      // EBUSY) or skipped before a later confirmed segment: never mix its frames into recovery.
+      unconfirmedIndices.add(index);
+      continue;
     }
+    parsedParts.push({ index, name });
   }
   parsedParts.sort((a, b) => a.index - b.index || a.name.localeCompare(b.name));
 
-  const valid: Array<{ readonly index: number; readonly path: string }> = [];
+  const valid: Array<{ readonly index: number; readonly name: string; readonly path: string }> = [];
   let hasMissingOrEmptySegments = false;
 
   for (const entry of parsedParts) {
@@ -1330,7 +1428,7 @@ async function scanWinPartFiles(partsDir: string): Promise<{
     try {
       const st = await stat(fullPath);
       if (st.isFile() && st.size > 0) {
-        valid.push({ index: entry.index, path: fullPath });
+        valid.push({ index: entry.index, name: entry.name, path: fullPath });
       } else {
         hasMissingOrEmptySegments = true;
       }
@@ -1339,11 +1437,23 @@ async function scanWinPartFiles(partsDir: string): Promise<{
     }
   }
 
-  // Detect missing segment gaps (e.g. part-000.mp4 + part-002.mp4 missing part-001.mp4, or missing part-000.mp4)
-  for (let i = 0; i < valid.length; i += 1) {
-    if (valid[i]!.index !== i) {
+  // Detect real missing segment gaps while tolerating index gaps explicitly accounted for by
+  // isolated/unconfirmed failed-resume attempts.
+  const validIndices = new Set(valid.map((entry) => entry.index));
+  const maxValidIndex = valid.length > 0 ? valid.at(-1)!.index : -1;
+  for (let idx = 0; idx <= maxValidIndex; idx += 1) {
+    if (!validIndices.has(idx) && !unconfirmedIndices.has(idx)) {
       hasMissingOrEmptySegments = true;
       break;
+    }
+  }
+  if (meta?.confirmedParts) {
+    const validLower = new Set(valid.map((entry) => entry.name.toLowerCase()));
+    for (const confirmedName of meta.confirmedParts) {
+      if (!validLower.has(confirmedName.toLowerCase())) {
+        hasMissingOrEmptySegments = true;
+        break;
+      }
     }
   }
   if (meta && meta.expectedSegmentCount > valid.length) {
@@ -1914,6 +2024,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     let segmentStopErrorDetail = "";
     let transitionChain: Promise<void> = Promise.resolve();
 
+    const unconfirmedPartNames = new Set<string>();
     const partsMetaPath = join(partsDir, WINDOWS_RECORDING_PARTS_META_FILE);
     const partsAbnormalPath = join(partsDir, WINDOWS_RECORDING_PARTS_ABNORMAL_FILE);
     const buildPartsMeta = (override?: {
@@ -1925,6 +2036,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       return {
         expectedSegmentCount: segmentPaths.length,
         expectedDurationMs: Math.max(expectedDurationMs, segmentBaseMs + currentSegmentMs),
+        confirmedParts: segmentPaths.map((p) => basename(p)),
+        ...(unconfirmedPartNames.size > 0
+          ? { unconfirmedParts: Array.from(unconfirmedPartNames).toSorted() }
+          : {}),
         ...(abnormalStop ? { abnormalStop: true } : {}),
         ...(detail ? { stopErrorDetail: detail } : {}),
       };
@@ -1933,16 +2048,17 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     const persistPartsMeta = (override?: {
       readonly abnormalStop?: boolean;
       readonly stopErrorDetail?: string;
-    }): Promise<void> => {
+    }): Promise<boolean> => {
       if (override?.abnormalStop) {
         hadSegmentStopError = true;
         if (override.stopErrorDetail) {
           segmentStopErrorDetail = override.stopErrorDetail;
         }
       }
-      const writeOp = async (): Promise<void> => {
+      const writeOp = async (): Promise<boolean> => {
         const snapshot = buildPartsMeta(override);
         const payload = JSON.stringify(snapshot);
+        let abnormalOk = true;
         if (snapshot.abnormalStop) {
           // Monotonic separate file: periodic progress writes to parts-meta.json can NEVER
           // overwrite or clobber an abnormal-stop marker even under async filesystem races.
@@ -1951,16 +2067,20 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             await writeFile(abnormalTmp, payload, "utf8");
             await rename(abnormalTmp, partsAbnormalPath);
           } catch {
+            abnormalOk = false;
             await rm(abnormalTmp, { force: true }).catch(() => undefined);
           }
         }
+        let metaOk = true;
         const tmpPath = `${partsMetaPath}.${randomUUID()}.tmp`;
         try {
           await writeFile(tmpPath, payload, "utf8");
           await rename(tmpPath, partsMetaPath);
         } catch {
+          metaOk = false;
           await rm(tmpPath, { force: true }).catch(() => undefined);
         }
+        return snapshot.abnormalStop ? abnormalOk || metaOk : metaOk;
       };
       const next = metaPersistChain.then(writeOp, writeOp);
       metaPersistChain = next.then(
@@ -1970,7 +2090,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       return next;
     };
 
-    const persistPartsMetaSync = (abnormalStop: boolean, stopErrorDetail?: string): void => {
+    const persistPartsMetaSync = (abnormalStop: boolean, stopErrorDetail?: string): boolean => {
       if (abnormalStop) {
         hadSegmentStopError = true;
         if (stopErrorDetail) {
@@ -1978,18 +2098,21 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         }
       }
       const payload = JSON.stringify(buildPartsMeta({ abnormalStop, stopErrorDetail }));
+      let abnormalOk = true;
       if (abnormalStop) {
         try {
           writeFileSync(partsAbnormalPath, payload, "utf8");
         } catch {
-          // Best-effort crash metadata persistence
+          abnormalOk = false;
         }
       }
+      let metaOk = true;
       try {
         writeFileSync(partsMetaPath, payload, "utf8");
       } catch {
-        // Best-effort crash metadata persistence
+        metaOk = false;
       }
+      return abnormalStop ? abnormalOk || metaOk : metaOk;
     };
     let resolvedWidth = Math.max(
       RECORDING_LIMITS.minDimensionPx,
@@ -2112,18 +2235,49 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
 
       nextPartIndex += 1;
       const partPath = candidatePartPath;
+      const partFileName = basename(partPath);
       const isResumeSegment = !cleanupPartsDirOnAbort || segmentPaths.length > 0;
-      const isolatedResumePartPath = join(partsDir, `unconfirmed-resume-${basename(partPath)}`);
+      const isolatedResumePartPath = join(partsDir, `unconfirmed-resume-${partFileName}`);
       const isolateUnconfirmedResumePartSync = (): void => {
+        unconfirmedPartNames.add(partFileName);
+        let renamedOrMissing = false;
         try {
           renameSync(partPath, isolatedResumePartPath);
-        } catch {
-          // Keep unconfirmed resume part out of `segmentPaths` even if rename fails;
-          // final clean stop removes `partsDir` once confirmed segments are merged.
+          renamedOrMissing = true;
+        } catch (renameErr) {
+          const code =
+            renameErr && typeof renameErr === "object" && "code" in renameErr
+              ? (renameErr as { code?: unknown }).code
+              : undefined;
+          renamedOrMissing = code === "ENOENT";
+        }
+        const metaWritten = persistPartsMetaSync(false);
+        // Also queue an async chain write so any already-in-flight `persistPartsMeta()` from an
+        // earlier segment cannot overwrite `parts-meta.json` with a stale snapshot lacking this entry.
+        void persistPartsMeta();
+        if (!renamedOrMissing && !metaWritten) {
+          // Neither rename isolation nor durable unconfirmedParts metadata succeeded: fail closed
+          // so crash recovery never mistakes this unconfirmed file for a confirmed segment.
+          persistPartsMetaSync(true, "恢复分段隔离失败且无法持久化分段状态，已保留原始分段供恢复");
         }
       };
       const isolateUnconfirmedResumePartAsync = async (): Promise<void> => {
-        await rename(partPath, isolatedResumePartPath).catch(() => undefined);
+        unconfirmedPartNames.add(partFileName);
+        let renamedOrMissing = false;
+        try {
+          await rename(partPath, isolatedResumePartPath);
+          renamedOrMissing = true;
+        } catch (renameErr) {
+          const code =
+            renameErr && typeof renameErr === "object" && "code" in renameErr
+              ? (renameErr as { code?: unknown }).code
+              : undefined;
+          renamedOrMissing = code === "ENOENT";
+        }
+        const metaWritten = (await persistPartsMeta()) || persistPartsMetaSync(false);
+        if (!renamedOrMissing && !metaWritten) {
+          persistPartsMetaSync(true, "恢复分段隔离失败且无法持久化分段状态，已保留原始分段供恢复");
+        }
       };
 
       return new Promise((resolveSpawn, rejectSpawn) => {
@@ -2183,9 +2337,12 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
               void rm(partsDir, { recursive: true, force: true }).catch(() => undefined);
             }
           } else if (exited) {
-            // Resume startup aborted before first frame: remove only the unconfirmed part file
-            // and keep earlier segments + session state intact so stop/pause can proceed immediately.
-            void rm(partPath, { force: true }).catch(() => undefined);
+            // Resume startup aborted before first frame: record unconfirmed and remove/isolate the
+            // part file while keeping earlier segments + session state intact.
+            unconfirmedPartNames.add(partFileName);
+            void rm(partPath, { force: true })
+              .then(() => persistPartsMeta())
+              .catch(() => isolateUnconfirmedResumePartAsync());
           }
           rejectSpawn(
             exited

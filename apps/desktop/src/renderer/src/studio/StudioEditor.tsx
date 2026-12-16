@@ -130,6 +130,7 @@ export interface StudioEditorProps {
   readonly initialDocument?: SnapDocument;
   readonly initialVideoDocument?: VideoProjectDocument;
   readonly initialVideoTelemetry?: VideoTelemetryData;
+  readonly initialVerifiedExportPath?: string;
   readonly onDocumentSaved?: (item: CaptureItemSummary) => void;
   readonly onOpenExtractedItem?: (item: CaptureItemSummary) => void;
   readonly onOpenCommandPalette: () => void;
@@ -364,6 +365,7 @@ export function StudioEditor(props: StudioEditorProps) {
         item={props.item}
         initialDocument={videoDoc}
         initialTelemetry={props.initialVideoTelemetry}
+        initialVerifiedExportPath={props.initialVerifiedExportPath}
         onDocumentSaved={props.onDocumentSaved}
         onOpenExtractedItem={props.onOpenExtractedItem}
         onOpenCommandPalette={props.onOpenCommandPalette}

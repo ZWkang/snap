@@ -424,10 +424,15 @@ export class RecordingHudWindow {
         now,
       );
       const prevHead = shouldResetQueue ? null : (advanced.queue[0] ?? null);
+      const deliverySeq = ++this.toastSeq;
+      const deliveredToast: RecordingToastPayload = {
+        ...normalizedToast,
+        deliverySeq,
+      };
       const nextQueue = enqueueHudToast(
         advanced.queue,
-        normalizedToast,
-        ++this.toastSeq,
+        deliveredToast,
+        deliverySeq,
         toastDurationMs,
         MAX_HUD_TOAST_QUEUE,
         now,
@@ -439,7 +444,7 @@ export class RecordingHudWindow {
           : prevHead && nextQueue[0]?.seq === prevHead.seq
             ? advanced.headStartedAtMs
             : now;
-      this.window.webContents.send(IPC_CHANNELS.recordingToast, normalizedToast);
+      this.window.webContents.send(IPC_CHANNELS.recordingToast, deliveredToast);
       remainingMs = computeHudToastQueueRemainingMs(
         this.activeToasts,
         this.activeToastHeadStartedAtMs,
@@ -451,10 +456,15 @@ export class RecordingHudWindow {
         this.activeToasts = [];
         this.activeToastHeadStartedAtMs = 0;
       }
+      const deliverySeq = ++this.toastSeq;
+      const queuedToast: RecordingToastPayload = {
+        ...normalizedToast,
+        deliverySeq,
+      };
       this.pendingToasts = enqueueHudToast(
         this.pendingToasts,
-        normalizedToast,
-        ++this.toastSeq,
+        queuedToast,
+        deliverySeq,
         toastDurationMs,
         MAX_HUD_TOAST_QUEUE,
         now,
@@ -568,8 +578,10 @@ export class RecordingHudWindow {
       nextQueue = [];
       let isFirstSent = true;
       for (const { entry, durationMs } of replaySources) {
+        const deliverySeq = ++this.toastSeq;
         const payload: RecordingToastPayload = {
           id: entry.id,
+          deliverySeq,
           tone: entry.tone,
           title: entry.title,
           ...(entry.detail !== undefined ? { detail: entry.detail } : {}),
@@ -583,7 +595,7 @@ export class RecordingHudWindow {
         nextQueue = enqueueHudToast(
           nextQueue,
           payload,
-          ++this.toastSeq,
+          deliverySeq,
           durationMs,
           MAX_HUD_TOAST_QUEUE,
           now,
@@ -599,8 +611,10 @@ export class RecordingHudWindow {
         if (entry.expiresAtMs !== undefined && now > entry.expiresAtMs) {
           continue;
         }
+        const deliverySeq = entry.deliverySeq ?? ++this.toastSeq;
         const payload: RecordingToastPayload = {
           id: entry.id,
+          deliverySeq,
           tone: entry.tone,
           title: entry.title,
           ...(entry.detail !== undefined ? { detail: entry.detail } : {}),
@@ -614,7 +628,7 @@ export class RecordingHudWindow {
         nextQueue = enqueueHudToast(
           nextQueue,
           payload,
-          ++this.toastSeq,
+          deliverySeq,
           entry.durationMs,
           MAX_HUD_TOAST_QUEUE,
           now,
@@ -648,7 +662,7 @@ export class RecordingHudWindow {
    * Synchronizes a manual or timer-driven toast dismissal from the HUD renderer back into the
    * main-process queue so a subsequent reload never replays an already-dismissed notification.
    */
-  dismissToast(id: string, sender?: Electron.WebContents): void {
+  dismissToast(id: string, sender?: Electron.WebContents, deliverySeq?: number): void {
     if (!id) return;
     if (sender && this.window && !this.window.isDestroyed() && sender !== this.window.webContents) {
       return;
@@ -656,8 +670,8 @@ export class RecordingHudWindow {
     const now = Date.now();
     const advanced = advanceHudToastQueue(this.activeToasts, this.activeToastHeadStartedAtMs, now);
     const prevHeadSeq = advanced.queue[0]?.seq;
-    const nextActive = dismissHudToast(advanced.queue, id, now);
-    this.pendingToasts = dismissHudToast(this.pendingToasts, id, now);
+    const nextActive = dismissHudToast(advanced.queue, id, now, deliverySeq);
+    this.pendingToasts = dismissHudToast(this.pendingToasts, id, now, deliverySeq);
     this.activeToasts = nextActive;
     this.activeToastHeadStartedAtMs =
       nextActive.length === 0

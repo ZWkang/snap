@@ -13,7 +13,6 @@ import {
   estimateVideoExportBytes,
   evaluateVideoFrame,
   hasUnexportedPrivacyProtections,
-  hasVideoEdits,
   isGifAsset,
   pushHistoryState,
   redoHistory,
@@ -78,8 +77,12 @@ import { VideoTimelineV2, type VideoTimelineSelection } from "./VideoTimelineV2"
 import { VideoCanvasStageRenderer } from "./video-canvas-renderer";
 import {
   applyCalloutStageDrag,
+  buildVideoDocSignature,
+  computeVideoExportSyncState,
   hitTestCalloutAnnotation,
+  resolveInitialExportedArtifact,
   type CalloutStageDragKind,
+  type VideoExportedArtifactSnapshot,
 } from "./video-timeline-math";
 
 export interface VideoStudioHandle {
@@ -115,6 +118,7 @@ export interface VideoStudioWorkspaceProps {
   readonly item: CaptureItemSummary;
   readonly initialDocument: VideoProjectDocument;
   readonly initialTelemetry?: VideoTelemetryData;
+  readonly initialVerifiedExportPath?: string;
   readonly onDocumentSaved?: (item: CaptureItemSummary) => void;
   readonly onOpenExtractedItem?: (item: CaptureItemSummary) => void;
   readonly onOpenCommandPalette: () => void;
@@ -130,12 +134,7 @@ interface ExportJobState {
   readonly stage?: string;
 }
 
-interface ExportedArtifactState {
-  readonly outputPath: string;
-  readonly byteSize: number;
-  readonly preset: VideoExportPreset;
-  readonly docSignature: string;
-}
+type ExportedArtifactState = VideoExportedArtifactSnapshot;
 
 type StagePointerDrag =
   | {
@@ -202,15 +201,7 @@ function createClientJobId(): string {
   return `export-${Date.now().toString(36)}`;
 }
 
-function buildDocSignature(doc: VideoProjectDocument): string {
-  return JSON.stringify({
-    clips: doc.clips,
-    audio: doc.audio,
-    globalEffects: doc.globalEffects,
-    effects: doc.effects,
-    exportPreset: doc.exportPreset,
-  });
-}
+const buildDocSignature = buildVideoDocSignature;
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(Math.max(v, min), max);
@@ -220,6 +211,7 @@ export function VideoStudioWorkspace({
   item,
   initialDocument,
   initialTelemetry,
+  initialVerifiedExportPath,
   onDocumentSaved,
   onOpenExtractedItem,
   externalCommandRef,
@@ -261,7 +253,9 @@ export function VideoStudioWorkspace({
   const [retaking, setRetaking] = useState(false);
   const [exportJob, setExportJob] = useState<ExportJobState | null>(null);
   const [copiedFlash, setCopiedFlash] = useState(false);
-  const [lastExported, setLastExported] = useState<ExportedArtifactState | null>(null);
+  const [lastExported, setLastExported] = useState<ExportedArtifactState | null>(() =>
+    resolveInitialExportedArtifact(initialDocument, initialVerifiedExportPath, item.byteSize),
+  );
   const [timelinePreview, setTimelinePreview] = useState<VideoTimelinePreview | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -280,20 +274,14 @@ export function VideoStudioWorkspace({
   const hasAudio = Boolean(
     doc.source.hasSystemAudio || doc.source.hasMicAudio || timelinePreview?.hasAudio,
   );
-  const edited = useMemo(() => hasVideoEdits(doc), [doc]);
-  const docSignature = useMemo(() => buildDocSignature(doc), [doc]);
+  const { edited, docSignature, activeExportMatchesDoc, needsExportSync } = useMemo(
+    () => computeVideoExportSyncState(doc, lastExported),
+    [doc, lastExported],
+  );
 
   const prEstimate = useMemo(() => estimateVideoExportBytes(doc, "mp4-pr-10mb"), [doc]);
   const originalEstimate = useMemo(() => estimateVideoExportBytes(doc, "mp4-original"), [doc]);
   const gifEstimate = useMemo(() => estimateVideoExportBytes(doc, "gif-compact"), [doc]);
-
-  const activeExportMatchesDoc = Boolean(
-    lastExported && lastExported.docSignature === docSignature,
-  );
-  const needsExportSync = Boolean(
-    (edited || doc.exportPreset !== "mp4-original" || doc.source.cursorHiddenInRaw) &&
-    !activeExportMatchesDoc,
-  );
 
   // Memoize smoothed cursor track for O(log N) 60fps evaluation
   const smoothedCursorTrack = useMemo(() => {

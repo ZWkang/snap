@@ -175,7 +175,7 @@ public enum TranscodeCommand {
       for clip in explicit {
         let start = min(max(0.0, clip.sourceStartMs), totalDurationMs)
         let end = min(max(start, clip.sourceEndMs), totalDurationMs)
-        guard end - start > 1.0 else { continue }
+        guard end - start >= 1.0 else { continue }
         result.append(
           TranscodeClipSpec(
             id: clip.id,

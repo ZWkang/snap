@@ -416,6 +416,8 @@ export interface RecordingToastAction {
 
 export interface RecordingToastPayload {
   readonly id: string;
+  /** Main-process monotonic delivery sequence used to ignore stale dismiss events for refreshed same-ID toasts */
+  readonly deliverySeq?: number;
   readonly tone: RecordingToastTone;
   readonly title: string;
   readonly detail?: string;
@@ -620,7 +622,7 @@ export interface DesktopApi {
     hudDragMove(): void;
     hudEndDrag(): void;
     hudSetCollapsed(collapsed: boolean): Promise<void>;
-    hudDismissToast(id: string): void;
+    hudDismissToast(id: string, deliverySeq?: number): void;
     onStateChanged(listener: (snapshot: RecordingStateSnapshot) => void): () => void;
     onMeter(listener: (meter: RecordingMeterPayload) => void): () => void;
     onToast(listener: (toast: RecordingToastPayload) => void): () => void;
@@ -671,6 +673,7 @@ export interface DesktopApi {
       item: CaptureItemSummary;
       document: VideoProjectDocument;
       telemetry?: VideoTelemetryData;
+      verifiedExportPath?: string;
     } | null>;
     saveVideoDocument(
       itemId: string,

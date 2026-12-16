@@ -1478,4 +1478,89 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
     );
     hud.destroy();
   });
+
+  it("closes Round-16 P2-4: stale dismiss with old deliverySeq MUST NOT delete refreshed same-ID toast (live or during reload)", () => {
+    FakeBrowserWindow.instances = [];
+    const hud = new RecordingHudWindow();
+    hud.pushToast({
+      id: "quit-blocked-lingering",
+      tone: "warning",
+      title: "旧退出提示",
+      durationMs: 5_000,
+    });
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    const sender = win.webContents as unknown as Electron.WebContents;
+    hud.flushPendingToast(sender);
+
+    const firstDelivered = win.webContents.sent
+      .filter((m) => m.channel === IPC_CHANNELS.recordingToast)
+      .map((m) => m.payload as RecordingToastPayload)
+      .at(-1)!;
+    assert.equal(typeof firstDelivered.deliverySeq, "number");
+    const oldSeq = firstDelivered.deliverySeq!;
+
+    // Case 1: Live page — main refreshes same-ID toast, then stale dismiss from oldSeq arrives
+    hud.pushToast({
+      id: "quit-blocked-lingering",
+      tone: "warning",
+      title: "刷新后的退出提示",
+      durationMs: 5_000,
+    });
+    const secondDelivered = win.webContents.sent
+      .filter((m) => m.channel === IPC_CHANNELS.recordingToast)
+      .map((m) => m.payload as RecordingToastPayload)
+      .at(-1)!;
+    assert.ok((secondDelivered.deliverySeq ?? 0) > oldSeq);
+
+    hud.dismissToast("quit-blocked-lingering", sender, oldSeq);
+    assert.equal(
+      hud.isVisible(),
+      true,
+      "P2-4: Stale dismiss for oldSeq MUST NOT hide HUD or delete refreshed same-ID toast",
+    );
+
+    // Reload MUST still replay the refreshed toast
+    win.webContents.emit("did-start-loading");
+    win.webContents.emit("did-finish-load");
+    const beforeReload1 = win.webContents.sent.length;
+    hud.flushPendingToast(sender);
+    const replayed1 = win.webContents.sent
+      .slice(beforeReload1)
+      .filter((m) => m.channel === IPC_CHANNELS.recordingToast)
+      .map((m) => m.payload as RecordingToastPayload);
+    assert.deepEqual(
+      replayed1.map((t) => t.title),
+      ["刷新后的退出提示"],
+      "P2-4: Live stale dismiss MUST preserve refreshed toast across reload",
+    );
+    const replayedSeq = replayed1[0]!.deliverySeq!;
+
+    // Case 2: Reloading page — main queues a refreshed same-ID toast into pendingToasts,
+    // then a late dismiss for replayedSeq arrives before reload finishes.
+    win.webContents.emit("did-start-loading");
+    hud.pushToast({
+      id: "quit-blocked-lingering",
+      tone: "warning",
+      title: "重载期间的新退出提示",
+      durationMs: 5_000,
+    });
+    hud.dismissToast("quit-blocked-lingering", sender, replayedSeq);
+    win.webContents.emit("did-finish-load");
+    const beforeReload2 = win.webContents.sent.length;
+    hud.flushPendingToast(sender);
+    const replayed2 = win.webContents.sent
+      .slice(beforeReload2)
+      .filter((m) => m.channel === IPC_CHANNELS.recordingToast)
+      .map((m) => m.payload as RecordingToastPayload);
+    assert.deepEqual(
+      replayed2.map((t) => t.title),
+      ["重载期间的新退出提示"],
+      "P2-4: Stale dismiss during reload MUST NOT wipe newer pending same-ID toast",
+    );
+
+    // Matching deliverySeq dismisses the current toast cleanly
+    hud.dismissToast("quit-blocked-lingering", sender, replayed2[0]!.deliverySeq);
+    assert.equal(hud.isVisible(), false);
+    hud.destroy();
+  });
 });

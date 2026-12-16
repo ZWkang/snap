@@ -720,8 +720,9 @@ function isValidCoreSourceDuration(source: unknown): number | null {
   if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) {
     return null;
   }
-  // Reject sub-millisecond positive durations (e.g. 0.49ms) that round to 0ms in migration.
-  if (durationMs > 0 && Math.round(durationMs) <= 0) {
+  // Reject sub-millisecond positive durations (< 1ms, e.g. 0.49ms / 0.5ms / 0.999ms) so Core,
+  // Storage, Windows FFmpeg, and macOS Swift share the exact same >= 1ms positive-duration contract.
+  if (durationMs > 0 && durationMs < 1) {
     return null;
   }
   return durationMs;

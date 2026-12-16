@@ -167,8 +167,8 @@ const desktopApi: DesktopApi = {
     },
     hudSetCollapsed: (collapsed: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingHudSetCollapsed, collapsed),
-    hudDismissToast: (id: string) => {
-      ipcRenderer.send(IPC_CHANNELS.recordingHudDismissToast, id);
+    hudDismissToast: (id: string, deliverySeq?: number) => {
+      ipcRenderer.send(IPC_CHANNELS.recordingHudDismissToast, id, deliverySeq);
     },
     onStateChanged: (listener: (snapshot: RecordingStateSnapshot) => void) =>
       subscribeIpc(IPC_CHANNELS.recordingStateChanged, listener),

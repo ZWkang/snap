@@ -720,6 +720,7 @@ export function isValidVideoProjectDocument(
   if (
     !isFiniteNumber(value.source.durationMs) ||
     value.source.durationMs < 0 ||
+    (value.source.durationMs > 0 && value.source.durationMs < 1) ||
     !isFinitePositiveNumber(value.source.width) ||
     !isFinitePositiveNumber(value.source.height) ||
     !isFinitePositiveNumber(value.source.fps) ||
@@ -1260,10 +1261,107 @@ async function probeRealDirUnderParent(
   }
 }
 
-async function hasReadableRegularFile(filePath: string): Promise<boolean> {
-  return (
-    (await probePathLstat(filePath)) === "file" && (await probeFilePresence(filePath)) === "exists"
-  );
+async function probeRegularFileUnderParent(
+  targetPath: string,
+): Promise<"missing" | "symlink" | "dir" | "file" | "unreadable"> {
+  const kind = await probePathLstat(targetPath);
+  if (kind !== "file") {
+    return kind;
+  }
+  try {
+    const [resolvedTarget, resolvedParent] = await Promise.all([
+      realpath(targetPath),
+      realpath(dirname(targetPath)),
+    ]);
+    const expectedPath = join(resolvedParent, basename(targetPath));
+    if (
+      normalizeComparablePath(resolvedTarget, process.platform) !==
+      normalizeComparablePath(expectedPath, process.platform)
+    ) {
+      return "symlink";
+    }
+    return "file";
+  } catch (error) {
+    return getErrnoCode(error) === "ENOENT" ? "missing" : "unreadable";
+  }
+}
+
+type DiscardMarkerProbeResult =
+  | "present"
+  | "missing"
+  | "unreadable-io"
+  | "unreadable-perm"
+  | "other";
+
+/**
+ * Probes a `.discarded` or `.discarded-<id>` tombstone while distinguishing:
+ * - `"present"`: genuine readable non-symlink regular file under its parent (safe to delete staging dir)
+ * - `"missing"`: confirmed ENOENT
+ * - `"unreadable-io"`: `lstat`/`realpath` failed (e.g. EIO/EBUSY) or `access(R_OK)` hit non-perm I/O error
+ *   -> suppress from recovery listing WITHOUT deleting valid staging media
+ * - `"unreadable-perm"`: `lstat` confirmed a regular file but `access(R_OK)` failed with EACCES/EPERM
+ *   (e.g. `chmod 0o000`) -> preserve Round-14 P1-10 protection (never delete valid staging media)
+ * - `"other"`: symlink or directory (ignore)
+ */
+async function probeDiscardMarker(filePath: string): Promise<DiscardMarkerProbeResult> {
+  const lstatKind = await probePathLstat(filePath);
+  if (lstatKind === "missing") return "missing";
+  if (lstatKind === "unreadable") return "unreadable-io";
+  if (lstatKind !== "file") return "other";
+  try {
+    await access(filePath, fsConstants.R_OK);
+  } catch (error) {
+    const code = getErrnoCode(error);
+    if (code === "ENOENT") return "missing";
+    if (code === "EACCES" || code === "EPERM") return "unreadable-perm";
+    return "unreadable-io";
+  }
+  const verifiedKind = await probeRegularFileUnderParent(filePath);
+  if (verifiedKind === "file") return "present";
+  if (verifiedKind === "missing") return "missing";
+  if (verifiedKind === "unreadable") return "unreadable-io";
+  return "other";
+}
+
+/**
+ * Safely writes a staging marker file using exclusive creation (`wx`) when absent or `O_NOFOLLOW`
+ * after verifying a genuine non-symlink regular file under its parent. Never writes when `lstat`
+ * returns `"symlink"`, `"dir"`, or `"unreadable"` (e.g. transient EIO).
+ */
+async function writeStagingMarkerSafely(markerPath: string, content: string): Promise<boolean> {
+  const kind = await probePathLstat(markerPath);
+  if (kind === "missing") {
+    try {
+      await writeFile(markerPath, content, { encoding: "utf8", flag: "wx" });
+      return true;
+    } catch (error) {
+      if (getErrnoCode(error) !== "EEXIST") {
+        return false;
+      }
+      // File appeared concurrently; verify non-symlink regular file below before overwriting.
+    }
+  } else if (kind !== "file") {
+    return false;
+  }
+  if ((await probeRegularFileUnderParent(markerPath)) !== "file") {
+    return false;
+  }
+  try {
+    const flags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_TRUNC |
+      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+    const handle = await open(markerPath, flags);
+    try {
+      const payload = Buffer.from(content, "utf8");
+      await handle.write(payload, 0, payload.byteLength, 0);
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function unlinkLinkOrJunction(linkPath: string): Promise<void> {
@@ -1505,6 +1603,15 @@ async function recoverOrCleanExportedBackups(
       continue;
     }
     const hasLegacyBackup = ranked.some((b) => b.txTs === 0);
+    const hasTimestampedBackup = ranked.some((b) => b.txTs > 0);
+
+    if (options.indexKnown && hasLegacyBackup && hasTimestampedBackup) {
+      // Mixed legacy untimestamped + uncommitted timestamped backups: livePath may hold uncommitted
+      // bytes while the rollback set has ambiguous legacy ordering. Preserve all rollback evidence
+      // on disk and fail closed until resolved rather than deleting backups and exposing livePath.
+      pendingFileBackups.add(baseName);
+      continue;
+    }
 
     if (options.indexKnown && !hasLegacyBackup && newest.txTs > 0) {
       // Remove redundant backups (newest first) BEFORE restoring/unlinking the chosen rollback
@@ -1624,7 +1731,12 @@ async function recoverOrCleanExportedBackups(
       });
       const newest = ranked[0];
       const hasLegacyMarkerBackup = ranked.some((b) => b.txTs === 0);
-      if (newest) {
+      const hasTimestampedMarkerBackup = ranked.some((b) => b.txTs > 0);
+      if (options.indexKnown && hasLegacyMarkerBackup && hasTimestampedMarkerBackup) {
+        // Mixed legacy untimestamped + uncommitted timestamped marker backups: preserve all
+        // rollback markers and fail closed so uncommitted live media/pin is never exposed.
+        pendingMarkerBackup = true;
+      } else if (newest) {
         let shouldRestore = true;
         if (!(options.indexKnown && !hasLegacyMarkerBackup && newest.txTs > 0)) {
           const markerPresence = await probeFilePresence(markerPath);
@@ -1809,6 +1921,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
   private readonly itemLocks = new Map<string, Promise<void>>();
   private readonly activeLockTokens = new Map<string, symbol>();
   private indexLoadFailed = false;
+  private indexReloadPromise: Promise<void> | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(options: CaptureLibraryStoreOptions = {}) {
@@ -2131,23 +2244,71 @@ export class CaptureLibraryStore implements MediaFileResolver {
       });
   }
 
-  private async rebuildItemsFromDisk(): Promise<boolean> {
+  private async probeStagingRoot(): Promise<"missing" | "symlink" | "dir" | "file" | "unreadable"> {
+    return probeRealDirUnderParent(this.getStagingRootDir());
+  }
+
+  private async ensureIndexReadyForWrite(): Promise<void> {
+    if (!this.indexLoadFailed) {
+      return;
+    }
+    if (!this.indexReloadPromise) {
+      const preservedDiscarded = Array.from(this.discardedStagingIds);
+      this.indexReloadPromise = (async () => {
+        await this.init();
+        if (!this.indexLoadFailed && preservedDiscarded.length > 0) {
+          let added = false;
+          for (const id of preservedDiscarded) {
+            if (!this.discardedStagingIds.has(id)) {
+              this.discardedStagingIds.add(id);
+              added = true;
+            }
+          }
+          if (added) {
+            await this.cleanupDiscardedStagingDirs();
+            await this.persistIndex().catch(() => undefined);
+          }
+        }
+      })().finally(() => {
+        this.indexReloadPromise = null;
+      });
+    }
+    await this.indexReloadPromise;
+    if (this.indexLoadFailed) {
+      throw new Error("索引文件尚未成功加载，拒绝覆盖 index.json");
+    }
+  }
+
+  private async rebuildItemsFromDisk(): Promise<{
+    readonly recoveredAny: boolean;
+    readonly incomplete: boolean;
+  }> {
     const capturesDir = this.getCapturesDir();
     let entries: string[];
     try {
       entries = await readdir(capturesDir);
-    } catch {
-      return false;
+    } catch (error) {
+      return {
+        recoveredAny: false,
+        incomplete: getErrnoCode(error) !== "ENOENT",
+      };
     }
 
     let recoveredAny = false;
+    let incomplete = false;
     for (const entry of entries) {
       if (!isSafeItemId(entry)) continue;
       const itemDir = this.getItemDir(entry);
       const rawVideoPath = join(itemDir, "raw.mp4");
       const renderedImagePath = join(itemDir, "rendered.png");
 
-      if (await pathExists(rawVideoPath)) {
+      const rawPresence = await probeFilePresence(rawVideoPath);
+      if (rawPresence === "unreadable") {
+        incomplete = true;
+        continue;
+      }
+
+      if (rawPresence === "exists") {
         try {
           const stats = await stat(rawVideoPath);
           if (!stats.isFile()) continue;
@@ -2268,9 +2429,12 @@ export class CaptureLibraryStore implements MediaFileResolver {
             exportedName = "exported.gif";
           }
           const mediaKind: MediaKind = exportedName === "exported.gif" ? "gif" : "video";
+          const starredProbe = await probeFilePresence(join(itemDir, PROTECTED_STARRED_MARKER));
+          if (starredProbe === "unreadable") {
+            incomplete = true;
+          }
           const isProtectedStarred =
-            stats.size > this.recordingMaxBytes ||
-            (await pathExists(join(itemDir, PROTECTED_STARRED_MARKER)));
+            stats.size > this.recordingMaxBytes || starredProbe !== "missing";
           const mtimeIso = stats.mtime.toISOString();
           const summary = applyItemUrls(
             {
@@ -2309,13 +2473,22 @@ export class CaptureLibraryStore implements MediaFileResolver {
           }
           this.items.set(entry, summary);
           recoveredAny = true;
-        } catch {
+        } catch (error) {
+          if (getErrnoCode(error) !== "ENOENT") {
+            incomplete = true;
+          }
           continue;
         }
         continue;
       }
 
-      if (await pathExists(renderedImagePath)) {
+      const renderedPresence = await probeFilePresence(renderedImagePath);
+      if (renderedPresence === "unreadable") {
+        incomplete = true;
+        continue;
+      }
+
+      if (renderedPresence === "exists") {
         try {
           const stats = await stat(renderedImagePath);
           if (!stats.isFile()) continue;
@@ -2330,7 +2503,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
           }
           const createdAt = doc?.createdAt ?? stats.mtime.toISOString();
           const updatedAt = stats.mtime.toISOString();
-          const isProtectedStarred = await pathExists(join(itemDir, PROTECTED_STARRED_MARKER));
+          const starredProbe = await probeFilePresence(join(itemDir, PROTECTED_STARRED_MARKER));
+          if (starredProbe === "unreadable") {
+            incomplete = true;
+          }
+          const isProtectedStarred = starredProbe !== "missing";
           const summary = applyItemUrls(
             {
               id: entry,
@@ -2355,13 +2532,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
           );
           this.items.set(entry, summary);
           recoveredAny = true;
-        } catch {
+        } catch (error) {
+          if (getErrnoCode(error) !== "ENOENT") {
+            incomplete = true;
+          }
           continue;
         }
       }
     }
 
-    return recoveredAny;
+    return { recoveredAny, incomplete };
   }
 
   async init(): Promise<void> {
@@ -2394,6 +2574,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
       }
     }
 
+    let rebuildIncomplete = false;
     if (rawText !== null) {
       try {
         const parsed: unknown = JSON.parse(rawText);
@@ -2816,19 +2997,26 @@ export class CaptureLibraryStore implements MediaFileResolver {
       } catch {
         const backupPath = join(this.getBaseDir(), `index.json.corrupt.${this.now()}`);
         await rename(indexPath, backupPath).catch(() => undefined);
-        await this.rebuildItemsFromDisk();
-        dirty = true;
+        const rebuild = await this.rebuildItemsFromDisk();
+        rebuildIncomplete = rebuild.incomplete;
+        if (!rebuildIncomplete) {
+          dirty = true;
+        }
       }
     } else if (!indexUnreadable) {
       // Missing index.json (ENOENT — e.g. previous corrupt-index rebuild renamed index.json to
       // .corrupt.* and then failed persistIndex() with ENOSPC/EACCES): recover existing capture
       // directories and finalize any pending unknown-commit invalidation cleanly on restart.
-      if (await this.rebuildItemsFromDisk()) {
+      const rebuild = await this.rebuildItemsFromDisk();
+      rebuildIncomplete = rebuild.incomplete;
+      if (rebuild.recoveredAny && !rebuildIncomplete) {
         dirty = true;
       }
     }
 
-    if (indexUnreadable) {
+    if (indexUnreadable || rebuildIncomplete) {
+      // Never run destructive retention pruning or persist a partial item set when index.json was
+      // transiently unreadable or disk rebuild encountered unreadable item/star markers.
       this.indexLoadFailed = true;
       return;
     }
@@ -2858,6 +3046,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
   }
 
   async createItem(input: CreateCaptureItemInput): Promise<CaptureItemSummary> {
+    await this.ensureIndexReadyForWrite();
     const id = randomUUID();
     const nowIso = new Date(this.now()).toISOString();
     const itemDir = this.getItemDir(id);
@@ -2911,143 +3100,187 @@ export class CaptureLibraryStore implements MediaFileResolver {
   }
 
   async createVideoItem(input: CreateVideoItemInput): Promise<CaptureItemSummary> {
+    // Verify/reload index.json BEFORE moving raw media out of `.staging/` so transient init errors
+    // either self-heal cleanly or fail before moving/orphaning the recorded file.
+    await this.ensureIndexReadyForWrite();
     const id = input.id && isSafeItemId(input.id) ? input.id : randomUUID();
     const nowIso = new Date(this.now()).toISOString();
     const itemDir = this.getItemDir(id);
     await mkdir(itemDir, { recursive: true });
 
     const moveSource = input.moveSource ?? true;
-    const rawVideoPath = join(itemDir, "raw.mp4");
-    const posterPath = join(itemDir, "poster.jpg");
-    await moveOrCopyFile(input.sourceVideoPath, rawVideoPath, moveSource);
+    const movedFiles: Array<{ readonly from: string; readonly to: string }> = [];
+    const rollbackMovedSource = async (): Promise<void> => {
+      this.items.delete(id);
+      this.exportedVariants.delete(id);
+      this.exportedVariantTimestamps.delete(id);
+      this.exportedDocumentDigests.delete(id);
+      this.exportedFileHashes.delete(id);
+      let rawRestored = !moveSource;
+      if (moveSource) {
+        for (const entry of movedFiles.toReversed()) {
+          const restored = await moveOrCopyFile(entry.to, entry.from, true)
+            .then(() => true)
+            .catch(() => false);
+          if (entry.from === input.sourceVideoPath && restored) {
+            rawRestored = true;
+          }
+        }
+      }
+      if (rawRestored) {
+        await rm(itemDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    };
 
-    if (input.sourcePosterPath && (await pathExists(input.sourcePosterPath))) {
-      await moveOrCopyFile(input.sourcePosterPath, posterPath, moveSource);
-    }
+    try {
+      const rawVideoPath = join(itemDir, "raw.mp4");
+      const posterPath = join(itemDir, "poster.jpg");
+      await moveOrCopyFile(input.sourceVideoPath, rawVideoPath, moveSource);
+      if (moveSource) {
+        movedFiles.push({ from: input.sourceVideoPath, to: rawVideoPath });
+      }
 
-    let hasTelemetryFile = false;
-    if (input.sourceTelemetryPath && (await pathExists(input.sourceTelemetryPath))) {
-      await moveOrCopyFile(input.sourceTelemetryPath, join(itemDir, "telemetry.jsonl"), moveSource);
-      hasTelemetryFile = true;
-    }
+      if (input.sourcePosterPath && (await pathExists(input.sourcePosterPath))) {
+        await moveOrCopyFile(input.sourcePosterPath, posterPath, moveSource);
+        if (moveSource) {
+          movedFiles.push({ from: input.sourcePosterPath, to: posterPath });
+        }
+      }
 
-    let exportedByteSize = 0;
-    if (input.sourceExportedPath && (await pathExists(input.sourceExportedPath))) {
-      const ext = normalizeExportExtension(input.sourceExportedPath);
-      const exportedFileName = `exported${ext}`;
-      const exportedTargetPath = join(itemDir, exportedFileName);
-      await moveOrCopyFile(input.sourceExportedPath, exportedTargetPath, moveSource);
-      this.exportedVariants.set(id, exportedFileName);
-      this.exportedVariantTimestamps.set(
-        id,
-        Math.max(1, Math.floor(Date.parse(nowIso) || this.now())),
+      let hasTelemetryFile = false;
+      if (input.sourceTelemetryPath && (await pathExists(input.sourceTelemetryPath))) {
+        const telemetryTarget = join(itemDir, "telemetry.jsonl");
+        await moveOrCopyFile(input.sourceTelemetryPath, telemetryTarget, moveSource);
+        if (moveSource) {
+          movedFiles.push({ from: input.sourceTelemetryPath, to: telemetryTarget });
+        }
+        hasTelemetryFile = true;
+      }
+
+      let exportedByteSize = 0;
+      if (input.sourceExportedPath && (await pathExists(input.sourceExportedPath))) {
+        const ext = normalizeExportExtension(input.sourceExportedPath);
+        const exportedFileName = `exported${ext}`;
+        const exportedTargetPath = join(itemDir, exportedFileName);
+        await moveOrCopyFile(input.sourceExportedPath, exportedTargetPath, moveSource);
+        if (moveSource) {
+          movedFiles.push({ from: input.sourceExportedPath, to: exportedTargetPath });
+        }
+        this.exportedVariants.set(id, exportedFileName);
+        this.exportedVariantTimestamps.set(
+          id,
+          Math.max(1, Math.floor(Date.parse(nowIso) || this.now())),
+        );
+        const exportedFileHash = await computeFileSha256(exportedTargetPath);
+        if (exportedFileHash) {
+          this.exportedFileHashes.set(id, exportedFileHash);
+        }
+        const exportedStats = await stat(exportedTargetPath).catch(() => null);
+        if (exportedStats?.isFile()) {
+          exportedByteSize = exportedStats.size;
+        }
+      }
+
+      const videoStats = await stat(rawVideoPath).catch(() => null);
+      const rawByteSize =
+        videoStats?.isFile() && videoStats.size >= 0
+          ? videoStats.size
+          : Math.max(0, input.byteSize ?? 0);
+
+      const mediaKind: "video" | "gif" = input.mediaKind ?? "video";
+      const reportedByteSize =
+        mediaKind === "gif" && exportedByteSize > 0 ? exportedByteSize : rawByteSize;
+
+      const safeWidth = Math.max(1, Math.round(input.width));
+      const safeHeight = Math.max(1, Math.round(input.height));
+      const safeScale =
+        input.scaleFactor !== undefined && input.scaleFactor > 0 ? input.scaleFactor : 1;
+      const safeDurationMs = Math.max(0, Math.round(input.durationMs));
+      const safeFps = input.fps > 0 ? Math.round(input.fps) : 30;
+      const safeCodec = input.codec.trim() || "h264";
+
+      const docSource: VideoProjectSource = {
+        durationMs: safeDurationMs,
+        width: safeWidth,
+        height: safeHeight,
+        fps: safeFps,
+        codec: safeCodec,
+        hasSystemAudio: input.hasSystemAudio,
+        hasMicAudio: input.hasMicAudio,
+        byteSize: reportedByteSize,
+        ...(input.appName ? { appName: input.appName } : {}),
+        ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
+      };
+      const initialDoc = input.initialDocument
+        ? migrateVideoDocumentToV2({
+            ...input.initialDocument,
+            source: {
+              ...docSource,
+              ...input.initialDocument.source,
+              durationMs: safeDurationMs,
+              byteSize: reportedByteSize,
+            },
+            ...(hasTelemetryFile && !input.initialDocument.telemetryRef
+              ? { telemetryRef: "telemetry.jsonl" }
+              : {}),
+          })
+        : createVideoProjectDocument(docSource, {
+            exportPreset:
+              input.exportPreset ?? (mediaKind === "gif" ? "gif-compact" : "mp4-original"),
+            ...(hasTelemetryFile ? { telemetryRef: "telemetry.jsonl" } : {}),
+          });
+
+      await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(initialDoc, null, 2));
+      if (this.exportedVariants.has(id)) {
+        this.exportedDocumentDigests.set(id, computeVideoDocumentDigest(initialDoc));
+      }
+
+      const isStarred = Boolean(
+        input.starred || (input.autoStarIfOverQuota && reportedByteSize > this.recordingMaxBytes),
       );
-      const exportedFileHash = await computeFileSha256(exportedTargetPath);
-      if (exportedFileHash) {
-        this.exportedFileHashes.set(id, exportedFileHash);
+      if (isStarred) {
+        await writeFile(join(itemDir, PROTECTED_STARRED_MARKER), "", "utf8").catch(() => undefined);
       }
-      const exportedStats = await stat(exportedTargetPath).catch(() => null);
-      if (exportedStats?.isFile()) {
-        exportedByteSize = exportedStats.size;
-      }
+
+      const posterUrl = buildPosterUrl(id, nowIso);
+      const mediaUrl = resolveVideoMediaUrl(id, nowIso, mediaKind, this.exportedVariants.get(id));
+      const summary: CaptureItemSummary = {
+        id,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        width: safeWidth,
+        height: safeHeight,
+        scaleFactor: safeScale,
+        byteSize: reportedByteSize,
+        imageUrl: posterUrl,
+        rawImageUrl: posterUrl,
+        savedPath: input.savedPath ?? null,
+        starred: isStarred,
+        hasAnnotations: false,
+        burnedInRedactions: false,
+        ...(input.appName ? { appName: input.appName } : {}),
+        ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
+        tags: [],
+        mediaKind,
+        mediaUrl,
+        posterUrl,
+        durationMs: safeDurationMs,
+        fps: safeFps,
+        codec: safeCodec,
+        hasSystemAudio: input.hasSystemAudio,
+        hasMicAudio: input.hasMicAudio,
+        hasVideoEdits: hasVideoEdits(initialDoc),
+        ...(input.recordingTarget ? { recordingTarget: input.recordingTarget } : {}),
+      };
+
+      this.items.set(id, summary);
+      await this.pruneRetention(new Set([id]));
+      await this.persistIndex();
+      return summary;
+    } catch (error) {
+      await rollbackMovedSource();
+      throw error;
     }
-
-    const videoStats = await stat(rawVideoPath).catch(() => null);
-    const rawByteSize =
-      videoStats?.isFile() && videoStats.size >= 0
-        ? videoStats.size
-        : Math.max(0, input.byteSize ?? 0);
-
-    const mediaKind: "video" | "gif" = input.mediaKind ?? "video";
-    const reportedByteSize =
-      mediaKind === "gif" && exportedByteSize > 0 ? exportedByteSize : rawByteSize;
-
-    const safeWidth = Math.max(1, Math.round(input.width));
-    const safeHeight = Math.max(1, Math.round(input.height));
-    const safeScale =
-      input.scaleFactor !== undefined && input.scaleFactor > 0 ? input.scaleFactor : 1;
-    const safeDurationMs = Math.max(0, Math.round(input.durationMs));
-    const safeFps = input.fps > 0 ? Math.round(input.fps) : 30;
-    const safeCodec = input.codec.trim() || "h264";
-
-    const docSource: VideoProjectSource = {
-      durationMs: safeDurationMs,
-      width: safeWidth,
-      height: safeHeight,
-      fps: safeFps,
-      codec: safeCodec,
-      hasSystemAudio: input.hasSystemAudio,
-      hasMicAudio: input.hasMicAudio,
-      byteSize: reportedByteSize,
-      ...(input.appName ? { appName: input.appName } : {}),
-      ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
-    };
-    const initialDoc = input.initialDocument
-      ? migrateVideoDocumentToV2({
-          ...input.initialDocument,
-          source: {
-            ...docSource,
-            ...input.initialDocument.source,
-            durationMs: safeDurationMs,
-            byteSize: reportedByteSize,
-          },
-          ...(hasTelemetryFile && !input.initialDocument.telemetryRef
-            ? { telemetryRef: "telemetry.jsonl" }
-            : {}),
-        })
-      : createVideoProjectDocument(docSource, {
-          exportPreset:
-            input.exportPreset ?? (mediaKind === "gif" ? "gif-compact" : "mp4-original"),
-          ...(hasTelemetryFile ? { telemetryRef: "telemetry.jsonl" } : {}),
-        });
-
-    await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(initialDoc, null, 2));
-    if (this.exportedVariants.has(id)) {
-      this.exportedDocumentDigests.set(id, computeVideoDocumentDigest(initialDoc));
-    }
-
-    const isStarred = Boolean(
-      input.starred || (input.autoStarIfOverQuota && reportedByteSize > this.recordingMaxBytes),
-    );
-    if (isStarred) {
-      await writeFile(join(itemDir, PROTECTED_STARRED_MARKER), "", "utf8").catch(() => undefined);
-    }
-
-    const posterUrl = buildPosterUrl(id, nowIso);
-    const mediaUrl = resolveVideoMediaUrl(id, nowIso, mediaKind, this.exportedVariants.get(id));
-    const summary: CaptureItemSummary = {
-      id,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      width: safeWidth,
-      height: safeHeight,
-      scaleFactor: safeScale,
-      byteSize: reportedByteSize,
-      imageUrl: posterUrl,
-      rawImageUrl: posterUrl,
-      savedPath: input.savedPath ?? null,
-      starred: isStarred,
-      hasAnnotations: false,
-      burnedInRedactions: false,
-      ...(input.appName ? { appName: input.appName } : {}),
-      ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
-      tags: [],
-      mediaKind,
-      mediaUrl,
-      posterUrl,
-      durationMs: safeDurationMs,
-      fps: safeFps,
-      codec: safeCodec,
-      hasSystemAudio: input.hasSystemAudio,
-      hasMicAudio: input.hasMicAudio,
-      hasVideoEdits: hasVideoEdits(initialDoc),
-      ...(input.recordingTarget ? { recordingTarget: input.recordingTarget } : {}),
-    };
-
-    this.items.set(id, summary);
-    await this.pruneRetention(new Set([id]));
-    await this.persistIndex();
-    return summary;
   }
 
   listItems(query?: string): readonly CaptureItemSummary[] {
@@ -4321,6 +4554,9 @@ export class CaptureLibraryStore implements MediaFileResolver {
    *   is confirmed removed, so a mid-deletion `EBUSY` can never erase the tombstone first.
    */
   private async removeDiscardedStagingDir(dirPath: string): Promise<boolean> {
+    if ((await this.probeStagingRoot()) !== "dir") {
+      return false;
+    }
     const dirKind = await probeRealDirUnderParent(dirPath);
     if (dirKind === "missing") {
       return true;
@@ -4343,9 +4579,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     if (markerKind === "symlink") {
       await unlinkLinkOrJunction(markerPath);
     }
-    if ((await probePathLstat(markerPath)) !== "symlink") {
-      await writeFile(markerPath, "discarded\n", "utf8").catch(() => undefined);
-    }
+    await writeStagingMarkerSafely(markerPath, "discarded\n");
 
     let children: string[];
     try {
@@ -4362,6 +4596,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
       const childPath = join(dirPath, child);
       const childKind = await probeRealDirUnderParent(childPath);
       if (childKind === "missing") continue;
+      if (childKind === "unreadable") {
+        // Never recursively delete an unreadable child that could be an unreadable symlink/junction.
+        allNonMarkerDeleted = false;
+        continue;
+      }
       if (childKind === "symlink") {
         await unlinkLinkOrJunction(childPath);
       } else {
@@ -4378,16 +4617,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
     if ((await probePathLstat(dirPath)) === "missing") {
       return true;
     }
-    if (
-      (await probeRealDirUnderParent(dirPath)) === "dir" &&
-      (await probePathLstat(markerPath)) !== "symlink"
-    ) {
-      await writeFile(markerPath, "discarded\n", "utf8").catch(() => undefined);
+    if ((await probeRealDirUnderParent(dirPath)) === "dir") {
+      await writeStagingMarkerSafely(markerPath, "discarded\n");
     }
     return false;
   }
 
   private async cleanupDiscardedStagingDirs(): Promise<boolean> {
+    if ((await this.probeStagingRoot()) !== "dir") {
+      return false;
+    }
     const stagingRoot = this.getStagingRootDir();
     let changed = false;
     let entries: string[] = [];
@@ -4407,11 +4646,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
       const stagingDir = join(stagingRoot, entry);
       const siblingMarkerPath = this.getSiblingDiscardedMarkerPath(entryLower);
       const stagingDirKind = await probeRealDirUnderParent(stagingDir);
-      const hasInDirMarker =
-        stagingDirKind === "dir" &&
-        (await hasReadableRegularFile(join(stagingDir, DISCARDED_STAGING_MARKER)));
-      const hasSiblingMarker = await hasReadableRegularFile(siblingMarkerPath);
-      if (this.discardedStagingIds.has(entryLower) || hasInDirMarker || hasSiblingMarker) {
+      const inDirMarker =
+        stagingDirKind === "dir"
+          ? await probeDiscardMarker(join(stagingDir, DISCARDED_STAGING_MARKER))
+          : "missing";
+      const siblingMarker = await probeDiscardMarker(siblingMarkerPath);
+      if (
+        this.discardedStagingIds.has(entryLower) ||
+        inDirMarker === "present" ||
+        siblingMarker === "present"
+      ) {
         const removed = await this.removeDiscardedStagingDir(stagingDir);
         if (removed) {
           await rm(siblingMarkerPath, { force: true }).catch(() => undefined);
@@ -4430,7 +4674,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
         !existingLower.has(targetId.toLowerCase()) &&
         (await probePathLstat(join(stagingRoot, targetId))) === "missing"
       ) {
-        await rm(join(stagingRoot, entry), { force: true }).catch(() => undefined);
+        await unlink(join(stagingRoot, entry)).catch(() => undefined);
       }
     }
     for (const trackedId of Array.from(this.discardedStagingIds)) {
@@ -4438,9 +4682,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
         !existingLower.has(trackedId) &&
         (await probePathLstat(join(stagingRoot, trackedId))) === "missing"
       ) {
-        await rm(this.getSiblingDiscardedMarkerPath(trackedId), { force: true }).catch(
-          () => undefined,
-        );
+        await unlink(this.getSiblingDiscardedMarkerPath(trackedId)).catch(() => undefined);
         this.discardedStagingIds.delete(trackedId);
         changed = true;
       }
@@ -4451,6 +4693,9 @@ export class CaptureLibraryStore implements MediaFileResolver {
   async listRecoverableStagingDirs(
     activeStagingIds?: ReadonlySet<string>,
   ): Promise<readonly RecoverableRecordingInfo[]> {
+    if ((await this.probeStagingRoot()) !== "dir") {
+      return [];
+    }
     const stagingRoot = this.getStagingRootDir();
     let entries: string[];
     try {
@@ -4472,11 +4717,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
       const stagingDir = join(stagingRoot, entry);
       const siblingMarkerPath = this.getSiblingDiscardedMarkerPath(entryLower);
       const stagingDirKind = await probeRealDirUnderParent(stagingDir);
-      const hasInDirMarker =
-        stagingDirKind === "dir" &&
-        (await hasReadableRegularFile(join(stagingDir, DISCARDED_STAGING_MARKER)));
-      const hasSiblingMarker = await hasReadableRegularFile(siblingMarkerPath);
-      if (this.discardedStagingIds.has(entryLower) || hasInDirMarker || hasSiblingMarker) {
+      const inDirMarker =
+        stagingDirKind === "dir"
+          ? await probeDiscardMarker(join(stagingDir, DISCARDED_STAGING_MARKER))
+          : "missing";
+      const siblingMarker = await probeDiscardMarker(siblingMarkerPath);
+      if (
+        this.discardedStagingIds.has(entryLower) ||
+        inDirMarker === "present" ||
+        siblingMarker === "present"
+      ) {
         const removed = await this.removeDiscardedStagingDir(stagingDir);
         if (removed) {
           await rm(siblingMarkerPath, { force: true }).catch(() => undefined);
@@ -4484,6 +4734,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
             discardedSetChanged = true;
           }
         }
+        continue;
+      }
+      if (inDirMarker === "unreadable-io" || siblingMarker === "unreadable-io") {
+        // Transient lstat/IO error probing discard marker: suppress from recovery listing WITHOUT
+        // deleting the directory so neither discarded footage resurrects nor valid footage is lost.
         continue;
       }
       if (stagingDirKind !== "dir") {
@@ -4494,59 +4749,67 @@ export class CaptureLibraryStore implements MediaFileResolver {
       }
       const rawPath = join(stagingDir, "raw.mp4");
       let matched = false;
-      try {
-        const fileStats = await stat(rawPath);
-        if (fileStats.isFile() && fileStats.size > 0) {
-          const createdDate =
-            Number.isFinite(fileStats.birthtimeMs) && fileStats.birthtimeMs > 0
-              ? new Date(fileStats.birthtimeMs)
-              : new Date(fileStats.mtimeMs);
-          results.push({
-            id: entry,
-            stagingPath: rawPath,
-            createdAt: createdDate.toISOString(),
-            byteSize: fileStats.size,
-          });
-          matched = true;
+      if ((await probeRegularFileUnderParent(rawPath)) === "file") {
+        try {
+          const fileStats = await lstat(rawPath);
+          if (fileStats.isFile() && !fileStats.isSymbolicLink() && fileStats.size > 0) {
+            const createdDate =
+              Number.isFinite(fileStats.birthtimeMs) && fileStats.birthtimeMs > 0
+                ? new Date(fileStats.birthtimeMs)
+                : new Date(fileStats.mtimeMs);
+            results.push({
+              id: entry,
+              stagingPath: rawPath,
+              createdAt: createdDate.toISOString(),
+              byteSize: fileStats.size,
+            });
+            matched = true;
+          }
+        } catch {
+          // Check Windows segment directory below if raw.mp4 is absent
         }
-      } catch {
-        // Check Windows segment directory below if raw.mp4 is absent
       }
 
       if (matched) continue;
 
       const winPartsDir = join(stagingDir, "win-parts");
-      try {
-        const partFiles = (await readdir(winPartsDir))
-          .filter((name) => /^part-\d+\.mp4$/i.test(name))
-          .toSorted();
-        let totalBytes = 0;
-        let earliestMs = Number.POSITIVE_INFINITY;
-        for (const fileName of partFiles) {
-          try {
-            const st = await stat(join(winPartsDir, fileName));
-            if (!st.isFile() || st.size <= 0) continue;
-            totalBytes += st.size;
-            const ts =
-              Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs;
-            if (ts < earliestMs) {
-              earliestMs = ts;
+      if ((await probeRealDirUnderParent(winPartsDir)) === "dir") {
+        try {
+          const partFiles = (await readdir(winPartsDir))
+            .filter((name) => /^part-\d+\.mp4$/i.test(name))
+            .toSorted();
+          let totalBytes = 0;
+          let earliestMs = Number.POSITIVE_INFINITY;
+          for (const fileName of partFiles) {
+            const partPath = join(winPartsDir, fileName);
+            if ((await probeRegularFileUnderParent(partPath)) !== "file") {
+              continue;
             }
-          } catch {
-            // Skip unreadable segment entry
+            try {
+              const st = await lstat(partPath);
+              if (!st.isFile() || st.isSymbolicLink() || st.size <= 0) continue;
+              totalBytes += st.size;
+              const ts =
+                Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs;
+              if (ts < earliestMs) {
+                earliestMs = ts;
+              }
+            } catch {
+              // Skip unreadable segment entry
+            }
           }
+          if (totalBytes > 0) {
+            const createdDate = Number.isFinite(earliestMs) ? new Date(earliestMs) : new Date();
+            results.push({
+              id: entry,
+              stagingPath: winPartsDir,
+              createdAt: createdDate.toISOString(),
+              byteSize: totalBytes,
+            });
+          }
+        } catch {
+          // Ignore staging dirs without valid raw.mp4 or win-parts segments
         }
-        if (totalBytes > 0) {
-          const createdDate = Number.isFinite(earliestMs) ? new Date(earliestMs) : new Date();
-          results.push({
-            id: entry,
-            stagingPath: winPartsDir,
-            createdAt: createdDate.toISOString(),
-            byteSize: totalBytes,
-          });
-        }
-      } catch {
-        // Ignore staging dirs without valid raw.mp4 or win-parts segments
       }
     }
 
@@ -4576,27 +4839,46 @@ export class CaptureLibraryStore implements MediaFileResolver {
 
   async hasRecoverableStagingMedia(stagingId: string): Promise<boolean> {
     if (!isSafeItemId(stagingId)) return false;
+    const rootKind = await this.probeStagingRoot();
+    if (rootKind === "unreadable") return true;
+    if (rootKind !== "dir") return false;
     const stagingDir = join(this.getStagingRootDir(), stagingId);
-    try {
-      const rawStats = await stat(join(stagingDir, "raw.mp4"));
-      if (rawStats.isFile() && rawStats.size > 0) {
-        return true;
-      }
-    } catch (error) {
-      if (getErrnoCode(error) !== "ENOENT") {
-        // Fail closed on EBUSY/EPERM/EACCES so locked non-empty media is never auto-deleted.
-        return true;
+    const stagingDirKind = await probeRealDirUnderParent(stagingDir);
+    if (stagingDirKind === "unreadable") return true;
+    if (stagingDirKind !== "dir") return false;
+
+    const rawPath = join(stagingDir, "raw.mp4");
+    const rawKind = await probeRegularFileUnderParent(rawPath);
+    if (rawKind === "unreadable") return true;
+    if (rawKind === "file") {
+      try {
+        const rawStats = await lstat(rawPath);
+        if (rawStats.isFile() && !rawStats.isSymbolicLink() && rawStats.size > 0) {
+          return true;
+        }
+      } catch (error) {
+        if (getErrnoCode(error) !== "ENOENT") {
+          // Fail closed on EBUSY/EPERM/EACCES so locked non-empty media is never auto-deleted.
+          return true;
+        }
       }
     }
     const winPartsDir = join(stagingDir, "win-parts");
+    const winPartsKind = await probeRealDirUnderParent(winPartsDir);
+    if (winPartsKind === "unreadable") return true;
+    if (winPartsKind !== "dir") return false;
     try {
       const partFiles = (await readdir(winPartsDir)).filter((name) =>
         /^part-\d+\.mp4$/i.test(name),
       );
       for (const fileName of partFiles) {
+        const partPath = join(winPartsDir, fileName);
+        const partKind = await probeRegularFileUnderParent(partPath);
+        if (partKind === "unreadable") return true;
+        if (partKind !== "file") continue;
         try {
-          const st = await stat(join(winPartsDir, fileName));
-          if (st.isFile() && st.size > 0) {
+          const st = await lstat(partPath);
+          if (st.isFile() && !st.isSymbolicLink() && st.size > 0) {
             return true;
           }
         } catch (error) {
@@ -4617,24 +4899,19 @@ export class CaptureLibraryStore implements MediaFileResolver {
     if (!isSafeItemId(stagingId)) return false;
     const lowerId = stagingId.toLowerCase();
     this.discardedStagingIds.add(lowerId);
+    const rootIsGenuineDir = (await this.probeStagingRoot()) === "dir";
     const dirPath = join(this.getStagingRootDir(), stagingId);
     let inDirPersisted = false;
-    if ((await probeRealDirUnderParent(dirPath)) === "dir") {
+    if (rootIsGenuineDir && (await probeRealDirUnderParent(dirPath)) === "dir") {
       const markerPath = join(dirPath, DISCARDED_STAGING_MARKER);
-      if ((await probePathLstat(markerPath)) !== "symlink") {
-        inDirPersisted = await writeFile(markerPath, "discarded\n", "utf8")
-          .then(() => true)
-          .catch(() => false);
-      }
+      inDirPersisted = await writeStagingMarkerSafely(markerPath, "discarded\n");
     }
     // Also persist a sibling marker inside `.staging/` so discard intent still survives restarts
     // even when BOTH `<stagingDir>/.discarded` AND `index.json` fail to write.
     let siblingPersisted = false;
-    const siblingMarkerPath = this.getSiblingDiscardedMarkerPath(lowerId);
-    if ((await probePathLstat(siblingMarkerPath)) !== "symlink") {
-      siblingPersisted = await writeFile(siblingMarkerPath, "discarded\n", "utf8")
-        .then(() => true)
-        .catch(() => false);
+    if (rootIsGenuineDir) {
+      const siblingMarkerPath = this.getSiblingDiscardedMarkerPath(lowerId);
+      siblingPersisted = await writeStagingMarkerSafely(siblingMarkerPath, "discarded\n");
     }
     let indexPersisted = false;
     if (!this.indexLoadFailed) {
@@ -4651,10 +4928,25 @@ export class CaptureLibraryStore implements MediaFileResolver {
   ): Promise<boolean> {
     if (!isSafeItemId(stagingId)) return false;
     const lowerId = stagingId.toLowerCase();
+    const rootKind = await this.probeStagingRoot();
+    if (rootKind === "missing") {
+      if (this.discardedStagingIds.delete(lowerId) && !this.indexLoadFailed) {
+        await this.persistIndex().catch(() => undefined);
+      }
+      return false;
+    }
+    if (rootKind === "unreadable") {
+      await this.markStagingDiscarded(stagingId);
+      return false;
+    }
+    if (rootKind !== "dir") {
+      // Refuse to traverse or delete inside a symlinked/non-directory `.staging` root.
+      return false;
+    }
     const dirPath = join(this.getStagingRootDir(), stagingId);
     const dirKind = await probeRealDirUnderParent(dirPath);
     if (dirKind === "missing") {
-      await rm(this.getSiblingDiscardedMarkerPath(lowerId), { force: true }).catch(() => undefined);
+      await unlink(this.getSiblingDiscardedMarkerPath(lowerId)).catch(() => undefined);
       if (this.discardedStagingIds.delete(lowerId) && !this.indexLoadFailed) {
         await this.persistIndex().catch(() => undefined);
       }
@@ -4673,7 +4965,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     }
     const removed = await this.removeDiscardedStagingDir(dirPath);
     if (removed) {
-      await rm(this.getSiblingDiscardedMarkerPath(lowerId), { force: true }).catch(() => undefined);
+      await unlink(this.getSiblingDiscardedMarkerPath(lowerId)).catch(() => undefined);
       if (this.discardedStagingIds.delete(lowerId) && !this.indexLoadFailed) {
         await this.persistIndex().catch(() => undefined);
       }
@@ -4701,8 +4993,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
    */
   async quarantineStagingSession(stagingId: string): Promise<string | null> {
     if (!isSafeItemId(stagingId)) return null;
+    if ((await this.probeStagingRoot()) !== "dir") {
+      return null;
+    }
     const sourceDir = join(this.getStagingRootDir(), stagingId);
-    if (!(await pathExists(sourceDir))) {
+    if ((await probeRealDirUnderParent(sourceDir)) !== "dir") {
       return null;
     }
     const quarantineRoot = this.getStagingQuarantineRootDir();
@@ -4715,7 +5010,10 @@ export class CaptureLibraryStore implements MediaFileResolver {
       await rename(sourceDir, targetDir);
       return targetDir;
     } catch {
-      await writeFile(join(sourceDir, ".recovered-partial"), new Date().toISOString(), "utf8");
+      await writeStagingMarkerSafely(
+        join(sourceDir, ".recovered-partial"),
+        new Date().toISOString(),
+      );
       return sourceDir;
     }
   }

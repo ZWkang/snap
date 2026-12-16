@@ -4573,4 +4573,410 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  it(
+    "closes Round-16 Windows timeline, 1ms redaction, strict trim end, and unconfirmed resume isolation regressions (P1-1, P1-11, P1-12, P2-6)",
+    { skip: !LOCAL_FFMPEG || !LOCAL_FFPROBE },
+    async () => {
+      const workDir = await mkdtemp(join(tmpdir(), "snap-win-r16-"));
+      try {
+        const backend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: LOCAL_FFMPEG!,
+          ffprobePath: LOCAL_FFPROBE!,
+        });
+
+        // 1) Round-16 P1-1: 1ms redacted clip B [1001, 1002) adjacent to clip A [0, 1001)
+        // MUST preserve redaction ownership (drawbox present) and mask frame 30 (no white leak).
+        const white2s = join(workDir, "white-2s.mp4");
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=white:s=160x120:r=30:d=2",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          white2s,
+        ]);
+        const p11Config = {
+          inputPath: white2s,
+          outputPath: join(workDir, "p11-out.mp4"),
+          format: "mp4-original" as const,
+          clips: [
+            { id: "clip-a", sourceStartMs: 0, sourceEndMs: 1_001, speed: 1 as const, mute: false },
+            {
+              id: "clip-b",
+              sourceStartMs: 1_001,
+              sourceEndMs: 1_002,
+              speed: 1 as const,
+              mute: false,
+            },
+          ],
+          effects: [
+            {
+              id: "red-b",
+              kind: "redact" as const,
+              clipId: "clip-b",
+              sourceStartMs: 1_001,
+              sourceEndMs: 1_002,
+              enabled: true,
+              origin: "manual" as const,
+              rect: { x: 0, y: 0, width: 1, height: 1 },
+              mode: "solid" as const,
+              intensity: 12,
+            },
+          ],
+        };
+        const p11Args = buildWindowsTranscodeArgs(p11Config, {
+          width: 160,
+          height: 120,
+          fps: 30,
+          codec: "h264",
+          durationMs: 2_000,
+          hasAudio: false,
+          sizeBytes: 1000,
+        });
+        assert.ok(
+          p11Args.args.some((arg) => arg.includes("drawbox=")),
+          "P1-1: 1ms redacted clip [1001, 1002) MUST NOT be dropped or lose its drawbox mask",
+        );
+        const p11Job = backend.startTranscode(p11Config);
+        await p11Job.done;
+        const p11Gray = execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-i",
+          p11Config.outputPath,
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "gray",
+          "pipe:1",
+        ]);
+        const frameBytes = 160 * 120;
+        const p11Frames = Math.floor(p11Gray.length / frameBytes);
+        assert.ok(p11Frames >= 31, `expected >= 31 decoded frames, got ${p11Frames}`);
+        const frame30Center = p11Gray[30 * frameBytes + 60 * 160 + 80] ?? 255;
+        assert.ok(
+          frame30Center < 40,
+          `P1-1: Frame 30 overlapping 1ms redacted clip MUST be masked dark, got luma=${frame30Center}`,
+        );
+
+        // Orphan redaction whose owner clip is missing/dropped MUST fail closed (throw)
+        assert.throws(
+          () =>
+            buildWindowsTranscodeArgs(
+              {
+                ...p11Config,
+                clips: [
+                  { id: "clip-a", sourceStartMs: 0, sourceEndMs: 1_001, speed: 1, mute: false },
+                ],
+              },
+              {
+                width: 160,
+                height: 120,
+                fps: 30,
+                codec: "h264",
+                durationMs: 2_000,
+                hasAudio: false,
+                sizeBytes: 1000,
+              },
+            ),
+          /隐私遮罩/,
+          "P1-1: Orphan redaction referencing non-existent clip MUST abort export",
+        );
+
+        // 2) Round-16 P1-12 & P2-6: Out-of-bounds clips on faststart-remux MUST throw;
+        // [0, 2) trim MUST NOT expand to 50ms and leak frame 1 (white at 33ms);
+        // 1ms clip accepted, <1ms clip rejected.
+        assert.throws(
+          () =>
+            buildWindowsTranscodeArgs(
+              {
+                inputPath: white2s,
+                outputPath: join(workDir, "oob-remux.mp4"),
+                format: "faststart-remux",
+                clips: [
+                  { id: "oob", sourceStartMs: 2_100, sourceEndMs: 2_400, speed: 1, mute: false },
+                ],
+              },
+              {
+                width: 160,
+                height: 120,
+                fps: 30,
+                codec: "h264",
+                durationMs: 2_000,
+                hasAudio: false,
+                sizeBytes: 1000,
+              },
+            ),
+          /时间线为空/,
+          "P1-12: Out-of-bounds clips [2100, 2400) on 2000ms faststart-remux MUST throw",
+        );
+        assert.doesNotThrow(() =>
+          buildWindowsTranscodeArgs(
+            {
+              inputPath: white2s,
+              outputPath: join(workDir, "one-ms.mp4"),
+              format: "mp4-original",
+              clips: [{ id: "c1", sourceStartMs: 0, sourceEndMs: 1, speed: 1, mute: false }],
+            },
+            {
+              width: 160,
+              height: 120,
+              fps: 30,
+              codec: "h264",
+              durationMs: 1,
+              hasAudio: false,
+              sizeBytes: 1000,
+            },
+          ),
+        );
+        assert.throws(
+          () =>
+            buildWindowsTranscodeArgs(
+              {
+                inputPath: white2s,
+                outputPath: join(workDir, "sub-ms.mp4"),
+                format: "mp4-original",
+                clips: [{ id: "c1", sourceStartMs: 0, sourceEndMs: 0.999, speed: 1, mute: false }],
+              },
+              {
+                width: 160,
+                height: 120,
+                fps: 30,
+                codec: "h264",
+                durationMs: 0.999,
+                hasAudio: false,
+                sizeBytes: 1000,
+              },
+            ),
+          /时间线为空/,
+          "P2-6: Sub-millisecond clip (< 1ms) MUST be rejected",
+        );
+
+        // Two-frame source: frame 0 (t=0ms) black, frame 1 (t=33.3ms) white.
+        // Clip [0, 2) MUST output ONLY black frame(s) and NEVER expand to 50ms to leak white frame 1.
+        const black1f = join(workDir, "f0-black.mp4");
+        const white1f = join(workDir, "f1-white.mp4");
+        const twoFrameSrc = join(workDir, "two-frame.mp4");
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=160x120:r=30:d=0.034",
+          "-frames:v",
+          "1",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          black1f,
+        ]);
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=white:s=160x120:r=30:d=0.034",
+          "-frames:v",
+          "1",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          white1f,
+        ]);
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-i",
+          black1f,
+          "-i",
+          white1f,
+          "-filter_complex",
+          "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+          "-map",
+          "[v]",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          twoFrameSrc,
+        ]);
+        const strict2msOut = join(workDir, "strict-2ms-out.mp4");
+        const strict2msJob = backend.startTranscode({
+          inputPath: twoFrameSrc,
+          outputPath: strict2msOut,
+          format: "mp4-original",
+          clips: [{ id: "c0", sourceStartMs: 0, sourceEndMs: 2, speed: 1, mute: false }],
+        });
+        await strict2msJob.done;
+        const strict2msGray = execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-i",
+          strict2msOut,
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "gray",
+          "pipe:1",
+        ]);
+        const strict2msFrames = Math.floor(strict2msGray.length / frameBytes);
+        assert.ok(strict2msFrames >= 1);
+        for (let f = 0; f < strict2msFrames; f += 1) {
+          const centerLuma = strict2msGray[f * frameBytes + 60 * 160 + 80] ?? 255;
+          assert.ok(
+            centerLuma < 40,
+            `P1-12: Clip [0, 2) MUST NOT expand to 50ms and leak trimmed white frame (frame ${f} luma=${centerLuma})`,
+          );
+        }
+
+        // 3) Round-16 P1-11: Unconfirmed resume part recovery
+        // Generate real 1s black, 1s white, 1s black segments
+        const black1s = join(workDir, "seg-black.mp4");
+        const white1s = join(workDir, "seg-white.mp4");
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=160x120:r=30:d=1",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          black1s,
+        ]);
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=white:s=160x120:r=30:d=1",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          white1s,
+        ]);
+
+        // Case A: Normal isolation (part-001 renamed to unconfirmed-resume-part-001.mp4)
+        // MUST recover ONLY [part-000, part-002] (2000ms, all black) with partial === false!
+        const normalPartsDir = join(workDir, "case-normal", WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(normalPartsDir, { recursive: true });
+        const blackBytes = await readFile(black1s);
+        const whiteBytes = await readFile(white1s);
+        await writeFile(join(normalPartsDir, "part-000.mp4"), blackBytes);
+        await writeFile(join(normalPartsDir, "unconfirmed-resume-part-001.mp4"), whiteBytes);
+        await writeFile(join(normalPartsDir, "part-002.mp4"), blackBytes);
+        await writeFile(
+          join(normalPartsDir, WINDOWS_RECORDING_PARTS_META_FILE),
+          JSON.stringify({
+            expectedSegmentCount: 2,
+            expectedDurationMs: 2_000,
+            confirmedParts: ["part-000.mp4", "part-002.mp4"],
+            unconfirmedParts: ["part-001.mp4"],
+          }),
+          "utf8",
+        );
+        const normalOut = join(workDir, "case-normal", "recovered.mp4");
+        const normalRes = await backend.recoverRecording(
+          normalPartsDir,
+          normalOut,
+          join(workDir, "case-normal", "poster.jpg"),
+        );
+        assert.equal(normalRes.ok, true);
+        assert.equal(normalRes.recovered, true);
+        assert.equal(
+          normalRes.partial,
+          false,
+          "P1-11: Normal isolated unconfirmed resume part MUST NOT trigger false partial: true",
+        );
+        assert.ok(
+          (normalRes.durationMs ?? 0) >= 1_800 && (normalRes.durationMs ?? 0) <= 2_300,
+          `expected ~2000ms recovered duration, got ${normalRes.durationMs}`,
+        );
+
+        // Case B: Rename failed with EBUSY (part-001.mp4 still sits in win-parts/), recorded in unconfirmedParts
+        // MUST exclude part-001.mp4 (0 white frames!) and recover ONLY [part-000, part-002] (~2000ms).
+        const ebusyPartsDir = join(workDir, "case-ebusy", WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(ebusyPartsDir, { recursive: true });
+        await writeFile(join(ebusyPartsDir, "part-000.mp4"), blackBytes);
+        await writeFile(join(ebusyPartsDir, "part-001.mp4"), whiteBytes);
+        await writeFile(join(ebusyPartsDir, "part-002.mp4"), blackBytes);
+        await writeFile(
+          join(ebusyPartsDir, WINDOWS_RECORDING_PARTS_META_FILE),
+          JSON.stringify({
+            expectedSegmentCount: 2,
+            expectedDurationMs: 2_000,
+            confirmedParts: ["part-000.mp4", "part-002.mp4"],
+            unconfirmedParts: ["part-001.mp4"],
+          }),
+          "utf8",
+        );
+        const ebusyOut = join(workDir, "case-ebusy", "recovered.mp4");
+        const ebusyRes = await backend.recoverRecording(
+          ebusyPartsDir,
+          ebusyOut,
+          join(workDir, "case-ebusy", "poster.jpg"),
+        );
+        assert.equal(ebusyRes.ok, true);
+        assert.equal(ebusyRes.recovered, true);
+        assert.ok(
+          (ebusyRes.durationMs ?? 0) >= 1_800 && (ebusyRes.durationMs ?? 0) <= 2_300,
+          `P1-11: EBUSY-unrenamed part-001 MUST NOT leak into recovery (got ${ebusyRes.durationMs}ms)`,
+        );
+        const ebusyGray = execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-i",
+          ebusyOut,
+          "-vf",
+          "fps=2",
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "gray",
+          "pipe:1",
+        ]);
+        const sampledFrames = Math.floor(ebusyGray.length / frameBytes);
+        assert.ok(sampledFrames >= 3);
+        for (let f = 0; f < sampledFrames; f += 1) {
+          const luma = ebusyGray[f * frameBytes + 60 * 160 + 80] ?? 255;
+          assert.ok(
+            luma < 40,
+            `P1-11: Unconfirmed white resume segment leaked into recovered video (sample ${f} luma=${luma})`,
+          );
+        }
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    },
+  );
 });
