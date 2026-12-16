@@ -363,15 +363,19 @@ export class RecordingManager {
   private state: RecordingSessionState = INITIAL_RECORDING_SESSION;
   private activeSession: ActiveHelperSession | null = null;
   private readonly activeStagingIds = new Set<string>();
+  private readonly quarantinedStagingIds = new Set<string>();
   private readonly activeExportJobs = new Map<string, TranscodeJobHandle>();
+  private readonly cancelledExportJobIds = new Set<string>();
   private readonly timelinePreviewCache = new Map<string, VideoTimelinePreview>();
   private readonly timelinePreviewInFlight = new Map<string, Promise<VideoTimelinePreview>>();
   private readonly latestExportedPaths = new Map<string, string>();
+  private bridgedDowngradedWindow: WindowSnapTarget | null = null;
   private beginInFlight = false;
   private selectionInFlight = false;
   private teardownInFlight = false;
   private pendingAbortPromise: Promise<void> | null = null;
   private launchGeneration = 0;
+  private launchingGeneration: number | null = null;
   private disposed = false;
   private quitting = false;
   private retakeInFlight = false;
@@ -707,6 +711,7 @@ export class RecordingManager {
       }
 
       const sessionId = randomUUID();
+      this.bridgedDowngradedWindow = null;
       this.dispatch({
         type: "START_SELECTION",
         sessionId,
@@ -813,6 +818,7 @@ export class RecordingManager {
 
       const downgradedFromWindow: WindowSnapTarget | null =
         !allowWindowTarget && request.windowTarget ? request.windowTarget : null;
+      this.bridgedDowngradedWindow = downgradedFromWindow;
 
       this.dispatch({
         type: "START_SELECTION",
@@ -837,6 +843,7 @@ export class RecordingManager {
         downgradedFromWindow,
       );
       if (!bridged) {
+        this.bridgedDowngradedWindow = null;
         if (this.currentPhase() === "selecting" && this.state.sessionId === request.sessionId) {
           this.dispatch({ type: "DISCARD" });
           this.broadcastState();
@@ -860,6 +867,7 @@ export class RecordingManager {
     if (!restored) {
       return { ok: false, error: "无法恢复原冻屏截屏帧" };
     }
+    this.bridgedDowngradedWindow = null;
     this.dispatch({ type: "REVERT_TO_STILL" });
     this.broadcastState();
     return { ok: true };
@@ -867,6 +875,7 @@ export class RecordingManager {
 
   async cancelSelection(): Promise<void> {
     this.launchGeneration += 1;
+    this.bridgedDowngradedWindow = null;
     if (this.state.phase === "countdown") {
       this.cancelCountdown();
       return;
@@ -879,6 +888,7 @@ export class RecordingManager {
       return;
     }
     await this.testMicStop();
+    this.bridgedDowngradedWindow = null;
     this.host.hideOverlay();
     this.host.releaseBridgedScreenshotFrames();
     this.dispatch({ type: "DISCARD" });
@@ -939,6 +949,7 @@ export class RecordingManager {
     if (this.state.phase !== "arranging") {
       return;
     }
+    this.bridgedDowngradedWindow = null;
     await this.testMicStop();
     this.host.hideHud();
     this.host.releaseBridgedScreenshotFrames();
@@ -1186,7 +1197,21 @@ export class RecordingManager {
       return { ok: false, error: "当前没有进行中的录屏" };
     }
     const session = this.activeSession;
-    if (!session || session.stopping) {
+    if (!session) {
+      if (this.launchingGeneration !== null && this.launchingGeneration === this.launchGeneration) {
+        this.launchGeneration += 1;
+        this.launchingGeneration = null;
+        this.clearActiveRecordingTimers();
+        this.unregisterDynamicShortcuts();
+        this.host.hideBorderWindow();
+        this.host.hideHud();
+        this.dispatch({ type: "DISCARD" });
+        this.broadcastState();
+        return { ok: false, error: "录屏尚未完成启动，已取消录制" };
+      }
+      return { ok: false, error: "录屏正在停止中" };
+    }
+    if (session.stopping) {
       return { ok: false, error: "录屏正在停止中" };
     }
 
@@ -1843,6 +1868,10 @@ export class RecordingManager {
       });
 
       const doneEvent = await job.done;
+      if (cancelled || this.cancelledExportJobIds.has(jobId)) {
+        cancelled = true;
+        throw new Error("导出已取消");
+      }
       let exportedSourcePath = doneEvent.outputPath;
       let renamedToUserSavePath = false;
       if (userSavePath !== null) {
@@ -1852,6 +1881,7 @@ export class RecordingManager {
       }
 
       let recorded: Awaited<ReturnType<typeof this.libraryStore.recordExportedVariant>> = null;
+      let exportWarning: string | undefined;
       if (renamedToUserSavePath) {
         try {
           recorded = await this.libraryStore.recordExportedVariant(
@@ -1864,12 +1894,9 @@ export class RecordingManager {
             },
           );
         } catch (recordError) {
-          this.emitToast({
-            tone: "warning",
-            title: "文件已保存，但更新历史库记录失败",
-            detail:
-              recordError instanceof Error ? recordError.message : "请前往目标目录查看导出文件",
-          });
+          const detail =
+            recordError instanceof Error ? recordError.message : "请前往目标目录查看导出文件";
+          exportWarning = `文件已保存，但更新历史库记录失败：${detail}`;
         }
       } else {
         recorded = await this.libraryStore.recordExportedVariant(
@@ -1898,7 +1925,7 @@ export class RecordingManager {
       }
 
       const finalOutputPath = userSavePath ?? recorded?.exportedPath ?? doneEvent.outputPath;
-      if (finalOutputPath && recorded) {
+      if (finalOutputPath && (recorded || renamedToUserSavePath)) {
         this.latestExportedPaths.set(request.itemId, finalOutputPath);
       }
       let copiedToClipboard: boolean | undefined;
@@ -1939,13 +1966,18 @@ export class RecordingManager {
         byteSize: doneEvent.sizeBytes,
         ...(copiedToClipboard !== undefined ? { copiedToClipboard } : {}),
         ...(clipboardError ? { clipboardError } : {}),
+        ...(exportWarning ? { warning: exportWarning } : {}),
       };
     } catch (error) {
       if (tempOutputPath) {
         await rm(tempOutputPath, { force: true }).catch(() => undefined);
       }
       const message = error instanceof Error ? error.message : "视频导出失败";
-      const isCancelled = cancelled || message.toLowerCase().includes("cancel");
+      const isCancelled =
+        cancelled ||
+        (jobId !== null && this.cancelledExportJobIds.has(jobId)) ||
+        message.toLowerCase().includes("cancel") ||
+        message.includes("取消");
       if (jobId) {
         this.host.broadcastExportProgress({
           jobId,
@@ -1964,6 +1996,7 @@ export class RecordingManager {
       unsub?.();
       if (jobId) {
         this.activeExportJobs.delete(jobId);
+        this.cancelledExportJobIds.delete(jobId);
       }
       this.libraryStore.releaseItemRef(request.itemId);
     }
@@ -1972,6 +2005,7 @@ export class RecordingManager {
   cancelExport(jobId: string): { ok: boolean } {
     const activeJob = this.activeExportJobs.get(jobId);
     if (activeJob) {
+      this.cancelledExportJobIds.add(jobId);
       activeJob.cancel();
       return { ok: true };
     }
@@ -2075,10 +2109,12 @@ export class RecordingManager {
 
       const fps = activeDoc && activeDoc.source.fps > 0 ? activeDoc.source.fps : 30;
       const frameDurationMs = 1000 / fps;
-      // Input-seeking decoders (e.g. FFmpeg `-ss`) may advance to the next frame (up to +1 frame)
-      // whose display interval spans another +1 frame, so widen lead margin to 2 frames fail-closed.
+      // Input-seeking decoders (e.g. FFmpeg `-ss`) may advance to the next frame (+1 frame)
+      // whose display interval spans another +1 frame, while macOS EOF fallback steps back up
+      // to 34ms even at 60fps+, so widen both lead (2 frames) and trail (max(40ms, 1 frame)).
+      const trailMarginMs = Math.max(40, frameDurationMs + 1);
       const initialRedactions = activeDoc
-        ? collectRedactionsForTime(activeDoc, timeMs, frameDurationMs * 2 + 1, frameDurationMs + 1)
+        ? collectRedactionsForTime(activeDoc, timeMs, frameDurationMs * 2 + 1, trailMarginMs)
         : [];
 
       const extracted = await this.backend.extractFrame(
@@ -2108,11 +2144,14 @@ export class RecordingManager {
         pushPending(initialRedactions);
       }
       if (extracted.actualTimeMs !== undefined && activeDoc) {
-        // Also verify against the ACTUAL decoded frame interval `[actualTimeMs, actualTimeMs + frameDurationMs)`
-        // so large VFR gaps can never leak a frame that jumped into a redaction window.
-        pushPending(
-          collectRedactionsForTime(activeDoc, extracted.actualTimeMs, frameDurationMs + 1, 1),
-        );
+        // Also verify against the ACTUAL decoded frame display interval
+        // `[actualTimeMs, actualTimeMs + actualFrameDurationMs)` so both VFR gaps and
+        // long held VFR frames can never leak a redaction starting mid-frame.
+        const actualLeadMs =
+          extracted.actualFrameDurationMs !== undefined && extracted.actualFrameDurationMs > 0
+            ? Math.max(frameDurationMs, extracted.actualFrameDurationMs) + 1
+            : frameDurationMs + 1;
+        pushPending(collectRedactionsForTime(activeDoc, extracted.actualTimeMs, actualLeadMs, 1));
       }
 
       let pngBuffer: Buffer = await readFile(extracted.outputPath);
@@ -2310,7 +2349,8 @@ export class RecordingManager {
   }
 
   async listRecoverableRecordings(): Promise<readonly RecoverableRecordingInfo[]> {
-    return this.libraryStore.listRecoverableStagingDirs(this.activeStagingIds);
+    const excluded = new Set<string>([...this.activeStagingIds, ...this.quarantinedStagingIds]);
+    return this.libraryStore.listRecoverableStagingDirs(excluded);
   }
 
   async recoverRecording(recoverableId: string): Promise<{
@@ -2322,6 +2362,9 @@ export class RecordingManager {
   }> {
     if (this.activeStagingIds.has(recoverableId)) {
       return { ok: false, error: "该录屏会话仍在运行中" };
+    }
+    if (this.quarantinedStagingIds.has(recoverableId)) {
+      return { ok: false, error: "该受损录屏已完成部分恢复，原始素材已隔离保留" };
     }
     if (!this.backend.isAvailable()) {
       return { ok: false, error: this.getBackendUnavailableMessage("录屏恢复组件不可用") };
@@ -2407,8 +2450,13 @@ export class RecordingManager {
         byteSize: res.sizeBytes,
       });
 
+      if (!this.libraryStore.getItem(item.id)) {
+        return { ok: false, error: "恢复后的视频入库校验失败，已保留原始暂存素材" };
+      }
+
       let quarantinedPath: string | null = null;
       if (res.partial) {
+        this.quarantinedStagingIds.add(recoverableId);
         quarantinedPath = await this.libraryStore
           .quarantineStagingSession(recoverableId)
           .catch(() => null);
@@ -2597,6 +2645,12 @@ export class RecordingManager {
       initialRecordingPrefs: prefs,
       lastRecordingSelection: this.state.lastSelection,
       bridgedFromFrozenStill,
+      ...(bridgedFromFrozenStill &&
+      this.bridgedDowngradedWindow &&
+      initialTarget &&
+      initialTarget.displayId === display.id
+        ? { initialDowngradedFromWindow: this.bridgedDowngradedWindow }
+        : {}),
     }));
 
     await this.host.showMotionOverlay(payloads, focusedDisplay.id);
@@ -2711,6 +2765,7 @@ export class RecordingManager {
       return { ok: false, error: "未指定录屏目标" };
     }
 
+    this.bridgedDowngradedWindow = null;
     this.host.hideOverlay();
     this.host.releaseBridgedScreenshotFrames();
 
@@ -2772,34 +2827,36 @@ export class RecordingManager {
       this.host.hideBorderWindow();
     }
     this.host.showHudForRecording(snapshotBeforeStart, targetGlobalRect, workArea, true);
+    this.launchingGeneration = generation;
 
     const excludeWindowIds = this.host.collectExclusionWindowIds(prefs.excludePins);
-    const staging = await this.libraryStore.createStagingSession(sessionId);
-    if (isLaunchCancelled()) {
-      await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
-      this.hideActiveRecordingUiIfUnowned();
-      return { ok: false, error: "录屏已取消" };
-    }
-    this.activeStagingIds.add(staging.stagingId);
-
-    const hidesCursorInRaw = this.backend.getCapabilities?.().hidesCursorInRaw ?? true;
-    const helperConfig: RecordHelperConfig = {
-      sessionId,
-      outputPath: staging.rawVideoPath,
-      posterPath: staging.posterPath,
-      telemetryPath: staging.telemetryPath,
-      hideSystemCursor: hidesCursorInRaw,
-      target: toRecordHelperTarget(effectiveTarget),
-      excludeWindowIds,
-      fps: this.state.fps,
-      captureSystemAudio: this.state.audio.captureSystemAudio,
-      captureMicrophone: this.state.audio.captureMicrophone,
-      microphoneDeviceId: this.state.audio.microphoneDeviceId,
-      maxWidth: RECORDING_LIMITS.maxVideoWidth,
-      maxHeight: RECORDING_LIMITS.maxVideoHeight,
-    };
-
+    let staging: Awaited<ReturnType<typeof this.libraryStore.createStagingSession>> | null = null;
     try {
+      staging = await this.libraryStore.createStagingSession(sessionId);
+      if (isLaunchCancelled()) {
+        await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
+        this.hideActiveRecordingUiIfUnowned();
+        return { ok: false, error: "录屏已取消" };
+      }
+      this.activeStagingIds.add(staging.stagingId);
+
+      const hidesCursorInRaw = this.backend.getCapabilities?.().hidesCursorInRaw ?? true;
+      const helperConfig: RecordHelperConfig = {
+        sessionId,
+        outputPath: staging.rawVideoPath,
+        posterPath: staging.posterPath,
+        telemetryPath: staging.telemetryPath,
+        hideSystemCursor: hidesCursorInRaw,
+        target: toRecordHelperTarget(effectiveTarget),
+        excludeWindowIds,
+        fps: this.state.fps,
+        captureSystemAudio: this.state.audio.captureSystemAudio,
+        captureMicrophone: this.state.audio.captureMicrophone,
+        microphoneDeviceId: this.state.audio.microphoneDeviceId,
+        maxWidth: RECORDING_LIMITS.maxVideoWidth,
+        maxHeight: RECORDING_LIMITS.maxVideoHeight,
+      };
+
       const handle = await this.backend.startRecording(helperConfig);
       if (isLaunchCancelled()) {
         try {
@@ -2849,8 +2906,10 @@ export class RecordingManager {
       this.broadcastState();
       return { ok: true };
     } catch (error) {
-      this.activeStagingIds.delete(staging.stagingId);
-      await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
+      if (staging) {
+        this.activeStagingIds.delete(staging.stagingId);
+        await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
+      }
       this.hideActiveRecordingUiIfUnowned();
       if (isLaunchCancelled()) {
         return { ok: false, error: "录屏已取消" };
@@ -2864,6 +2923,10 @@ export class RecordingManager {
         detail: message,
       });
       return { ok: false, error: message };
+    } finally {
+      if (this.launchingGeneration === generation) {
+        this.launchingGeneration = null;
+      }
     }
   }
 

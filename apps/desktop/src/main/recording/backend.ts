@@ -200,6 +200,7 @@ export interface ExtractFrameHelperResult {
   readonly width: number;
   readonly height: number;
   readonly actualTimeMs?: number;
+  readonly actualFrameDurationMs?: number;
   readonly redactionsApplied?: boolean;
   readonly error?: string;
 }

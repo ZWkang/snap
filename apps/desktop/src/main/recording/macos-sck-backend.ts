@@ -835,6 +835,9 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       outputPath: typeof raw.outputPath === "string" ? raw.outputPath : outputPngPath,
       width: isFiniteNumber(raw.width) ? raw.width : 0,
       height: isFiniteNumber(raw.height) ? raw.height : 0,
+      ...(isFiniteNumber(raw.actualTimeMs) && raw.actualTimeMs >= 0
+        ? { actualTimeMs: Math.round(raw.actualTimeMs) }
+        : {}),
       ...(typeof raw.error === "string" ? { error: raw.error } : {}),
     };
   }

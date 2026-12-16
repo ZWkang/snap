@@ -1310,7 +1310,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     };
 
     this.items.set(id, summary);
-    await this.pruneRetention();
+    await this.pruneRetention(new Set([id]));
     await this.persistIndex();
     return summary;
   }
@@ -1980,6 +1980,9 @@ export class CaptureLibraryStore implements MediaFileResolver {
       if (activeStagingIds?.has(entry)) continue;
 
       const stagingDir = join(stagingRoot, entry);
+      if (await pathExists(join(stagingDir, ".recovered-partial"))) {
+        continue;
+      }
       const rawPath = join(stagingDir, "raw.mp4");
       let matched = false;
       try {
@@ -2055,6 +2058,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
   /**
    * Moves a partially recovered staging directory out of `.staging/` into `.staging-quarantine/`
    * so damaged raw segments stay preserved on disk without re-appearing in the recovery list.
+   * Falls back to placing a `.recovered-partial` marker in-place if the directory cannot be moved.
    */
   async quarantineStagingSession(stagingId: string): Promise<string | null> {
     if (!isSafeItemId(stagingId)) return null;
@@ -2063,25 +2067,31 @@ export class CaptureLibraryStore implements MediaFileResolver {
       return null;
     }
     const quarantineRoot = this.getStagingQuarantineRootDir();
-    await mkdir(quarantineRoot, { recursive: true });
-    let targetDir = join(quarantineRoot, stagingId);
-    if (await pathExists(targetDir)) {
-      targetDir = join(quarantineRoot, `${stagingId}-${Date.now()}`);
+    try {
+      await mkdir(quarantineRoot, { recursive: true });
+      let targetDir = join(quarantineRoot, stagingId);
+      if (await pathExists(targetDir)) {
+        targetDir = join(quarantineRoot, `${stagingId}-${Date.now()}`);
+      }
+      await rename(sourceDir, targetDir);
+      return targetDir;
+    } catch {
+      await writeFile(join(sourceDir, ".recovered-partial"), new Date().toISOString(), "utf8");
+      return sourceDir;
     }
-    await rename(sourceDir, targetDir);
-    return targetDir;
   }
 
-  private async pruneRetention(): Promise<boolean> {
-    const imagePruned = await this.pruneImagePool();
+  private async pruneRetention(protectedItemIds?: ReadonlySet<string>): Promise<boolean> {
+    const imagePruned = await this.pruneImagePool(protectedItemIds);
     const recordingPruned = await this.pruneRecordingPool(
       this.recordingMaxAgeMs,
       this.recordingMaxBytes,
+      protectedItemIds,
     );
     return imagePruned || recordingPruned.removedCount > 0;
   }
 
-  private async pruneImagePool(): Promise<boolean> {
+  private async pruneImagePool(protectedItemIds?: ReadonlySet<string>): Promise<boolean> {
     const images = Array.from(this.items.values())
       .filter((item) => !isVideoAsset(item))
       .toSorted(compareItemsNewestFirst);
@@ -2089,7 +2099,9 @@ export class CaptureLibraryStore implements MediaFileResolver {
     const toRemove = new Set<string>();
 
     for (const item of images) {
-      if (item.starred || this.getItemRefCount(item.id) > 0) continue;
+      if (item.starred || this.getItemRefCount(item.id) > 0 || protectedItemIds?.has(item.id)) {
+        continue;
+      }
       const createdMs = Date.parse(item.createdAt);
       if (Number.isFinite(createdMs) && createdMs < cutoffMs) {
         toRemove.add(item.id);
@@ -2100,7 +2112,13 @@ export class CaptureLibraryStore implements MediaFileResolver {
     if (remainingCount > this.maxItems) {
       for (let i = images.length - 1; i >= 0 && remainingCount > this.maxItems; i -= 1) {
         const item = images[i];
-        if (!item || item.starred || this.getItemRefCount(item.id) > 0 || toRemove.has(item.id)) {
+        if (
+          !item ||
+          item.starred ||
+          this.getItemRefCount(item.id) > 0 ||
+          protectedItemIds?.has(item.id) ||
+          toRemove.has(item.id)
+        ) {
           continue;
         }
         toRemove.add(item.id);
@@ -2119,6 +2137,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
   private async pruneRecordingPool(
     maxAgeMs: number,
     targetBytes: number,
+    protectedItemIds?: ReadonlySet<string>,
   ): Promise<PruneRecordingsResult> {
     const nonStarredRecordings = Array.from(this.items.values())
       .filter((item) => isVideoAsset(item) && !item.starred)
@@ -2130,7 +2149,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
 
     // 1) Age-based expiration for non-starred unlocked recordings
     for (const item of nonStarredRecordings) {
-      if (this.getItemRefCount(item.id) > 0) continue;
+      if (this.getItemRefCount(item.id) > 0 || protectedItemIds?.has(item.id)) continue;
       const createdMs = Date.parse(item.createdAt);
       if (Number.isFinite(createdMs) && createdMs < cutoffMs) {
         toRemove.add(item.id);
@@ -2149,7 +2168,13 @@ export class CaptureLibraryStore implements MediaFileResolver {
     if (remainingBytes > targetBytes) {
       for (const item of nonStarredRecordings) {
         if (remainingBytes <= targetBytes) break;
-        if (toRemove.has(item.id) || this.getItemRefCount(item.id) > 0) continue;
+        if (
+          toRemove.has(item.id) ||
+          this.getItemRefCount(item.id) > 0 ||
+          protectedItemIds?.has(item.id)
+        ) {
+          continue;
+        }
         toRemove.add(item.id);
         const itemSize = Math.max(0, item.byteSize);
         remainingBytes = Math.max(0, remainingBytes - itemSize);

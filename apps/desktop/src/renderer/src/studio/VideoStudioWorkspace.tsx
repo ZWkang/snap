@@ -871,7 +871,11 @@ export function VideoStudioWorkspace({
             toast.success("已合成特效并复制文件到剪贴板");
           }
         } else if (res.outputPath) {
-          toast.success("已导出成片文件");
+          if (res.warning) {
+            toast.warning(res.warning, { duration: 6000 });
+          } else {
+            toast.success("已导出成片文件");
+          }
         }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : "视频导出失败");

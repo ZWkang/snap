@@ -81,6 +81,7 @@ import { installMediaProtocol, registerMediaSchemePrivileges, SessionFrameStore 
 import { RecordingBorderWindow } from "./recording/border-window";
 import { applyRedactionsToBgraBitmap } from "./recording/image-redaction";
 import { createRecordingBackend } from "./recording/create-backend";
+import { resolveWindowsTargetLogicalRect } from "./recording/windows-ffmpeg-backend";
 import { RecordingHudWindow } from "./recording/hud-window";
 import {
   RecordingManager,
@@ -154,15 +155,10 @@ const recordingBackend = createRecordingBackend(process.platform, {
     if (!display) {
       return null;
     }
-    const logicalRect: Rect =
-      target.kind === "region"
-        ? {
-            x: display.bounds.x + target.localRect.x,
-            y: display.bounds.y + target.localRect.y,
-            width: target.localRect.width,
-            height: target.localRect.height,
-          }
-        : display.bounds;
+    const logicalRect = resolveWindowsTargetLogicalRect(target, display.bounds);
+    if (!logicalRect) {
+      return null;
+    }
     try {
       const physical = screen.dipToScreenRect(null, {
         x: Math.round(logicalRect.x),

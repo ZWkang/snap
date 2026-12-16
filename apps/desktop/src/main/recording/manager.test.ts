@@ -15,6 +15,7 @@ import {
   type BridgeFromScreenshotRequest,
   type CaptureItemSummary,
   type NativeRecordingPermissions,
+  type OverlayPreparePayload,
   type PreviewChipPayload,
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
@@ -2638,11 +2639,245 @@ describe("RecordingManager full lifecycle & guards", () => {
         });
         assert.equal(savedDespiteIndexErr.ok, true);
         assert.equal(savedDespiteIndexErr.outputPath, saveAsPath);
+        assert.ok(savedDespiteIndexErr.warning?.includes("更新历史库记录失败"));
         assert.equal(await readFile(saveAsPath, "utf8"), "NEW-EXPORTED-MP4");
-        assert.ok(hostCtx.toasts.some((t) => t.title.includes("更新历史库记录失败")));
+        // P0-1: latestExportedPaths MUST point to the newly saved file so dragging never shares an older unredacted export!
+        assert.equal(manager.getLatestExportedPath(videoId), saveAsPath);
       } finally {
         store.recordExportedVariant = origRecord;
       }
+
+      // 5) P1-7 cancel race: cancelExport called while job.done resolves must NOT overwrite userSavePath
+      const raceTargetPath = join(workDir, "race-protected.mp4");
+      await writeFile(raceTargetPath, "UNTOUCHED-ORIGINAL", "utf8");
+      hostCtx.host.showSaveVideoDialog = async () => raceTargetPath;
+      let finishJob!: () => void;
+      let notifyJobStarted!: () => void;
+      const jobStarted = new Promise<void>((resolve) => {
+        notifyJobStarted = resolve;
+      });
+      backend.startTranscode = (config, jobId = "race-job") => {
+        notifyJobStarted();
+        return {
+          jobId,
+          onEvent() {
+            return () => undefined;
+          },
+          cancel() {},
+          done: (async () => {
+            await new Promise<void>((resolve) => {
+              finishJob = resolve;
+            });
+            await writeFile(config.outputPath, "SHOULD-NOT-OVERWRITE");
+            return {
+              type: "done",
+              outputPath: config.outputPath,
+              posterPath: null,
+              durationMs: 2_000,
+              width: 640,
+              height: 360,
+              sizeBytes: 20,
+              format: config.format,
+            };
+          })(),
+        };
+      };
+      const raceExportP = manager.exportVideo({
+        itemId: videoId,
+        preset: "mp4-original",
+        mode: "save",
+        jobId: "save-cancel-race-1",
+      });
+      await jobStarted;
+      assert.equal(manager.cancelExport("save-cancel-race-1").ok, true);
+      finishJob();
+      const raceRes = await raceExportP;
+      assert.equal(raceRes.ok, false);
+      assert.equal(raceRes.cancelled, true);
+      assert.equal(await readFile(raceTargetPath, "utf8"), "UNTOUCHED-ORIGINAL");
+
+      // 6) P1-6 VFR held frame (`actualFrameDurationMs=520`) + macOS 60fps EOF 34ms step-back (`2000->1966`)
+      const docVfrEof = {
+        ...docWithRedact,
+        source: { ...docWithRedact.source, fps: 60 },
+        effects: [
+          {
+            ...redactBlock,
+            id: "r-hold-1100",
+            sourceStartMs: 1100,
+            sourceEndMs: 1975,
+          },
+        ],
+      };
+      await store.saveVideoDocument(videoId, docVfrEof);
+      imageRedactionCalls.length = 0;
+      backend.extractFrame = async (_vp, _ms, outPng) => {
+        await writeFile(outPng, Buffer.from("FAKEPNG"));
+        return {
+          ok: true,
+          outputPath: outPng,
+          width: 640,
+          height: 360,
+          actualTimeMs: 1000,
+          actualFrameDurationMs: 520,
+          redactionsApplied: true,
+        };
+      };
+      // Request 979ms (before 1100ms - 2*16.7ms), lands on 1000ms held 520ms -> must post-redact r-hold-1100!
+      const holdFrame = await manager.extractVideoFrame(videoId, 979, { action: "copy" });
+      assert.equal(holdFrame.ok, true);
+      assert.equal(imageRedactionCalls.length, 1);
+      assert.equal(imageRedactionCalls[0]?.[0]?.id, "r-hold-1100");
+
+      // macOS 60fps EOF step-back without actualTimeMs: request 2000ms, redact ends at 1975ms -> trailMargin >= 40ms catches it!
+      imageRedactionCalls.length = 0;
+      backend.extractFrame = async (_vp, _ms, outPng) => {
+        await writeFile(outPng, Buffer.from("FAKEPNG"));
+        return { ok: true, outputPath: outPng, width: 640, height: 360 };
+      };
+      const eofFrame = await manager.extractVideoFrame(videoId, 2000, { action: "copy" });
+      assert.equal(eofFrame.ok, true);
+      assert.equal(imageRedactionCalls.length, 1);
+      assert.equal(imageRedactionCalls[0]?.[0]?.id, "r-hold-1100");
+
+      // 7) P0-3 >2GiB complete recovery must NOT be immediately evicted by retention prune
+      const tightStore = new CaptureLibraryStore({
+        baseDir: join(workDir, "tight-quota"),
+        now: () => clock.nowMs,
+        recordingMaxBytes: 512,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await tightStore.init();
+      const tightManager = new RecordingManager({
+        backend,
+        libraryStore: tightStore,
+        preferencesStore: prefs,
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      const bigStaging = await tightStore.createStagingSession("big-recover-1");
+      await writeFile(bigStaging.rawVideoPath, Buffer.alloc(1024, 0x55));
+      backend.recoverRecording = async (_d, outP, posP) => {
+        await writeFile(outP, Buffer.alloc(1024, 0x55));
+        await writeFile(posP, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        return {
+          ok: true,
+          recovered: true,
+          partial: false,
+          hasAudio: false,
+          fps: 30,
+          codec: "h264",
+          durationMs: 2_000,
+          width: 640,
+          height: 360,
+          sizeBytes: 1024,
+        };
+      };
+      const bigRes = await tightManager.recoverRecording(bigStaging.stagingId);
+      assert.equal(bigRes.ok, true);
+      assert.ok(bigRes.item);
+      assert.ok(
+        tightStore.getItem(bigRes.item.id),
+        "Recovered >quota video must NOT be self-evicted",
+      );
+
+      // 8) P1-B: Quarantine failure must STILL prevent duplicate recovery
+      const failQuarStaging = await store.createStagingSession("quar-fail-1");
+      await writeFile(failQuarStaging.rawVideoPath, Buffer.alloc(256, 0x11));
+      backend.recoverRecording = async (_d, outP, posP) => {
+        await writeFile(outP, Buffer.alloc(256, 0x11));
+        await writeFile(posP, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        return {
+          ok: true,
+          recovered: true,
+          partial: true,
+          durationMs: 1_000,
+          width: 640,
+          height: 360,
+          sizeBytes: 256,
+        };
+      };
+      const origQuarantine = store.quarantineStagingSession.bind(store);
+      store.quarantineStagingSession = async () => {
+        throw new Error("EBUSY");
+      };
+      try {
+        const q1 = await manager.recoverRecording(failQuarStaging.stagingId);
+        assert.equal(q1.ok, true);
+        assert.equal(q1.partial, true);
+        assert.equal(
+          (await manager.listRecoverableRecordings()).some(
+            (r) => r.id === failQuarStaging.stagingId,
+          ),
+          false,
+        );
+        const q2 = await manager.recoverRecording(failQuarStaging.stagingId);
+        assert.equal(q2.ok, false);
+      } finally {
+        store.quarantineStagingSession = origQuarantine;
+      }
+
+      // 9) P2-1: Arranging -> resumeFromArranging preserves initialDowngradedFromWindow warning
+      const shownPayloads: Array<readonly OverlayPreparePayload[]> = [];
+      hostCtx.host.showMotionOverlay = async (payloads) => {
+        shownPayloads.push(payloads);
+        hostCtx.overlayVisible = true;
+      };
+      await manager.bridgeFromScreenshot({
+        sessionId: "bridge-arrange-win",
+        displayId: 1,
+        selection: windowTarget.bounds,
+        scaleFactor: 1,
+        windowTarget,
+      });
+      await manager.enterArranging({
+        kind: "region",
+        displayId: 1,
+        localRect: windowTarget.bounds,
+        scaleFactor: 1,
+      });
+      await manager.resumeFromArranging();
+      assert.deepEqual(shownPayloads.at(-1)?.[0]?.initialDowngradedFromWindow, windowTarget);
+      await manager.discard(true);
+
+      // 10) P1-E: Stop clicked during startup before startRecording resolves cancels launch cleanly
+      let resolveDelayedStart!: (handle: RecordingSessionHandle) => void;
+      let notifyStartCalled!: () => void;
+      const startCalled = new Promise<void>((resolve) => {
+        notifyStartCalled = resolve;
+      });
+      const delayedHandleBox: { current: MockRecordingSessionHandle | null } = { current: null };
+      backend.startRecording = async (config) => {
+        delayedHandleBox.current = new MockRecordingSessionHandle(config);
+        notifyStartCalled();
+        return new Promise<RecordingSessionHandle>((resolve) => {
+          resolveDelayedStart = resolve;
+        });
+      };
+      await manager.startSelection();
+      const beginP = manager.begin({
+        sessionId: manager.getStateSnapshot().sessionId ?? undefined,
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 20, y: 20, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      await startCalled;
+      const earlyStop = await manager.stop();
+      assert.equal(earlyStop.ok, false);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.ok(delayedHandleBox.current);
+      resolveDelayedStart(delayedHandleBox.current);
+      await beginP;
+      assert.equal(delayedHandleBox.current.killed, true);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

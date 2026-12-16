@@ -97,11 +97,49 @@ export interface ProbedMediaInfo {
 }
 
 const LOOPBACK_DEVICE_PATTERN =
-  /stereo mix|立体声混音|loopback|what\s+(?:u|you)\s+hear|wave[\s-]*out\s+mix|cable(?:-[a-z0-9]+)?\s+output|vb-audio|virtual\s+audio\s+cable|voicemeeter/i;
+  /stereo\s*mix|立体声混音|ステレオ\s*ミキサー|mixage\s*st[eé]r[eé]o|mezcla\s*est[eé]reo|loopback|what\s*(?:u|you)\s+hear|wave[\s-]*out\s*mix|cable(?:-[a-z0-9]+)?\s+output|vb-audio|virtual\s+audio\s+cable|voicemeeter/i;
 const BUILTIN_DEVICE_PATTERN = /microphone array|麦克风阵列|realtek|integrated|internal|built-in/i;
 
 export function isLoopbackAudioDevice(device: Pick<AudioDeviceInfo, "name">): boolean {
   return LOOPBACK_DEVICE_PATTERN.test(device.name);
+}
+
+/**
+ * Resolves a Windows recording target into a global logical rectangle while ensuring
+ * region selections still stay strictly within their target display bounds (preventing
+ * cross-monitor capture bleed after display resolution or arrangement changes).
+ */
+export function resolveWindowsTargetLogicalRect(
+  target: RecordHelperTarget,
+  displayBounds: Rect,
+): Rect | null {
+  if (target.kind === "window") {
+    return null;
+  }
+  if (target.kind === "fullscreen") {
+    return displayBounds;
+  }
+  const { x, y, width, height } = target.localRect;
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width < RECORDING_LIMITS.minDimensionPx ||
+    height < RECORDING_LIMITS.minDimensionPx ||
+    x < -1 ||
+    y < -1 ||
+    x + width > displayBounds.width + 1 ||
+    y + height > displayBounds.height + 1
+  ) {
+    return null;
+  }
+  return {
+    x: displayBounds.x + x,
+    y: displayBounds.y + y,
+    width,
+    height,
+  };
 }
 
 /**
@@ -744,9 +782,24 @@ export function buildWindowsTranscodeArgs(
 
   const clips = resolveEffectiveClips(config, source.durationMs);
   const includeAudio = source.hasAudio && !config.muteAudio && config.format !== "gif-compact";
+  const hasActiveRedactions = (config.effects ?? []).some(
+    (effect) => effect.enabled && effect.kind === "redact",
+  );
+  // Normalize VFR streams to constant frame rate before trimming/redacting so long held
+  // VFR frames (e.g. a 500ms static screen frame spanning a redaction start) can never leak.
+  const redactionFps = Math.max(30, Math.min(60, Math.round(source.fps > 0 ? source.fps : 30)));
 
   const filterParts: string[] = [];
   const concatInputs: string[] = [];
+
+  if (hasActiveRedactions) {
+    if (clips.length === 1) {
+      filterParts.push(`[0:v]fps=${redactionFps}[vnorm0]`);
+    } else {
+      const splitLabels = clips.map((_, idx) => `[vnorm${idx}]`).join("");
+      filterParts.push(`[0:v]fps=${redactionFps},split=${clips.length}${splitLabels}`);
+    }
+  }
 
   // shortcut: Windows ffmpeg transcode renders timeline clips, backdrop padding, per-clip redactions, PR budget & GIF palette;
   // GPU vector callout / spring auto-zoom / click-ripple compositing (matching Swift VideoEffectsCompositor) is deferred to Phase 2.
@@ -759,6 +812,7 @@ export function buildWindowsTranscodeArgs(
     const clipOutputSec = (endSec - startSec) / speed;
     totalOutputSec += clipOutputSec;
 
+    const clipVideoInput = hasActiveRedactions ? `vnorm${i}` : "0:v";
     const clipRedactions = buildClipRedactionFilters(
       `vtrim${i}`,
       clip,
@@ -767,7 +821,7 @@ export function buildWindowsTranscodeArgs(
       config.effects ?? [],
       source.width,
       source.height,
-      source.fps,
+      hasActiveRedactions ? redactionFps : source.fps,
     );
 
     const postTrimOps = [`setpts=(PTS-STARTPTS)/${speed.toFixed(4)}`];
@@ -777,13 +831,13 @@ export function buildWindowsTranscodeArgs(
 
     if (clipRedactions.filters.length > 0) {
       filterParts.push(
-        `[0:v]trim=start=${startSec.toFixed(3)}:end=${endSec.toFixed(3)}[vtrim${i}]`,
+        `[${clipVideoInput}]trim=start=${startSec.toFixed(3)}:end=${endSec.toFixed(3)}[vtrim${i}]`,
       );
       filterParts.push(...clipRedactions.filters);
       filterParts.push(`[${clipRedactions.outLabel}]${postTrimOps.join(",")}[v${i}]`);
     } else {
       filterParts.push(
-        `[0:v]trim=start=${startSec.toFixed(3)}:end=${endSec.toFixed(3)},${postTrimOps.join(",")}[v${i}]`,
+        `[${clipVideoInput}]trim=start=${startSec.toFixed(3)}:end=${endSec.toFixed(3)},${postTrimOps.join(",")}[v${i}]`,
       );
     }
     concatInputs.push(`[v${i}]`);
@@ -988,27 +1042,67 @@ function escapeConcatPath(filePath: string): string {
   return filePath.replace(/\\/g, "/").replace(/'/g, "'\\''");
 }
 
-async function listNonEmptyWinPartFiles(partsDir: string): Promise<string[]> {
+function computeDecodeTimeoutMs(expectedDurationMs?: number): number {
+  const extraMs =
+    expectedDurationMs && expectedDurationMs > 0 ? Math.round(expectedDurationMs * 0.25) : 0;
+  return Math.max(RECOVER_TIMEOUT_MS, Math.min(30 * 60_000, RECOVER_TIMEOUT_MS + extraMs));
+}
+
+function computePacketProbeTimeoutMs(sizeBytes: number): number {
+  const extraMs = Math.round((Math.max(0, sizeBytes) / (2 * 1024 * 1024)) * 1_000);
+  return Math.max(60_000, Math.min(5 * 60_000, 30_000 + extraMs));
+}
+
+async function scanWinPartFiles(partsDir: string): Promise<{
+  readonly files: string[];
+  readonly hasMissingOrEmptySegments: boolean;
+}> {
   let entries: string[];
   try {
     entries = await readdir(partsDir);
   } catch {
-    return [];
+    return { files: [], hasMissingOrEmptySegments: false };
   }
-  const matched = entries.filter((name) => /^part-\d+\.mp4$/i.test(name)).toSorted();
-  const valid: string[] = [];
-  for (const name of matched) {
-    const fullPath = join(partsDir, name);
+  const parsedParts: Array<{ readonly index: number; readonly name: string }> = [];
+  for (const name of entries) {
+    const match = /^part-(\d+)\.mp4$/i.exec(name);
+    if (!match?.[1]) continue;
+    const index = Number.parseInt(match[1], 10);
+    if (Number.isFinite(index) && index >= 0) {
+      parsedParts.push({ index, name });
+    }
+  }
+  parsedParts.sort((a, b) => a.index - b.index || a.name.localeCompare(b.name));
+
+  const valid: Array<{ readonly index: number; readonly path: string }> = [];
+  let hasMissingOrEmptySegments = false;
+
+  for (const entry of parsedParts) {
+    const fullPath = join(partsDir, entry.name);
     try {
       const st = await stat(fullPath);
       if (st.isFile() && st.size > 0) {
-        valid.push(fullPath);
+        valid.push({ index: entry.index, path: fullPath });
+      } else {
+        hasMissingOrEmptySegments = true;
       }
     } catch {
-      // Skip unreadable segment
+      hasMissingOrEmptySegments = true;
     }
   }
-  return valid;
+
+  // Detect missing segment gaps (e.g. part-000.mp4 + part-002.mp4 missing part-001.mp4, or missing part-000.mp4)
+  for (let i = 0; i < valid.length; i += 1) {
+    if (valid[i]!.index !== i) {
+      hasMissingOrEmptySegments = true;
+      break;
+    }
+  }
+
+  return {
+    files: valid.map((entry) => entry.path),
+    hasMissingOrEmptySegments,
+  };
 }
 
 export class WindowsFfmpegRecordingBackend implements RecordingBackend {
@@ -1167,7 +1261,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     const { stdout, stderr, exitCode } = await this.execCommand(
       ffprobePath,
       probeArgs,
-      QUICK_TIMEOUT_MS,
+      options?.countPackets ? computePacketProbeTimeoutMs(sizeBytes) : QUICK_TIMEOUT_MS,
     );
     if (exitCode !== 0 || stdout.trim().length === 0) {
       throw new Error(stderr.trim() || `ffprobe 解析媒体信息失败 (code=${exitCode})`);
@@ -1236,7 +1330,11 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     };
   }
 
-  private async verifyMediaDecode(ffmpegPath: string, mediaPath: string): Promise<void> {
+  private async verifyMediaDecode(
+    ffmpegPath: string,
+    mediaPath: string,
+    expectedDurationMs?: number,
+  ): Promise<void> {
     const res = await this.execCommand(
       ffmpegPath,
       [
@@ -1254,7 +1352,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         "null",
         "-",
       ],
-      RECOVER_TIMEOUT_MS,
+      computeDecodeTimeoutMs(expectedDurationMs),
     );
     if (res.exitCode !== 0) {
       throw new Error(res.stderr.trim() || `视频流解码校验失败 (code=${res.exitCode})`);
@@ -1342,7 +1440,9 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       } else if (!loopback) {
         startupAudioWarnings.push({
           code: "system_audio_unavailable",
-          message: "未检测到 Windows 系统声音回环设备（如 Stereo Mix），本次仅录制画面",
+          message: hasMicAudio
+            ? "未检测到 Windows 系统声音回环设备（如 Stereo Mix），本次将仅录制画面与麦克风声音"
+            : "未检测到 Windows 系统声音回环设备（如 Stereo Mix），本次仅录制画面",
         });
       }
     }
@@ -1380,6 +1480,8 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     let startedEmitted = false;
     let activeStopPromise: Promise<void> | null = null;
     let finalizePromise: Promise<void> | null = null;
+    let hadSegmentStopError = false;
+    let segmentStopErrorDetail = "";
     let transitionChain: Promise<void> = Promise.resolve();
     let resolvedWidth = Math.max(
       RECORDING_LIMITS.minDimensionPx,
@@ -1579,11 +1681,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           if (parsed.totalSizeBytes !== undefined) {
             totalBytesApprox = parsed.totalSizeBytes;
           }
-          if (
-            parsed.outTimeMs !== undefined ||
-            parsed.frame !== undefined ||
-            parsed.progress === "continue"
-          ) {
+          const hasRealCaptureProgress =
+            (parsed.frame !== undefined && parsed.frame > 0) ||
+            (parsed.outTimeMs !== undefined && parsed.outTimeMs > 0);
+          if (hasRealCaptureProgress) {
             confirmSegmentStarted();
           }
           if (parsed.progress === "continue") {
@@ -1675,13 +1776,27 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             await new Promise<void>((resolveStop) => {
               let settled = false;
               let escalationTimer: ReturnType<typeof setTimeout> | null = null;
-              const finish = (): void => {
+              const finish = (
+                code: number | null,
+                signal: NodeJS.Signals | null,
+                forceKilled = false,
+              ): void => {
                 if (settled) return;
                 settled = true;
                 clearTimeout(killTimer);
                 if (escalationTimer) {
                   clearTimeout(escalationTimer);
                   escalationTimer = null;
+                }
+                if (
+                  forceKilled ||
+                  (code !== null && code !== 0) ||
+                  (signal !== null && signal !== "SIGINT")
+                ) {
+                  hadSegmentStopError = true;
+                  segmentStopErrorDetail = forceKilled
+                    ? "录屏分段封尾超时被强制中止，已保留全部原始分段供恢复"
+                    : `录屏分段封尾异常退出 (code=${code ?? -1}, signal=${signal ?? "none"})，已保留全部原始分段供恢复`;
                 }
                 resolveStop();
               };
@@ -1691,11 +1806,11 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                 } catch {
                   // Ignore kill failure
                 }
-                escalationTimer = setTimeout(finish, 500);
+                escalationTimer = setTimeout(() => finish(null, "SIGKILL", true), 500);
               }, GRACEFUL_STOP_TIMEOUT_MS);
 
-              child.once("close", () => finish());
-              child.once("error", () => finish());
+              child.once("close", (code, signal) => finish(code, signal, false));
+              child.once("error", () => finish(1, null, false));
 
               const stdin = child.stdin;
               if (stdin && !stdin.destroyed && !stdin.writableEnded) {
@@ -1713,17 +1828,23 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   try {
                     child.kill("SIGINT");
                   } catch {
-                    finish();
+                    finish(1, null, false);
                   }
                 }
               } else {
                 try {
                   child.kill("SIGINT");
                 } catch {
-                  finish();
+                  finish(1, null, false);
                 }
               }
             });
+          } else if (
+            (child.exitCode !== null && child.exitCode !== 0) ||
+            (child.signalCode !== null && child.signalCode !== "SIGINT")
+          ) {
+            hadSegmentStopError = true;
+            segmentStopErrorDetail = `录屏分段异常退出 (code=${child.exitCode ?? -1}, signal=${child.signalCode ?? "none"})，已保留全部原始分段供恢复`;
           }
         } finally {
           stoppingSegment = false;
@@ -1785,6 +1906,16 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           return;
         }
 
+        if (hadSegmentStopError) {
+          emit({
+            type: "error",
+            code: "segment_incomplete",
+            message: segmentStopErrorDetail || "录屏分段未正常封尾，已保留全部原始分段供恢复",
+          });
+          resolveExitOnce({ code: 1, signal: null });
+          return;
+        }
+
         const verifiedParts: string[] = [];
         let expectedTotalDurationMs = 0;
         let expectedTotalVideoPackets = 0;
@@ -1812,7 +1943,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           }
           try {
             const partInfo = await this.probeMedia(p, { countPackets: true });
-            await this.verifyMediaDecode(ffmpegPath, p);
+            await this.verifyMediaDecode(ffmpegPath, p, partInfo.durationMs);
             expectedTotalDurationMs += partInfo.durationMs;
             if (partInfo.videoPackets !== undefined) {
               expectedTotalVideoPackets += partInfo.videoPackets;
@@ -1840,6 +1971,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             readonly stderr: string;
             readonly exitCode: number;
           };
+          const muxTimeoutMs = computeDecodeTimeoutMs(expectedTotalDurationMs);
           if (verifiedParts.length === 1) {
             muxRes = await this.execCommand(
               ffmpegPath,
@@ -1857,7 +1989,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                 "+faststart",
                 tempFinalPath,
               ],
-              RECOVER_TIMEOUT_MS,
+              muxTimeoutMs,
             );
           } else {
             const concatListPath = join(partsDir, "concat.txt");
@@ -1885,7 +2017,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                 "+faststart",
                 tempFinalPath,
               ],
-              RECOVER_TIMEOUT_MS,
+              muxTimeoutMs,
             );
           }
 
@@ -1906,7 +2038,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           }
 
           const probed = await this.probeMedia(tempFinalPath, { countPackets: true });
-          await this.verifyMediaDecode(ffmpegPath, tempFinalPath);
+          await this.verifyMediaDecode(ffmpegPath, tempFinalPath, probed.durationMs);
 
           const durationShortened =
             verifiedParts.length > 1 &&
@@ -2222,8 +2354,21 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
 
         await rename(workingOutputPath, config.outputPath);
 
+        if (cancelled) {
+          await rm(config.outputPath, { force: true }).catch(() => undefined);
+          throw new Error("导出已取消");
+        }
+
         if (config.posterPath) {
           await this.extractPoster(ffmpegPath, config.outputPath, config.posterPath);
+        }
+
+        if (cancelled) {
+          await rm(config.outputPath, { force: true }).catch(() => undefined);
+          if (config.posterPath) {
+            await rm(config.posterPath, { force: true }).catch(() => undefined);
+          }
+          throw new Error("导出已取消");
         }
 
         const doneEvent: Extract<TranscodeHelperEvent, { readonly type: "done" }> = {
@@ -2288,12 +2433,15 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     }
 
     let sourceFiles: string[] = [];
+    let hasMissingOrEmptySegments = false;
     try {
       const st = await stat(damagedPath);
       if (st.isFile() && st.size > 0) {
         sourceFiles = [damagedPath];
       } else if (st.isDirectory()) {
-        sourceFiles = await listNonEmptyWinPartFiles(damagedPath);
+        const scanned = await scanWinPartFiles(damagedPath);
+        sourceFiles = scanned.files;
+        hasMissingOrEmptySegments = scanned.hasMissingOrEmptySegments;
       }
     } catch {
       // Fall back to win-parts inside the same staging directory
@@ -2301,7 +2449,9 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
 
     if (sourceFiles.length === 0) {
       const winPartsDir = join(dirname(damagedPath), WINDOWS_RECORDING_PARTS_DIR);
-      sourceFiles = await listNonEmptyWinPartFiles(winPartsDir);
+      const scanned = await scanWinPartFiles(winPartsDir);
+      sourceFiles = scanned.files;
+      hasMissingOrEmptySegments = scanned.hasMissingOrEmptySegments;
     }
 
     if (sourceFiles.length === 0) {
@@ -2311,7 +2461,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     const workDir = await mkdtemp(join(tmpdir(), "snap-win-recover-"));
     try {
       let recoverOk = false;
-      let partial = false;
+      let partial = hasMissingOrEmptySegments;
       let lastError = "";
 
       const inspected: Array<{
@@ -2326,7 +2476,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       for (const file of sourceFiles) {
         try {
           const segInfo = await this.probeMedia(file, { countPackets: true });
-          await this.verifyMediaDecode(ffmpegPath, file);
+          await this.verifyMediaDecode(ffmpegPath, file, segInfo.durationMs);
           inspected.push({ path: file, healthy: true, info: segInfo });
           healthyDurationMs += segInfo.durationMs;
           if (segInfo.videoPackets !== undefined) {
@@ -2346,6 +2496,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         inspected.length === sourceFiles.length && inspected.every((s) => s.healthy);
 
       if (allHealthy) {
+        const directTimeoutMs = computeDecodeTimeoutMs(healthyDurationMs);
         let directRes: {
           readonly stdout: string;
           readonly stderr: string;
@@ -2368,7 +2519,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
               "+faststart",
               outputPath,
             ],
-            RECOVER_TIMEOUT_MS,
+            directTimeoutMs,
           );
         } else {
           const concatListPath = join(workDir, "concat.txt");
@@ -2394,14 +2545,14 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
               "+faststart",
               outputPath,
             ],
-            RECOVER_TIMEOUT_MS,
+            directTimeoutMs,
           );
         }
 
         if (directRes.exitCode === 0) {
           try {
             const directInfo = await this.probeMedia(outputPath, { countPackets: true });
-            await this.verifyMediaDecode(ffmpegPath, outputPath);
+            await this.verifyMediaDecode(ffmpegPath, outputPath, directInfo.durationMs);
             const durationOk =
               healthyDurationMs <= 500 ||
               directInfo.durationMs >= Math.floor(healthyDurationMs * 0.9);
@@ -2557,7 +2708,8 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           }
         }
 
-        partial = hadSegmentDamage || salvaged.length < sourceFiles.length;
+        partial =
+          hasMissingOrEmptySegments || hadSegmentDamage || salvaged.length < sourceFiles.length;
 
         if (salvaged.length === 1) {
           const single = salvaged[0]!;
@@ -2712,12 +2864,26 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             const reencConcatRes = await this.execCommand(
               ffmpegPath,
               reencConcatArgs,
-              RECOVER_TIMEOUT_MS,
+              computeDecodeTimeoutMs(salvagedDurationMs),
             );
             if (reencConcatRes.exitCode === 0) {
               try {
-                await this.verifyMediaDecode(ffmpegPath, outputPath);
-                recoverOk = true;
+                const reencInfo = await this.probeMedia(outputPath, { countPackets: true });
+                await this.verifyMediaDecode(ffmpegPath, outputPath, reencInfo.durationMs);
+                const durationOk =
+                  salvagedDurationMs <= 500 ||
+                  reencInfo.durationMs >= Math.floor(salvagedDurationMs * 0.9);
+                const packetsOk =
+                  !allSalvagedHavePacketCounts ||
+                  salvagedVideoPackets <= 0 ||
+                  reencInfo.videoPackets === undefined ||
+                  reencInfo.videoPackets >= Math.floor(salvagedVideoPackets * 0.95);
+                if (durationOk && packetsOk) {
+                  recoverOk = true;
+                } else {
+                  lastError = "逐段重编码拼接后帧数或时长异常缺失";
+                  await rm(outputPath, { force: true }).catch(() => undefined);
+                }
               } catch {
                 lastError = "逐段重编码拼接解码校验失败";
                 await rm(outputPath, { force: true }).catch(() => undefined);
@@ -2741,7 +2907,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       let info: ProbedMediaInfo;
       try {
         info = await this.probeMedia(outputPath);
-        await this.verifyMediaDecode(ffmpegPath, outputPath);
+        await this.verifyMediaDecode(ffmpegPath, outputPath, info.durationMs);
       } catch (error) {
         await rm(outputPath, { force: true }).catch(() => undefined);
         return {
@@ -2883,6 +3049,22 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         ? Math.round(parsedPtsSec * 1000)
         : undefined;
 
+    const durMatch = /\bn:\s*0\b[^\r\n]*\bduration_time:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(res.stderr);
+    const parsedDurSec = durMatch?.[1] ? Number.parseFloat(durMatch[1]) : Number.NaN;
+    let actualFrameDurationMs =
+      Number.isFinite(parsedDurSec) && parsedDurSec > 0
+        ? Math.round(parsedDurSec * 1000)
+        : undefined;
+    if (actualFrameDurationMs === undefined && actualTimeMs !== undefined) {
+      const nextPtsMatch = /\bn:\s*1\b[^\r\n]*\bpts_time:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(
+        res.stderr,
+      );
+      const nextPtsSec = nextPtsMatch?.[1] ? Number.parseFloat(nextPtsMatch[1]) : Number.NaN;
+      if (Number.isFinite(nextPtsSec) && nextPtsSec * 1000 > actualTimeMs) {
+        actualFrameDurationMs = Math.round(nextPtsSec * 1000 - actualTimeMs);
+      }
+    }
+
     try {
       const info = await this.probeMedia(outputPngPath, { allowZeroDuration: true });
       return {
@@ -2891,6 +3073,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         width: info.width,
         height: info.height,
         ...(actualTimeMs !== undefined ? { actualTimeMs } : {}),
+        ...(actualFrameDurationMs !== undefined ? { actualFrameDurationMs } : {}),
         redactionsApplied: true,
       };
     } catch (error) {

@@ -44,10 +44,12 @@ public enum ExtractFrameCommand {
     generator.requestedTimeToleranceAfter = .zero
 
     let cgImage: CGImage
+    let actualTime: CMTime
     do {
       let targetTime = CMTime(seconds: requestedSec, preferredTimescale: 600)
       let result = try await generator.image(at: targetTime)
       cgImage = result.image
+      actualTime = result.actualTime
     } catch {
       // Fallback when requestedSec is right on EOF boundary: step back by 1 frame (~33ms)
       let fallbackSec = max(0.0, min(requestedSec, max(0.0, durationSec - 0.034)))
@@ -55,6 +57,7 @@ public enum ExtractFrameCommand {
         let fallbackTime = CMTime(seconds: fallbackSec, preferredTimescale: 600)
         let result = try await generator.image(at: fallbackTime)
         cgImage = result.image
+        actualTime = result.actualTime
       } catch let fallbackError {
         throw ExtractFrameError.imageGenerationFailed(fallbackError.localizedDescription)
       }
@@ -64,11 +67,15 @@ public enum ExtractFrameCommand {
     try ensureParentDirectory(for: outputURL)
     try writeImage(cgImage, to: outputURL, utType: UTType.png, quality: nil)
 
+    let actualSec = CMTimeGetSeconds(actualTime)
+    let actualTimeMs: Int? = actualSec.isFinite && actualSec >= 0 ? Int(round(actualSec * 1000.0)) : nil
+
     return ExtractFrameResponsePayload(
       ok: true,
       outputPath: outputURL.path,
       width: cgImage.width,
-      height: cgImage.height
+      height: cgImage.height,
+      actualTimeMs: actualTimeMs
     )
   }
 

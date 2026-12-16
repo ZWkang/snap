@@ -437,6 +437,7 @@ export interface VideoExportResult {
   readonly byteSize?: number;
   readonly copiedToClipboard?: boolean;
   readonly clipboardError?: string;
+  readonly warning?: string;
   readonly cancelled?: boolean;
   readonly error?: string;
 }
