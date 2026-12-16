@@ -100,8 +100,14 @@ export const IPC_CHANNELS = {
   pinUpdate: "pin:update",
   pinClose: "pin:close",
   pinCloseCurrent: "pin:close-current",
+  pinCloseAll: "pin:close-all",
   pinGetInitState: "pin:get-init-state",
   pinMoveBy: "pin:move-by",
+  pinDragStart: "pin:drag-start",
+  pinDragMove: "pin:drag-move",
+  pinDragEnd: "pin:drag-end",
+  pinShowContextMenu: "pin:show-context-menu",
+  pinActionFeedback: "pin:action-feedback",
   pinToggleAll: "pin:toggle-all",
   pinEditInStudio: "pin:edit-in-studio",
   pinInit: "pin:init",
@@ -292,6 +298,16 @@ export interface OcrResult {
   readonly error?: string;
 }
 
+export const PIN_MIN_OPACITY = 0.2;
+export const PIN_MAX_OPACITY = 1;
+export const PIN_MIN_ZOOM = 0.25;
+export const PIN_MAX_ZOOM = 4;
+
+export interface PinActionFeedbackPayload {
+  readonly label: string;
+  readonly copied?: boolean;
+}
+
 export interface PinWindowState {
   readonly pinId: string;
   readonly itemId: string;
@@ -302,6 +318,7 @@ export interface PinWindowState {
   readonly opacity: number;
   readonly zoom: number;
   readonly clickThrough: boolean;
+  readonly pulseToken?: number;
 }
 
 export type PreviewChipAction =
@@ -382,7 +399,7 @@ export interface RecordingMeterPayload {
 export type RecordingToastTone = "info" | "warning" | "error";
 
 export interface RecordingToastAction {
-  readonly id: "resume" | "open-settings" | "reveal" | "dismiss";
+  readonly id: "resume" | "confirm-discard" | "open-settings" | "reveal" | "dismiss";
   readonly label: string;
 }
 
@@ -638,19 +655,25 @@ export interface DesktopApi {
       itemId: string,
       pngBytes?: Uint8Array,
       bounds?: Rect,
-    ): Promise<{ ok: boolean; pinId?: string }>;
+    ): Promise<{ ok: boolean; pinId?: string; deduplicated?: boolean }>;
     update(
       pinId: string,
       patch: { opacity?: number; zoom?: number; clickThrough?: boolean },
     ): Promise<{ ok: boolean }>;
     close(pinId: string): Promise<void>;
     closeCurrent(): Promise<void>;
+    closeAll(): Promise<void>;
     getInitState(): Promise<PinWindowState | null>;
     moveBy(dx: number, dy: number): void;
+    startDrag(): void;
+    dragMove(): void;
+    endDrag(): void;
+    showContextMenu(pinId: string): Promise<void>;
     toggleAll(): Promise<void>;
     editInStudio(itemId: string): Promise<void>;
     onInit(listener: (state: PinWindowState) => void): () => void;
     onStateChanged(listener: (state: PinWindowState) => void): () => void;
+    onActionFeedback(listener: (payload: PinActionFeedbackPayload) => void): () => void;
   };
   preview: {
     getPayload(): Promise<PreviewChipPayload | null>;

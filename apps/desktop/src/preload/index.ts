@@ -21,6 +21,7 @@ import {
   type OverlayClearSelectionPayload,
   type OverlayPreparePayload,
   type PermissionGuideState,
+  type PinActionFeedbackPayload,
   type PinWindowState,
   type PreviewChipAction,
   type PreviewChipPayload,
@@ -218,16 +219,29 @@ const desktopApi: DesktopApi = {
       ipcRenderer.invoke(IPC_CHANNELS.pinUpdate, pinId, patch),
     close: (pinId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinClose, pinId),
     closeCurrent: () => ipcRenderer.invoke(IPC_CHANNELS.pinCloseCurrent),
+    closeAll: () => ipcRenderer.invoke(IPC_CHANNELS.pinCloseAll),
     getInitState: () => ipcRenderer.invoke(IPC_CHANNELS.pinGetInitState),
     moveBy: (dx: number, dy: number) => {
       ipcRenderer.send(IPC_CHANNELS.pinMoveBy, { dx, dy });
     },
+    startDrag: () => {
+      ipcRenderer.send(IPC_CHANNELS.pinDragStart);
+    },
+    dragMove: () => {
+      ipcRenderer.send(IPC_CHANNELS.pinDragMove);
+    },
+    endDrag: () => {
+      ipcRenderer.send(IPC_CHANNELS.pinDragEnd);
+    },
+    showContextMenu: (pinId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinShowContextMenu, pinId),
     toggleAll: () => ipcRenderer.invoke(IPC_CHANNELS.pinToggleAll),
     editInStudio: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinEditInStudio, itemId),
     onInit: (listener: (state: PinWindowState) => void) =>
       subscribeIpc(IPC_CHANNELS.pinInit, listener),
     onStateChanged: (listener: (state: PinWindowState) => void) =>
       subscribeIpc(IPC_CHANNELS.pinStateChanged, listener),
+    onActionFeedback: (listener: (payload: PinActionFeedbackPayload) => void) =>
+      subscribeIpc(IPC_CHANNELS.pinActionFeedback, listener),
   },
   preview: {
     getPayload: () => ipcRenderer.invoke(IPC_CHANNELS.previewGetPayload),

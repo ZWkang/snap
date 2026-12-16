@@ -14,6 +14,7 @@ export interface TrayCallbacks {
   readonly onTogglePins: () => void;
   readonly onCloseAllPins: () => void;
   readonly onTogglePinClickThrough: () => void;
+  readonly onUnlockAllPinClickThrough: () => void;
   readonly onOpenStudio: () => void;
   readonly onQuit: () => void;
 }
@@ -79,6 +80,10 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         click: () => callbacks.onTogglePins(),
       },
       {
+        label: "解除所有贴图鼠标穿透",
+        click: () => callbacks.onUnlockAllPinClickThrough(),
+      },
+      {
         label: "关闭所有悬浮贴图",
         click: () => callbacks.onCloseAllPins(),
       },
@@ -86,6 +91,10 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         label: "切换当前贴图鼠标穿透",
         accelerator: DEFAULT_HOTKEYS.togglePinClickThrough,
         click: () => callbacks.onTogglePinClickThrough(),
+      },
+      {
+        label: "解除所有贴图鼠标穿透",
+        click: () => callbacks.onUnlockAllPinClickThrough(),
       },
       { type: "separator" },
       {
@@ -160,6 +169,10 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         label: "显隐所有悬浮贴图",
         accelerator: DEFAULT_HOTKEYS.togglePins,
         click: () => callbacks.onTogglePins(),
+      },
+      {
+        label: "解除所有贴图鼠标穿透",
+        click: () => callbacks.onUnlockAllPinClickThrough(),
       },
       {
         label: "关闭所有悬浮贴图",

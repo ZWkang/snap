@@ -21,6 +21,7 @@ import {
   PinIcon,
   PlayIcon,
   ScanTextIcon,
+  Trash2Icon,
   XIcon,
 } from "lucide-react";
 import {
@@ -529,8 +530,19 @@ export function PreviewChipApp() {
                       type="button"
                       variant="ghost"
                       size="icon-xs"
-                      title="关闭"
-                      aria-label="关闭"
+                      title="删除此录屏（从历史库移除）"
+                      aria-label="删除此录屏"
+                      onClick={() => performAction("delete")}
+                      className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                    >
+                      <Trash2Icon className="size-3" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      title="关闭提醒（保留素材）"
+                      aria-label="关闭提醒"
                       onClick={dismiss}
                     >
                       <XIcon className="size-3" />
@@ -583,8 +595,19 @@ export function PreviewChipApp() {
                     type="button"
                     variant="ghost"
                     size="icon-xs"
-                    title="关闭"
-                    aria-label="关闭"
+                    title="删除此截图（从历史库移除）"
+                    aria-label="删除此截图"
+                    onClick={() => performAction("delete")}
+                    className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                  >
+                    <Trash2Icon className="size-3" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    title="关闭提醒（保留素材）"
+                    aria-label="关闭提醒"
                     onClick={dismiss}
                   >
                     <XIcon className="size-3" />

@@ -38,7 +38,6 @@ import {
   ArrowUpRightIcon,
   CheckIcon,
   CircleIcon,
-  CommandIcon,
   CopyIcon,
   CropIcon,
   DownloadIcon,
@@ -56,6 +55,7 @@ import {
   PlusIcon,
   Redo2Icon,
   RotateCcwIcon,
+  ScanTextIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   SquareIcon,
@@ -70,8 +70,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type RefObject,
 } from "react";
+import { createPortal } from "react-dom";
 import type { CaptureItemSummary } from "../../../shared/ipc";
 import { AnnotationCanvas, type PrivacyCandidate, type StudioTool } from "./AnnotationCanvas";
 import {
@@ -101,6 +103,12 @@ export interface StudioEditorHandle {
   readonly hasPendingRedactions: () => boolean;
 }
 
+export interface StudioHeaderSlots {
+  readonly undoSlot: HTMLDivElement | null;
+  readonly centerSlot: HTMLDivElement | null;
+  readonly rightSlot: HTMLDivElement | null;
+}
+
 export interface StudioEditorProps {
   readonly item: CaptureItemSummary;
   readonly initialDocument?: SnapDocument;
@@ -118,34 +126,45 @@ export interface StudioEditorProps {
     readonly hasPendingRedactions: boolean;
   }) => void;
   readonly onVideoStateMetaChange?: (meta: VideoStudioStateMeta) => void;
+  readonly headerSlots?: StudioHeaderSlots;
 }
 
 type ExportScaleOption = "1x" | "2x" | "ai-1568";
 type RedactMode = "solid" | "mosaic" | "blur";
 
-const STROKE_WIDTH_PRESETS: readonly { readonly value: number; readonly dotClass: string }[] = [
-  { value: 2, dotClass: "size-1" },
-  { value: 3.5, dotClass: "size-1.5" },
-  { value: 5, dotClass: "size-2" },
+const STROKE_WIDTH_PRESETS: readonly { readonly value: number; readonly label: string }[] = [
+  { value: 2, label: "细" },
+  { value: 3.5, label: "中" },
+  { value: 5, label: "粗" },
 ] as const;
 
-const STUDIO_TOOL_RAIL: readonly {
+interface StudioToolDef {
   readonly id: StudioTool;
   readonly label: string;
   readonly keycap: string;
   readonly icon: typeof MousePointer2Icon;
-}[] = [
-  { id: "select", label: "选择对象", keycap: "V", icon: MousePointer2Icon },
-  { id: "crop", label: "非破坏性裁切", keycap: "C", icon: CropIcon },
-  { id: "arrow", label: "精准箭头", keycap: "A", icon: ArrowUpRightIcon },
-  { id: "rect", label: "矩形框选", keycap: "R", icon: SquareIcon },
-  { id: "ellipse", label: "椭圆框选", keycap: "O", icon: CircleIcon },
-  { id: "text", label: "文字注释", keycap: "T", icon: TypeIcon },
-  { id: "blur", label: "马赛克 / 模糊", keycap: "B", icon: Grid2x2Icon },
-  { id: "redact", label: "纯黑脱敏", keycap: "X", icon: EyeOffIcon },
-  { id: "highlight", label: "荧光高亮笔", keycap: "H", icon: HighlighterIcon },
-  { id: "step", label: "步骤序号", keycap: "N", icon: ListOrderedIcon },
-  { id: "spotlight", label: "聚光灯聚焦", keycap: "S", icon: FocusIcon },
+}
+
+const STUDIO_TOOL_GROUPS: readonly (readonly StudioToolDef[])[] = [
+  [
+    { id: "select", label: "选择对象", keycap: "V", icon: MousePointer2Icon },
+    { id: "crop", label: "非破坏性裁切", keycap: "C", icon: CropIcon },
+  ],
+  [
+    { id: "arrow", label: "精准箭头", keycap: "A", icon: ArrowUpRightIcon },
+    { id: "rect", label: "矩形框选", keycap: "R", icon: SquareIcon },
+    { id: "ellipse", label: "椭圆框选", keycap: "O", icon: CircleIcon },
+    { id: "text", label: "文字注释", keycap: "T", icon: TypeIcon },
+  ],
+  [
+    { id: "highlight", label: "荧光高亮笔", keycap: "H", icon: HighlighterIcon },
+    { id: "step", label: "步骤序号", keycap: "N", icon: ListOrderedIcon },
+    { id: "spotlight", label: "聚光灯聚焦", keycap: "S", icon: FocusIcon },
+  ],
+  [
+    { id: "blur", label: "马赛克 / 模糊", keycap: "B", icon: Grid2x2Icon },
+    { id: "redact", label: "纯黑脱敏", keycap: "X", icon: EyeOffIcon },
+  ],
 ] as const;
 
 const FRAME_QUICK_OPTIONS: readonly { readonly id: FramePresetId; readonly label: string }[] = [
@@ -356,6 +375,7 @@ function ImageStudioEditor({
   onRunOcr,
   externalCommandRef,
   onStateMetaChange,
+  headerSlots,
 }: ImageStudioEditorProps) {
   const [history, setHistory] = useState<DocumentHistory>(() =>
     createDocumentHistory(initialDocument),
@@ -371,20 +391,37 @@ function ImageStudioEditor({
   );
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [framePickerOpen, setFramePickerOpen] = useState<boolean>(false);
+  const [privacyInspectorOpen, setPrivacyInspectorOpen] = useState<boolean>(false);
   const [lastFramePreset, setLastFramePreset] = useState<FramePresetId>(
     initialDocument.backdrop.preset !== "none" ? initialDocument.backdrop.preset : "pr-compact",
   );
   const [privacyCandidates, setPrivacyCandidates] = useState<readonly PrivacyCandidate[]>([]);
   const [scanningPrivacy, setScanningPrivacy] = useState<boolean>(false);
+  const [runningOcr, setRunningOcr] = useState<boolean>(false);
   const [burningIn, setBurningIn] = useState<boolean>(false);
   const [copiedFlash, setCopiedFlash] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
-  const [loadedImage, setLoadedImage] = useState<HTMLImageElement | null>(null);
+  const [loadedImageState, setLoadedImageState] = useState<{
+    readonly itemId: string;
+    readonly reloadToken: number;
+    readonly image: HTMLImageElement;
+  } | null>(null);
   const [imageReloadToken, setImageReloadToken] = useState<number>(0);
   const [saveTick, setSaveTick] = useState<number>(0);
 
   const loadedItemIdRef = useRef<string>(item.id);
+  const lastSavedTickRef = useRef<number>(0);
+  const fallbackImageUrlRef = useRef<string>(item.rawImageUrl || item.imageUrl);
+  fallbackImageUrlRef.current = item.rawImageUrl || item.imageUrl;
   const copiedTimerRef = useRef<number | null>(null);
+
+  const loadedImage =
+    loadedImageState && loadedImageState.itemId === item.id ? loadedImageState.image : null;
+  const loadedImageReadyForSave = Boolean(
+    loadedImageState &&
+    loadedImageState.itemId === item.id &&
+    loadedImageState.reloadToken === imageReloadToken,
+  );
 
   const doc = history.present;
   const selectedNode = selectedNodeId ? (doc.nodes[selectedNodeId] ?? null) : null;
@@ -398,7 +435,7 @@ function ImageStudioEditor({
     return count;
   }, [doc.nodeOrder, doc.nodes]);
 
-  const hasPendingRedactions = redactCount > 0 && !doc.burnedInRedactions;
+  const hasPendingRedactions = redactCount > 0;
 
   const isCropped = useMemo(() => {
     const crop = getEffectiveCropRect(doc);
@@ -410,11 +447,15 @@ function ImageStudioEditor({
   // Reset editor state cleanly whenever switching to another capture item
   useEffect(() => {
     loadedItemIdRef.current = item.id;
+    lastSavedTickRef.current = 0;
     setHistory(createDocumentHistory(initialDocument));
     setSelectedNodeId(null);
     setPrivacyCandidates([]);
     setFramePickerOpen(false);
+    setPrivacyInspectorOpen(false);
+    setRunningOcr(false);
     setSaveTick(0);
+    setSaving(false);
     setExportScale(item.scaleFactor >= 2 ? "2x" : "1x");
     if (initialDocument.backdrop.preset !== "none") {
       setLastFramePreset(initialDocument.backdrop.preset);
@@ -429,24 +470,32 @@ function ImageStudioEditor({
     });
   }, [doc.backdrop.preset, hasPendingRedactions, onStateMetaChange]);
 
-  // Load un-annotated raw image safely via trusted IPC bytes -> same-origin blob URL
+  // Load un-annotated raw image safely via trusted IPC bytes -> same-origin blob URL.
+  // Depends only on item.id & imageReloadToken (bumped on burn-in) so autosave cache-buster URL
+  // updates never re-decode raw.png or re-trigger the autosave effect in a loop.
   useEffect(() => {
     let cancelled = false;
     let revokeUrl = () => {};
-    const url = appendCacheBuster(item.rawImageUrl || item.imageUrl, imageReloadToken);
+    const targetItemId = item.id;
+    const targetReloadToken = imageReloadToken;
+    const url = appendCacheBuster(fallbackImageUrlRef.current, targetReloadToken);
 
-    void loadImageSafe(item.id, url)
+    void loadImageSafe(targetItemId, url)
       .then(({ image, revoke }) => {
         if (cancelled) {
           revoke();
           return;
         }
         revokeUrl = revoke;
-        setLoadedImage(image);
+        setLoadedImageState({
+          itemId: targetItemId,
+          reloadToken: targetReloadToken,
+          image,
+        });
       })
       .catch(() => {
         if (!cancelled) {
-          setLoadedImage(null);
+          setLoadedImageState(null);
         }
       });
 
@@ -454,7 +503,7 @@ function ImageStudioEditor({
       cancelled = true;
       revokeUrl();
     };
-  }, [item.id, item.rawImageUrl, item.imageUrl, imageReloadToken]);
+  }, [item.id, imageReloadToken]);
 
   // Cleanup copy flash timer on unmount
   useEffect(() => {
@@ -467,15 +516,26 @@ function ImageStudioEditor({
 
   // Debounced non-destructive auto-save (~500ms)
   useEffect(() => {
-    if (saveTick <= 0 || !loadedImage || !window.desktop) return;
+    if (
+      saveTick <= 0 ||
+      saveTick <= lastSavedTickRef.current ||
+      !loadedImageReadyForSave ||
+      !loadedImage ||
+      !window.desktop
+    ) {
+      return;
+    }
     const itemId = item.id;
     const snapshot = doc;
+    const targetTick = saveTick;
+    const imageForSave = loadedImage;
 
     const timer = window.setTimeout(() => {
       void (async () => {
+        lastSavedTickRef.current = Math.max(lastSavedTickRef.current, targetTick);
         setSaving(true);
         try {
-          const renderedBytes = await exportDocumentToPngBytes(loadedImage, snapshot, {
+          const renderedBytes = await exportDocumentToPngBytes(imageForSave, snapshot, {
             scale: "original",
             includeBackdrop: true,
           });
@@ -496,7 +556,7 @@ function ImageStudioEditor({
     }, AUTOSAVE_DEBOUNCE_MS);
 
     return () => window.clearTimeout(timer);
-  }, [saveTick, doc, item.id, loadedImage, onDocumentSaved]);
+  }, [saveTick, doc, item.id, loadedImage, loadedImageReadyForSave, onDocumentSaved]);
 
   const commitDocument = useCallback((next: SnapDocument, coalesceKey?: string) => {
     setHistory((prev) =>
@@ -527,9 +587,9 @@ function ImageStudioEditor({
 
   const handleSelectTool = useCallback((tool: StudioTool) => {
     setActiveTool(tool);
-    if (tool === "select") {
-      setFramePickerOpen(false);
-    } else {
+    setFramePickerOpen(false);
+    setPrivacyInspectorOpen(false);
+    if (tool !== "select") {
       setSelectedNodeId(null);
       if (tool === "redact") {
         setRedactMode("solid");
@@ -597,6 +657,8 @@ function ImageStudioEditor({
     (preset: FramePresetId) => {
       if (preset !== "none") {
         setLastFramePreset(preset);
+      } else {
+        setFramePickerOpen(false);
       }
       commitDocument(setDocumentBackdrop(doc, preset));
     },
@@ -604,15 +666,17 @@ function ImageStudioEditor({
   );
 
   const handleToggleFrame = useCallback(() => {
+    setPrivacyInspectorOpen(false);
+    if (framePickerOpen) {
+      setFramePickerOpen(false);
+      return;
+    }
+    setFramePickerOpen(true);
     if (doc.backdrop.preset === "none") {
       const target = lastFramePreset !== "none" ? lastFramePreset : "pr-compact";
-      setFramePickerOpen(true);
-      handleSetFramePreset(target);
-    } else {
-      setFramePickerOpen(false);
-      handleSetFramePreset("none");
+      commitDocument(setDocumentBackdrop(doc, target));
     }
-  }, [doc.backdrop.preset, handleSetFramePreset, lastFramePreset]);
+  }, [commitDocument, doc, framePickerOpen, lastFramePreset]);
 
   const handleResetCrop = useCallback(() => {
     commitDocument(
@@ -653,6 +717,8 @@ function ImageStudioEditor({
   }, [commitDocument, doc, privacyCandidates]);
 
   const handleRunAutoRedact = useCallback(async () => {
+    setFramePickerOpen(false);
+    setPrivacyInspectorOpen(true);
     if (!window.desktop) {
       toast.error("自动脱敏需要 Electron 本地 Vision OCR 引擎");
       return;
@@ -709,7 +775,19 @@ function ImageStudioEditor({
       setSelectedNodeId(null);
       setPrivacyCandidates([]);
       setImageReloadToken((n) => n + 1);
-      setSaveTick((n) => n + 1);
+      const needsCompositeRerender =
+        burnedDoc.nodeOrder.length > 0 ||
+        burnedDoc.backdrop.preset !== "none" ||
+        burnedDoc.cropRect.x > 0 ||
+        burnedDoc.cropRect.y > 0 ||
+        burnedDoc.cropRect.width < burnedDoc.source.width ||
+        burnedDoc.cropRect.height < burnedDoc.source.height;
+      if (needsCompositeRerender) {
+        setSaveTick((n) => n + 1);
+      } else {
+        lastSavedTickRef.current = 0;
+        setSaveTick(0);
+      }
       if (res.item) {
         onDocumentSaved?.(res.item);
       }
@@ -788,33 +866,39 @@ function ImageStudioEditor({
     }
     const res = await window.desktop?.pin.create(item.id, bytes);
     if (res?.ok) {
-      toast.success("已钉为置顶悬浮贴图");
+      toast.success(res.deduplicated ? "该截图已置顶，已为你高亮定位" : "已钉为置顶悬浮贴图");
     }
   }, [item.id, onPinCurrent, renderForAction]);
 
   const handleRunOcrAction = useCallback(
     async (mode: "smart" | "code") => {
-      if (onRunOcr) {
-        await onRunOcr(mode);
-        return;
+      if (runningOcr) return;
+      setRunningOcr(true);
+      try {
+        if (onRunOcr) {
+          await onRunOcr(mode);
+          return;
+        }
+        if (!window.desktop) {
+          toast.error("OCR 需要 Electron 本地 Vision 引擎");
+          return;
+        }
+        const res = await window.desktop.ocr.recognizeItem(item.id, mode);
+        if (!res.ok) {
+          toast.error(res.error ?? "OCR 识别失败");
+          return;
+        }
+        if (!res.fullText.trim()) {
+          toast("画面中未识别到可复制文字");
+          return;
+        }
+        await window.desktop.clipboard.writeText(res.fullText);
+        toast.success(mode === "code" ? "已提取代码块文字并复制" : "已提取 OCR 文字并复制");
+      } finally {
+        setRunningOcr(false);
       }
-      if (!window.desktop) {
-        toast.error("OCR 需要 Electron 本地 Vision 引擎");
-        return;
-      }
-      const res = await window.desktop.ocr.recognizeItem(item.id, mode);
-      if (!res.ok) {
-        toast.error(res.error ?? "OCR 识别失败");
-        return;
-      }
-      if (!res.fullText.trim()) {
-        toast("画面中未识别到可复制文字");
-        return;
-      }
-      await window.desktop.clipboard.writeText(res.fullText);
-      toast.success(mode === "code" ? "已提取代码块文字并复制" : "已提取 OCR 文字并复制");
     },
-    [item.id, onRunOcr],
+    [item.id, onRunOcr, runningOcr],
   );
 
   // Expose imperative actions for CommandPalette integration
@@ -1033,389 +1117,348 @@ function ImageStudioEditor({
   const effectiveHalo = selectedNode ? selectedNode.halo : haloEnabled;
   const effectiveRedactMode = selectedNode?.type === "redact" ? selectedNode.mode : redactMode;
 
-  const showRedactModeSwitcher =
-    activeTool === "blur" || activeTool === "redact" || selectedNode?.type === "redact";
-  const showFrameControls = isFramed || framePickerOpen;
-  const showFloatingPill =
-    activeTool !== "select" ||
-    selectedNode !== null ||
-    framePickerOpen ||
-    privacyCandidates.length > 0 ||
-    hasPendingRedactions;
-
-  const isSelectOnlyUrgentPill =
-    activeTool === "select" &&
-    selectedNode === null &&
+  const showPrivacyContext =
     !framePickerOpen &&
-    (privacyCandidates.length > 0 || hasPendingRedactions);
+    (activeTool === "blur" ||
+      activeTool === "redact" ||
+      selectedNode?.type === "redact" ||
+      privacyInspectorOpen);
+  const showCropContext = !framePickerOpen && !showPrivacyContext && activeTool === "crop";
+  const showSelectIdleContext =
+    !framePickerOpen && !showPrivacyContext && activeTool === "select" && selectedNode === null;
 
-  return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
-      {/* 48px Studio Top Rail (@container guarantees zero overflow down to 780px and below) */}
-      <div className="@container flex h-12 shrink-0 items-center justify-between gap-2 border-b bg-card px-2.5">
-        {/* Left: Undo / Redo + Auto-Redact Shield */}
-        <div className="flex shrink-0 items-center gap-1 whitespace-nowrap">
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="撤销"
-                  disabled={!canUndo(history)}
-                  onClick={handleUndo}
-                >
-                  <Undo2Icon className="size-3.5" />
-                </Button>
-              }
-            />
-            <TooltipContent>
-              <span>撤销</span>
-              <Kbd>⌘Z</Kbd>
-            </TooltipContent>
-          </Tooltip>
+  const undoPortalContent = (
+    <>
+      <Separator orientation="vertical" className="mx-0.5 h-4 shrink-0" />
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="size-7 shrink-0"
+              aria-label="撤销"
+              disabled={!canUndo(history)}
+              onClick={handleUndo}
+            >
+              <Undo2Icon className="size-3.5" />
+            </Button>
+          }
+        />
+        <TooltipContent>
+          <span>撤销</span>
+          <Kbd>⌘Z</Kbd>
+        </TooltipContent>
+      </Tooltip>
 
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="重做"
-                  disabled={!canRedo(history)}
-                  onClick={handleRedo}
-                >
-                  <Redo2Icon className="size-3.5" />
-                </Button>
-              }
-            />
-            <TooltipContent>
-              <span>重做</span>
-              <Kbd>⌘⇧Z</Kbd>
-            </TooltipContent>
-          </Tooltip>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="size-7 shrink-0"
+              aria-label="重做"
+              disabled={!canRedo(history)}
+              onClick={handleRedo}
+            >
+              <Redo2Icon className="size-3.5" />
+            </Button>
+          }
+        />
+        <TooltipContent>
+          <span>重做</span>
+          <Kbd>⌘⇧Z</Kbd>
+        </TooltipContent>
+      </Tooltip>
+    </>
+  );
 
-          <Separator orientation="vertical" className="mx-0.5 h-4" />
-
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant="outline"
-                  size="xs"
-                  disabled={scanningPrivacy}
-                  onClick={() => void handleRunAutoRedact()}
-                  className={cn(privacyCandidates.length > 0 && "border-warning/60 text-warning")}
-                >
-                  {scanningPrivacy ? (
-                    <Loader2Icon data-icon="inline-start" className="size-3.5 animate-spin" />
-                  ) : doc.burnedInRedactions || redactCount > 0 ? (
-                    <ShieldCheckIcon data-icon="inline-start" className="size-3.5 text-positive" />
-                  ) : (
-                    <ShieldAlertIcon
-                      data-icon="inline-start"
-                      className={cn(
-                        "size-3.5",
-                        privacyCandidates.length > 0 ? "text-warning" : "text-muted-foreground",
-                      )}
-                    />
-                  )}
-                  <span className="hidden @[860px]:inline">脱敏</span>
-                  {privacyCandidates.length > 0 ? (
-                    <span className="font-mono text-[11px] text-warning tabular-nums">
-                      {privacyCandidates.length}
-                    </span>
-                  ) : redactCount > 0 ? (
-                    <span className="font-mono text-[11px] tabular-nums">{redactCount}</span>
-                  ) : null}
-                </Button>
-              }
-            />
-            <TooltipContent>
-              <span>本地自动脱敏扫描</span>
-              <Kbd>⌘⇧X</Kbd>
-            </TooltipContent>
-          </Tooltip>
-        </div>
-
-        {/* Center: 11-Tool Segmented Track */}
-        <div
-          role="tablist"
-          aria-label="标注工具栏"
-          className="flex shrink-0 items-center gap-0.5 rounded-xl border bg-muted/80 p-0.5"
-        >
-          {STUDIO_TOOL_RAIL.map((toolItem) => {
-            const Icon = toolItem.icon;
-            const active = activeTool === toolItem.id;
-            return (
-              <Tooltip key={toolItem.id}>
-                <TooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      aria-label={`${toolItem.label} (${toolItem.keycap})`}
-                      onClick={() => handleSelectTool(toolItem.id)}
-                      className={cn(
-                        "relative inline-flex h-7 w-6.5 shrink-0 items-center justify-center rounded-lg transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring @[820px]:w-7",
-                        active
-                          ? "border border-border/80 bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
-                          : "border border-transparent text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      <Icon className="size-3.5 shrink-0" />
-                      <span className="pointer-events-none absolute right-0.5 bottom-0 font-mono text-[7.5px] leading-none font-medium text-muted-foreground/75">
-                        {toolItem.keycap}
-                      </span>
-                    </button>
-                  }
-                />
-                <TooltipContent>
-                  <span>{toolItem.label}</span>
-                  <Kbd>{toolItem.keycap}</Kbd>
-                </TooltipContent>
-              </Tooltip>
-            );
-          })}
-        </div>
-
-        {/* Right: Frame Toggle + Pin + Command Palette */}
-        <div className="flex shrink-0 items-center gap-1 whitespace-nowrap">
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant={isFramed ? "secondary" : "outline"}
-                  size="xs"
-                  onClick={handleToggleFrame}
-                >
-                  <FrameIcon data-icon="inline-start" className="size-3.5" />
-                  <span className="hidden @[720px]:inline">包装</span>
-                </Button>
-              }
-            />
-            <TooltipContent>
-              <span>展示衬底包装</span>
-              <Kbd>F</Kbd>
-            </TooltipContent>
-          </Tooltip>
-
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button variant="outline" size="xs" onClick={() => void handlePinCurrent()}>
-                  <PinIcon data-icon="inline-start" className="size-3.5" />
-                  <span className="hidden @[760px]:inline">贴图</span>
-                </Button>
-              }
-            />
-            <TooltipContent>
-              <span>置顶悬浮贴图</span>
-              <Kbd>⌘P</Kbd>
-            </TooltipContent>
-          </Tooltip>
-
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Button
-                  variant="outline"
-                  size="xs"
-                  aria-label="打开命令面板"
-                  onClick={onOpenCommandPalette}
-                  className="px-1.5"
-                >
-                  <CommandIcon className="size-3 shrink-0" />
-                  <span className="font-mono text-[11px]">K</span>
-                </Button>
-              }
-            />
-            <TooltipContent>
-              <span>命令面板</span>
-              <Kbd>⌘K</Kbd>
-            </TooltipContent>
-          </Tooltip>
-        </div>
-      </div>
-
-      {/* Full-Width Dot-Grid Canvas Stage */}
-      <div
-        className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
-        style={{
-          backgroundImage: "radial-gradient(var(--dot-grid) 1px, transparent 1px)",
-          backgroundSize: "16px 16px",
-        }}
-      >
-        {/* On-Demand Floating Contextual Property Pill (100% Solid 1px Hairline, NO backdrop-blur) */}
-        <div
-          aria-hidden={!showFloatingPill}
-          className={cn(
-            "absolute top-3 left-1/2 z-20 flex max-w-[calc(100%-24px)] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-xl border bg-popover px-2.5 py-1.5 shadow-[var(--shadow-overlay)] transition-[opacity,transform] duration-[var(--duration-panel)] ease-[var(--ease-spring)]",
-            showFloatingPill
-              ? "translate-y-0 scale-100 opacity-100"
-              : "pointer-events-none -translate-y-1.5 scale-95 opacity-0",
-          )}
-        >
-          {!isSelectOnlyUrgentPill ? (
-            <>
-              {/* 7 Domain B --ink-* Swatches (1-7 keys) */}
-              <div
-                className="flex shrink-0 items-center gap-1.5"
-                role="radiogroup"
-                aria-label="标注墨水色板"
-              >
-                {ANNOTATION_INKS.map((swatch, index) => {
-                  const selected = swatch.id === effectiveInk;
-                  return (
-                    <Tooltip key={swatch.id}>
-                      <TooltipTrigger
-                        render={
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-checked={selected}
-                            aria-label={`${swatch.label} (${index + 1})`}
-                            onClick={() => handleSelectInk(swatch.id)}
-                            className={cn(
-                              "size-4 shrink-0 rounded-full transition-transform outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-95",
-                              selected &&
-                                "ring-2 ring-foreground ring-offset-2 ring-offset-popover",
-                            )}
-                            style={{
-                              backgroundColor: INK_CSS_VAR[swatch.id],
-                              boxShadow: "inset 0 0 0 1px rgba(128, 128, 128, 0.3)",
-                            }}
-                          />
-                        }
-                      />
-                      <TooltipContent>
-                        <span>{swatch.label}</span>
-                        <Kbd>{index + 1}</Kbd>
-                      </TooltipContent>
-                    </Tooltip>
-                  );
-                })}
-              </div>
-
-              <Separator orientation="vertical" className="h-4 shrink-0" />
-
-              {/* 3 Stroke Width Dots ([ / ]) */}
-              <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-0.5">
-                {STROKE_WIDTH_PRESETS.map((preset) => (
-                  <button
-                    key={preset.value}
-                    type="button"
-                    aria-label={`线宽 ${preset.value}px`}
-                    onClick={() => handleSelectStrokeWidth(preset.value)}
-                    className={cn(
-                      "inline-flex size-6 shrink-0 items-center justify-center rounded-md transition-colors",
-                      effectiveStrokeWidth === preset.value
-                        ? "bg-card shadow-[var(--shadow-btn-secondary)]"
-                        : "hover:bg-card/50",
-                    )}
-                  >
-                    <span className={cn("rounded-full bg-foreground", preset.dotClass)} />
-                  </button>
-                ))}
-              </div>
-
-              <Separator orientation="vertical" className="h-4 shrink-0" />
-
-              {/* Auto-Halo Toggle */}
+  const centerContextContent = (
+    <div
+      className="flex h-7.5 max-w-full items-center gap-1.5 overflow-x-auto rounded-lg border bg-background px-2 whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
+    >
+      {framePickerOpen ? (
+        <>
+          <span className="hidden text-[11px] text-muted-foreground min-[920px]:inline">
+            包装预设
+          </span>
+          <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
+            {FRAME_QUICK_OPTIONS.map((preset) => (
               <button
+                key={preset.id}
                 type="button"
-                onClick={handleToggleHalo}
+                onClick={() => handleSetFramePreset(preset.id)}
                 className={cn(
-                  "inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-medium whitespace-nowrap transition-colors",
-                  effectiveHalo
-                    ? "bg-signal-soft text-foreground"
+                  "h-5.5 shrink-0 rounded-sm px-2 text-[11px] font-medium whitespace-nowrap transition-colors",
+                  doc.backdrop.preset === preset.id
+                    ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                <CheckIcon className="size-3 shrink-0" />
-                <span>护边</span>
+                {preset.label}
               </button>
-            </>
-          ) : null}
+            ))}
+          </div>
+        </>
+      ) : showPrivacyContext ? (
+        <>
+          <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
+            {REDACT_MODE_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => handleSelectRedactMode(opt.id)}
+                className={cn(
+                  "h-5.5 shrink-0 rounded-sm px-2 text-[11px] font-medium whitespace-nowrap transition-colors",
+                  effectiveRedactMode === opt.id
+                    ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
 
-          {/* Contextual: Redact Mode Switcher (Solid / Mosaic / Blur) */}
-          {showRedactModeSwitcher ? (
-            <>
-              {!isSelectOnlyUrgentPill ? (
-                <Separator orientation="vertical" className="h-4 shrink-0" />
-              ) : null}
-              <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-0.5">
-                {REDACT_MODE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => handleSelectRedactMode(opt.id)}
-                    className={cn(
-                      "h-6 shrink-0 rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-colors",
-                      effectiveRedactMode === opt.id
-                        ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </>
-          ) : null}
+          <Separator orientation="vertical" className="h-3.5 shrink-0" />
 
-          {/* Contextual: Reset Crop Button */}
-          {activeTool === "crop" && isCropped ? (
-            <>
-              <Separator orientation="vertical" className="h-4 shrink-0" />
-              <Button size="xs" variant="outline" onClick={handleResetCrop}>
-                <RotateCcwIcon data-icon="inline-start" className="size-3" />
-                重置裁切
-              </Button>
-            </>
-          ) : null}
+          {privacyCandidates.length > 0 ? (
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={handleApplyAllCandidates}
+              className="h-5.5 border-warning/60 bg-warning-soft px-2 text-[11px] text-warning hover:bg-warning-soft/80 hover:text-warning"
+            >
+              <ShieldAlertIcon data-icon="inline-start" className="size-3" />
+              应用全部 ({privacyCandidates.length})
+            </Button>
+          ) : (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={scanningPrivacy}
+              onClick={() => void handleRunAutoRedact()}
+              className="h-5.5 px-2 text-[11px]"
+            >
+              {scanningPrivacy ? (
+                <Loader2Icon data-icon="inline-start" className="size-3 animate-spin" />
+              ) : (
+                <ShieldAlertIcon data-icon="inline-start" className="size-3 text-warning" />
+              )}
+              <span>扫描密钥</span>
+            </Button>
+          )}
 
-          {/* Contextual: Frame Preset Quick Pills */}
-          {showFrameControls ? (
-            <>
-              <Separator orientation="vertical" className="h-4 shrink-0" />
-              <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-0.5">
-                {FRAME_QUICK_OPTIONS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => handleSetFramePreset(preset.id)}
-                    className={cn(
-                      "h-6 shrink-0 rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-colors",
-                      doc.backdrop.preset === preset.id
-                        ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            </>
-          ) : null}
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  size="xs"
+                  variant={hasPendingRedactions ? "destructive" : "outline"}
+                  disabled={!hasPendingRedactions || burningIn}
+                  onClick={() => void handleBurnInRedactions()}
+                  className="h-5.5 px-2 text-[11px]"
+                >
+                  {burningIn ? (
+                    <Loader2Icon data-icon="inline-start" className="size-3 animate-spin" />
+                  ) : (
+                    <FlameIcon data-icon="inline-start" className="size-3" />
+                  )}
+                  <span>烧录脱敏</span>
+                </Button>
+              }
+            />
+            <TooltipContent>
+              {hasPendingRedactions
+                ? "彻底烧录脱敏像素，原始像素不可恢复"
+                : "先框选或扫描添加脱敏遮罩后再烧录"}
+            </TooltipContent>
+          </Tooltip>
 
-          {/* Contextual: Selected Node Delete */}
-          {selectedNode ? (
+          {selectedNode?.type === "redact" ? (
             <>
-              <Separator orientation="vertical" className="h-4 shrink-0" />
+              <Separator orientation="vertical" className="h-3.5 shrink-0" />
               <Tooltip>
                 <TooltipTrigger
                   render={
                     <Button
                       variant="ghost"
                       size="icon-xs"
+                      className="size-5.5 text-muted-foreground hover:text-destructive"
+                      aria-label="删除选中脱敏"
+                      onClick={() => {
+                        commitDocument(removeAnnotationNode(doc, selectedNode.id));
+                        setSelectedNodeId(null);
+                      }}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                    </Button>
+                  }
+                />
+                <TooltipContent>
+                  <span>删除选中</span>
+                  <Kbd>⌫</Kbd>
+                </TooltipContent>
+              </Tooltip>
+            </>
+          ) : null}
+        </>
+      ) : showCropContext ? (
+        <>
+          <span className="hidden text-[11px] text-muted-foreground min-[860px]:inline">
+            拖拽画布裁切区域（非破坏性）
+          </span>
+          <Separator orientation="vertical" className="hidden h-3.5 shrink-0 min-[860px]:block" />
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={!isCropped}
+            onClick={handleResetCrop}
+            className="h-5.5 px-2 text-[11px]"
+          >
+            <RotateCcwIcon data-icon="inline-start" className="size-3" />
+            重置裁切
+          </Button>
+        </>
+      ) : showSelectIdleContext ? (
+        <>
+          <span className="max-w-44 truncate text-xs font-medium text-foreground">
+            {item.appName || "截图"}
+          </span>
+          <span className="text-border">·</span>
+          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+            {outputDimensions.width}×{outputDimensions.height} @{outputDimensions.scaleLabel}
+          </span>
+          {privacyCandidates.length > 0 ? (
+            <>
+              <Separator orientation="vertical" className="h-3.5 shrink-0" />
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={handleApplyAllCandidates}
+                className="h-5.5 border-warning/60 bg-warning-soft px-2 text-[11px] text-warning hover:bg-warning-soft/80 hover:text-warning"
+              >
+                <ShieldAlertIcon data-icon="inline-start" className="size-3" />
+                应用脱敏 ({privacyCandidates.length})
+              </Button>
+            </>
+          ) : null}
+          {hasPendingRedactions ? (
+            <>
+              <Separator orientation="vertical" className="h-3.5 shrink-0" />
+              <Button
+                size="xs"
+                variant="destructive"
+                disabled={burningIn}
+                onClick={() => void handleBurnInRedactions()}
+                className="h-5.5 px-2 text-[11px]"
+              >
+                {burningIn ? (
+                  <Loader2Icon data-icon="inline-start" className="size-3 animate-spin" />
+                ) : (
+                  <FlameIcon data-icon="inline-start" className="size-3" />
+                )}
+                烧录脱敏
+              </Button>
+            </>
+          ) : null}
+        </>
+      ) : (
+        <>
+          {/* 7 Domain B --ink-* Swatches (1-7 keys) */}
+          <div
+            className="flex shrink-0 items-center gap-1.5"
+            role="radiogroup"
+            aria-label="标注墨水色板"
+          >
+            {ANNOTATION_INKS.map((swatch, index) => {
+              const selected = swatch.id === effectiveInk;
+              return (
+                <Tooltip key={swatch.id}>
+                  <TooltipTrigger
+                    render={
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        aria-label={`${swatch.label} (${index + 1})`}
+                        onClick={() => handleSelectInk(swatch.id)}
+                        className={cn(
+                          "size-3.5 shrink-0 rounded-full transition-transform outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-95",
+                          selected && "ring-2 ring-foreground ring-offset-1 ring-offset-background",
+                        )}
+                        style={{
+                          backgroundColor: INK_CSS_VAR[swatch.id],
+                          boxShadow: "inset 0 0 0 1px rgba(128, 128, 128, 0.3)",
+                        }}
+                      />
+                    }
+                  />
+                  <TooltipContent>
+                    <span>{swatch.label}</span>
+                    <Kbd>{index + 1}</Kbd>
+                  </TooltipContent>
+                </Tooltip>
+              );
+            })}
+          </div>
+
+          <Separator orientation="vertical" className="h-3.5 shrink-0" />
+
+          {/* 3 Stroke Width Presets ([ / ]) */}
+          <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
+            {STROKE_WIDTH_PRESETS.map((preset) => (
+              <button
+                key={preset.value}
+                type="button"
+                aria-label={`线宽 ${preset.label} (${preset.value}px)`}
+                onClick={() => handleSelectStrokeWidth(preset.value)}
+                className={cn(
+                  "h-5.5 shrink-0 rounded-sm px-1.5 text-[11px] font-medium transition-colors",
+                  effectiveStrokeWidth === preset.value
+                    ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          <Separator orientation="vertical" className="h-3.5 shrink-0" />
+
+          {/* Auto-Halo Toggle */}
+          <button
+            type="button"
+            onClick={handleToggleHalo}
+            className={cn(
+              "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors",
+              effectiveHalo
+                ? "bg-signal-soft text-foreground"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <CheckIcon className="size-3 shrink-0" />
+            <span>护边</span>
+          </button>
+
+          {selectedNode ? (
+            <>
+              <Separator orientation="vertical" className="h-3.5 shrink-0" />
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      className="size-5.5 text-muted-foreground hover:text-destructive"
                       aria-label="删除选中标注"
                       onClick={() => {
                         commitDocument(removeAnnotationNode(doc, selectedNode.id));
                         setSelectedNodeId(null);
                       }}
-                      className="text-muted-foreground hover:text-destructive"
                     >
                       <Trash2Icon className="size-3.5" />
                     </Button>
@@ -1429,49 +1472,244 @@ function ImageStudioEditor({
             </>
           ) : null}
 
-          {/* Contextual: Apply All Privacy Candidates Warning CTA */}
           {privacyCandidates.length > 0 ? (
             <>
-              {!isSelectOnlyUrgentPill ? (
-                <Separator orientation="vertical" className="h-4 shrink-0" />
-              ) : null}
+              <Separator orientation="vertical" className="h-3.5 shrink-0" />
               <Button
                 size="xs"
                 variant="outline"
                 onClick={handleApplyAllCandidates}
-                className="border-warning/60 bg-warning-soft text-warning hover:bg-warning-soft/80 hover:text-warning"
+                className="h-5.5 border-warning/60 bg-warning-soft px-2 text-[11px] text-warning hover:bg-warning-soft/80 hover:text-warning"
               >
                 <ShieldAlertIcon data-icon="inline-start" className="size-3" />
-                一键应用全部脱敏 ({privacyCandidates.length})
+                脱敏 ({privacyCandidates.length})
               </Button>
             </>
-          ) : null}
-
-          {/* Contextual: Irreversible Burn-In Redactions CTA */}
-          {hasPendingRedactions ? (
+          ) : hasPendingRedactions ? (
             <>
-              {!isSelectOnlyUrgentPill || privacyCandidates.length > 0 ? (
-                <Separator orientation="vertical" className="h-4 shrink-0" />
-              ) : null}
+              <Separator orientation="vertical" className="h-3.5 shrink-0" />
               <Button
                 size="xs"
                 variant="destructive"
                 disabled={burningIn}
                 onClick={() => void handleBurnInRedactions()}
+                className="h-5.5 px-2 text-[11px]"
               >
                 {burningIn ? (
                   <Loader2Icon data-icon="inline-start" className="size-3 animate-spin" />
                 ) : (
                   <FlameIcon data-icon="inline-start" className="size-3" />
                 )}
-                彻底烧录脱敏
+                烧录
               </Button>
             </>
           ) : null}
-        </div>
+        </>
+      )}
+    </div>
+  );
 
-        {/* Scrollable Centered Canvas Viewport */}
-        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-8 pt-16">
+  const rightActionsPortalContent = (
+    <>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="outline"
+              size="xs"
+              className="h-7 shrink-0"
+              disabled={runningOcr}
+              onClick={() => void handleRunOcrAction("smart")}
+              aria-label="提取当前图文字 (OCR)"
+            >
+              {runningOcr ? (
+                <Loader2Icon data-icon="inline-start" className="size-3.5 animate-spin" />
+              ) : (
+                <ScanTextIcon data-icon="inline-start" className="size-3.5" />
+              )}
+              <span className="hidden min-[960px]:inline">识字</span>
+            </Button>
+          }
+        />
+        <TooltipContent>提取当前截图文字并复制 (Vision OCR)</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="outline"
+              size="xs"
+              className="h-7 shrink-0"
+              onClick={() => void handlePinCurrent()}
+              aria-label="置顶悬浮贴图"
+            >
+              <PinIcon data-icon="inline-start" className="size-3.5" />
+              <span className="hidden min-[900px]:inline">贴图</span>
+            </Button>
+          }
+        />
+        <TooltipContent>
+          <span>置顶悬浮贴图</span>
+          <Kbd>⌘P</Kbd>
+        </TooltipContent>
+      </Tooltip>
+    </>
+  );
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background text-foreground">
+      {/* Portal Scheme B controls cleanly into App.tsx's single 44px unified header */}
+      {headerSlots?.undoSlot ? createPortal(undoPortalContent, headerSlots.undoSlot) : null}
+      {headerSlots?.centerSlot ? createPortal(centerContextContent, headerSlots.centerSlot) : null}
+      {headerSlots?.rightSlot
+        ? createPortal(rightActionsPortalContent, headerSlots.rightSlot)
+        : null}
+
+      {/* Fallback single inline bar only if StudioEditor is ever mounted without headerSlots */}
+      {!headerSlots ? (
+        <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b bg-card px-2.5">
+          <div className="flex shrink-0 items-center gap-1">{undoPortalContent}</div>
+          <div className="flex min-w-0 flex-1 items-center justify-center overflow-hidden">
+            {centerContextContent}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">{rightActionsPortalContent}</div>
+        </div>
+      ) : null}
+
+      {/* Left 44px Vertical Tool Rail + Unobstructed Darkroom Canvas Stage */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <nav
+          aria-label="标注与脱敏工具条"
+          className="flex w-11 shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r bg-card py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          {STUDIO_TOOL_GROUPS.map((group, groupIndex) => (
+            <div key={group[0]?.id ?? groupIndex} className="flex flex-col items-center gap-0.5">
+              {groupIndex > 0 ? <span className="my-1 h-px w-5 shrink-0 bg-border" /> : null}
+              {group.map((toolItem) => {
+                const Icon = toolItem.icon;
+                const active =
+                  !framePickerOpen && !privacyInspectorOpen && activeTool === toolItem.id;
+                return (
+                  <Tooltip key={toolItem.id}>
+                    <TooltipTrigger
+                      render={
+                        <button
+                          type="button"
+                          aria-pressed={active}
+                          aria-label={`${toolItem.label} (${toolItem.keycap})`}
+                          onClick={() => handleSelectTool(toolItem.id)}
+                          className={cn(
+                            "relative inline-flex h-7 w-7.5 shrink-0 items-center justify-center rounded-md border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            active
+                              ? "border-border bg-secondary text-foreground shadow-[var(--shadow-btn-secondary)]"
+                              : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
+                          )}
+                        >
+                          <Icon className="size-3.5 shrink-0" />
+                          <span className="pointer-events-none absolute right-0.5 bottom-0 font-mono text-[7.5px] leading-none font-medium text-muted-foreground/75">
+                            {toolItem.keycap}
+                          </span>
+                        </button>
+                      }
+                    />
+                    <TooltipContent side="right">
+                      <span>{toolItem.label}</span>
+                      <Kbd>{toolItem.keycap}</Kbd>
+                    </TooltipContent>
+                  </Tooltip>
+                );
+              })}
+
+              {/* Group 4 tail: Local Auto Privacy Scan Shield */}
+              {groupIndex === STUDIO_TOOL_GROUPS.length - 1 ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <button
+                        type="button"
+                        disabled={scanningPrivacy}
+                        aria-pressed={privacyInspectorOpen}
+                        aria-label="本地自动脱敏扫描 (⌘⇧X)"
+                        onClick={() => void handleRunAutoRedact()}
+                        className={cn(
+                          "relative inline-flex h-7 w-7.5 shrink-0 items-center justify-center rounded-md border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          privacyInspectorOpen
+                            ? "border-border bg-secondary text-foreground shadow-[var(--shadow-btn-secondary)]"
+                            : privacyCandidates.length > 0
+                              ? "border-warning/50 bg-warning-soft text-warning"
+                              : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
+                        )}
+                      >
+                        {scanningPrivacy ? (
+                          <Loader2Icon className="size-3.5 animate-spin" />
+                        ) : doc.burnedInRedactions || redactCount > 0 ? (
+                          <ShieldCheckIcon className="size-3.5 text-positive" />
+                        ) : (
+                          <ShieldAlertIcon
+                            className={cn(
+                              "size-3.5",
+                              privacyCandidates.length > 0
+                                ? "text-warning"
+                                : "text-muted-foreground",
+                            )}
+                          />
+                        )}
+                        {privacyCandidates.length > 0 ? (
+                          <span className="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-warning" />
+                        ) : null}
+                      </button>
+                    }
+                  />
+                  <TooltipContent side="right">
+                    <span>本地自动脱敏扫描</span>
+                    <Kbd>⌘⇧X</Kbd>
+                  </TooltipContent>
+                </Tooltip>
+              ) : null}
+            </div>
+          ))}
+
+          <span className="my-1 h-px w-5 shrink-0 bg-border" />
+
+          {/* Group 5: Backdrop Frame Preset Toggle */}
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-pressed={framePickerOpen || isFramed}
+                  aria-label="衬底展示包装 (F)"
+                  onClick={handleToggleFrame}
+                  className={cn(
+                    "relative inline-flex h-7 w-7.5 shrink-0 items-center justify-center rounded-md border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    framePickerOpen || isFramed
+                      ? "border-border bg-secondary text-foreground shadow-[var(--shadow-btn-secondary)]"
+                      : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
+                  )}
+                >
+                  <FrameIcon className="size-3.5 shrink-0" />
+                  <span className="pointer-events-none absolute right-0.5 bottom-0 font-mono text-[7.5px] leading-none font-medium text-muted-foreground/75">
+                    F
+                  </span>
+                </button>
+              }
+            />
+            <TooltipContent side="right">
+              <span>衬底展示包装</span>
+              <Kbd>F</Kbd>
+            </TooltipContent>
+          </Tooltip>
+        </nav>
+
+        {/* Full-Height Unobstructed Dot-Grid Canvas Viewport */}
+        <div
+          className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-auto p-6"
+          style={{
+            backgroundImage: "radial-gradient(var(--dot-grid) 1px, transparent 1px)",
+            backgroundSize: "16px 16px",
+          }}
+        >
           {loadedImage ? (
             <AnnotationCanvas
               image={loadedImage}

@@ -43,7 +43,6 @@ import {
   CameraIcon,
   CheckIcon,
   ChevronDownIcon,
-  CommandIcon,
   CopyIcon,
   DownloadIcon,
   EyeIcon,
@@ -841,7 +840,7 @@ export function VideoStudioWorkspace({
       event.preventDefault();
       const desktop = window.desktop;
       if (!desktop) {
-        toast("请在 Electron 桌面端拖拽输出文件芯片");
+        toast("请在 Electron 桌面端拖拽视频文件");
         return;
       }
       if (hasPendingPrivacyCuts) {
@@ -1406,25 +1405,6 @@ export function VideoStudioWorkspace({
                 }
               />
               <TooltipContent>系统 QuickLook 预览原文件</TooltipContent>
-            </Tooltip>
-
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="命令面板"
-                    onClick={onOpenCommandPalette}
-                  >
-                    <CommandIcon className="size-3.5" />
-                  </Button>
-                }
-              />
-              <TooltipContent>
-                <span>命令面板</span>
-                <Kbd>⌘K</Kbd>
-              </TooltipContent>
             </Tooltip>
           </div>
         </div>
@@ -2109,7 +2089,7 @@ export function VideoStudioWorkspace({
           {/* Tactile Draggable Output File Chip */}
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-muted-foreground">
-              <span>实体拖出芯片</span>
+              <span>拖拽分享文件</span>
               <span
                 className={cn(
                   "font-mono text-[10px]",
@@ -2282,7 +2262,7 @@ export function VideoStudioWorkspace({
               </div>
 
               <p className="text-[10px] leading-relaxed text-muted-foreground">
-                ⌘C 写入文件对象（IM/Finder 直接 ⌘V）；网页 PR 框请直接拖动上方文件芯片。
+                ⌘C 复制视频文件（微信 / 飞书 / Finder 直接 ⌘V）；网页上传框请直接拖动上方文件卡片。
               </p>
             </>
           )}

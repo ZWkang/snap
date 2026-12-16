@@ -1115,9 +1115,11 @@ export class RecordingManager {
       this.dispatch({ type: "ARM_DISCARD_CONFIRM", expiresAtMs: confirmExpiresAtMs });
       this.broadcastState();
       this.emitToast({
+        id: "discard-confirm",
         tone: "warning",
-        title: "3s 内再按 ⌃⇧X 确认放弃录屏",
-        detail: "放弃后本次录屏将不会保存",
+        title: "确认放弃本次录屏？",
+        detail: "不会保存本次内容 · 点击确认或再按 ⌃⇧X",
+        action: { id: "confirm-discard", label: "确认放弃" },
         durationMs: RECORDING_LIMITS.discardConfirmWindowMs,
       });
       return { ok: false, needsConfirm: true, confirmExpiresAtMs };

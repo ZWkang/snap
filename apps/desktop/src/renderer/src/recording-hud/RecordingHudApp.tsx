@@ -58,6 +58,7 @@ export function RecordingHudApp() {
   const [toasts, setToasts] = useState<readonly ActiveToast[]>([]);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [localDiscardConfirmUntilMs, setLocalDiscardConfirmUntilMs] = useState<number | null>(null);
+  const [dismissedDiscardUntilMs, setDismissedDiscardUntilMs] = useState<number | null>(null);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 436,
   );
@@ -74,14 +75,21 @@ export function RecordingHudApp() {
   const lastDragTravelRef = useRef(0);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
 
-  const dismissToast = useCallback((id: string) => {
-    const existingTimer = toastTimersRef.current.get(id);
-    if (existingTimer !== undefined) {
-      window.clearTimeout(existingTimer);
-      toastTimersRef.current.delete(id);
-    }
-    setToasts((prev) => prev.filter((item) => item.id !== id));
-  }, []);
+  const dismissToast = useCallback(
+    (id: string) => {
+      const existingTimer = toastTimersRef.current.get(id);
+      if (existingTimer !== undefined) {
+        window.clearTimeout(existingTimer);
+        toastTimersRef.current.delete(id);
+      }
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+      if (id === "discard-confirm") {
+        setLocalDiscardConfirmUntilMs(null);
+        setDismissedDiscardUntilMs((prev) => snapshot?.discardConfirmExpiresAtMs ?? prev);
+      }
+    },
+    [snapshot?.discardConfirmExpiresAtMs],
+  );
 
   const pushToast = useCallback((payload: RecordingToastPayload) => {
     const existingTimer = toastTimersRef.current.get(payload.id);
@@ -129,6 +137,7 @@ export function RecordingHudApp() {
       }
       if (next.discardConfirmExpiresAtMs === null) {
         setLocalDiscardConfirmUntilMs(null);
+        setDismissedDiscardUntilMs(null);
       }
     });
 
@@ -240,22 +249,21 @@ export function RecordingHudApp() {
   const handleDiscardClick = useCallback(async () => {
     const desktop = window.desktop;
     if (!desktop) return;
-    const confirmActive = discardExpiresAt !== null && Date.now() <= discardExpiresAt;
+    const confirmActive =
+      discardExpiresAt !== null &&
+      discardExpiresAt !== dismissedDiscardUntilMs &&
+      Date.now() <= discardExpiresAt;
     const result = await desktop.recording.discard(confirmActive);
     if (result.needsConfirm) {
       const expiresAt = result.confirmExpiresAtMs ?? Date.now() + 3000;
+      setDismissedDiscardUntilMs(null);
       setLocalDiscardConfirmUntilMs(expiresAt);
-      pushToast({
-        id: "discard-confirm",
-        tone: "warning",
-        title: "3s 内再按 ⌃⇧X 或再次点击放弃确认",
-        durationMs: Math.max(1500, expiresAt - Date.now()),
-      });
     } else if (result.ok) {
       setOverflowOpen(false);
       setLocalDiscardConfirmUntilMs(null);
+      setDismissedDiscardUntilMs(null);
     }
-  }, [discardExpiresAt, pushToast]);
+  }, [discardExpiresAt, dismissedDiscardUntilMs]);
 
   const handleToastAction = useCallback(
     (toastItem: ActiveToast, action: RecordingToastAction) => {
@@ -265,6 +273,12 @@ export function RecordingHudApp() {
       switch (action.id) {
         case "resume":
           void desktop.recording.resume();
+          break;
+        case "confirm-discard":
+          setOverflowOpen(false);
+          setLocalDiscardConfirmUntilMs(null);
+          setDismissedDiscardUntilMs(null);
+          void desktop.recording.discard(true);
           break;
         case "open-settings":
           void desktop.capture.openPermissionSettings();
@@ -294,7 +308,10 @@ export function RecordingHudApp() {
     ? clockAnchor.elapsedMs + Math.max(0, nowMs - clockAnchor.atMs)
     : (meter?.elapsedMs ?? snapshot.elapsedMs);
 
-  const discardConfirmActive = discardExpiresAt !== null && nowMs <= discardExpiresAt;
+  const discardConfirmActive =
+    discardExpiresAt !== null &&
+    discardExpiresAt !== dismissedDiscardUntilMs &&
+    nowMs <= discardExpiresAt;
   const hasExplicitSpaceToast = toasts.some((t) => t.action?.id === "resume");
   const showSpacePausedBanner =
     isPaused && snapshot.pauseReason === "space-changed" && !hasExplicitSpaceToast;
@@ -497,7 +514,9 @@ export function RecordingHudApp() {
                     <button
                       type="button"
                       role="menuitem"
-                      title="放弃录屏 (⌃⇧X)"
+                      title={
+                        discardConfirmActive ? "再次点击立即放弃录屏（不保存）" : "放弃录屏 (⌃⇧X)"
+                      }
                       onClick={() => void handleDiscardClick()}
                       className={cn(
                         "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors",
@@ -507,8 +526,8 @@ export function RecordingHudApp() {
                       )}
                     >
                       <Trash2Icon className="size-3 shrink-0" />
-                      <span>{discardConfirmActive ? "确认" : "放弃"}</span>
-                      {!isFullscreenCompact ? (
+                      <span>{discardConfirmActive ? "确认放弃" : "放弃"}</span>
+                      {!isFullscreenCompact && !discardConfirmActive ? (
                         <Kbd className="bg-current/10 text-current">⌃⇧X</Kbd>
                       ) : null}
                     </button>
@@ -631,10 +650,17 @@ export function RecordingHudApp() {
           {discardConfirmActive && !toasts.some((t) => t.id === "discard-confirm") ? (
             <div
               role="status"
-              className="flex max-w-full items-center gap-1.5 rounded-lg border border-warning/45 bg-popover px-2.5 py-1 text-[11px] text-warning shadow-[var(--shadow-overlay)]"
+              className="flex max-w-full items-center gap-2 rounded-lg border border-warning/45 bg-popover px-2.5 py-1 text-[11px] text-warning shadow-[var(--shadow-overlay)]"
             >
               <AlertTriangleIcon className="size-3.5 shrink-0" />
-              <span className="truncate font-medium">3s 内再按 ⌃⇧X 确认放弃</span>
+              <span className="truncate font-medium text-foreground">确认放弃本次录屏？</span>
+              <button
+                type="button"
+                onClick={() => void window.desktop?.recording.discard(true)}
+                className="inline-flex h-5 shrink-0 items-center rounded-md bg-destructive px-1.5 text-[10px] font-medium text-destructive-foreground hover:opacity-90"
+              >
+                确认放弃
+              </button>
             </div>
           ) : null}
 
@@ -670,7 +696,12 @@ export function RecordingHudApp() {
                       handleToastAction(item, item.action);
                     }
                   }}
-                  className="inline-flex h-5 shrink-0 items-center rounded-md border border-border bg-secondary px-1.5 text-[10px] font-medium text-foreground hover:bg-muted"
+                  className={cn(
+                    "inline-flex h-5 shrink-0 items-center rounded-md px-1.5 text-[10px] font-medium transition-opacity hover:opacity-90",
+                    item.action.id === "confirm-discard"
+                      ? "bg-destructive text-destructive-foreground"
+                      : "border border-border bg-secondary text-foreground hover:bg-muted",
+                  )}
                 >
                   {item.action.label}
                 </button>

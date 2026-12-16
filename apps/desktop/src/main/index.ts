@@ -24,6 +24,7 @@ import {
   dialog,
   globalShortcut,
   ipcMain,
+  Menu,
   nativeImage,
   nativeTheme,
   screen,
@@ -883,7 +884,7 @@ async function createPinForItem(
   itemId: string,
   pngBytes?: Uint8Array,
   bounds?: Rect,
-): Promise<{ ok: boolean; pinId?: string }> {
+): Promise<{ ok: boolean; pinId?: string; deduplicated?: boolean }> {
   let item = libraryStore.getItem(itemId);
   if (!item) return { ok: false };
 
@@ -907,7 +908,7 @@ async function createPinForItem(
     }
   }
 
-  const state = pinManager.createPin({
+  const { state, deduplicated } = pinManager.createPin({
     itemId: item.id,
     imageUrl: item.imageUrl,
     width: item.width,
@@ -916,7 +917,7 @@ async function createPinForItem(
     bounds,
   });
   recordingManager.refreshExclusions();
-  return { ok: true, pinId: state.pinId };
+  return { ok: true, pinId: state.pinId, deduplicated };
 }
 
 function cancelActiveCapture(restoreFocusToPreviousApp: boolean): void {
@@ -1496,6 +1497,7 @@ function registerIpcHandlers(): void {
         Buffer.from(renderedPngBytes),
       );
       if (!updated) return { ok: false };
+      pinManager.refreshItemPins(updated);
       notifyStudioHistoryChanged();
       return { ok: true, item: updated };
     },
@@ -1510,6 +1512,7 @@ function registerIpcHandlers(): void {
         Buffer.from(burnedPngBytes),
       );
       if (!updated) return { ok: false };
+      pinManager.refreshItemPins(updated);
       notifyStudioHistoryChanged();
       return { ok: true, item: updated };
     },
@@ -1654,6 +1657,9 @@ function registerIpcHandlers(): void {
     recordingManager.invalidateTimelinePreview(itemId);
     const ok = await libraryStore.deleteItem(itemId);
     if (ok) {
+      if (pinManager.closeByItemId(itemId)) {
+        recordingManager.refreshExclusions();
+      }
       recordingManager.pruneStaleCaches();
       notifyStudioHistoryChanged();
     }
@@ -1792,6 +1798,11 @@ function registerIpcHandlers(): void {
     recordingManager.refreshExclusions();
   });
 
+  ipcMain.handle(IPC_CHANNELS.pinCloseAll, () => {
+    pinManager.closeAll();
+    recordingManager.refreshExclusions();
+  });
+
   ipcMain.handle(IPC_CHANNELS.pinGetInitState, (event) =>
     pinManager.getStateForWebContents(event.sender),
   );
@@ -1800,11 +1811,128 @@ function registerIpcHandlers(): void {
     pinManager.movePinBy(event.sender, payload.dx, payload.dy);
   });
 
+  ipcMain.on(IPC_CHANNELS.pinDragStart, (event) => {
+    pinManager.beginDrag(event.sender);
+  });
+
+  ipcMain.on(IPC_CHANNELS.pinDragMove, (event) => {
+    pinManager.dragMove(event.sender);
+  });
+
+  ipcMain.on(IPC_CHANNELS.pinDragEnd, (event) => {
+    pinManager.endDrag(event.sender);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.pinShowContextMenu, (_event, pinId: string) => {
+    const entry = pinManager.getEntry(pinId);
+    if (!entry) return;
+    const { window: pinWindow, state } = entry;
+    const nextOpacity = state.opacity > 0.85 ? 0.7 : state.opacity > 0.55 ? 0.45 : 1;
+
+    const menu = Menu.buildFromTemplate([
+      {
+        label: "复制图片",
+        accelerator: "CommandOrControl+C",
+        click: () => {
+          void (async () => {
+            const buffer = await libraryStore.readImageBuffer(state.itemId, "rendered");
+            if (!buffer) return;
+            await writePngToClipboard(buffer);
+            pinManager.sendActionFeedback(pinId, { label: "已复制图片", copied: true });
+          })();
+        },
+      },
+      {
+        label: "OCR 提取文字",
+        accelerator: "O",
+        click: () => {
+          void (async () => {
+            const buffer =
+              (await libraryStore.readImageBuffer(state.itemId, "rendered")) ??
+              (await libraryStore.readImageBuffer(state.itemId, "raw"));
+            if (!buffer) {
+              pinManager.sendActionFeedback(pinId, { label: "图像不可用" });
+              return;
+            }
+            const result = await nativeBridge.recognizeImageBuffer(buffer, "smart");
+            if (!result.ok) {
+              pinManager.sendActionFeedback(pinId, { label: "OCR 不可用" });
+              return;
+            }
+            if (!result.fullText.trim()) {
+              pinManager.sendActionFeedback(pinId, { label: "未识别到文字" });
+              return;
+            }
+            clipboard.writeText(result.fullText);
+            await libraryStore.updateOcrText(state.itemId, result.fullText);
+            notifyStudioHistoryChanged();
+            pinManager.sendActionFeedback(pinId, { label: "OCR 已复制" });
+          })();
+        },
+      },
+      {
+        label: "进 Studio 编辑（自动退避）",
+        accelerator: "E",
+        click: () => {
+          pinManager.closePin(pinId);
+          recordingManager.refreshExclusions();
+          openItemInStudio(state.itemId);
+        },
+      },
+      { type: "separator" },
+      {
+        label: "重置 1:1 原始大小",
+        accelerator: "0",
+        click: () => {
+          pinManager.updatePin(pinId, { zoom: 1 });
+          pinManager.sendActionFeedback(pinId, { label: "100%" });
+        },
+      },
+      {
+        label: `切换透明度 (${Math.round(nextOpacity * 100)}%)`,
+        click: () => {
+          pinManager.updatePin(pinId, { opacity: nextOpacity });
+          pinManager.sendActionFeedback(pinId, { label: `${Math.round(nextOpacity * 100)}%` });
+        },
+      },
+      {
+        label: state.clickThrough ? "关闭鼠标穿透" : "锁定鼠标穿透",
+        accelerator: DEFAULT_HOTKEYS.togglePinClickThrough,
+        click: () => {
+          pinManager.updatePin(pinId, { clickThrough: !state.clickThrough });
+        },
+      },
+      { type: "separator" },
+      {
+        label: "关闭此贴图",
+        accelerator: "Escape",
+        click: () => {
+          pinManager.closePin(pinId);
+          recordingManager.refreshExclusions();
+        },
+      },
+      {
+        label: "关闭全部贴图",
+        enabled: pinManager.getPinCount() > 0,
+        click: () => {
+          pinManager.closeAll();
+          recordingManager.refreshExclusions();
+        },
+      },
+    ]);
+
+    menu.popup({ window: pinWindow });
+  });
+
   ipcMain.handle(IPC_CHANNELS.pinToggleAll, () => {
     pinManager.toggleAllVisibility();
   });
 
-  ipcMain.handle(IPC_CHANNELS.pinEditInStudio, (_event, itemId: string) => {
+  // Fix #3: Auto-yield pin before opening Studio so the always-on-top pin never blocks the canvas
+  ipcMain.handle(IPC_CHANNELS.pinEditInStudio, (event, itemId: string) => {
+    pinManager.closeByWebContents(event.sender);
+    pinManager.closeByItemId(itemId);
+    recordingManager.refreshExclusions();
     openItemInStudio(itemId);
   });
 
@@ -1912,6 +2040,9 @@ function registerIpcHandlers(): void {
         recordingManager.invalidateTimelinePreview(itemId);
         const removed = await libraryStore.deleteItem(itemId);
         if (removed) {
+          if (pinManager.closeByItemId(itemId)) {
+            recordingManager.refreshExclusions();
+          }
           recordingManager.pruneStaleCaches();
           notifyStudioHistoryChanged();
         }
@@ -2103,6 +2234,9 @@ void app.whenReady().then(async () => {
     },
     onTogglePinClickThrough: () => {
       pinManager.toggleActiveClickThrough();
+    },
+    onUnlockAllPinClickThrough: () => {
+      pinManager.unlockAllClickThrough();
     },
     onOpenStudio: () => {
       showStudioWindow();

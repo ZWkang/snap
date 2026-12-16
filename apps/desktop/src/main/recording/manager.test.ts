@@ -642,11 +642,18 @@ describe("RecordingManager full lifecycle & guards", () => {
         bytesWritten: 2048,
       });
 
-      // 1st press arms confirmation toast
+      // 1st press arms confirmation toast with direct clickable confirm action
       const first = await manager.discard(false);
       assert.equal(first.ok, false);
       assert.equal(first.needsConfirm, true);
-      assert.ok(hostCtx.toasts.some((t) => t.title.includes("3s 内再按 ⌃⇧X")));
+      assert.ok(
+        hostCtx.toasts.some(
+          (t) =>
+            t.id === "discard-confirm" &&
+            t.title.includes("确认放弃") &&
+            t.action?.id === "confirm-discard",
+        ),
+      );
       assert.equal(manager.getStateSnapshot().phase, "recording");
 
       // Wait >3s so confirmation window expires

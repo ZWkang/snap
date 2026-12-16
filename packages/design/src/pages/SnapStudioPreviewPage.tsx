@@ -1428,7 +1428,7 @@ export function SnapStudioPreviewPage({ themeKey }: DesignPageProps) {
 
             <Card>
               <CardHeader>
-                <CardTitle>Quick Preview Chip（264px 无焦点芯片）</CardTitle>
+                <CardTitle>Quick Preview Card（264px 无焦点预览浮卡）</CardTitle>
                 <CardDescription>
                   截完右下角浮现，不抢 IDE 焦点，按住直接拖出 PNG 文件
                 </CardDescription>

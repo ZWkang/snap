@@ -2,15 +2,26 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { Rect } from "@snap/core";
 import { app, BrowserWindow, screen, type Rectangle, type WebContents } from "electron";
-import { IPC_CHANNELS, type PinWindowState } from "../shared/ipc";
+import {
+  IPC_CHANNELS,
+  PIN_MAX_OPACITY,
+  PIN_MIN_OPACITY,
+  type PinActionFeedbackPayload,
+  type PinWindowState,
+} from "../shared/ipc";
+import {
+  clampBoundsToWorkArea,
+  computeAnchoredDragBounds,
+  selectPinForClickThroughToggle,
+  type PinDisplayArea,
+  type PinDragAnchor,
+} from "./pin-bounds";
 import { collectCgWindowIds } from "./recording/window-id";
 
 const MAX_PIN_WINDOWS = 16;
 const MIN_PIN_DIMENSION = 160;
 const MAX_PIN_DIMENSION = 1600;
 const MIN_SHORT_DIMENSION = 48;
-const MIN_OPACITY = 0.15;
-const MAX_OPACITY = 1;
 const CASCADE_STEP_PX = 24;
 const CASCADE_MODULO = 6;
 
@@ -23,27 +34,59 @@ export interface CreatePinInput {
   readonly bounds?: Rect;
 }
 
+export interface CreatePinResult {
+  readonly state: PinWindowState;
+  readonly deduplicated: boolean;
+}
+
 export interface UpdatePinPatch {
   readonly opacity?: number;
   readonly zoom?: number;
   readonly clickThrough?: boolean;
 }
 
+export interface RefreshPinItemInput {
+  readonly id: string;
+  readonly imageUrl: string;
+  readonly width: number;
+  readonly height: number;
+  readonly scaleFactor: number;
+}
+
 interface PinEntry {
   readonly pinId: string;
   readonly window: BrowserWindow;
-  readonly baseWidth: number;
-  readonly baseHeight: number;
+  baseWidth: number;
+  baseHeight: number;
   state: PinWindowState;
   loaded: boolean;
   shown: boolean;
   savedBounds: Rectangle | null;
+  dragAnchor: PinDragAnchor | null;
   resizingProgrammatically: boolean;
 }
 
 function clampNumber(value: number, min: number, max: number): number {
   if (max < min) return min;
   return Math.min(Math.max(value, min), max);
+}
+
+function getAllDisplayAreas(): PinDisplayArea[] {
+  return screen.getAllDisplays().map((display) => ({
+    bounds: display.bounds,
+    workArea: display.workArea,
+  }));
+}
+
+function computeEffectiveZoom(
+  baseWidth: number,
+  baseHeight: number,
+  width: number,
+  height: number,
+): number {
+  const baseMax = Math.max(baseWidth, baseHeight, 1);
+  const currentMax = Math.max(width, height, 1);
+  return Number((currentMax / baseMax).toFixed(3));
 }
 
 function computeProportionalSize(
@@ -80,17 +123,6 @@ function computeProportionalSize(
   return { width, height, effectiveZoom };
 }
 
-function computeEffectiveZoom(
-  baseWidth: number,
-  baseHeight: number,
-  width: number,
-  height: number,
-): number {
-  const baseMax = Math.max(baseWidth, baseHeight, 1);
-  const currentMax = Math.max(width, height, 1);
-  return Number((currentMax / baseMax).toFixed(3));
-}
-
 function computeInitialBounds(
   input: CreatePinInput,
   existingCount: number,
@@ -108,14 +140,34 @@ function computeInitialBounds(
   if (input.bounds) {
     const sourceW = input.bounds.width > 0 ? input.bounds.width : logicalW;
     const sourceH = input.bounds.height > 0 ? input.bounds.height : logicalH;
-    const sized = computeProportionalSize(sourceW, sourceH, 1);
-    return {
+    const targetDisplay = screen.getDisplayMatching({
       x: Math.round(input.bounds.x),
       y: Math.round(input.bounds.y),
-      width: sized.width,
-      height: sized.height,
-      baseWidth: sized.width,
-      baseHeight: sized.height,
+      width: Math.max(1, Math.round(sourceW)),
+      height: Math.max(1, Math.round(sourceH)),
+    });
+    const maxCap = Math.min(
+      MAX_PIN_DIMENSION,
+      Math.max(MIN_PIN_DIMENSION, targetDisplay.workArea.width),
+      Math.max(MIN_PIN_DIMENSION, targetDisplay.workArea.height),
+    );
+    const sized = computeProportionalSize(sourceW, sourceH, 1, maxCap);
+    const clamped = clampBoundsToWorkArea(
+      {
+        x: Math.round(input.bounds.x),
+        y: Math.round(input.bounds.y),
+        width: sized.width,
+        height: sized.height,
+      },
+      targetDisplay.workArea,
+    );
+    return {
+      x: clamped.x,
+      y: clamped.y,
+      width: clamped.width,
+      height: clamped.height,
+      baseWidth: clamped.width,
+      baseHeight: clamped.height,
     };
   }
 
@@ -130,28 +182,23 @@ function computeInitialBounds(
   const centeredX = workArea.x + Math.round((workArea.width - sized.width) / 2) + cascadeOffset;
   const centeredY = workArea.y + Math.round((workArea.height - sized.height) / 2) + cascadeOffset;
 
-  const x = Math.round(
-    clampNumber(
-      centeredX,
-      workArea.x,
-      Math.max(workArea.x, workArea.x + workArea.width - sized.width),
-    ),
-  );
-  const y = Math.round(
-    clampNumber(
-      centeredY,
-      workArea.y,
-      Math.max(workArea.y, workArea.y + workArea.height - sized.height),
-    ),
+  const clamped = clampBoundsToWorkArea(
+    {
+      x: centeredX,
+      y: centeredY,
+      width: sized.width,
+      height: sized.height,
+    },
+    workArea,
   );
 
   return {
-    x,
-    y,
-    width: sized.width,
-    height: sized.height,
-    baseWidth: sized.width,
-    baseHeight: sized.height,
+    x: clamped.x,
+    y: clamped.y,
+    width: clamped.width,
+    height: clamped.height,
+    baseWidth: clamped.width,
+    baseHeight: clamped.height,
   };
 }
 
@@ -186,7 +233,57 @@ export class PinManager {
     return collectCgWindowIds(Array.from(this.pins.values(), (entry) => entry.window));
   }
 
-  createPin(input: CreatePinInput): PinWindowState {
+  getPinCount(): number {
+    return this.pins.size;
+  }
+
+  getEntry(
+    pinId: string,
+  ): { readonly window: BrowserWindow; readonly state: PinWindowState } | null {
+    const entry = this.pins.get(pinId);
+    if (!entry || entry.window.isDestroyed()) return null;
+    return { window: entry.window, state: entry.state };
+  }
+
+  createPin(input: CreatePinInput): CreatePinResult {
+    // Fix #2: Deduplicate by itemId — surface & highlight existing pin instead of stacking windows
+    const existing = this.findEntryByItemId(input.itemId);
+    if (existing && !existing.window.isDestroyed()) {
+      const win = existing.window;
+      if (!win.isVisible()) {
+        if (existing.savedBounds) {
+          const targetDisplay = screen.getDisplayMatching(existing.savedBounds);
+          const restored = clampBoundsToWorkArea(existing.savedBounds, targetDisplay.workArea);
+          existing.resizingProgrammatically = true;
+          try {
+            win.setBounds(restored, false);
+          } finally {
+            existing.resizingProgrammatically = false;
+          }
+        }
+        existing.shown = true;
+        win.showInactive();
+        applyMacPinWindowBehavior(win);
+        win.setOpacity(existing.state.opacity);
+        win.setIgnoreMouseEvents(existing.state.clickThrough, { forward: true });
+      } else {
+        win.moveTop();
+      }
+
+      const nextPulse = (existing.state.pulseToken ?? 0) + 1;
+      existing.state = {
+        ...existing.state,
+        imageUrl: input.imageUrl,
+        scaleFactor: input.scaleFactor > 0 ? input.scaleFactor : existing.state.scaleFactor,
+        pulseToken: nextPulse,
+      };
+      this.touchPin(existing.pinId);
+      if (existing.loaded && !win.isDestroyed()) {
+        win.webContents.send(IPC_CHANNELS.pinStateChanged, existing.state);
+      }
+      return { state: existing.state, deduplicated: true };
+    }
+
     while (this.pins.size >= MAX_PIN_WINDOWS) {
       const oldestPinId = this.creationOrder.shift();
       if (!oldestPinId) break;
@@ -246,6 +343,7 @@ export class PinManager {
       opacity: 1,
       zoom: 1,
       clickThrough: false,
+      pulseToken: 0,
     };
 
     const entry: PinEntry = {
@@ -257,6 +355,7 @@ export class PinManager {
       loaded: false,
       shown: false,
       savedBounds: null,
+      dragAnchor: null,
       resizingProgrammatically: false,
     };
 
@@ -264,20 +363,21 @@ export class PinManager {
     this.creationOrder.push(pinId);
     this.touchPin(pinId);
 
-    win.once("ready-to-show", () => {
+    // Fix #5: Use showInactive() so creating a floating pin never steals focus from IDE/terminal
+    const showPinInactively = () => {
       if (win.isDestroyed() || entry.shown) return;
       entry.shown = true;
-      win.show();
-    });
+      win.showInactive();
+      applyMacPinWindowBehavior(win);
+    };
+
+    win.once("ready-to-show", showPinInactively);
 
     win.webContents.once("did-finish-load", () => {
       if (win.isDestroyed()) return;
       entry.loaded = true;
       win.webContents.send(IPC_CHANNELS.pinInit, entry.state);
-      if (!entry.shown) {
-        entry.shown = true;
-        win.show();
-      }
+      showPinInactively();
     });
 
     win.on("focus", () => {
@@ -316,7 +416,91 @@ export class PinManager {
     });
 
     loadPinRenderer(win);
-    return state;
+    return { state, deduplicated: false };
+  }
+
+  /**
+   * Fix #2 (part 2): Live-sync open pins whenever Studio saves annotations or burns in redactions.
+   */
+  refreshItemPins(item: RefreshPinItemInput): void {
+    const logicalW = Math.max(1, Math.round(item.width));
+    const logicalH = Math.max(1, Math.round(item.height));
+
+    for (const entry of this.pins.values()) {
+      if (entry.window.isDestroyed() || entry.state.itemId !== item.id) {
+        continue;
+      }
+      const win = entry.window;
+      const currentBounds = win.getBounds();
+      const targetDisplay = screen.getDisplayMatching(currentBounds);
+      const workArea = targetDisplay.workArea;
+
+      const prevAspect = entry.baseWidth / Math.max(1, entry.baseHeight);
+      const nextAspect = logicalW / Math.max(1, logicalH);
+      let nextWidth = entry.state.width;
+      let nextHeight = entry.state.height;
+      let nextZoom = entry.state.zoom;
+
+      if (Math.abs(prevAspect - nextAspect) > 0.01) {
+        const maxFitW = Math.max(MIN_PIN_DIMENSION, Math.round(workArea.width * 0.72));
+        const maxFitH = Math.max(MIN_PIN_DIMENSION, Math.round(workArea.height * 0.72));
+        const baseSized = computeProportionalSize(
+          logicalW,
+          logicalH,
+          1,
+          Math.min(MAX_PIN_DIMENSION, maxFitW, maxFitH),
+        );
+        entry.baseWidth = baseSized.width;
+        entry.baseHeight = baseSized.height;
+        win.setAspectRatio(entry.baseWidth / entry.baseHeight);
+
+        const zoomCap = Math.min(
+          MAX_PIN_DIMENSION,
+          Math.max(MIN_PIN_DIMENSION, workArea.width),
+          Math.max(MIN_PIN_DIMENSION, workArea.height),
+        );
+        const zoomed = computeProportionalSize(
+          entry.baseWidth,
+          entry.baseHeight,
+          entry.state.zoom,
+          zoomCap,
+        );
+        const centered = clampBoundsToWorkArea(
+          {
+            x: Math.round(currentBounds.x + (currentBounds.width - zoomed.width) / 2),
+            y: Math.round(currentBounds.y + (currentBounds.height - zoomed.height) / 2),
+            width: zoomed.width,
+            height: zoomed.height,
+          },
+          workArea,
+        );
+        nextWidth = centered.width;
+        nextHeight = centered.height;
+        nextZoom = zoomed.effectiveZoom;
+
+        entry.resizingProgrammatically = true;
+        try {
+          win.setBounds(centered, false);
+          if (entry.savedBounds && !win.isVisible()) {
+            entry.savedBounds = centered;
+          }
+        } finally {
+          entry.resizingProgrammatically = false;
+        }
+      }
+
+      entry.state = {
+        ...entry.state,
+        imageUrl: item.imageUrl,
+        scaleFactor: item.scaleFactor > 0 ? item.scaleFactor : entry.state.scaleFactor,
+        width: nextWidth,
+        height: nextHeight,
+        zoom: nextZoom,
+      };
+      if (entry.loaded && !win.isDestroyed()) {
+        win.webContents.send(IPC_CHANNELS.pinStateChanged, entry.state);
+      }
+    }
   }
 
   updatePin(pinId: string, patch: UpdatePinPatch): PinWindowState | null {
@@ -333,25 +517,37 @@ export class PinManager {
     let nextClickThrough = entry.state.clickThrough;
 
     if (patch.opacity !== undefined && Number.isFinite(patch.opacity)) {
-      nextOpacity = Number(clampNumber(patch.opacity, MIN_OPACITY, MAX_OPACITY).toFixed(3));
+      nextOpacity = Number(clampNumber(patch.opacity, PIN_MIN_OPACITY, PIN_MAX_OPACITY).toFixed(3));
       win.setOpacity(nextOpacity);
     }
 
     if (patch.zoom !== undefined && Number.isFinite(patch.zoom) && patch.zoom > 0) {
-      const sized = computeProportionalSize(entry.baseWidth, entry.baseHeight, patch.zoom);
-      nextWidth = sized.width;
-      nextHeight = sized.height;
-      nextZoom = sized.effectiveZoom;
-
       const currentBounds = win.getBounds();
-      const nextX = Math.round(currentBounds.x + (currentBounds.width - nextWidth) / 2);
-      const nextY = Math.round(currentBounds.y + (currentBounds.height - nextHeight) / 2);
+      const targetDisplay = screen.getDisplayMatching(currentBounds);
+      const workArea = targetDisplay.workArea;
+      const maxCap = Math.min(
+        MAX_PIN_DIMENSION,
+        Math.max(MIN_PIN_DIMENSION, workArea.width),
+        Math.max(MIN_PIN_DIMENSION, workArea.height),
+      );
+      const sized = computeProportionalSize(entry.baseWidth, entry.baseHeight, patch.zoom, maxCap);
+      const centeredRaw = {
+        x: Math.round(currentBounds.x + (currentBounds.width - sized.width) / 2),
+        y: Math.round(currentBounds.y + (currentBounds.height - sized.height) / 2),
+        width: sized.width,
+        height: sized.height,
+      };
+      // Fix #1 (zoom guard): clamp resized bounds cleanly inside the display workArea
+      const clamped = clampBoundsToWorkArea(centeredRaw, workArea);
+      nextWidth = clamped.width;
+      nextHeight = clamped.height;
+      nextZoom = sized.effectiveZoom;
 
       entry.resizingProgrammatically = true;
       try {
-        win.setBounds({ x: nextX, y: nextY, width: nextWidth, height: nextHeight }, false);
+        win.setBounds(clamped, false);
         if (entry.savedBounds && !win.isVisible()) {
-          entry.savedBounds = { x: nextX, y: nextY, width: nextWidth, height: nextHeight };
+          entry.savedBounds = clamped;
         }
       } finally {
         entry.resizingProgrammatically = false;
@@ -382,6 +578,12 @@ export class PinManager {
     return nextState;
   }
 
+  sendActionFeedback(pinId: string, payload: PinActionFeedbackPayload): void {
+    const entry = this.pins.get(pinId);
+    if (!entry || !entry.loaded || entry.window.isDestroyed()) return;
+    entry.window.webContents.send(IPC_CHANNELS.pinActionFeedback, payload);
+  }
+
   closePin(pinId: string): void {
     const entry = this.pins.get(pinId);
     if (!entry) return;
@@ -393,15 +595,101 @@ export class PinManager {
     }
   }
 
+  closeByItemId(itemId: string): boolean {
+    const matchingPinIds: string[] = [];
+    for (const entry of this.pins.values()) {
+      if (entry.state.itemId === itemId) {
+        matchingPinIds.push(entry.pinId);
+      }
+    }
+    for (const pinId of matchingPinIds) {
+      this.closePin(pinId);
+    }
+    return matchingPinIds.length > 0;
+  }
+
   getStateForWebContents(sender: WebContents): PinWindowState | null {
     const entry = this.findEntryByWebContents(sender);
     if (!entry || entry.window.isDestroyed()) return null;
     entry.loaded = true;
     if (!entry.shown) {
       entry.shown = true;
-      entry.window.show();
+      entry.window.showInactive();
+      applyMacPinWindowBehavior(entry.window);
     }
     return entry.state;
+  }
+
+  /**
+   * Fix #1: Anchored drag using native global DIP cursor coordinates (zero mixed-DPI drift)
+   * with workArea boundary guards across single & multi-display setups.
+   */
+  beginDrag(sender: WebContents): void {
+    const entry = this.findEntryByWebContents(sender);
+    if (!entry || entry.window.isDestroyed()) return;
+    const bounds = entry.window.getBounds();
+    const cursor = screen.getCursorScreenPoint();
+    entry.dragAnchor = {
+      windowX: bounds.x,
+      windowY: bounds.y,
+      cursorX: cursor.x,
+      cursorY: cursor.y,
+    };
+    this.touchPin(entry.pinId);
+  }
+
+  dragMove(sender: WebContents): void {
+    const entry = this.findEntryByWebContents(sender);
+    if (!entry || entry.window.isDestroyed()) return;
+    const win = entry.window;
+    const bounds = win.getBounds();
+    const cursor = screen.getCursorScreenPoint();
+    if (!entry.dragAnchor) {
+      entry.dragAnchor = {
+        windowX: bounds.x,
+        windowY: bounds.y,
+        cursorX: cursor.x,
+        cursorY: cursor.y,
+      };
+      return;
+    }
+
+    const nextBounds = computeAnchoredDragBounds({
+      anchor: entry.dragAnchor,
+      cursor,
+      size: { width: bounds.width, height: bounds.height },
+      displays: getAllDisplayAreas(),
+    });
+    if (nextBounds.x === bounds.x && nextBounds.y === bounds.y) return;
+
+    entry.resizingProgrammatically = true;
+    try {
+      win.setBounds(nextBounds, false);
+    } finally {
+      entry.resizingProgrammatically = false;
+    }
+    this.touchPin(entry.pinId);
+  }
+
+  endDrag(sender: WebContents): void {
+    const entry = this.findEntryByWebContents(sender);
+    if (!entry || entry.window.isDestroyed()) return;
+    entry.dragAnchor = null;
+
+    // Settle cleanly inside the nearest display's workArea (protects against uneven monitor edges)
+    const win = entry.window;
+    const bounds = win.getBounds();
+    const cursor = screen.getCursorScreenPoint();
+    const targetDisplay = screen.getDisplayNearestPoint(cursor);
+    const settled = clampBoundsToWorkArea(bounds, targetDisplay.workArea);
+    if (settled.x !== bounds.x || settled.y !== bounds.y) {
+      entry.resizingProgrammatically = true;
+      try {
+        win.setBounds(settled, false);
+      } finally {
+        entry.resizingProgrammatically = false;
+      }
+    }
   }
 
   movePinBy(sender: WebContents, dx: number, dy: number): void {
@@ -410,13 +698,19 @@ export class PinManager {
     if (!entry || entry.window.isDestroyed()) return;
     const win = entry.window;
     const bounds = win.getBounds();
-    const nextX = Math.round(bounds.x + dx);
-    const nextY = Math.round(bounds.y + dy);
-    if (nextX === bounds.x && nextY === bounds.y) return;
+    const raw = {
+      x: Math.round(bounds.x + dx),
+      y: Math.round(bounds.y + dy),
+      width: bounds.width,
+      height: bounds.height,
+    };
+    const targetDisplay = screen.getDisplayMatching(raw);
+    const clamped = clampBoundsToWorkArea(raw, targetDisplay.workArea);
+    if (clamped.x === bounds.x && clamped.y === bounds.y) return;
 
     entry.resizingProgrammatically = true;
     try {
-      win.setBounds({ x: nextX, y: nextY, width: bounds.width, height: bounds.height }, false);
+      win.setBounds(clamped, false);
     } finally {
       entry.resizingProgrammatically = false;
     }
@@ -471,9 +765,11 @@ export class PinManager {
     for (const entry of activeEntries) {
       const win = entry.window;
       if (entry.savedBounds) {
+        const targetDisplay = screen.getDisplayMatching(entry.savedBounds);
+        const restored = clampBoundsToWorkArea(entry.savedBounds, targetDisplay.workArea);
         entry.resizingProgrammatically = true;
         try {
-          win.setBounds(entry.savedBounds, false);
+          win.setBounds(restored, false);
         } finally {
           entry.resizingProgrammatically = false;
         }
@@ -486,12 +782,37 @@ export class PinManager {
     }
   }
 
+  /**
+   * Fix #4: Hit-test cursor against open pins (including click-through pins) before MRU fallback.
+   */
   toggleActiveClickThrough(): void {
-    const targetPinId = this.findActivePinId();
+    const candidates = this.mruOrder
+      .map((id) => this.pins.get(id))
+      .filter((entry): entry is PinEntry => Boolean(entry && !entry.window.isDestroyed()))
+      .map((entry) => ({
+        pinId: entry.pinId,
+        visible: entry.window.isVisible(),
+        clickThrough: entry.state.clickThrough,
+        bounds: entry.window.getBounds(),
+      }));
+
+    const cursor = screen.getCursorScreenPoint();
+    const targetPinId = selectPinForClickThroughToggle(candidates, cursor);
     if (!targetPinId) return;
     const entry = this.pins.get(targetPinId);
     if (!entry || entry.window.isDestroyed()) return;
     this.updatePin(targetPinId, { clickThrough: !entry.state.clickThrough });
+  }
+
+  unlockAllClickThrough(): number {
+    let unlocked = 0;
+    for (const entry of this.pins.values()) {
+      if (!entry.window.isDestroyed() && entry.state.clickThrough) {
+        this.updatePin(entry.pinId, { clickThrough: false });
+        unlocked += 1;
+      }
+    }
+    return unlocked;
   }
 
   destroyAll(): void {
@@ -514,13 +835,13 @@ export class PinManager {
     return null;
   }
 
-  private findActivePinId(): string | null {
+  private findEntryByItemId(itemId: string): PinEntry | null {
     for (let i = this.mruOrder.length - 1; i >= 0; i -= 1) {
       const id = this.mruOrder[i];
       if (!id) continue;
       const entry = this.pins.get(id);
-      if (entry && !entry.window.isDestroyed()) {
-        return id;
+      if (entry && !entry.window.isDestroyed() && entry.state.itemId === itemId) {
+        return entry;
       }
     }
     return null;

@@ -14,6 +14,12 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
   Empty,
   EmptyDescription,
   EmptyHeader,
@@ -29,24 +35,24 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
-  cn,
   toast,
   useTheme,
 } from "@snap/design";
 import {
   ArrowLeftIcon,
   CameraIcon,
+  ChevronDownIcon,
   CommandIcon,
   CrosshairIcon,
   Loader2Icon,
   Maximize2Icon,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
+  PlusIcon,
   RefreshCwIcon,
   ScanTextIcon,
   ShieldAlertIcon,
-  ShieldCheckIcon,
-  SparklesIcon,
+  VideoIcon,
   Volume2Icon,
   VolumeXIcon,
   XIcon,
@@ -126,6 +132,9 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [windowMode, setWindowMode] = useState<StudioWindowMode>("standard");
   const [commandOpen, setCommandOpen] = useState(false);
+  const [headerUndoSlot, setHeaderUndoSlot] = useState<HTMLDivElement | null>(null);
+  const [headerCenterSlot, setHeaderCenterSlot] = useState<HTMLDivElement | null>(null);
+  const [headerRightSlot, setHeaderRightSlot] = useState<HTMLDivElement | null>(null);
   const [permissionGuideOpen, setPermissionGuideOpen] = useState(false);
   const [permissionListening, setPermissionListening] = useState(false);
   const [permissionGuidePinned, setPermissionGuidePinned] = useState(false);
@@ -844,16 +853,14 @@ export function App() {
     <MotionProvider>
       <TooltipProvider>
         <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
-          {/* Top Shell Bar (adapts cleanly between Standard Studio & B+C Floating Review Mode) */}
+          {/* Unified 44px Single Top Bar (Scheme B: Left Capture/Undo · Center Contextual · Right Actions/⌘K/Theme) */}
           <header
-            className={cn(
-              "flex shrink-0 items-center justify-between gap-2 border-b bg-card px-3 pl-20",
-              useReviewChrome ? "h-11" : "h-12",
-            )}
+            className="grid h-11 shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 border-b bg-card px-3 pl-20"
             style={{ WebkitAppRegion: "drag" } as CSSProperties}
           >
+            {/* Left Zone: Sidebar + Split New Capture (or Review Title) + Permission Warning + Undo/Redo Portal */}
             <div
-              className="flex min-w-0 items-center gap-2"
+              className="flex min-w-0 items-center gap-1.5"
               style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
             >
               {hasLibraryContent ? (
@@ -861,9 +868,9 @@ export function App() {
                   <TooltipTrigger
                     render={
                       <Button
-                        size="icon-sm"
+                        size="icon-xs"
                         variant={sidebarOpen && useReviewChrome ? "secondary" : "ghost"}
-                        className="shrink-0"
+                        className="size-7 shrink-0"
                         aria-label={sidebarOpen ? "收起历史库" : "展开历史库"}
                         onClick={() => setSidebarOpen((open) => !open)}
                       >
@@ -917,7 +924,7 @@ export function App() {
                       <Button
                         size="xs"
                         variant="outline"
-                        className="shrink-0"
+                        className="h-7 shrink-0"
                         onClick={() => {
                           setActiveId(returnSourceVideoId);
                           setExtractedFrameOrigin(null);
@@ -928,15 +935,9 @@ export function App() {
                       </Button>
                     ) : null}
                     <CameraIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                    <span className="truncate text-xs font-semibold tracking-tight text-foreground">
+                    <span className="hidden truncate text-xs font-semibold tracking-tight text-foreground min-[960px]:inline">
                       {activeImageItem.appName ? `${activeImageItem.appName} 截图` : "截图快速检视"}
                     </span>
-                    <Badge
-                      variant="secondary"
-                      className="hidden shrink-0 whitespace-nowrap font-mono text-[10.5px] tabular-nums sm:inline-flex"
-                    >
-                      {activeImageItem.width}×{activeImageItem.height}
-                    </Badge>
                   </>
                 ) : (
                   <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
@@ -946,12 +947,80 @@ export function App() {
                 )
               ) : (
                 <>
-                  <CameraIcon className="size-4 shrink-0 text-foreground" />
-                  <span className="truncate text-sm font-semibold tracking-tight">
-                    {WORKSPACE_NAME}
-                  </span>
+                  {!activeWorkspace && !loadingDoc ? (
+                    <div className="mr-1 flex shrink-0 items-center gap-1.5">
+                      <CameraIcon className="size-4 shrink-0 text-foreground" />
+                      <span className="text-sm font-semibold tracking-tight">{WORKSPACE_NAME}</span>
+                    </div>
+                  ) : null}
 
-                  {permissions ? (
+                  {/* Split New Capture Button (replaces 4 crowded top buttons) */}
+                  <div className="inline-flex shrink-0 items-center">
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={capturing}
+                            onClick={() => void handleStartCapture("area")}
+                            className="h-7 rounded-r-none border-r-0 px-2"
+                          >
+                            <PlusIcon data-icon="inline-start" className="size-3.5" />
+                            <span>新建</span>
+                          </Button>
+                        }
+                      />
+                      <TooltipContent>
+                        <span>区域 / 窗口截屏</span>
+                        <Kbd>⌃⇧A</Kbd>
+                      </TooltipContent>
+                    </Tooltip>
+
+                    <DropdownMenu>
+                      <DropdownMenuTrigger
+                        render={
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={capturing}
+                            aria-label="选择捕获模式"
+                            className="h-7 w-6 rounded-l-none px-0"
+                          >
+                            <ChevronDownIcon className="size-3" />
+                          </Button>
+                        }
+                      />
+                      <DropdownMenuContent align="start" className="w-56">
+                        <DropdownMenuGroup>
+                          <DropdownMenuLabel>新建屏幕捕获</DropdownMenuLabel>
+                          <DropdownMenuItem onClick={() => void handleStartCapture("area")}>
+                            <CrosshairIcon className="size-3.5" />
+                            <span>区域 / 窗口截屏</span>
+                            <Kbd className="ml-auto">⌃⇧A</Kbd>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => void handleStartRecording("mp4")}>
+                            <VideoIcon className="size-3.5 text-destructive" />
+                            <span>区域 / 窗口录屏</span>
+                            <Kbd className="ml-auto">⌃⇧V</Kbd>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => void handleStartCapture("ocr")}>
+                            <ScanTextIcon className="size-3.5" />
+                            <span>框选屏幕 OCR 识字</span>
+                            <Kbd className="ml-auto">⌃⇧O</Kbd>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => void handleStartCapture("fullscreen")}>
+                            <Maximize2Icon className="size-3.5" />
+                            <span>全屏直复剪贴板</span>
+                            <Kbd className="ml-auto">⌃⇧F</Kbd>
+                          </DropdownMenuItem>
+                        </DropdownMenuGroup>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+
+                  {/* Surface permission badge ONLY when ungranted (zero noise when healthy) */}
+                  {needsScreenPermission ? (
                     <Tooltip>
                       <TooltipTrigger
                         render={
@@ -962,136 +1031,94 @@ export function App() {
                             aria-label="打开 macOS 权限引导"
                           >
                             <Badge
-                              variant={needsScreenPermission ? "warning" : "positive"}
+                              variant="warning"
                               className="cursor-pointer whitespace-nowrap transition-opacity hover:opacity-85"
                             >
-                              {needsScreenPermission ? (
-                                <ShieldAlertIcon data-icon="inline-start" className="size-3" />
-                              ) : (
-                                <ShieldCheckIcon data-icon="inline-start" className="size-3" />
-                              )}
-                              <span className="hidden min-[860px]:inline">
-                                {needsScreenPermission ? "需录屏权限" : "权限就绪"}
-                              </span>
+                              <ShieldAlertIcon data-icon="inline-start" className="size-3" />
+                              <span className="hidden min-[860px]:inline">需录屏权限</span>
                             </Badge>
                           </button>
                         }
                       />
-                      <TooltipContent>
-                        {needsScreenPermission
-                          ? "点击打开 macOS 权限引导"
-                          : "查看 macOS 权限状态与引导"}
-                      </TooltipContent>
+                      <TooltipContent>点击打开 macOS 屏幕录制权限引导</TooltipContent>
                     </Tooltip>
-                  ) : null}
-
-                  {permissions?.nativeOcrAvailable ? (
-                    <Badge
-                      variant="secondary"
-                      className="hidden shrink-0 whitespace-nowrap font-mono text-[11px] min-[980px]:inline-flex"
-                    >
-                      <SparklesIcon data-icon="inline-start" className="size-3" />
-                      Vision OCR
-                    </Badge>
                   ) : null}
                 </>
               )}
+
+              {/* Portal Slot: Active image Undo / Redo */}
+              <div ref={setHeaderUndoSlot} className="flex shrink-0 items-center gap-1" />
             </div>
 
+            {/* Center Zone: Contextual Inline Property Bar Portal (replaces floating canvas pill) */}
+            <div className="flex min-w-0 items-center justify-center overflow-hidden">
+              <div
+                ref={setHeaderCenterSlot}
+                className="flex max-w-full min-w-0 items-center justify-center"
+              />
+            </div>
+
+            {/* Right Zone: Current-Image Actions Portal (OCR / Pin) + Unique ⌘K + Theme */}
             <div
               className="flex shrink-0 items-center gap-1.5 whitespace-nowrap"
               style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
             >
+              <div ref={setHeaderRightSlot} className="flex shrink-0 items-center gap-1.5" />
+
               {useReviewChrome ? (
                 <>
+                  {activeImageItem ? (
+                    <Separator orientation="vertical" className="mx-0.5 h-4" />
+                  ) : null}
                   <Button
                     size="xs"
                     variant="outline"
+                    className="h-7"
                     onClick={handleExpandStandard}
                     title="退出置顶浮窗，展开为标准 Studio 主窗"
                   >
                     <Maximize2Icon data-icon="inline-start" className="size-3" />
-                    <span>展开标准窗</span>
+                    <span className="hidden min-[880px]:inline">展开标准窗</span>
                   </Button>
 
                   <Button
                     size="xs"
                     variant="ghost"
+                    className="h-7"
                     onClick={handleDismissReview}
                     title="隐藏回原工作桌面（素材已自动落盘）"
                   >
                     <XIcon data-icon="inline-start" className="size-3" />
-                    <span>收起</span>
+                    <span className="hidden min-[960px]:inline">收起</span>
                     <Kbd>Esc</Kbd>
                   </Button>
 
                   <Separator orientation="vertical" className="mx-0.5 h-4" />
                 </>
               ) : (
-                <>
-                  <Button
-                    size="sm"
-                    disabled={capturing}
-                    onClick={() => void handleStartCapture("area")}
-                  >
-                    <CrosshairIcon data-icon="inline-start" className="size-3.5" />
-                    <span className="hidden min-[900px]:inline">区域捕获</span>
-                    <span className="min-[900px]:hidden">捕获</span>
-                    <Kbd className="border-primary-foreground/25 bg-primary-foreground/15 text-current">
-                      ⌃⇧A
-                    </Kbd>
-                  </Button>
-
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={capturing}
-                    onClick={() => void handleStartRecording("mp4")}
-                  >
-                    <span
-                      className="size-1.5 shrink-0 rounded-full bg-destructive"
-                      aria-hidden="true"
-                    />
-                    <span>录屏</span>
-                    <Kbd className="hidden min-[980px]:inline-flex">⌃⇧V</Kbd>
-                  </Button>
-
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={capturing}
-                    onClick={() => void handleStartCapture("ocr")}
-                  >
-                    <ScanTextIcon data-icon="inline-start" className="size-3.5" />
-                    <span>OCR</span>
-                    <Kbd className="hidden min-[1040px]:inline-flex">⌃⇧O</Kbd>
-                  </Button>
-
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={capturing}
-                    className="hidden min-[960px]:inline-flex"
-                    onClick={() => void handleStartCapture("fullscreen")}
-                  >
-                    <Maximize2Icon data-icon="inline-start" className="size-3.5" />
-                    <span>全屏</span>
-                    <Kbd className="hidden min-[1100px]:inline-flex">⌃⇧F</Kbd>
-                  </Button>
-
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setCommandOpen(true)}
-                    aria-label="打开命令面板"
-                  >
-                    <CommandIcon data-icon="inline-start" className="size-3.5" />
-                    <Kbd>⌘K</Kbd>
-                  </Button>
-
-                  <Separator orientation="vertical" className="mx-0.5 h-5" />
-                </>
+                <Separator orientation="vertical" className="mx-0.5 h-4" />
               )}
+
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="h-7 px-1.5"
+                      onClick={() => setCommandOpen(true)}
+                      aria-label="打开命令面板"
+                    >
+                      <CommandIcon className="size-3.5" />
+                      <Kbd>⌘K</Kbd>
+                    </Button>
+                  }
+                />
+                <TooltipContent>
+                  <span>命令面板</span>
+                  <Kbd>⌘K</Kbd>
+                </TooltipContent>
+              </Tooltip>
 
               <ThemeSwitcher value={preference} onValueChange={setPreference} showLabels={false} />
             </div>
@@ -1162,6 +1189,11 @@ export function App() {
                   externalVideoCommandRef={videoStudioRef}
                   onStateMetaChange={setStudioMeta}
                   onVideoStateMetaChange={setVideoMeta}
+                  headerSlots={{
+                    undoSlot: headerUndoSlot,
+                    centerSlot: headerCenterSlot,
+                    rightSlot: headerRightSlot,
+                  }}
                 />
               ) : loadingDoc ? (
                 <main
@@ -1282,7 +1314,7 @@ export function App() {
             onStartCapture={() => void handleStartCapture("area")}
           />
         </div>
-        <Toaster position="bottom-right" />
+        <Toaster position="bottom-right" closeButton />
       </TooltipProvider>
     </MotionProvider>
   );
