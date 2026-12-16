@@ -234,6 +234,7 @@ export interface OverlayPreparePayload {
   readonly initialRecordingPrefs?: RecordingPreferences;
   readonly lastRecordingSelection?: RecordingTarget | null;
   readonly bridgedFromFrozenStill?: boolean;
+  readonly initialDowngradedFromWindow?: WindowSnapTarget | null;
 }
 
 export type CaptureCommitAction = "copy" | "save" | "studio" | "pin" | "ocr";
@@ -348,6 +349,8 @@ export interface PreviewChipFinalizingJob {
 export interface PreviewChipPayload {
   readonly item: CaptureItemSummary;
   readonly badgeText: string;
+  readonly badgeTone?: "positive" | "warning" | "destructive";
+  readonly badgeDetail?: string;
   readonly mediaKind?: MediaKind;
   readonly posterUrl?: string;
   readonly mediaUrl?: string;
@@ -658,9 +661,13 @@ export interface DesktopApi {
       options?: PruneRecordingsOptions,
     ): Promise<{ ok: boolean; removedCount: number; freedBytes: number }>;
     listRecoverableRecordings(): Promise<readonly RecoverableRecordingInfo[]>;
-    recoverRecording(
-      recoverableId: string,
-    ): Promise<{ ok: boolean; item?: CaptureItemSummary; error?: string }>;
+    recoverRecording(recoverableId: string): Promise<{
+      ok: boolean;
+      item?: CaptureItemSummary;
+      partial?: boolean;
+      quarantinedPath?: string;
+      error?: string;
+    }>;
     discardRecoverableRecording(recoverableId: string): Promise<{ ok: boolean }>;
     openQuickLook(itemId: string): Promise<{ ok: boolean; error?: string }>;
     onCaptureCreated(listener: (item: CaptureItemSummary) => void): () => void;

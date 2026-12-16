@@ -12,6 +12,7 @@ import {
   useTheme,
 } from "@snap/design";
 import {
+  AlertTriangleIcon,
   CheckIcon,
   FilmIcon,
   FolderOpenIcon,
@@ -322,6 +323,8 @@ export function PreviewChipApp() {
     : `${payload.item.width}×${payload.item.height} · ${formatByteSizeCompact(byteSize)}`;
 
   const badgeLabel = isVideo ? resolveVideoBadgeText(payload.badgeText) : payload.badgeText;
+  const badgeVariant = payload.badgeTone ?? "positive";
+  const badgeTooltip = payload.badgeDetail ?? (isVideo ? HONEST_VIDEO_DELIVERY_TOOLTIP : null);
 
   return (
     <MotionProvider>
@@ -410,24 +413,31 @@ export function PreviewChipApp() {
                 <TooltipTrigger
                   render={
                     <span
-                      title={isVideo ? HONEST_VIDEO_DELIVERY_TOOLTIP : badgeLabel}
+                      title={badgeTooltip ?? badgeLabel}
                       onClick={(e) => e.stopPropagation()}
                       className="absolute top-1.5 right-1.5 max-w-[calc(100%-12px)] rounded-sm bg-popover shadow-[var(--shadow-card)]"
                     >
-                      <Badge variant="positive" className="max-w-full text-[10px]">
-                        <CheckIcon data-icon="inline-start" className="size-2.5 shrink-0" />
+                      <Badge variant={badgeVariant} className="max-w-full text-[10px]">
+                        {badgeVariant === "positive" ? (
+                          <CheckIcon data-icon="inline-start" className="size-2.5 shrink-0" />
+                        ) : (
+                          <AlertTriangleIcon
+                            data-icon="inline-start"
+                            className="size-2.5 shrink-0"
+                          />
+                        )}
                         <span className="truncate">{badgeLabel}</span>
                       </Badge>
                     </span>
                   }
                 />
-                {isVideo ? (
+                {badgeTooltip ? (
                   <TooltipContent
                     side="bottom"
                     align="end"
                     className="max-w-[236px] whitespace-normal text-[11px]"
                   >
-                    {HONEST_VIDEO_DELIVERY_TOOLTIP}
+                    {badgeTooltip}
                   </TooltipContent>
                 ) : null}
               </Tooltip>

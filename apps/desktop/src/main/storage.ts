@@ -862,6 +862,10 @@ export class CaptureLibraryStore implements MediaFileResolver {
     return join(this.getBaseDir(), ".staging");
   }
 
+  private getStagingQuarantineRootDir(): string {
+    return join(this.getBaseDir(), ".staging-quarantine");
+  }
+
   private getIndexPath(): string {
     return join(this.getBaseDir(), "index.json");
   }
@@ -2046,6 +2050,26 @@ export class CaptureLibraryStore implements MediaFileResolver {
     }
     await rm(dirPath, { recursive: true, force: true });
     return true;
+  }
+
+  /**
+   * Moves a partially recovered staging directory out of `.staging/` into `.staging-quarantine/`
+   * so damaged raw segments stay preserved on disk without re-appearing in the recovery list.
+   */
+  async quarantineStagingSession(stagingId: string): Promise<string | null> {
+    if (!isSafeItemId(stagingId)) return null;
+    const sourceDir = join(this.getStagingRootDir(), stagingId);
+    if (!(await pathExists(sourceDir))) {
+      return null;
+    }
+    const quarantineRoot = this.getStagingQuarantineRootDir();
+    await mkdir(quarantineRoot, { recursive: true });
+    let targetDir = join(quarantineRoot, stagingId);
+    if (await pathExists(targetDir)) {
+      targetDir = join(quarantineRoot, `${stagingId}-${Date.now()}`);
+    }
+    await rename(sourceDir, targetDir);
+    return targetDir;
   }
 
   private async pruneRetention(): Promise<boolean> {

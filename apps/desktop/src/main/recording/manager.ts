@@ -109,6 +109,7 @@ export interface RecordingHost {
     request: BridgeFromScreenshotRequest,
     prefs: RecordingPreferences,
     lastSelection: RecordingTarget | null,
+    downgradedFromWindow?: WindowSnapTarget | null,
   ): Promise<boolean>;
   revertOverlayToScreenshot(): Promise<boolean>;
   releaseBridgedScreenshotFrames(): void;
@@ -255,6 +256,35 @@ function clampLocalRectToDisplay(
     return null;
   }
   return { x: left, y: top, width, height };
+}
+
+function collectRedactionsForTime(
+  doc: VideoProjectDocument,
+  targetMs: number,
+  leadMarginMs: number,
+  trailMarginMs: number,
+): RedactEffectBlock[] {
+  const matchingClipIds = new Set(
+    doc.clips
+      .filter(
+        (clip) =>
+          clip.sourceStartMs <= targetMs + leadMarginMs &&
+          clip.sourceEndMs >= targetMs - trailMarginMs,
+      )
+      .map((clip) => clip.id),
+  );
+  const matched: RedactEffectBlock[] = [];
+  for (const effect of doc.effects) {
+    if (!effect.enabled || effect.kind !== "redact") continue;
+    if (matchingClipIds.size > 0 && !matchingClipIds.has(effect.clipId)) continue;
+    if (
+      effect.sourceStartMs <= targetMs + leadMarginMs &&
+      effect.sourceEndMs >= targetMs - trailMarginMs
+    ) {
+      matched.push(effect);
+    }
+  }
+  return matched;
 }
 
 function isMacOs15PermissionRevokeError(code: string, message: string): boolean {
@@ -781,6 +811,9 @@ export class RecordingManager {
               scaleFactor: request.scaleFactor,
             };
 
+      const downgradedFromWindow: WindowSnapTarget | null =
+        !allowWindowTarget && request.windowTarget ? request.windowTarget : null;
+
       this.dispatch({
         type: "START_SELECTION",
         sessionId: request.sessionId,
@@ -801,6 +834,7 @@ export class RecordingManager {
         request,
         prefs,
         this.state.lastSelection,
+        downgradedFromWindow,
       );
       if (!bridged) {
         if (this.currentPhase() === "selecting" && this.state.sessionId === request.sessionId) {
@@ -1810,19 +1844,44 @@ export class RecordingManager {
 
       const doneEvent = await job.done;
       let exportedSourcePath = doneEvent.outputPath;
+      let renamedToUserSavePath = false;
       if (userSavePath !== null) {
         await rename(doneEvent.outputPath, userSavePath);
         exportedSourcePath = userSavePath;
+        renamedToUserSavePath = true;
       }
-      const recorded = await this.libraryStore.recordExportedVariant(
-        request.itemId,
-        exportedSourcePath,
-        {
-          mediaKind: extension === "gif" ? "gif" : "video",
-          savedPath: userSavePath ?? undefined,
-          moveSource: userSavePath === null,
-        },
-      );
+
+      let recorded: Awaited<ReturnType<typeof this.libraryStore.recordExportedVariant>> = null;
+      if (renamedToUserSavePath) {
+        try {
+          recorded = await this.libraryStore.recordExportedVariant(
+            request.itemId,
+            exportedSourcePath,
+            {
+              mediaKind: extension === "gif" ? "gif" : "video",
+              savedPath: userSavePath ?? undefined,
+              moveSource: false,
+            },
+          );
+        } catch (recordError) {
+          this.emitToast({
+            tone: "warning",
+            title: "文件已保存，但更新历史库记录失败",
+            detail:
+              recordError instanceof Error ? recordError.message : "请前往目标目录查看导出文件",
+          });
+        }
+      } else {
+        recorded = await this.libraryStore.recordExportedVariant(
+          request.itemId,
+          exportedSourcePath,
+          {
+            mediaKind: extension === "gif" ? "gif" : "video",
+            savedPath: undefined,
+            moveSource: true,
+          },
+        );
+      }
 
       if (!recorded && userSavePath === null) {
         await rm(tempOutputPath, { force: true }).catch(() => undefined);
@@ -2013,46 +2072,58 @@ export class RecordingManager {
     try {
       const activeDoc =
         options.document ?? (await this.libraryStore.getVideoDocument(itemId))?.document ?? null;
-      const activeRedactions: RedactEffectBlock[] = [];
-      if (activeDoc) {
-        const fps = activeDoc.source.fps > 0 ? activeDoc.source.fps : 30;
-        const frameDurationMs = 1000 / fps;
-        const matchingClipIds = new Set(
-          activeDoc.clips
-            .filter(
-              (clip) =>
-                timeMs >= clip.sourceStartMs - frameDurationMs && timeMs <= clip.sourceEndMs,
-            )
-            .map((clip) => clip.id),
-        );
-        for (const effect of activeDoc.effects) {
-          if (!effect.enabled || effect.kind !== "redact") continue;
-          if (matchingClipIds.size > 0 && !matchingClipIds.has(effect.clipId)) continue;
-          if (timeMs >= effect.sourceStartMs - frameDurationMs && timeMs <= effect.sourceEndMs) {
-            activeRedactions.push(effect);
-          }
-        }
-      }
+
+      const fps = activeDoc && activeDoc.source.fps > 0 ? activeDoc.source.fps : 30;
+      const frameDurationMs = 1000 / fps;
+      // Input-seeking decoders (e.g. FFmpeg `-ss`) may advance to the next frame (up to +1 frame)
+      // whose display interval spans another +1 frame, so widen lead margin to 2 frames fail-closed.
+      const initialRedactions = activeDoc
+        ? collectRedactionsForTime(activeDoc, timeMs, frameDurationMs * 2 + 1, frameDurationMs + 1)
+        : [];
 
       const extracted = await this.backend.extractFrame(
         videoPath,
         timeMs,
         tempPngPath,
-        activeRedactions.length > 0 ? { redactions: activeRedactions } : undefined,
+        initialRedactions.length > 0 ? { redactions: initialRedactions } : undefined,
       );
       if (!extracted.ok) {
         return { ok: false, error: extracted.error ?? "视频抽帧失败" };
       }
 
+      const appliedIds = new Set(
+        extracted.redactionsApplied ? initialRedactions.map((block) => block.id) : [],
+      );
+      const pendingRedactions: RedactEffectBlock[] = [];
+      const pendingIds = new Set<string>();
+      const pushPending = (blocks: readonly RedactEffectBlock[]): void => {
+        for (const block of blocks) {
+          if (appliedIds.has(block.id) || pendingIds.has(block.id)) continue;
+          pendingIds.add(block.id);
+          pendingRedactions.push(block);
+        }
+      };
+
+      if (!extracted.redactionsApplied) {
+        pushPending(initialRedactions);
+      }
+      if (extracted.actualTimeMs !== undefined && activeDoc) {
+        // Also verify against the ACTUAL decoded frame interval `[actualTimeMs, actualTimeMs + frameDurationMs)`
+        // so large VFR gaps can never leak a frame that jumped into a redaction window.
+        pushPending(
+          collectRedactionsForTime(activeDoc, extracted.actualTimeMs, frameDurationMs + 1, 1),
+        );
+      }
+
       let pngBuffer: Buffer = await readFile(extracted.outputPath);
-      if (activeRedactions.length > 0 && !extracted.redactionsApplied) {
+      if (pendingRedactions.length > 0) {
         if (!this.host.applyImageRedactions) {
           return {
             ok: false,
             error: "当前帧包含隐私遮罩，无法直接抽取未脱敏原帧，请先导出成片",
           };
         }
-        pngBuffer = await this.host.applyImageRedactions(pngBuffer, activeRedactions);
+        pngBuffer = await this.host.applyImageRedactions(pngBuffer, pendingRedactions);
       }
       const safeScale = item.scaleFactor > 0 ? item.scaleFactor : 1;
       const physicalWidth = extracted.width || item.width;
@@ -2242,9 +2313,13 @@ export class RecordingManager {
     return this.libraryStore.listRecoverableStagingDirs(this.activeStagingIds);
   }
 
-  async recoverRecording(
-    recoverableId: string,
-  ): Promise<{ ok: boolean; item?: CaptureItemSummary; error?: string }> {
+  async recoverRecording(recoverableId: string): Promise<{
+    ok: boolean;
+    item?: CaptureItemSummary;
+    partial?: boolean;
+    quarantinedPath?: string;
+    error?: string;
+  }> {
     if (this.activeStagingIds.has(recoverableId)) {
       return { ok: false, error: "该录屏会话仍在运行中" };
     }
@@ -2332,18 +2407,21 @@ export class RecordingManager {
         byteSize: res.sizeBytes,
       });
 
+      let quarantinedPath: string | null = null;
       if (res.partial) {
-        this.emitToast({
-          tone: "warning",
-          title: "已恢复部分有效录屏分段",
-          detail: "检测到损坏分段，原始暂存素材已保留供人工排查",
-          durationMs: 6_000,
-        });
+        quarantinedPath = await this.libraryStore
+          .quarantineStagingSession(recoverableId)
+          .catch(() => null);
       } else {
         await this.libraryStore.discardStagingSession(recoverableId).catch(() => undefined);
       }
       this.host.notifyCaptureCreated(item);
-      return { ok: true, item };
+      return {
+        ok: true,
+        item,
+        partial: Boolean(res.partial),
+        ...(quarantinedPath ? { quarantinedPath } : {}),
+      };
     } catch (error) {
       const message = error instanceof Error ? error.message : "恢复录屏失败";
       return { ok: false, error: message };

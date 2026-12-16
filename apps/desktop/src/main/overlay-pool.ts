@@ -6,6 +6,7 @@ import {
   type BridgeFromScreenshotRequest,
   type OverlayClearSelectionPayload,
   type OverlayPreparePayload,
+  type WindowSnapTarget,
 } from "../shared/ipc";
 import { collectCgWindowIds } from "./recording/window-id";
 
@@ -174,6 +175,7 @@ export class OverlayPool {
     request: BridgeFromScreenshotRequest,
     prefs: RecordingPreferences,
     lastSelection: RecordingTarget | null,
+    downgradedFromWindow?: WindowSnapTarget | null,
   ): Promise<boolean> {
     const saved = this.savedStillState;
     if (!saved || saved.payloads.length === 0) {
@@ -188,6 +190,9 @@ export class OverlayPool {
       initialRecordingPrefs: prefs,
       lastRecordingSelection: lastSelection,
       bridgedFromFrozenStill: true,
+      ...(payload.displayId === request.displayId && downgradedFromWindow
+        ? { initialDowngradedFromWindow: downgradedFromWindow }
+        : {}),
     }));
 
     // Keep savedStillState intact so revertToStill() can restore frozen frames losslessly

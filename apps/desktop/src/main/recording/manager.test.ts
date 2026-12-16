@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { RECORDING_LIMITS, type RecordingTarget, type Rect } from "@snap/core";
+import {
+  RECORDING_LIMITS,
+  type RecordingTarget,
+  type Rect,
+  type RedactEffectBlock,
+} from "@snap/core";
 import {
   RECORDING_DYNAMIC_HOTKEYS,
   type AudioDevicesSnapshot,
@@ -16,16 +21,19 @@ import {
   type RecordingToastPayload,
   type ScreenPermissionState,
   type VideoExportProgressPayload,
+  type WindowSnapTarget,
 } from "../../shared/ipc";
 import { formatShortcutLabel } from "../../shared/platform";
 import { CaptureLibraryStore } from "../storage";
 import type {
   ClipboardFileHelperResult,
+  ExtractFrameHelperOptions,
   ExtractFrameHelperResult,
   RecordHelperCommand,
   RecordHelperConfig,
   RecordHelperEvent,
   RecordingBackend,
+  RecordingBackendCapabilities,
   RecordingSessionHandle,
   RecoverHelperResult,
   TranscodeHelperConfig,
@@ -335,10 +343,19 @@ class MockRecordingBackend implements RecordingBackend {
     };
   }
 
+  getCapabilities(): RecordingBackendCapabilities {
+    return {
+      supportsWindowCapture: true,
+      supportsLiveMute: true,
+      hidesCursorInRaw: true,
+    };
+  }
+
   async extractFrame(
     _videoPath: string,
     _timeMs: number,
     outputPngPath: string,
+    _options?: ExtractFrameHelperOptions,
   ): Promise<ExtractFrameHelperResult> {
     await writeFile(outputPngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
     return { ok: true, outputPath: outputPngPath, width: 1280, height: 720 };
@@ -2396,6 +2413,236 @@ describe("RecordingManager full lifecycle & guards", () => {
       releaseRecover();
       const recoverRes = await recoverPromise;
       assert.equal(recoverRes.ok, true);
+      assert.equal(recoverRes.partial, false);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles partial recovery quarantine, extractVideoFrame PTS/margin redactions, Save-As post-rename errors, and bridged window downgrade warning", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-rec-round3-manager-"));
+    try {
+      const clock = new FakeClock();
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+      const prefs = new MemoryRecordingPreferencesStore({ countdownSeconds: 0 });
+
+      const backend = new MockRecordingBackend();
+      backend.getCapabilities = () => ({
+        supportsWindowCapture: false,
+        supportsLiveMute: false,
+        hidesCursorInRaw: false,
+      });
+
+      const saveAsPath = join(workDir, "precious-export.mp4");
+      await writeFile(saveAsPath, "EXISTING-PRECIOUS-VIDEO", "utf8");
+
+      const bridgedDowngrades: Array<WindowSnapTarget | null | undefined> = [];
+      const imageRedactionCalls: Array<readonly RedactEffectBlock[]> = [];
+      const hostCtx = createMockHost();
+      hostCtx.host.showSaveVideoDialog = async () => saveAsPath;
+      hostCtx.host.bridgeOverlayFromScreenshot = async (_req, _prefs, _last, downgraded) => {
+        bridgedDowngrades.push(downgraded);
+        hostCtx.overlayVisible = true;
+        hostCtx.bridgedActive = true;
+        return true;
+      };
+      hostCtx.host.applyImageRedactions = async (buf, redactions) => {
+        imageRedactionCalls.push(redactions);
+        return Buffer.concat([buf, Buffer.from("-REDACTED")]);
+      };
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: prefs,
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      // 1) P1-8: Bridging a window-snapped screenshot on Windows passes downgradedFromWindow warning context
+      const windowTarget: WindowSnapTarget = {
+        windowId: 777,
+        appName: "Notepad",
+        title: "notes.txt",
+        bounds: { x: 50, y: 60, width: 640, height: 480 },
+      };
+      const bridged = await manager.bridgeFromScreenshot({
+        sessionId: "bridge-win-downgrade",
+        displayId: 1,
+        selection: windowTarget.bounds,
+        scaleFactor: 1,
+        windowTarget,
+      });
+      assert.equal(bridged.ok, true);
+      assert.equal(manager.getStateSnapshot().target?.kind, "region");
+      assert.deepEqual(bridgedDowngrades[0], windowTarget);
+      await manager.discard(true);
+
+      // 2) P0-1: Partial recovery quarantines raw staging dir so it stays on disk without re-appearing in list
+      const partialStaging = await store.createStagingSession("partial-crash-1");
+      const winPartsDir = join(partialStaging.dirPath, "win-parts");
+      await mkdir(winPartsDir, { recursive: true });
+      const rawPartPath = join(winPartsDir, "part-000.mp4");
+      await writeFile(rawPartPath, Buffer.alloc(512, 0xaa));
+      assert.equal((await manager.listRecoverableRecordings()).length, 1);
+
+      backend.recoverRecording = async (_damaged, outputPath, posterPath) => {
+        await writeFile(outputPath, Buffer.alloc(1024, 0x33));
+        await writeFile(posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        return {
+          ok: true,
+          recovered: true,
+          partial: true,
+          hasAudio: true,
+          fps: 30,
+          codec: "h264",
+          durationMs: 2_000,
+          width: 640,
+          height: 360,
+          sizeBytes: 1024,
+        };
+      };
+      const partialRes = await manager.recoverRecording(partialStaging.stagingId);
+      assert.equal(partialRes.ok, true);
+      assert.equal(partialRes.partial, true);
+      assert.ok(partialRes.item);
+      assert.ok(partialRes.quarantinedPath);
+      assert.equal(
+        await readFile(join(partialRes.quarantinedPath, "win-parts", "part-000.mp4")).then(
+          (b) => b.byteLength,
+        ),
+        512,
+      );
+      assert.equal((await manager.listRecoverableRecordings()).length, 0);
+
+      // 3) P1-6: extractVideoFrame applies redactions when requested timeMs=979ms precedes redactStart=1016ms,
+      //    AND also post-checks extracted.actualTimeMs for large VFR jumps (e.g. 500ms -> 1000ms)
+      const videoId = partialRes.item.id;
+      const loadedDoc = await store.getVideoDocument(videoId);
+      assert.ok(loadedDoc);
+      const redactBlock: RedactEffectBlock = {
+        id: "r-1016",
+        clipId: loadedDoc.document.clips[0]!.id,
+        kind: "redact",
+        sourceStartMs: 1016,
+        sourceEndMs: 1500,
+        enabled: true,
+        origin: "manual",
+        rect: { x: 0.2, y: 0.2, width: 0.5, height: 0.5 },
+        mode: "solid",
+        intensity: 12,
+      };
+      const docWithRedact = {
+        ...loadedDoc.document,
+        effects: [redactBlock],
+      };
+      await store.saveVideoDocument(videoId, docWithRedact);
+
+      const seenBackendRedactions: Array<readonly RedactEffectBlock[] | undefined> = [];
+      backend.extractFrame = async (_vp, _reqMs, outPng, opts) => {
+        seenBackendRedactions.push(opts?.redactions);
+        await writeFile(outPng, Buffer.from("FAKEPNG"));
+        return {
+          ok: true,
+          outputPath: outPng,
+          width: 640,
+          height: 360,
+          actualTimeMs: 1000,
+          redactionsApplied: true,
+        };
+      };
+
+      const frame979 = await manager.extractVideoFrame(videoId, 979, { action: "copy" });
+      assert.equal(frame979.ok, true);
+      assert.equal(seenBackendRedactions[0]?.length, 1);
+      assert.equal(seenBackendRedactions[0]?.[0]?.id, "r-1016");
+      assert.equal(imageRedactionCalls.length, 0);
+
+      // Simulate VFR jump: request 500ms (initialRedactions=[]), decoder actually lands on 1000ms -> post-check must redact!
+      const frame500Vfr = await manager.extractVideoFrame(videoId, 500, { action: "copy" });
+      assert.equal(frame500Vfr.ok, true);
+      assert.equal(seenBackendRedactions[1], undefined);
+      assert.equal(imageRedactionCalls.length, 1);
+      assert.equal(imageRedactionCalls[0]?.[0]?.id, "r-1016");
+
+      // 4) P1-7: Save-As cancel leaves existing file untouched & cleans temp file;
+      //    post-rename library metadata throw still returns ok: true with warning toast
+      backend.startTranscode = (config, jobId = "cancel-job") => {
+        const listeners = new Set<(event: TranscodeHelperEvent) => void>();
+        return {
+          jobId,
+          onEvent(fn) {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
+          },
+          cancel() {},
+          done: (async () => {
+            await writeFile(config.outputPath, "PARTIAL-TEMP-DATA");
+            for (const fn of listeners) {
+              fn({ type: "error", code: "cancelled", message: "导出已取消" });
+            }
+            throw new Error("cancelled");
+          })(),
+        };
+      };
+      const cancelledSave = await manager.exportVideo({
+        itemId: videoId,
+        preset: "mp4-original",
+        mode: "save",
+        jobId: "save-cancel-1",
+      });
+      assert.equal(cancelledSave.ok, false);
+      assert.equal(cancelledSave.cancelled, true);
+      assert.equal(await readFile(saveAsPath, "utf8"), "EXISTING-PRECIOUS-VIDEO");
+      const leftoverTemps = (await readdir(workDir)).filter((name) => name.includes(".snap-tmp-"));
+      assert.equal(leftoverTemps.length, 0);
+
+      backend.startTranscode = (config, jobId = "ok-job") => {
+        return {
+          jobId,
+          onEvent() {
+            return () => undefined;
+          },
+          cancel() {},
+          done: (async () => {
+            await writeFile(config.outputPath, "NEW-EXPORTED-MP4");
+            return {
+              type: "done",
+              outputPath: config.outputPath,
+              posterPath: null,
+              durationMs: 2_000,
+              width: 640,
+              height: 360,
+              sizeBytes: 16,
+              format: config.format,
+            };
+          })(),
+        };
+      };
+      const origRecord = store.recordExportedVariant.bind(store);
+      store.recordExportedVariant = async () => {
+        throw new Error("index write failed");
+      };
+      try {
+        const savedDespiteIndexErr = await manager.exportVideo({
+          itemId: videoId,
+          preset: "mp4-original",
+          mode: "save",
+          jobId: "save-post-rename-err",
+        });
+        assert.equal(savedDespiteIndexErr.ok, true);
+        assert.equal(savedDespiteIndexErr.outputPath, saveAsPath);
+        assert.equal(await readFile(saveAsPath, "utf8"), "NEW-EXPORTED-MP4");
+        assert.ok(hostCtx.toasts.some((t) => t.title.includes("更新历史库记录失败")));
+      } finally {
+        store.recordExportedVariant = origRecord;
+      }
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

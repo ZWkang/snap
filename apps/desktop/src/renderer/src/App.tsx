@@ -549,7 +549,16 @@ export function App() {
             ...prev.filter((entry) => entry.id !== recoveredItem.id),
           ]);
           setActiveId(recoveredItem.id);
-          toast.success("已恢复异常中断录屏并入库");
+          if (res.partial) {
+            toast.warning("已部分恢复录屏并入库", {
+              description: res.quarantinedPath
+                ? "检测到受损分段，原始素材已归档保留供排查，不再重复提示恢复"
+                : "检测到受损分段，仅恢复了可用片段，原始素材已保留供排查",
+              duration: 6000,
+            });
+          } else {
+            toast.success("已恢复异常中断录屏并入库");
+          }
         } else {
           toast.error(res.error ?? "恢复录屏失败，文件尾可能已损坏");
         }

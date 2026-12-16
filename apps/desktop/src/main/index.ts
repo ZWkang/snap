@@ -79,6 +79,7 @@ import { createPlatformNativeBridge } from "./platform/native-bridge";
 import { PreviewChipManager } from "./preview-chip";
 import { installMediaProtocol, registerMediaSchemePrivileges, SessionFrameStore } from "./protocol";
 import { RecordingBorderWindow } from "./recording/border-window";
+import { applyRedactionsToBgraBitmap } from "./recording/image-redaction";
 import { createRecordingBackend } from "./recording/create-backend";
 import { RecordingHudWindow } from "./recording/hud-window";
 import {
@@ -350,8 +351,14 @@ const recordingHost: RecordingHost = {
     request: BridgeFromScreenshotRequest,
     prefs: RecordingPreferences,
     lastSelection: RecordingTarget | null,
+    downgradedFromWindow?: WindowSnapTarget | null,
   ) => {
-    const ok = await overlayPool.bridgeToMotion(request, prefs, lastSelection);
+    const ok = await overlayPool.bridgeToMotion(
+      request,
+      prefs,
+      lastSelection,
+      downgradedFromWindow,
+    );
     if (ok) {
       unregisterCaptureEscapeShortcut();
     }
@@ -567,63 +574,7 @@ function applyRedactionsToPngBuffer(
     throw new Error("无法解码待脱敏的视频帧图像");
   }
   const bitmap = Buffer.from(img.toBitmap());
-  for (const block of redactions) {
-    const x0 = Math.max(0, Math.min(width - 1, Math.floor(block.rect.x * width)));
-    const y0 = Math.max(0, Math.min(height - 1, Math.floor(block.rect.y * height)));
-    const x1 = Math.max(
-      x0 + 1,
-      Math.min(width, Math.ceil((block.rect.x + block.rect.width) * width)),
-    );
-    const y1 = Math.max(
-      y0 + 1,
-      Math.min(height, Math.ceil((block.rect.y + block.rect.height) * height)),
-    );
-    if (block.mode === "solid") {
-      for (let y = y0; y < y1; y += 1) {
-        for (let x = x0; x < x1; x += 1) {
-          const offset = (y * width + x) * 4;
-          bitmap[offset] = 0;
-          bitmap[offset + 1] = 0;
-          bitmap[offset + 2] = 0;
-          bitmap[offset + 3] = 255;
-        }
-      }
-      continue;
-    }
-    const blockSize = Math.max(4, Math.min(48, Math.round(block.intensity || 12)));
-    for (let by = y0; by < y1; by += blockSize) {
-      const byEnd = Math.min(y1, by + blockSize);
-      for (let bx = x0; bx < x1; bx += blockSize) {
-        const bxEnd = Math.min(x1, bx + blockSize);
-        let sumB = 0;
-        let sumG = 0;
-        let sumR = 0;
-        let count = 0;
-        for (let y = by; y < byEnd; y += 1) {
-          for (let x = bx; x < bxEnd; x += 1) {
-            const offset = (y * width + x) * 4;
-            sumB += bitmap[offset] ?? 0;
-            sumG += bitmap[offset + 1] ?? 0;
-            sumR += bitmap[offset + 2] ?? 0;
-            count += 1;
-          }
-        }
-        if (count === 0) continue;
-        const avgB = Math.round(sumB / count);
-        const avgG = Math.round(sumG / count);
-        const avgR = Math.round(sumR / count);
-        for (let y = by; y < byEnd; y += 1) {
-          for (let x = bx; x < bxEnd; x += 1) {
-            const offset = (y * width + x) * 4;
-            bitmap[offset] = avgB;
-            bitmap[offset + 1] = avgG;
-            bitmap[offset + 2] = avgR;
-            bitmap[offset + 3] = 255;
-          }
-        }
-      }
-    }
-  }
+  applyRedactionsToBgraBitmap(bitmap, width, height, redactions);
   return nativeImage.createFromBitmap(bitmap, { width, height }).toPNG();
 }
 
@@ -1339,6 +1290,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
     let savedPath: string | null = null;
     let cancelled = false;
     let ocrText: string | undefined;
+    let ocrError: string | undefined;
 
     let item = await libraryStore.createItem({
       pngBuffer,
@@ -1389,9 +1341,24 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         clipboard.writeText(ocrResult.fullText);
         item = (await libraryStore.updateOcrText(item.id, ocrResult.fullText)) ?? item;
         previewChipManager.show({ item, badgeText: "OCR 已复制", mediaKind: "image" });
+      } else if (!ocrResult.ok) {
+        ocrError = ocrResult.error ?? "OCR 识别失败";
+        await writePngToClipboard(pngBuffer);
+        previewChipManager.show({
+          item,
+          badgeText: "OCR 识别失败 · 已复制原图",
+          badgeTone: "destructive",
+          badgeDetail: ocrError,
+          mediaKind: "image",
+        });
       } else {
         await writePngToClipboard(pngBuffer);
-        previewChipManager.show({ item, badgeText: "未识到文字 · 已复制", mediaKind: "image" });
+        previewChipManager.show({
+          item,
+          badgeText: "未识到文字 · 已复制原图",
+          badgeTone: "warning",
+          mediaKind: "image",
+        });
       }
     } else if (request.action === "studio") {
       void runBackgroundOcr(item.id, pngBuffer);
@@ -1417,6 +1384,17 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
       !hasAnyVisibleAppWindow()
     ) {
       app.hide();
+    }
+
+    if (ocrError) {
+      return {
+        ok: false,
+        action: request.action,
+        item,
+        savedPath,
+        cancelled,
+        error: ocrError,
+      };
     }
 
     return { ok: true, action: request.action, item, savedPath, ocrText, cancelled };

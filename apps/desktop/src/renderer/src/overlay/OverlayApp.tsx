@@ -623,8 +623,16 @@ export function OverlayApp() {
           setHoveredWindow(initialHover);
           setSnappedWindow(null);
           setShowRuler(false);
-          setRecordingTargetKind(coversFull ? "fullscreen" : "region");
-          setDowngradedFromWindow(null);
+          const initialDowngraded: WindowSnapTarget | null =
+            motionMode && payload.initialDowngradedFromWindow
+              ? {
+                  ...payload.initialDowngradedFromWindow,
+                  bounds: clampRectToBounds(payload.initialDowngradedFromWindow.bounds, bounds),
+                }
+              : null;
+
+          setRecordingTargetKind(coversFull && !initialDowngraded ? "fullscreen" : "region");
+          setDowngradedFromWindow(initialDowngraded);
           setOpenPopover(null);
           setMicTestActive(false);
           setMicTestRms(0);
@@ -686,6 +694,7 @@ export function OverlayApp() {
                     setRecordingTargetKind(IS_MAC ? "window" : "region");
                   } else if (restoredTarget.kind === "fullscreen") {
                     setSnappedWindow(null);
+                    setDowngradedFromWindow(null);
                     setRecordingTargetKind("fullscreen");
                   }
                 }

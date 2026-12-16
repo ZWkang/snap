@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, type ChildProcess, type spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -147,13 +147,19 @@ describe("WindowsFfmpegRecordingBackend parsers & builders", () => {
       `[dshow @ 000001]   Alternative name "@device_pnp_video_1"`,
       `[dshow @ 000001] "Stereo Mix (Realtek Audio)" (audio)`,
       `[dshow @ 000001]   Alternative name "@device_cm_loopback_1"`,
+      `[dshow @ 000001] "CABLE-A Output (VB-Audio Cable A)" (audio)`,
+      `[dshow @ 000001]   Alternative name "@device_cm_cable_a"`,
+      `[dshow @ 000001] "What You Hear (Sound Blaster Z)" (audio)`,
+      `[dshow @ 000001]   Alternative name "@device_cm_wyh"`,
+      `[dshow @ 000001] "Wave Out Mix (Realtek Audio)" (audio)`,
+      `[dshow @ 000001]   Alternative name "@device_cm_waveout"`,
       `[dshow @ 000001] "Microphone Array (Realtek Audio)" (audio)`,
       `[dshow @ 000001]   Alternative name "@device_cm_mic_1"`,
     ].join("\r\n");
 
     const parsed = parseDirectShowDevices(modernStderr);
     assert.equal(parsed.inputs.length, 1);
-    assert.equal(parsed.outputs.length, 1);
+    assert.equal(parsed.outputs.length, 4);
     assert.equal(parsed.inputs[0]?.id, "@device_cm_mic_1");
     assert.equal(parsed.inputs[0]?.name, "Microphone Array (Realtek Audio)");
     assert.equal(parsed.inputs[0]?.isDefault, true);
@@ -185,6 +191,7 @@ describe("WindowsFfmpegRecordingBackend parsers & builders", () => {
       ["frame=120", "out_time_us=4000000", "total_size=524288", "progress=continue"].join("\n"),
     );
     assert.deepEqual(update, {
+      frame: 120,
       outTimeMs: 4000,
       totalSizeBytes: 524288,
       progress: "continue",
@@ -442,7 +449,7 @@ describe("WindowsFfmpegRecordingBackend parsers & builders", () => {
         ffmpegPath: "C:\\tools\\ffmpeg.exe",
         ffprobePath: "C:\\tools\\ffprobe.exe",
         searchOptions: { isExecutable: () => true },
-        startupConfirmMs: 10,
+        startupTimeoutMs: 250,
         resolveCaptureGeometry: async () => ({
           logicalRect: { x: 0, y: 0, width: 640, height: 360 },
           physicalRect: { x: 0, y: 0, width: 640, height: 360 },
@@ -482,7 +489,7 @@ describe("WindowsFfmpegRecordingBackend parsers & builders", () => {
               exitCode: 0,
             };
           }
-          if (binary.includes("ffmpeg") && muxShouldFail) {
+          if (binary.includes("ffmpeg") && !args.includes("null") && muxShouldFail) {
             return { stdout: "", stderr: "disk full during mux", exitCode: 1 };
           }
           return { stdout: "", stderr: "", exitCode: 0 };
@@ -584,6 +591,153 @@ describe("WindowsFfmpegRecordingBackend parsers & builders", () => {
       const killExit = await handle2.waitForExit();
       assert.equal(killExit.signal, "SIGKILL");
       assert.equal(existsSync(join(workDir2, WINDOWS_RECORDING_PARTS_DIR, "part-000.mp4")), true);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects startup timeout with zero FFmpeg progress and re-resolves capture geometry on resume", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-win-resume-startup-test-"));
+    try {
+      // 1) Startup timeout when FFmpeg spawns but emits ZERO progress (e.g. hung DirectShow open)
+      const hungChildren: MockChildHandle[] = [];
+      const hungBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "C:\\tools\\ffmpeg.exe",
+        ffprobePath: "C:\\tools\\ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        startupTimeoutMs: 60,
+        resolveCaptureGeometry: async () => ({
+          logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+        }),
+        spawnProcess: ((_bin: string, args: readonly string[]) => {
+          const mock = createMockChild();
+          hungChildren.push(mock);
+          const outPart = args[args.length - 1];
+          queueMicrotask(() => {
+            if (outPart) {
+              void writeFile(outPart, "").then(() => mock.emitSpawn());
+            } else {
+              mock.emitSpawn();
+            }
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+        execCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      });
+
+      const hungOutDir = join(workDir, "hung");
+      await mkdir(hungOutDir, { recursive: true });
+      await assert.rejects(
+        () =>
+          hungBackend.startRecording({
+            sessionId: "sess-hung",
+            outputPath: join(hungOutDir, "raw.mp4"),
+            posterPath: join(hungOutDir, "poster.jpg"),
+            target: {
+              kind: "region",
+              displayId: 1,
+              localRect: { x: 0, y: 0, width: 640, height: 360 },
+              scaleFactor: 1,
+            },
+            excludeWindowIds: [],
+            fps: 30,
+            captureSystemAudio: false,
+            captureMicrophone: false,
+            microphoneDeviceId: null,
+            maxWidth: 1920,
+            maxHeight: 1080,
+          }),
+        /启动超时/,
+      );
+      assert.equal(hungChildren[0]!.child.signalCode, "SIGKILL");
+
+      // 2) Resume re-resolves capture geometry: tracks moved display origin, rejects disconnect & resolution change
+      let currentGeometry: {
+        logicalRect: { x: number; y: number; width: number; height: number };
+        physicalRect: { x: number; y: number; width: number; height: number };
+      } | null = {
+        logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+        physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+      };
+      const spawnedArgs: Array<readonly string[]> = [];
+      const mockChildren: MockChildHandle[] = [];
+      const resumeBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "C:\\tools\\ffmpeg.exe",
+        ffprobePath: "C:\\tools\\ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        startupTimeoutMs: 250,
+        resolveCaptureGeometry: async () => currentGeometry,
+        spawnProcess: ((_bin: string, args: readonly string[]) => {
+          spawnedArgs.push(args);
+          const mock = createMockChild();
+          mockChildren.push(mock);
+          const outPart = args[args.length - 1];
+          queueMicrotask(() => {
+            if (outPart) {
+              void writeFile(outPart, "seg").then(() => {
+                mock.emitSpawn();
+                mock.emitProgress("frame=1\nout_time_us=33000\nprogress=continue\n");
+              });
+            }
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+        execCommand: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      });
+
+      const resumeDir = join(workDir, "resume");
+      await mkdir(resumeDir, { recursive: true });
+      const handle = await resumeBackend.startRecording({
+        sessionId: "sess-resume-geom",
+        outputPath: join(resumeDir, "raw.mp4"),
+        posterPath: join(resumeDir, "poster.jpg"),
+        target: {
+          kind: "region",
+          displayId: 2,
+          localRect: { x: 0, y: 0, width: 640, height: 360 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+
+      // Pause segment 0
+      const pause0 = handle.sendCommand({ type: "pause" });
+      await new Promise((r) => setTimeout(r, 15));
+      mockChildren[0]!.emitClose(0);
+      await pause0;
+
+      // Display disconnects -> resume rejects cleanly while staying paused
+      currentGeometry = null;
+      await assert.rejects(() => handle.sendCommand({ type: "resume" }), /无法解析录制目标/);
+
+      // Display reconnects with incompatible resolution -> resume rejects cleanly
+      currentGeometry = {
+        logicalRect: { x: 0, y: 0, width: 1280, height: 720 },
+        physicalRect: { x: 0, y: 0, width: 1280, height: 720 },
+      };
+      await assert.rejects(() => handle.sendCommand({ type: "resume" }), /分辨率或缩放已变化/);
+
+      // Display reconnects at shifted virtual desktop origin (same dimensions) -> resume succeeds with updated offset!
+      currentGeometry = {
+        logicalRect: { x: 1920, y: 100, width: 640, height: 360 },
+        physicalRect: { x: 1920, y: 100, width: 640, height: 360 },
+      };
+      await handle.sendCommand({ type: "resume" });
+      assert.equal(spawnedArgs.length, 2);
+      const seg1Args = spawnedArgs[1]!;
+      assert.equal(seg1Args[seg1Args.indexOf("-offset_x") + 1], "1920");
+      assert.equal(seg1Args[seg1Args.indexOf("-offset_y") + 1], "100");
+      handle.kill();
+      await handle.waitForExit();
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
@@ -1199,6 +1353,304 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
           (recovered.durationMs ?? 0) >= 1800,
           `Expected >=1800ms recovered across parts 0 & 2, got ${recovered.durationMs}ms`,
         );
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "prevents frame leak across sub-frame clip splits, catches truncated segments, reports extractFrame actualTimeMs, and resets SAR on extreme aspect ratios",
+    { skip: !LOCAL_FFMPEG || !LOCAL_FFPROBE },
+    async () => {
+      const workDir = await mkdtemp(join(tmpdir(), "snap-ffmpeg-round3-test-"));
+      try {
+        const backend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: LOCAL_FFMPEG!,
+          ffprobePath: LOCAL_FFPROBE!,
+          searchOptions: { isExecutable: () => true },
+        });
+
+        // 1) P0-2: Split 30fps white video right at 1001ms / 1016ms with redaction starting on clip-2
+        const white30 = join(workDir, "white30.mp4");
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=white:s=160x120:r=30:d=2",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          white30,
+        ]);
+
+        for (const [splitMs, redactStartMs] of [
+          [1001, 1001],
+          [1016, 1016],
+          [1001, 1016],
+        ] as const) {
+          const out = join(workDir, `split-${splitMs}-${redactStartMs}.mp4`);
+          await backend.startTranscode({
+            inputPath: white30,
+            outputPath: out,
+            format: "mp4-original",
+            clips: [
+              { id: "c1", sourceStartMs: 0, sourceEndMs: splitMs, speed: 1, mute: false },
+              { id: "c2", sourceStartMs: splitMs, sourceEndMs: 2000, speed: 1, mute: false },
+            ],
+            effects: [
+              {
+                id: "r-split",
+                clipId: "c2",
+                kind: "redact",
+                sourceStartMs: redactStartMs,
+                sourceEndMs: 2000,
+                enabled: true,
+                origin: "manual",
+                rect: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+                mode: "solid",
+                intensity: 12,
+              },
+            ],
+          }).done;
+
+          const rawGray = execFileSync(
+            LOCAL_FFMPEG!,
+            [
+              "-hide_banner",
+              "-loglevel",
+              "error",
+              "-i",
+              out,
+              "-f",
+              "rawvideo",
+              "-pix_fmt",
+              "gray",
+              "pipe:1",
+            ],
+            { maxBuffer: 16 * 1024 * 1024 },
+          );
+          const frameBytes = 160 * 120;
+          const frame30Center = rawGray[30 * frameBytes + 60 * 160 + 80] ?? 255;
+          assert.ok(
+            frame30Center < 20,
+            `split=${splitMs}, redact=${redactStartMs}: leaked frame 30 (center luma=${frame30Center})`,
+          );
+        }
+
+        // 2) P1-6: extractFrame at 979ms on 30fps video reports actualTimeMs=1000
+        const extracted979 = await backend.extractFrame(white30, 979, join(workDir, "f979.png"));
+        assert.equal(extracted979.ok, true);
+        assert.equal(extracted979.actualTimeMs, 1000);
+
+        // 3) P0-1: 3-part recording with 65%-truncated middle fMP4 segment must be caught by
+        //    BOTH finalizeOutputs (preserving win-parts) AND recoverRecording (salvaging with partial: true)
+        const truncDir = join(workDir, "trunc-session");
+        const partsDir = join(truncDir, WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(partsDir, { recursive: true });
+        for (const i of [0, 1, 2]) {
+          execFileSync(LOCAL_FFMPEG!, [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x120:rate=30:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            join(partsDir, `part-00${i}.mp4`),
+          ]);
+        }
+        const midPath = join(partsDir, "part-001.mp4");
+        const midBytes = await readFile(midPath);
+        await truncate(midPath, Math.floor(midBytes.byteLength * 0.65));
+
+        // 3a) finalizeOutputs must reject the truncated middle segment and PRESERVE win-parts/
+        const finChildren: MockChildHandle[] = [];
+        const finBackend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: LOCAL_FFMPEG!,
+          ffprobePath: LOCAL_FFPROBE!,
+          searchOptions: { isExecutable: () => true },
+          startupTimeoutMs: 500,
+          resolveCaptureGeometry: async () => ({
+            logicalRect: { x: 0, y: 0, width: 160, height: 120 },
+            physicalRect: { x: 0, y: 0, width: 160, height: 120 },
+          }),
+          spawnProcess: (() => {
+            const mock = createMockChild();
+            finChildren.push(mock);
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              mock.emitProgress("frame=1\nout_time_us=100000\nprogress=continue\n");
+            });
+            return mock.child;
+          }) as unknown as typeof spawn,
+        });
+        const finHandle = await finBackend.startRecording({
+          sessionId: "sess-trunc-finalize",
+          outputPath: join(truncDir, "raw.mp4"),
+          posterPath: join(truncDir, "poster.jpg"),
+          target: {
+            kind: "region",
+            displayId: 1,
+            localRect: { x: 0, y: 0, width: 160, height: 120 },
+            scaleFactor: 1,
+          },
+          excludeWindowIds: [],
+          fps: 30,
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+          maxWidth: 1920,
+          maxHeight: 1080,
+        });
+        const finEvents: RecordHelperEvent[] = [];
+        finHandle.onEvent((ev) => finEvents.push(ev));
+        // Pause & resume twice so segmentPaths contains part-000, part-001 (truncated!), part-002
+        for (const idx of [0, 1]) {
+          const p = finHandle.sendCommand({ type: "pause" });
+          await new Promise((r) => setTimeout(r, 15));
+          finChildren[idx]!.emitClose(0);
+          await p;
+          await finHandle.sendCommand({ type: "resume" });
+        }
+        const stopP = finHandle.sendCommand({ type: "stop" });
+        await new Promise((r) => setTimeout(r, 15));
+        finChildren[2]!.emitClose(0);
+        await stopP;
+        const finExit = await finHandle.waitForExit();
+        assert.equal(finExit.code, 1);
+        assert.ok(finEvents.some((e) => e.type === "error" && e.code === "segment_corrupt"));
+        assert.equal(
+          finEvents.some((e) => e.type === "stopped"),
+          false,
+        );
+        // CRITICAL: win-parts/ MUST be preserved intact on finalize failure!
+        assert.equal(existsSync(join(partsDir, "part-000.mp4")), true);
+        assert.equal(existsSync(midPath), true);
+        assert.equal(existsSync(join(partsDir, "part-002.mp4")), true);
+
+        // 3b) recoverRecording must detect the truncated middle segment, salvage cleanly, and report partial: true
+        const salvagedOut = join(truncDir, "recovered.mp4");
+        const salvagedPoster = join(truncDir, "recovered.jpg");
+        const truncRecovered = await backend.recoverRecording(
+          join(truncDir, "raw.mp4"),
+          salvagedOut,
+          salvagedPoster,
+        );
+        assert.equal(truncRecovered.ok, true);
+        assert.equal(truncRecovered.recovered, true);
+        assert.equal(truncRecovered.partial, true);
+        assert.equal(truncRecovered.hasAudio, true);
+        // Raw win-parts must still exist intact on disk
+        assert.equal(existsSync(midPath), true);
+        // Salvaged output itself must decode cleanly with -xerror
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-xerror",
+          "-i",
+          salvagedOut,
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a?",
+          "-f",
+          "null",
+          "-",
+        ]);
+
+        // 4) P2-13: Extreme narrow 3840x24 video exported as 1:1 must output 2160x2160 with SAR 1:1 and DAR 1:1
+        const ultraWide = join(workDir, "narrow-3840x24.mp4");
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=blue:s=3840x24:r=15:d=0.5",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          ultraWide,
+        ]);
+        const ultraSquare = join(workDir, "narrow-1x1.mp4");
+        await backend.startTranscode({
+          inputPath: ultraWide,
+          outputPath: ultraSquare,
+          format: "mp4-original",
+          globalEffects: {
+            preset: "raw",
+            backdrop: {
+              preset: "none",
+              background: "#000000",
+              padding: 0,
+              innerRadius: 0,
+              outerRadius: 0,
+              shadow: false,
+            },
+            aspectRatio: "1:1",
+            cursor: {
+              mode: "hidden",
+              scale: 1,
+              smoothing: "none",
+              clickRipple: "none",
+              autoHideIdleMs: 0,
+            },
+          },
+        }).done;
+
+        const probeJson = JSON.parse(
+          execFileSync(
+            LOCAL_FFPROBE!,
+            ["-v", "error", "-print_format", "json", "-show_streams", ultraSquare],
+            { encoding: "utf8" },
+          ),
+        ) as {
+          streams: Array<{
+            codec_type?: string;
+            width?: number;
+            height?: number;
+            sample_aspect_ratio?: string;
+            display_aspect_ratio?: string;
+          }>;
+        };
+        const vStream = probeJson.streams.find((s) => s.codec_type === "video");
+        assert.equal(vStream?.width, 2160);
+        assert.equal(vStream?.height, 2160);
+        assert.equal(vStream?.sample_aspect_ratio, "1:1");
+        assert.equal(vStream?.display_aspect_ratio, "1:1");
       } finally {
         await rm(workDir, { recursive: true, force: true });
       }
