@@ -112,7 +112,6 @@ const libraryStore = new CaptureLibraryStore({
   baseDir: () => join(app.getPath("userData"), "library"),
 });
 const captureBackend = createCaptureBackend();
-const recordingBackend = createRecordingBackend();
 const recordingPreferencesStore = new FileRecordingPreferencesStore(() =>
   join(app.getPath("userData"), "recording-preferences.json"),
 );
@@ -138,6 +137,55 @@ const nativeBridge = createPlatformNativeBridge(process.platform, {
       };
     } catch {
       return physicalRect;
+    }
+  },
+});
+const recordingBackend = createRecordingBackend(process.platform, {
+  getCursorScreenPoint: () => screen.getCursorScreenPoint(),
+  resolveCaptureGeometry: async (target) => {
+    const displays = screen.getAllDisplays();
+    const display = displays.find((d) => d.id === target.displayId) ?? screen.getPrimaryDisplay();
+    let logicalRect: Rect;
+    if (target.kind === "region") {
+      logicalRect = {
+        x: display.bounds.x + target.localRect.x,
+        y: display.bounds.y + target.localRect.y,
+        width: target.localRect.width,
+        height: target.localRect.height,
+      };
+    } else if (target.kind === "window") {
+      const winTarget = await nativeBridge.findWindowById(target.windowId);
+      logicalRect = winTarget?.bounds ?? display.bounds;
+    } else {
+      logicalRect = display.bounds;
+    }
+    try {
+      const physical = screen.dipToScreenRect(null, {
+        x: Math.round(logicalRect.x),
+        y: Math.round(logicalRect.y),
+        width: Math.max(16, Math.round(logicalRect.width)),
+        height: Math.max(16, Math.round(logicalRect.height)),
+      });
+      return {
+        logicalRect,
+        physicalRect: {
+          x: physical.x,
+          y: physical.y,
+          width: physical.width,
+          height: physical.height,
+        },
+      };
+    } catch {
+      const scale = display.scaleFactor > 0 ? display.scaleFactor : 1;
+      return {
+        logicalRect,
+        physicalRect: {
+          x: Math.round(logicalRect.x * scale),
+          y: Math.round(logicalRect.y * scale),
+          width: Math.max(16, Math.round(logicalRect.width * scale)),
+          height: Math.max(16, Math.round(logicalRect.height * scale)),
+        },
+      };
     }
   },
 });

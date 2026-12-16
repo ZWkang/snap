@@ -11,6 +11,10 @@ import type {
   TranscodeJobHandle,
 } from "./backend";
 import { MacOsSckRecordingBackend } from "./macos-sck-backend";
+import {
+  WindowsFfmpegRecordingBackend,
+  type WindowsFfmpegRecordingBackendOptions,
+} from "./windows-ffmpeg-backend";
 
 export class UnsupportedRecordingBackend implements RecordingBackend {
   private readonly platform: NodeJS.Platform;
@@ -82,9 +86,16 @@ export class UnsupportedRecordingBackend implements RecordingBackend {
 
 export function createRecordingBackend(
   platform: NodeJS.Platform = process.platform,
+  windowsOptions: WindowsFfmpegRecordingBackendOptions = {},
 ): RecordingBackend {
   if (platform === "darwin") {
     return new MacOsSckRecordingBackend();
+  }
+  if (platform === "win32") {
+    return new WindowsFfmpegRecordingBackend({
+      ...windowsOptions,
+      platform,
+    });
   }
   return new UnsupportedRecordingBackend(platform);
 }
