@@ -55,12 +55,15 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const SAFE_ITEM_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const SAFE_EXPORTED_FILENAME_PATTERN = /^exported\.(mp4|gif|mov|webm)$/i;
 const EXPORTED_INVALIDATED_MARKER = ".exported-invalidated";
+const EXPORTED_BACKUP_PATTERN = /^\.(exported\.(?:mp4|gif|mov|webm))\.([^.]+)\.bak$/i;
+const EXPORTED_MARKER_BACKUP_PATTERN = /^\.exported-invalidated\.([^.]+)\.bak$/;
 const PROTECTED_STARRED_MARKER = ".protected-starred";
 
 interface LibraryIndexFileV2 {
   readonly version: 2;
   readonly items: readonly CaptureItemSummary[];
   readonly exportedVariants?: Readonly<Record<string, string>>;
+  readonly exportedVariantTimestamps?: Readonly<Record<string, number>>;
   readonly invalidatedExports?: Readonly<Record<string, number>>;
 }
 
@@ -397,6 +400,7 @@ function normalizeSummary(
 function parseIndexEntries(raw: unknown): {
   readonly items: readonly CaptureItemSummary[];
   readonly exportedVariants: ReadonlyMap<string, string>;
+  readonly exportedVariantTimestamps: ReadonlyMap<string, number>;
   readonly invalidatedExports: ReadonlyMap<string, number>;
   readonly needsMigration: boolean;
   readonly hadInvalidEntries: boolean;
@@ -404,6 +408,7 @@ function parseIndexEntries(raw: unknown): {
   let rawItems: unknown[] | null = null;
   let needsMigration = false;
   const exportedVariants = new Map<string, string>();
+  const exportedVariantTimestamps = new Map<string, number>();
   const invalidatedExports = new Map<string, number>();
 
   if (isRecord(raw) && Array.isArray(raw.items)) {
@@ -419,6 +424,13 @@ function parseIndexEntries(raw: unknown): {
           SAFE_EXPORTED_FILENAME_PATTERN.test(value)
         ) {
           exportedVariants.set(key, value);
+        }
+      }
+    }
+    if (isRecord(raw.exportedVariantTimestamps)) {
+      for (const [key, value] of Object.entries(raw.exportedVariantTimestamps)) {
+        if (isSafeItemId(key) && typeof value === "number" && Number.isFinite(value) && value > 0) {
+          exportedVariantTimestamps.set(key, Math.floor(value));
         }
       }
     }
@@ -438,6 +450,7 @@ function parseIndexEntries(raw: unknown): {
     return {
       items: [],
       exportedVariants,
+      exportedVariantTimestamps,
       invalidatedExports,
       needsMigration: true,
       hadInvalidEntries: true,
@@ -467,6 +480,7 @@ function parseIndexEntries(raw: unknown): {
   return {
     items: Array.from(deduped.values()),
     exportedVariants,
+    exportedVariantTimestamps,
     invalidatedExports,
     needsMigration,
     hadInvalidEntries,
@@ -828,24 +842,49 @@ type ExportedInvalidationState =
       readonly timestampMs: number;
     };
 
+interface IndexExportedState {
+  readonly fileName: string;
+  readonly timestampMs: number;
+}
+
 function resolveEffectiveInvalidation(
   diskState: ExportedInvalidationState,
   indexInvalidatedAt: number | undefined,
+  indexExported?: IndexExportedState,
 ): ExportedInvalidationState {
   if (diskState.status === "unreadable") {
     return diskState;
   }
   if (diskState.status === "invalidated") {
+    // Fail closed when an index invalidation is at least as new as a stuck preserve/pin marker
+    // (e.g. frozen clock + unreadable/unwritable old pin marker).
     if (
       diskState.preservedName !== null &&
       indexInvalidatedAt !== undefined &&
-      indexInvalidatedAt > diskState.timestampMs
+      indexInvalidatedAt >= diskState.timestampMs
     ) {
       return {
         status: "invalidated",
         preservedName: null,
         preservedMode: null,
         timestampMs: indexInvalidatedAt,
+      };
+    }
+    // When index.json persisted a strictly newer exported variant (e.g. self-Save-As to
+    // exported.gif updated index.json while updating a stuck preserve:exported.mp4 marker
+    // failed with EPERM), preserve the newer variant while keeping older locked siblings blocked.
+    // Require diskState.timestampMs > 0 so timestamp-less legacy invalidation markers always win.
+    if (
+      indexInvalidatedAt === undefined &&
+      indexExported !== undefined &&
+      diskState.timestampMs > 0 &&
+      indexExported.timestampMs > diskState.timestampMs
+    ) {
+      return {
+        status: "invalidated",
+        preservedName: indexExported.fileName,
+        preservedMode: "preserve",
+        timestampMs: indexExported.timestampMs,
       };
     }
     return diskState;
@@ -861,18 +900,7 @@ function resolveEffectiveInvalidation(
   return diskState;
 }
 
-async function readExportedInvalidationState(itemDir: string): Promise<ExportedInvalidationState> {
-  let raw: string;
-  try {
-    raw = await readFile(join(itemDir, EXPORTED_INVALIDATED_MARKER), "utf8");
-  } catch (error) {
-    if (getErrnoCode(error) === "ENOENT") {
-      return { status: "none" };
-    }
-    // Distinguish transient read errors (EBUSY/EMFILE/EACCES) from permanent invalidation so
-    // reads fail closed without permanently mutating index.json on a transient lock.
-    return { status: "unreadable" };
-  }
+function parseExportedInvalidationMarkerContent(raw: string): ExportedInvalidationState {
   const trimmed = raw.trim();
   for (const mode of ["preserve", "pin"] as const) {
     const prefix = `${mode}:`;
@@ -898,6 +926,151 @@ async function readExportedInvalidationState(itemDir: string): Promise<ExportedI
     return { status: "invalidated", preservedName: null, preservedMode: null, timestampMs };
   }
   return { status: "invalidated", preservedName: null, preservedMode: null, timestampMs: 0 };
+}
+
+async function readExportedInvalidationState(itemDir: string): Promise<ExportedInvalidationState> {
+  let raw: string;
+  try {
+    raw = await readFile(join(itemDir, EXPORTED_INVALIDATED_MARKER), "utf8");
+  } catch (error) {
+    if (getErrnoCode(error) === "ENOENT") {
+      return { status: "none" };
+    }
+    // Distinguish transient read errors (EBUSY/EMFILE/EACCES) from permanent invalidation so
+    // reads fail closed without permanently mutating index.json on a transient lock.
+    return { status: "unreadable" };
+  }
+  return parseExportedInvalidationMarkerContent(raw);
+}
+
+async function restoreBackupFile(backupPath: string, origPath: string): Promise<boolean> {
+  try {
+    await rename(backupPath, origPath);
+    return true;
+  } catch {
+    // Fall back to copy + unlink when rename fails (e.g. EBUSY / Windows handle contention).
+  }
+  try {
+    await copyFile(backupPath, origPath);
+    await rm(backupPath, { force: true }).catch(() => undefined);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function recoverOrCleanExportedBackups(
+  itemDir: string,
+  options: {
+    readonly indexInvalidatedAt?: number;
+    readonly indexExported?: IndexExportedState;
+  } = {},
+): Promise<ReadonlySet<string>> {
+  const pendingBackups = new Set<string>();
+  let entries: string[];
+  try {
+    entries = await readdir(itemDir);
+  } catch {
+    return pendingBackups;
+  }
+
+  const fileBackups = new Map<string, string[]>();
+  const markerBackups: string[] = [];
+  for (const entry of entries) {
+    const fileMatch = EXPORTED_BACKUP_PATTERN.exec(entry);
+    if (fileMatch?.[1]) {
+      const baseName = fileMatch[1].toLowerCase();
+      const list = fileBackups.get(baseName) ?? [];
+      list.push(join(itemDir, entry));
+      fileBackups.set(baseName, list);
+      continue;
+    }
+    if (EXPORTED_MARKER_BACKUP_PATTERN.test(entry)) {
+      markerBackups.push(join(itemDir, entry));
+    }
+  }
+
+  for (const [baseName, paths] of fileBackups.entries()) {
+    const livePath = join(itemDir, baseName);
+    if (await pathExists(livePath)) {
+      for (const backupPath of paths) {
+        await rm(backupPath, { force: true }).catch(() => undefined);
+      }
+      continue;
+    }
+    const ranked = await Promise.all(
+      paths.map(async (backupPath) => {
+        const mtimeMs = await stat(backupPath)
+          .then((s) => s.mtimeMs)
+          .catch(() => 0);
+        return { backupPath, mtimeMs };
+      }),
+    );
+    ranked.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const newest = ranked[0];
+    if (newest) {
+      const restored = await restoreBackupFile(newest.backupPath, livePath);
+      if (!restored) {
+        pendingBackups.add(baseName);
+      } else {
+        for (const older of ranked.slice(1)) {
+          await rm(older.backupPath, { force: true }).catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  if (markerBackups.length > 0) {
+    const markerPath = join(itemDir, EXPORTED_INVALIDATED_MARKER);
+    if (await pathExists(markerPath)) {
+      for (const backupPath of markerBackups) {
+        await rm(backupPath, { force: true }).catch(() => undefined);
+      }
+    } else {
+      const ranked = await Promise.all(
+        markerBackups.map(async (backupPath) => {
+          const mtimeMs = await stat(backupPath)
+            .then((s) => s.mtimeMs)
+            .catch(() => 0);
+          return { backupPath, mtimeMs };
+        }),
+      );
+      ranked.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const newest = ranked[0];
+      if (newest) {
+        let shouldRestore = true;
+        try {
+          const content = await readFile(newest.backupPath, "utf8");
+          const parsed = parseExportedInvalidationMarkerContent(content);
+          if (
+            options.indexInvalidatedAt === undefined &&
+            options.indexExported !== undefined &&
+            parsed.status === "invalidated" &&
+            parsed.timestampMs > 0 &&
+            options.indexExported.timestampMs > parsed.timestampMs
+          ) {
+            shouldRestore = false;
+          }
+        } catch {
+          shouldRestore = true;
+        }
+        if (shouldRestore) {
+          const restored = await restoreBackupFile(newest.backupPath, markerPath);
+          if (restored) {
+            for (const older of ranked.slice(1)) {
+              await rm(older.backupPath, { force: true }).catch(() => undefined);
+            }
+          }
+        } else {
+          for (const backup of ranked) {
+            await rm(backup.backupPath, { force: true }).catch(() => undefined);
+          }
+        }
+      }
+    }
+  }
+
+  return pendingBackups;
 }
 
 async function moveOrCopyFile(
@@ -951,6 +1124,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
   private readonly statfsFn: (path: string) => Promise<StatFsResult>;
   private readonly items = new Map<string, CaptureItemSummary>();
   private readonly exportedVariants = new Map<string, string>();
+  private readonly exportedVariantTimestamps = new Map<string, number>();
   private readonly invalidatedExports = new Map<string, number>();
   private readonly itemRefs = new Map<string, number>();
   private readonly pendingDeleteDirs = new Set<string>();
@@ -998,6 +1172,15 @@ export class CaptureLibraryStore implements MediaFileResolver {
 
   private getIndexPath(): string {
     return join(this.getBaseDir(), "index.json");
+  }
+
+  private getIndexExportedState(itemId: string): IndexExportedState | undefined {
+    const fileName = this.exportedVariants.get(itemId);
+    const timestampMs = this.exportedVariantTimestamps.get(itemId);
+    if (!fileName || timestampMs === undefined) {
+      return undefined;
+    }
+    return { fileName, timestampMs };
   }
 
   private getItemDir(itemId: string): string {
@@ -1081,10 +1264,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
             // Reconstruct summary from media file metadata when video.json is absent.
           }
           let exportedName: string | null = null;
+          const pendingBackups = await recoverOrCleanExportedBackups(itemDir);
           const invalidation = await readExportedInvalidationState(itemDir);
           if (invalidation.status === "none") {
             for (const candidate of ["exported.gif", "exported.mp4"]) {
-              if (await pathExists(join(itemDir, candidate))) {
+              if ((await pathExists(join(itemDir, candidate))) || pendingBackups.has(candidate)) {
                 exportedName = candidate;
                 break;
               }
@@ -1092,12 +1276,14 @@ export class CaptureLibraryStore implements MediaFileResolver {
           } else if (
             invalidation.status === "invalidated" &&
             invalidation.preservedName &&
-            (await pathExists(join(itemDir, invalidation.preservedName)))
+            ((await pathExists(join(itemDir, invalidation.preservedName))) ||
+              pendingBackups.has(invalidation.preservedName.toLowerCase()))
           ) {
             exportedName = invalidation.preservedName;
           } else if (
             invalidation.status === "unreadable" &&
-            (await pathExists(join(itemDir, "exported.gif")))
+            ((await pathExists(join(itemDir, "exported.gif"))) ||
+              pendingBackups.has("exported.gif"))
           ) {
             // Preserve GIF classification under transient marker read errors so raw.mp4 is never
             // silently substituted; live file resolution still fails closed (null) while locked.
@@ -1202,6 +1388,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     await mkdir(this.getStagingRootDir(), { recursive: true });
     this.items.clear();
     this.exportedVariants.clear();
+    this.exportedVariantTimestamps.clear();
     this.invalidatedExports.clear();
 
     const indexPath = this.getIndexPath();
@@ -1220,8 +1407,14 @@ export class CaptureLibraryStore implements MediaFileResolver {
     if (rawText !== null) {
       try {
         const parsed: unknown = JSON.parse(rawText);
-        const { items, exportedVariants, invalidatedExports, needsMigration, hadInvalidEntries } =
-          parseIndexEntries(parsed);
+        const {
+          items,
+          exportedVariants,
+          exportedVariantTimestamps,
+          invalidatedExports,
+          needsMigration,
+          hadInvalidEntries,
+        } = parseIndexEntries(parsed);
         if (needsMigration || hadInvalidEntries) {
           dirty = true;
         }
@@ -1235,27 +1428,41 @@ export class CaptureLibraryStore implements MediaFileResolver {
               (await pathExists(itemDir)) && (await pathExists(join(itemDir, requiredFile)));
             const videoAsset = isVideoAsset(mediaKind);
             const indexInvalidatedAt = videoAsset ? invalidatedExports.get(item.id) : undefined;
+            const rawExportedName = videoAsset ? exportedVariants.get(item.id) : undefined;
+            const rawExportedTs = videoAsset ? exportedVariantTimestamps.get(item.id) : undefined;
+            const indexExported: IndexExportedState | undefined =
+              rawExportedName && rawExportedTs !== undefined
+                ? { fileName: rawExportedName, timestampMs: rawExportedTs }
+                : undefined;
+            const pendingBackups =
+              exists && videoAsset
+                ? await recoverOrCleanExportedBackups(itemDir, {
+                    indexInvalidatedAt,
+                    indexExported,
+                  })
+                : new Set<string>();
             const diskInvalidation: ExportedInvalidationState =
               exists && videoAsset
                 ? await readExportedInvalidationState(itemDir)
                 : { status: "none" };
             const invalidation = videoAsset
-              ? resolveEffectiveInvalidation(diskInvalidation, indexInvalidatedAt)
+              ? resolveEffectiveInvalidation(diskInvalidation, indexInvalidatedAt, indexExported)
               : { status: "none" as const };
             let resolvedExportedName: string | undefined;
             if (invalidation.status === "none") {
-              resolvedExportedName = exportedVariants.get(item.id);
+              resolvedExportedName = rawExportedName;
             } else if (invalidation.status === "invalidated") {
               resolvedExportedName = invalidation.preservedName ?? undefined;
             } else {
               // Transient EBUSY/EMFILE: preserve existing exported mapping in memory so subsequent
               // writes (e.g. toggleStar) never rewrite mediaUrl to /video or drop exportedVariants.
-              resolvedExportedName = exportedVariants.get(item.id);
+              resolvedExportedName = rawExportedName;
               if (
                 exists &&
                 mediaKind === "gif" &&
                 !resolvedExportedName &&
-                (await pathExists(join(itemDir, "exported.gif")))
+                ((await pathExists(join(itemDir, "exported.gif"))) ||
+                  pendingBackups.has("exported.gif"))
               ) {
                 resolvedExportedName = "exported.gif";
               }
@@ -1264,6 +1471,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
               exists &&
               invalidation.status !== "unreadable" &&
               resolvedExportedName &&
+              !pendingBackups.has(resolvedExportedName.toLowerCase()) &&
               !(await pathExists(join(itemDir, resolvedExportedName)))
             ) {
               resolvedExportedName = undefined;
@@ -1273,7 +1481,8 @@ export class CaptureLibraryStore implements MediaFileResolver {
               invalidation.status === "none" &&
               mediaKind === "gif" &&
               !resolvedExportedName &&
-              (await pathExists(join(itemDir, "exported.gif")))
+              ((await pathExists(join(itemDir, "exported.gif"))) ||
+                pendingBackups.has("exported.gif"))
             ) {
               resolvedExportedName = "exported.gif";
             }
@@ -1290,13 +1499,15 @@ export class CaptureLibraryStore implements MediaFileResolver {
               !(
                 resolvedExportedName &&
                 resolvedExportedName.toLowerCase().endsWith(".gif") &&
-                (await pathExists(join(itemDir, resolvedExportedName)))
+                (pendingBackups.has(resolvedExportedName.toLowerCase()) ||
+                  (await pathExists(join(itemDir, resolvedExportedName))))
               );
             return {
               item,
               itemDir,
               exists,
               indexInvalidatedAt,
+              rawExportedTs,
               invalidation,
               preservedTargetActive,
               resolvedExportedName,
@@ -1310,6 +1521,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
           itemDir,
           exists,
           indexInvalidatedAt,
+          rawExportedTs,
           invalidation,
           preservedTargetActive,
           resolvedExportedName,
@@ -1318,6 +1530,21 @@ export class CaptureLibraryStore implements MediaFileResolver {
           if (exists) {
             if (resolvedExportedName) {
               this.exportedVariants.set(item.id, resolvedExportedName);
+            }
+            if (
+              preservedTargetActive &&
+              invalidation.status === "invalidated" &&
+              invalidation.timestampMs > 0
+            ) {
+              this.exportedVariantTimestamps.set(
+                item.id,
+                Math.max(rawExportedTs ?? 0, invalidation.timestampMs),
+              );
+            } else if (
+              rawExportedTs !== undefined &&
+              (invalidation.status !== "invalidated" || preservedTargetActive)
+            ) {
+              this.exportedVariantTimestamps.set(item.id, rawExportedTs);
             }
             let baseItem = item;
             let forceReapplyUrls = false;
@@ -1375,8 +1602,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
               forceReapplyUrls = true;
             }
             let finalItem =
-              invalidation.status !== "unreadable" &&
-              (forceReapplyUrls || (resolvedExportedName && !exportedVariants.has(item.id)))
+              forceReapplyUrls || (resolvedExportedName && !exportedVariants.has(item.id))
                 ? applyItemUrls(baseItem, item.updatedAt, resolvedExportedName)
                 : baseItem;
             if (!isVideoAsset(finalItem)) {
@@ -1385,7 +1611,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
                 finalItem = healed;
               }
             }
-            if (finalItem !== item) {
+            if (finalItem !== item && invalidation.status !== "unreadable") {
               dirty = true;
             }
             if (finalItem.starred) {
@@ -1498,6 +1724,10 @@ export class CaptureLibraryStore implements MediaFileResolver {
       const exportedTargetPath = join(itemDir, exportedFileName);
       await moveOrCopyFile(input.sourceExportedPath, exportedTargetPath, moveSource);
       this.exportedVariants.set(id, exportedFileName);
+      this.exportedVariantTimestamps.set(
+        id,
+        Math.max(1, Math.floor(Date.parse(nowIso) || this.now())),
+      );
       const exportedStats = await stat(exportedTargetPath).catch(() => null);
       if (exportedStats?.isFile()) {
         exportedByteSize = exportedStats.size;
@@ -1934,11 +2164,9 @@ export class CaptureLibraryStore implements MediaFileResolver {
       }
 
       const markerPath = join(itemDir, EXPORTED_INVALIDATED_MARKER);
-      const prevDiskInvalidation = await readExportedInvalidationState(itemDir);
-      const prevMarkerTs =
-        prevDiskInvalidation.status === "invalidated" ? prevDiskInvalidation.timestampMs : 0;
       let prevMarkerExists = false;
       let prevMarkerContent: string | null = null;
+      let prevMarkerReadError: unknown = null;
       try {
         prevMarkerContent = await readFile(markerPath, "utf8");
         prevMarkerExists = true;
@@ -1946,14 +2174,37 @@ export class CaptureLibraryStore implements MediaFileResolver {
         if (getErrnoCode(markerReadErr) !== "ENOENT") {
           prevMarkerExists = true;
           prevMarkerContent = null;
+          prevMarkerReadError = markerReadErr;
         }
       }
+      if (prevMarkerReadError !== null) {
+        // Never remove or overwrite an unreadable marker: if commit later fails and rolls back
+        // old exported.* bytes, the lost unreadable marker could not be restored and stale
+        // unredacted output would be re-exposed.
+        if (stagedCreated) {
+          await rm(stagedPath, { force: true }).catch(() => undefined);
+        }
+        throw prevMarkerReadError;
+      }
+      const prevDiskInvalidation: ExportedInvalidationState =
+        prevMarkerExists && prevMarkerContent !== null
+          ? parseExportedInvalidationMarkerContent(prevMarkerContent)
+          : { status: "none" };
+      const prevMarkerTs =
+        prevDiskInvalidation.status === "invalidated" ? prevDiskInvalidation.timestampMs : 0;
 
       const prevExported = this.exportedVariants.get(itemId);
+      const prevExportedTs = this.exportedVariantTimestamps.get(itemId);
       const prevInvalidatedAt = this.invalidatedExports.get(itemId);
-      const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
       const commitMs =
-        Math.max(this.now(), Date.parse(updatedAt) || 0, prevInvalidatedAt ?? 0, prevMarkerTs) + 1;
+        Math.max(
+          this.now(),
+          Date.parse(existing.updatedAt) || 0,
+          prevExportedTs ?? 0,
+          prevInvalidatedAt ?? 0,
+          prevMarkerTs,
+        ) + 1;
+      const updatedAt = nextTimestamp(commitMs, existing.updatedAt);
       const nextMediaKind = options.mediaKind ?? existing.mediaKind ?? "video";
       const updated = applyItemUrls(
         {
@@ -1966,8 +2217,10 @@ export class CaptureLibraryStore implements MediaFileResolver {
       );
 
       const targetBackupPath = join(itemDir, `.${fileName}.${txId}.bak`);
+      const markerBackupPath = join(itemDir, `.exported-invalidated.${txId}.bak`);
       let targetBackedUp = false;
       let targetMovedIn = false;
+      let markerBackedUp = false;
       const siblingBackups: Array<{ readonly origPath: string; readonly backupPath: string }> = [];
       let anyStaleSiblingRemains = false;
       let markerMutated = false;
@@ -1980,6 +2233,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
         } else {
           this.exportedVariants.delete(itemId);
         }
+        if (prevExportedTs !== undefined) {
+          this.exportedVariantTimestamps.set(itemId, prevExportedTs);
+        } else {
+          this.exportedVariantTimestamps.delete(itemId);
+        }
         if (prevInvalidatedAt !== undefined) {
           this.invalidatedExports.set(itemId, prevInvalidatedAt);
         } else {
@@ -1989,25 +2247,39 @@ export class CaptureLibraryStore implements MediaFileResolver {
 
       const rollbackFilesystem = async (): Promise<void> => {
         if (markerMutated) {
-          if (prevMarkerExists && prevMarkerContent !== null) {
-            await writeFileAtomic(markerPath, prevMarkerContent)
-              .catch(() => writeFile(markerPath, prevMarkerContent, "utf8"))
-              .catch(() => undefined);
+          let markerRestored = false;
+          if (markerBackedUp) {
+            markerRestored = await restoreBackupFile(markerBackupPath, markerPath);
+          }
+          if (!markerRestored && prevMarkerExists && prevMarkerContent !== null) {
+            markerRestored = await writeFileAtomic(markerPath, prevMarkerContent)
+              .then(() => true)
+              .catch(() =>
+                writeFile(markerPath, prevMarkerContent, "utf8")
+                  .then(() => true)
+                  .catch(() => false),
+              );
           } else if (!prevMarkerExists) {
             await rm(markerPath, { force: true }).catch(() => undefined);
+            markerRestored = true;
           }
+          if (prevMarkerExists && !markerRestored) {
+            this.invalidatedExports.set(itemId, Math.max(commitMs, prevInvalidatedAt ?? 0));
+          }
+        } else if (markerBackedUp) {
+          await rm(markerBackupPath, { force: true }).catch(() => undefined);
         }
         if (targetMovedIn && !isSameTarget) {
           if (targetBackedUp) {
-            await rename(targetBackupPath, targetPath).catch(() => undefined);
+            await restoreBackupFile(targetBackupPath, targetPath);
           } else {
             await rm(targetPath, { force: true }).catch(() => undefined);
           }
         } else if (targetBackedUp) {
-          await rename(targetBackupPath, targetPath).catch(() => undefined);
+          await restoreBackupFile(targetBackupPath, targetPath);
         }
         for (const { origPath, backupPath } of siblingBackups) {
-          await rename(backupPath, origPath).catch(() => undefined);
+          await restoreBackupFile(backupPath, origPath);
         }
         if (stagedCreated) {
           await rm(stagedPath, { force: true }).catch(() => undefined);
@@ -2043,23 +2315,37 @@ export class CaptureLibraryStore implements MediaFileResolver {
           stagedCreated = false;
         }
 
-        // 3) Strictly update or remove .exported-invalidated BEFORE committing index.json.
+        // 3) Strictly update or move aside .exported-invalidated BEFORE committing index.json so
+        // rollback can restore the exact prior marker via same-directory rename even under ENOSPC.
         if (anyStaleSiblingRemains) {
+          if (prevMarkerExists) {
+            try {
+              await rename(markerPath, markerBackupPath);
+              markerBackedUp = true;
+              markerMutated = true;
+            } catch (mvErr) {
+              if (getErrnoCode(mvErr) !== "ENOENT") {
+                throw mvErr;
+              }
+            }
+          }
           await writeFileAtomic(markerPath, formatExportedMarker("pin", fileName, commitMs));
           markerMutated = true;
-        } else {
-          await rm(markerPath).catch((rmErr: unknown) => {
-            if (getErrnoCode(rmErr) !== "ENOENT") {
-              throw rmErr;
-            }
-          });
-          if (prevMarkerExists) {
+        } else if (prevMarkerExists) {
+          try {
+            await rename(markerPath, markerBackupPath);
+            markerBackedUp = true;
             markerMutated = true;
+          } catch (mvErr) {
+            if (getErrnoCode(mvErr) !== "ENOENT") {
+              throw mvErr;
+            }
           }
         }
 
         // 4) Commit memory + index.json as the final commit point.
         this.exportedVariants.set(itemId, fileName);
+        this.exportedVariantTimestamps.set(itemId, commitMs);
         this.invalidatedExports.delete(itemId);
         this.items.set(itemId, updated);
         memoryMutated = true;
@@ -2073,6 +2359,9 @@ export class CaptureLibraryStore implements MediaFileResolver {
       }
 
       // 5) Commit succeeded — safely discard backup copies.
+      if (markerBackedUp) {
+        await rm(markerBackupPath, { force: true }).catch(() => undefined);
+      }
       if (targetBackedUp) {
         await rm(targetBackupPath, { force: true }).catch(() => undefined);
       }
@@ -2131,12 +2420,14 @@ export class CaptureLibraryStore implements MediaFileResolver {
         Math.max(
           this.now(),
           Date.parse(existing?.updatedAt ?? "") || 0,
+          this.exportedVariantTimestamps.get(itemId) ?? 0,
           this.invalidatedExports.get(itemId) ?? 0,
           prevMarkerTs,
         ) + 1;
 
       if (preservedFileName) {
         this.exportedVariants.set(itemId, preservedFileName);
+        this.exportedVariantTimestamps.set(itemId, opTs);
         this.invalidatedExports.delete(itemId);
         let indexPersisted = false;
         let indexError: unknown = null;
@@ -2179,6 +2470,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
       }
 
       this.exportedVariants.delete(itemId);
+      this.exportedVariantTimestamps.delete(itemId);
       this.invalidatedExports.set(itemId, opTs);
       // Persist invalidation to BOTH .exported-invalidated and index.json (via invalidatedExports
       // with monotonic opTs) so that:
@@ -2307,6 +2599,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
 
       this.items.delete(itemId);
       this.exportedVariants.delete(itemId);
+      this.exportedVariantTimestamps.delete(itemId);
       this.invalidatedExports.delete(itemId);
       if (this.getItemRefCount(itemId) > 0) {
         this.pendingDeleteDirs.add(itemId);
@@ -2397,6 +2690,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     const invalidation = resolveEffectiveInvalidation(
       await readExportedInvalidationState(itemDir),
       this.invalidatedExports.get(itemId),
+      this.getIndexExportedState(itemId),
     );
     if (invalidation.status === "unreadable") {
       return null;
@@ -2406,6 +2700,13 @@ export class CaptureLibraryStore implements MediaFileResolver {
       invalidation.preservedName?.toLowerCase().endsWith(".gif")
     ) {
       const preservedGifPath = join(itemDir, invalidation.preservedName);
+      if (await pathExists(preservedGifPath)) {
+        return preservedGifPath;
+      }
+      await recoverOrCleanExportedBackups(itemDir, {
+        indexInvalidatedAt: this.invalidatedExports.get(itemId),
+        indexExported: this.getIndexExportedState(itemId),
+      });
       return (await pathExists(preservedGifPath)) ? preservedGifPath : null;
     }
     if (mediaKind === "gif") {
@@ -2413,6 +2714,53 @@ export class CaptureLibraryStore implements MediaFileResolver {
       return exported && exported.toLowerCase().endsWith(".gif") ? exported : null;
     }
     return join(itemDir, "raw.mp4");
+  }
+
+  /**
+   * Returns a video item's `savedPath` only when `.exported-invalidated` / index arbitration
+   * proves it has not been invalidated or obscured by a transient lock (failing closed to `null`).
+   */
+  async getTrustedSavedPath(itemId: string): Promise<string | null> {
+    if (!isSafeItemId(itemId)) return null;
+    const item = this.items.get(itemId);
+    if (!item) return null;
+    if (!isVideoAsset(item)) {
+      return item.savedPath;
+    }
+    const itemDir = this.getItemDir(itemId);
+    const invalidation = resolveEffectiveInvalidation(
+      await readExportedInvalidationState(itemDir),
+      this.invalidatedExports.get(itemId),
+      this.getIndexExportedState(itemId),
+    );
+    if (invalidation.status === "unreadable") {
+      return null;
+    }
+    if (invalidation.status === "invalidated") {
+      if (invalidation.preservedMode === "preserve" && invalidation.preservedName) {
+        const preservedPath = join(itemDir, invalidation.preservedName);
+        if (await pathExists(preservedPath)) {
+          return preservedPath;
+        }
+        await recoverOrCleanExportedBackups(itemDir, {
+          indexInvalidatedAt: this.invalidatedExports.get(itemId),
+          indexExported: this.getIndexExportedState(itemId),
+        });
+        return (await pathExists(preservedPath)) ? preservedPath : null;
+      }
+      if (invalidation.preservedMode === "pin" && invalidation.preservedName) {
+        if (
+          this.exportedVariants.get(itemId) === invalidation.preservedName &&
+          this.exportedVariantTimestamps.get(itemId) === invalidation.timestampMs
+        ) {
+          return item.savedPath;
+        }
+        const pinnedPath = join(itemDir, invalidation.preservedName);
+        return (await pathExists(pinnedPath)) ? pinnedPath : null;
+      }
+      return null;
+    }
+    return item.savedPath;
   }
 
   getExportedTargetPath(itemId: string, extension: ".mp4" | ".gif"): string | null {
@@ -2446,9 +2794,12 @@ export class CaptureLibraryStore implements MediaFileResolver {
 
   private async resolveExportedFilePath(itemId: string): Promise<string | null> {
     const itemDir = this.getItemDir(itemId);
+    const indexInvalidatedAt = this.invalidatedExports.get(itemId);
+    const indexExported = this.getIndexExportedState(itemId);
     const invalidation = resolveEffectiveInvalidation(
       await readExportedInvalidationState(itemDir),
-      this.invalidatedExports.get(itemId),
+      indexInvalidatedAt,
+      indexExported,
     );
     if (invalidation.status === "unreadable") {
       return null;
@@ -2459,12 +2810,20 @@ export class CaptureLibraryStore implements MediaFileResolver {
         if (await pathExists(preservedPath)) {
           return preservedPath;
         }
+        await recoverOrCleanExportedBackups(itemDir, { indexInvalidatedAt, indexExported });
+        if (await pathExists(preservedPath)) {
+          return preservedPath;
+        }
       }
       return null;
     }
     const recorded = this.exportedVariants.get(itemId);
     if (recorded && SAFE_EXPORTED_FILENAME_PATTERN.test(recorded)) {
       const candidate = join(itemDir, recorded);
+      if (await pathExists(candidate)) {
+        return candidate;
+      }
+      await recoverOrCleanExportedBackups(itemDir, { indexInvalidatedAt, indexExported });
       return (await pathExists(candidate)) ? candidate : null;
     }
     for (const fallbackName of ["exported.gif", "exported.mp4"]) {
@@ -2800,6 +3159,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     for (const itemId of itemIds) {
       this.items.delete(itemId);
       this.exportedVariants.delete(itemId);
+      this.exportedVariantTimestamps.delete(itemId);
       this.invalidatedExports.delete(itemId);
       deletions.push(
         rm(this.getItemDir(itemId), { recursive: true, force: true }).catch(() => undefined),
@@ -2818,6 +3178,12 @@ export class CaptureLibraryStore implements MediaFileResolver {
           exportedVariantsObj[id] = fileName;
         }
       }
+      const exportedVariantTimestampsObj: Record<string, number> = {};
+      for (const [id, ts] of this.exportedVariantTimestamps.entries()) {
+        if (this.items.has(id) && this.exportedVariants.has(id)) {
+          exportedVariantTimestampsObj[id] = ts;
+        }
+      }
       const invalidatedExportsObj: Record<string, number> = {};
       for (const [id, ts] of this.invalidatedExports.entries()) {
         if (this.items.has(id)) {
@@ -2829,6 +3195,9 @@ export class CaptureLibraryStore implements MediaFileResolver {
         items: Array.from(this.items.values()).toSorted(compareItemsNewestFirst),
         ...(Object.keys(exportedVariantsObj).length > 0
           ? { exportedVariants: exportedVariantsObj }
+          : {}),
+        ...(Object.keys(exportedVariantTimestampsObj).length > 0
+          ? { exportedVariantTimestamps: exportedVariantTimestampsObj }
           : {}),
         ...(Object.keys(invalidatedExportsObj).length > 0
           ? { invalidatedExports: invalidatedExportsObj }

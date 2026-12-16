@@ -3510,6 +3510,234 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       const rtExit = await rtHandle.waitForExit();
       assert.equal(rtExit.code, 1);
       assert.equal(existsSync(join(resumeTimeoutDir, WINDOWS_RECORDING_PARTS_DIR)), true);
+
+      // 19) Round-10 P1-3: kill() returning true WITHOUT exit/close (exitCode===null && signalCode===null)
+      // MUST NOT be treated as exited; abort/kill must fail closed, preserve win-parts/, and block
+      // startRecording() until the lingering process actually emits close/exit.
+      const zombieDir = join(workDir, "zombie-kill-true");
+      await mkdir(zombieDir, { recursive: true });
+      let zombieMock!: ReturnType<typeof createMockChild>;
+      let zombieSpawnCount = 0;
+      const zombieBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 40,
+        spawnProcess: (() => {
+          zombieSpawnCount += 1;
+          const mock = createMockChild();
+          if (zombieSpawnCount === 1) {
+            zombieMock = mock;
+            // Ignore 'q' AND make kill() return true WITHOUT emitting exit/close
+            mock.child.kill = () => true;
+          }
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const zombieHandle = await zombieBackend.startRecording({
+        sessionId: "r10-zombie-1",
+        outputPath: join(zombieDir, "raw.mp4"),
+        posterPath: join(zombieDir, "poster.jpg"),
+        telemetryPath: join(zombieDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      const zombieEvents: RecordHelperEvent[] = [];
+      zombieHandle.onEvent((ev) => zombieEvents.push(ev));
+      await assert.rejects(zombieHandle.sendCommand({ type: "abort" }), /无法终止/);
+      assert.equal(
+        existsSync(join(zombieDir, WINDOWS_RECORDING_PARTS_DIR)),
+        true,
+        "abort MUST preserve win-parts/ when kill() returned true without child exit/close",
+      );
+      assert.equal(await zombieBackend.reapLingeringProcesses(30), false);
+      // Starting a new recording while zombie child is still alive MUST be rejected
+      const zombieDir2 = join(workDir, "zombie-kill-true-2");
+      await mkdir(zombieDir2, { recursive: true });
+      await assert.rejects(
+        zombieBackend.startRecording({
+          sessionId: "r10-zombie-2",
+          outputPath: join(zombieDir2, "raw.mp4"),
+          posterPath: join(zombieDir2, "poster.jpg"),
+          telemetryPath: join(zombieDir2, "telemetry.jsonl"),
+          target: {
+            kind: "region",
+            displayId: 1,
+            localRect: { x: 0, y: 0, width: 320, height: 240 },
+            scaleFactor: 1,
+          },
+          excludeWindowIds: [],
+          fps: 30,
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+          maxWidth: 1920,
+          maxHeight: 1080,
+        }),
+        /尚未退出/,
+      );
+      assert.equal(zombieSpawnCount, 1);
+
+      // Once zombie actually closes, reapLingeringProcesses() returns true and new recording succeeds
+      zombieMock.emitClose(null);
+      assert.equal(await zombieBackend.reapLingeringProcesses(30), true);
+      const unblockedHandle = await zombieBackend.startRecording({
+        sessionId: "r10-zombie-unblocked",
+        outputPath: join(zombieDir2, "raw.mp4"),
+        posterPath: join(zombieDir2, "poster.jpg"),
+        telemetryPath: join(zombieDir2, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      unblockedHandle.kill();
+      await unblockedHandle.waitForExit();
+
+      // Also verify handle.kill() alone with kill()===true but no exit/close reports kill_failed (code 1)
+      const zombieKillDir = join(workDir, "zombie-handle-kill");
+      await mkdir(zombieKillDir, { recursive: true });
+      let zombieKillMock!: ReturnType<typeof createMockChild>;
+      const zombieKillBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 40,
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          zombieKillMock = mock;
+          mock.child.kill = () => true;
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const zkHandle = await zombieKillBackend.startRecording({
+        sessionId: "r10-zk",
+        outputPath: join(zombieKillDir, "raw.mp4"),
+        posterPath: join(zombieKillDir, "poster.jpg"),
+        telemetryPath: join(zombieKillDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      const zkEvents: RecordHelperEvent[] = [];
+      zkHandle.onEvent((ev) => zkEvents.push(ev));
+      zkHandle.kill();
+      const zkExit = await zkHandle.waitForExit();
+      assert.equal(zkExit.code, 1);
+      assert.equal(zkExit.signal, null);
+      assert.ok(zkEvents.some((e) => e.type === "error" && e.code === "kill_failed"));
+      assert.equal(
+        zkEvents.some((e) => e.type === "error" && e.code === "killed"),
+        false,
+      );
+      zombieKillMock.emitClose(null);
+      assert.equal(await zombieKillBackend.reapLingeringProcesses(30), true);
+
+      // 20) Round-10 P2-3: resume() where segment 2 emits first frame immediately followed by
+      // synchronous close(1) MUST reject resume() and NEVER emit resumed.
+      const syncCloseResumeDir = join(workDir, "resume-sync-close");
+      await mkdir(syncCloseResumeDir, { recursive: true });
+      let scrSpawnCount = 0;
+      const scrBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        spawnProcess: (() => {
+          scrSpawnCount += 1;
+          const mock = createMockChild();
+          if (scrSpawnCount === 1) {
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+            });
+            mock.child.stdin?.on("data", (chunk: Buffer) => {
+              if (chunk.toString("utf8").includes("q")) {
+                queueMicrotask(() => mock.emitClose(0));
+              }
+            });
+          } else {
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              // Emit first frame AND synchronously close with exit code 1 in the same tick
+              mock.emitProgress("frame=1\nout_time_us=33000\nprogress=continue\n");
+              mock.emitClose(1);
+            });
+          }
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const scrHandle = await scrBackend.startRecording({
+        sessionId: "r10-resume-sync-close",
+        outputPath: join(syncCloseResumeDir, "raw.mp4"),
+        posterPath: join(syncCloseResumeDir, "poster.jpg"),
+        telemetryPath: join(syncCloseResumeDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      const scrEvents: RecordHelperEvent[] = [];
+      scrHandle.onEvent((ev) => scrEvents.push(ev));
+      await scrHandle.sendCommand({ type: "pause" });
+      await assert.rejects(scrHandle.sendCommand({ type: "resume" }), /意外退出|失败/);
+      assert.equal(
+        scrEvents.some((e) => e.type === "resumed"),
+        false,
+        "resume() with synchronous close(1) after first frame MUST NOT emit resumed",
+      );
+      assert.ok(scrEvents.some((e) => e.type === "error" && e.code === "ffmpeg_unexpected_exit"));
+      const scrExit = await scrHandle.waitForExit();
+      assert.equal(scrExit.code, 1);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

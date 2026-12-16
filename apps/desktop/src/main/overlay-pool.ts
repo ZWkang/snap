@@ -229,7 +229,11 @@ export class OverlayPool {
 
     try {
       await this.prepareAndShowInternal(saved.payloads, saved.focusedDisplayId, false);
-      return true;
+      return (
+        this.savedStillState === saved &&
+        this.activeSessionId === saved.sessionId &&
+        this.activeIntent === "still"
+      );
     } catch {
       return false;
     }
@@ -493,7 +497,7 @@ export class OverlayPool {
           payloads,
           focusedDisplayId,
         };
-      } else {
+      } else if (!payloads[0]?.bridgedFromFrozenStill) {
         this.savedStillState = null;
       }
     }

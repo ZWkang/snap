@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import type { ChildProcess, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import {
   RECORDING_LIMITS,
@@ -26,6 +30,7 @@ import {
 } from "../../shared/ipc";
 import { formatShortcutLabel } from "../../shared/platform";
 import { CaptureLibraryStore } from "../storage";
+import { resolveVideoMediaVariantPath } from "../studio-window-helpers";
 import type {
   ClipboardFileHelperResult,
   ExtractFrameHelperOptions,
@@ -51,6 +56,10 @@ import {
 import { RecordingManager, type RecordingHost, type RecordingTimerAdapter } from "./manager";
 import { MemoryRecordingPreferencesStore } from "./preferences";
 import { parseCgWindowIdFromMediaSourceId } from "./window-id";
+import {
+  WINDOWS_RECORDING_PARTS_DIR,
+  WindowsFfmpegRecordingBackend,
+} from "./windows-ffmpeg-backend";
 
 interface ScheduledTimer {
   readonly id: number;
@@ -551,6 +560,34 @@ const SAMPLE_WINDOW: RecordingTarget = {
   appName: "Terminal",
   windowTitle: "zsh",
 };
+
+function createFakeFfmpegChild() {
+  const ee = new EventEmitter();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const child = Object.assign(ee, {
+    stdin,
+    stdout,
+    stderr,
+    pid: 90_000 + Math.floor(Math.random() * 9_000),
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    killed: false,
+    kill: () => false,
+  }) as unknown as ChildProcess;
+  return {
+    child,
+    emitSpawn: () => ee.emit("spawn"),
+    emitProgress: (text: string) => stdout.write(text),
+    emitClose: (code: number | null, signal: NodeJS.Signals | null = null) => {
+      (child as unknown as { exitCode: number | null }).exitCode = code;
+      (child as unknown as { signalCode: NodeJS.Signals | null }).signalCode = signal;
+      ee.emit("exit", code, signal);
+      ee.emit("close", code, signal);
+    },
+  };
+}
 
 describe("RecordingManager full lifecycle & guards", () => {
   it("enforces 600ms stop debounce, dynamic hotkey registration/cleanup, and blocks screenshot hotkeys", async () => {
@@ -4036,11 +4073,61 @@ describe("RecordingManager full lifecycle & guards", () => {
         ),
         "restart() failure MUST preserve staging directory",
       );
+      // Round-10 P1-2: While the unkillable process is still lingering, subsequent startSelection()
+      // MUST remain blocked and its staging directory MUST stay hidden from listRecoverableRecordings()!
+      const blockedSelection = await abortFailManager.startSelection();
+      assert.equal(
+        blockedSelection.ok,
+        false,
+        "startSelection() MUST be blocked while an unkillable child is still lingering",
+      );
+      assert.equal(
+        (await abortFailManager.listRecoverableRecordings()).some((d) =>
+          abortFailBackend.lastSession!.config.outputPath.includes(d.id),
+        ),
+        false,
+        "Lingering live staging directory MUST NOT be exposed as recoverable",
+      );
+      abortFailManager.dispose();
 
-      // Same for discard(true)
-      await abortFailManager.startSelection();
-      const afSid2 = abortFailManager.getStateSnapshot().sessionId!;
-      await abortFailManager.begin({
+      // Same for discard(true) on a fresh session
+      const discardFailBackend = new MockRecordingBackend();
+      discardFailBackend.startRecording = async (cfg) => {
+        const h = new MockRecordingSessionHandle(cfg);
+        discardFailBackend.lastSession = h;
+        h.sendCommand = async (cmd) => {
+          h.commands.push(cmd);
+          if (cmd.type === "abort") {
+            h.emit({
+              type: "error",
+              code: "segment_kill_failed",
+              message: "无法终止旧坐标录屏子进程",
+            });
+            h.finishProcess(1);
+            throw new Error("无法终止旧坐标录屏子进程");
+          }
+        };
+        h.kill = () => {
+          h.killed = true;
+          h.emit({
+            type: "error",
+            code: "kill_failed",
+            message: "无法强制终止录屏子进程",
+          });
+        };
+        return h;
+      };
+      const discardFailManager = new RecordingManager({
+        backend: discardFailBackend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await discardFailManager.startSelection();
+      const afSid2 = discardFailManager.getStateSnapshot().sessionId!;
+      await discardFailManager.begin({
         sessionId: afSid2,
         target: {
           kind: "region",
@@ -4053,14 +4140,15 @@ describe("RecordingManager full lifecycle & guards", () => {
         countdownSeconds: 0,
         audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
       });
-      const discardFailRes = await abortFailManager.discard(true);
+      const discardFailRes = await discardFailManager.discard(true);
       assert.equal(
         discardFailRes.ok,
         false,
         "discard(true) MUST fail when abort cannot kill live child",
       );
-      assert.equal(abortFailManager.getStateSnapshot().phase, "failed");
-      abortFailManager.dispose();
+      assert.equal(discardFailManager.getStateSnapshot().phase, "failed");
+      assert.equal((await discardFailManager.startSelection()).ok, false);
+      discardFailManager.dispose();
 
       // Round-9 P1-2 (Manager level): synchronous startup error replay calling handle.kill() synchronously
       // MUST emit exactly 1 error toast (never recurse!)
@@ -4120,6 +4208,569 @@ describe("RecordingManager full lifecycle & guards", () => {
         "Synchronous startup error replay MUST emit exactly 1 error toast",
       );
       syncReplayManager.dispose();
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces Round-10 P1 & P2 invariants across WindowsFFmpeg process lockouts, storage rollback/arbitration, trusted savedPath, legacy GIF URL, and .bak recovery", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-round10-reg-"));
+    try {
+      const clock = new FakeClock();
+      const regionTarget: RecordingTarget = {
+        kind: "region",
+        displayId: 1,
+        localRect: { x: 20, y: 20, width: 320, height: 240 },
+        scaleFactor: 1,
+      };
+
+      // 1) Round-10 P1-1 & P1-2: Pre-first-frame restart() with unkillable FFmpeg child MUST NOT
+      // spawn a 2nd child, delete staging dir, or unlock subsequent startSelection/recovery until exit.
+      const p11Store = new CaptureLibraryStore({
+        baseDir: join(workDir, "p11-lib"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p11Store.init();
+      let p11Spawns = 0;
+      let p11Child1!: ReturnType<typeof createFakeFfmpegChild>;
+      const p11Backend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 40,
+        startupTimeoutMs: 5_000,
+        spawnProcess: (() => {
+          p11Spawns += 1;
+          const mock = createFakeFfmpegChild();
+          if (p11Spawns === 1) {
+            p11Child1 = mock;
+            mock.child.kill = () => false;
+            // Spawn without emitting first frame!
+            queueMicrotask(() => mock.emitSpawn());
+          } else {
+            mock.child.kill = () => {
+              queueMicrotask(() => mock.emitClose(null, "SIGKILL"));
+              return true;
+            };
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+            });
+          }
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const p11Host = createMockHost();
+      const p11Manager = new RecordingManager({
+        backend: p11Backend,
+        libraryStore: p11Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: p11Host.host,
+        now: () => clock.nowMs,
+      });
+      await p11Manager.startSelection();
+      const p11Sid = p11Manager.getStateSnapshot().sessionId!;
+      const p11BeginPromise = p11Manager.begin({
+        sessionId: p11Sid,
+        target: regionTarget,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      await waitForCondition(() => p11Spawns === 1);
+      const p11StagingId = (await readdir(join(workDir, "p11-lib", ".staging")))[0]!;
+      assert.ok(p11StagingId);
+      const p11RestartRes = await p11Manager.restart();
+      const p11BeginRes = await p11BeginPromise;
+      assert.equal(p11BeginRes.ok, false);
+      assert.equal(
+        p11RestartRes.ok,
+        false,
+        "Pre-first-frame restart() MUST fail when child 1 refuses kill",
+      );
+      assert.equal(p11Spawns, 1, "Pre-first-frame restart() MUST NOT spawn a 2nd capture process");
+      assert.equal(p11Manager.getStateSnapshot().phase, "failed");
+      assert.ok(
+        p11Host.toasts.some((t) => t.tone === "error"),
+        "Pre-first-frame restart() kill failure MUST surface an error toast",
+      );
+      assert.equal(
+        existsSync(join(workDir, "p11-lib", ".staging", p11StagingId)),
+        true,
+        "Staging dir of live unkillable child MUST NOT be deleted",
+      );
+      // Subsequent startSelection / recover / discardRecoverable MUST stay locked out while child 1 lives
+      assert.equal((await p11Manager.startSelection()).ok, false);
+      await writeFile(
+        join(workDir, "p11-lib", ".staging", p11StagingId, "raw.mp4"),
+        Buffer.alloc(64, 0x44),
+      );
+      assert.equal(
+        (await p11Manager.listRecoverableRecordings()).some((r) => r.id === p11StagingId),
+        false,
+        "Live staging dir MUST remain excluded from recoverable list while child 1 lives",
+      );
+      assert.equal((await p11Manager.recoverRecording(p11StagingId)).ok, false);
+      assert.equal((await p11Manager.discardRecoverableRecording(p11StagingId)).ok, false);
+
+      // Once child 1 actually exits, lockout clears cleanly!
+      p11Child1.emitClose(null, "SIGKILL");
+      assert.equal(
+        (await p11Manager.listRecoverableRecordings()).some((r) => r.id === p11StagingId),
+        true,
+        "Staging dir becomes recoverable only AFTER lingering child exits",
+      );
+      assert.equal((await p11Manager.startSelection()).ok, true);
+      await p11Manager.cancelSelection();
+      p11Manager.dispose();
+
+      // 2) Round-10 P1-3 (Manager + WindowsBackend): kill() returning true WITHOUT close/exit
+      // MUST fail discard(true), preserve win-parts/ & staging dir, and block startSelection() until close.
+      const p13Store = new CaptureLibraryStore({
+        baseDir: join(workDir, "p13-lib"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p13Store.init();
+      let p13Child!: ReturnType<typeof createFakeFfmpegChild>;
+      const p13Backend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 40,
+        spawnProcess: (() => {
+          const mock = createFakeFfmpegChild();
+          p13Child = mock;
+          // Ignore 'q' and return true from kill() WITHOUT firing exit/close
+          mock.child.kill = () => true;
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const p13Manager = new RecordingManager({
+        backend: p13Backend,
+        libraryStore: p13Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      await p13Manager.startSelection();
+      const p13Sid = p13Manager.getStateSnapshot().sessionId!;
+      assert.equal(
+        (
+          await p13Manager.begin({
+            sessionId: p13Sid,
+            target: regionTarget,
+            format: "mp4",
+            fps: 30,
+            countdownSeconds: 0,
+            audio: {
+              captureSystemAudio: false,
+              captureMicrophone: false,
+              microphoneDeviceId: null,
+            },
+          })
+        ).ok,
+        true,
+      );
+      const p13StagingId = (await readdir(join(workDir, "p13-lib", ".staging")))[0]!;
+      const p13DiscardRes = await p13Manager.discard(true);
+      assert.equal(
+        p13DiscardRes.ok,
+        false,
+        "discard(true) MUST fail when kill() returned true without child exit/close",
+      );
+      assert.equal(
+        existsSync(join(workDir, "p13-lib", ".staging", p13StagingId, WINDOWS_RECORDING_PARTS_DIR)),
+        true,
+        "discard(true) MUST preserve win-parts/ when zombie child has not exited",
+      );
+      assert.equal((await p13Manager.startSelection()).ok, false);
+      p13Child.emitClose(null, "SIGKILL");
+      assert.equal((await p13Manager.startSelection()).ok, true);
+      await p13Manager.cancelSelection();
+      p13Manager.dispose();
+
+      // 3) Round-10 P1-5: Rollback MUST NOT lose unreadable OR ENOSPC-rolled-back .exported-invalidated
+      const p15Dir = join(workDir, "r10-p1-5");
+      const p15Store = new CaptureLibraryStore({
+        baseDir: p15Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p15Store.init();
+      const rawSrc = join(workDir, "r10-raw.mp4");
+      const oldMp4Src = join(workDir, "r10-old.mp4");
+      const newGifSrc = join(workDir, "r10-new.gif");
+      await writeFile(rawSrc, Buffer.from("R10-RAW"));
+      await writeFile(oldMp4Src, Buffer.from("R10-OLD-UNREDACTED-MP4"));
+      await writeFile(newGifSrc, Buffer.from("GIF89a-R10-NEW"));
+
+      const p15Item = await p15Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      await p15Store.recordExportedVariant(p15Item.id, oldMp4Src, {
+        mediaKind: "video",
+        savedPath: oldMp4Src,
+        moveSource: false,
+      });
+      const p15Mp4Path = p15Store.getExportedTargetPath(p15Item.id, ".mp4")!;
+      const p15ItemDir = dirname(p15Mp4Path);
+      const p15MarkerPath = join(p15ItemDir, ".exported-invalidated");
+
+      // 3a) Readable invalidated marker + persistIndex ENOSPC -> rename backup restores marker cleanly
+      await writeFile(p15MarkerPath, `invalidated:${clock.nowMs + 50}`, "utf8");
+      assert.equal(await p15Store.resolveMediaFilePath(p15Item.id, "exported"), null);
+      const p15Internal = p15Store as unknown as { persistIndex: () => Promise<void> };
+      const origP15Persist = p15Internal.persistIndex.bind(p15Store);
+      p15Internal.persistIndex = async () => {
+        throw new Error("ENOSPC");
+      };
+      try {
+        await assert.rejects(
+          p15Store.recordExportedVariant(p15Item.id, newGifSrc, {
+            mediaKind: "gif",
+            moveSource: false,
+          }),
+          /ENOSPC/,
+        );
+      } finally {
+        p15Internal.persistIndex = origP15Persist;
+      }
+      assert.equal(
+        await p15Store.resolveMediaFilePath(p15Item.id, "exported"),
+        null,
+        "Rolled-back ENOSPC commit MUST restore .exported-invalidated and keep old MP4 blocked",
+      );
+      assert.equal(existsSync(p15MarkerPath), true);
+      const p15RestartA = new CaptureLibraryStore({
+        baseDir: p15Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p15RestartA.init();
+      assert.equal(await p15RestartA.resolveMediaFilePath(p15Item.id, "exported"), null);
+
+      // 3b) Unreadable marker (EISDIR placeholder) -> recordExportedVariant MUST fail upfront without
+      // deleting the unreadable marker or mutating old exported.mp4
+      await rm(p15MarkerPath, { recursive: true, force: true });
+      await mkdir(p15MarkerPath, { recursive: true });
+      try {
+        await assert.rejects(
+          p15Store.recordExportedVariant(p15Item.id, newGifSrc, {
+            mediaKind: "gif",
+            moveSource: false,
+          }),
+        );
+        assert.equal(
+          existsSync(p15MarkerPath),
+          true,
+          "Unreadable marker MUST NOT be deleted before commit",
+        );
+        assert.equal(await p15Store.resolveMediaFilePath(p15Item.id, "exported"), null);
+      } finally {
+        await rm(p15MarkerPath, { recursive: true, force: true });
+      }
+
+      // 4) Round-10 P1-6: Both invalidation arbitration paths
+      // 4a) Self-Save-As to exported.gif with locked old exported.mp4 & unwritable old preserve:exported.mp4
+      const p16Dir = join(workDir, "r10-p1-6");
+      const p16Store = new CaptureLibraryStore({
+        baseDir: p16Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p16Store.init();
+      const p16Item = await p16Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const p16Mp4Path = p16Store.getExportedTargetPath(p16Item.id, ".mp4")!;
+      const p16GifPath = p16Store.getExportedTargetPath(p16Item.id, ".gif")!;
+      const p16MarkerPath = join(dirname(p16Mp4Path), ".exported-invalidated");
+      const oldPreserveTs = clock.nowMs + 10;
+      await writeFile(p16Mp4Path, Buffer.from("OLD-LOCKED-MP4"));
+      await writeFile(p16MarkerPath, `preserve:exported.mp4:${oldPreserveTs}`, "utf8");
+      // Self-Save-As writes exported.gif, index.json persists exported.gif + newer timestamp,
+      // while locked old exported.mp4 and stuck old preserve:exported.mp4:<T1> remain on disk.
+      await writeFile(p16GifPath, Buffer.from("GIF89a-SELF-SAVED-REDACTED"));
+      await p16Store.invalidateExportedVariant(p16Item.id, { preservePaths: [p16GifPath] });
+      // Re-create the locked old MP4 and stuck old preserve:exported.mp4:<T1> marker as if EBUSY/EPERM
+      await writeFile(p16Mp4Path, Buffer.from("OLD-LOCKED-MP4"));
+      await writeFile(p16MarkerPath, `preserve:exported.mp4:${oldPreserveTs}`, "utf8");
+
+      const p16RestartA = new CaptureLibraryStore({
+        baseDir: p16Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p16RestartA.init();
+      assert.equal(p16RestartA.getItem(p16Item.id)?.mediaKind, "gif");
+      assert.equal(p16RestartA.getItem(p16Item.id)?.savedPath, p16GifPath);
+      assert.equal(await p16RestartA.resolveMediaFilePath(p16Item.id, "exported"), p16GifPath);
+      assert.equal(await p16RestartA.getPrimaryMediaFilePath(p16Item.id), p16GifPath);
+      assert.equal(await p16RestartA.getTrustedSavedPath(p16Item.id), p16GifPath);
+
+      // 4b) Frozen clock + old pin:exported.mp4:<T1> + unreadable/unwritable marker on next invalidate
+      const p16bDir = join(workDir, "r10-p1-6b");
+      const frozenNow = 1_797_312_000_000;
+      const p16bStore = new CaptureLibraryStore({
+        baseDir: p16bDir,
+        now: () => frozenNow,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p16bStore.init();
+      const p16bItem = await p16bStore.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      await p16bStore.recordExportedVariant(p16bItem.id, oldMp4Src, {
+        mediaKind: "video",
+        savedPath: oldMp4Src,
+        moveSource: false,
+      });
+      const p16bMp4Path = p16bStore.getExportedTargetPath(p16bItem.id, ".mp4")!;
+      const p16bMarkerPath = join(dirname(p16bMp4Path), ".exported-invalidated");
+      const indexJsonAfterCommit = JSON.parse(
+        await readFile(join(p16bDir, "index.json"), "utf8"),
+      ) as { exportedVariantTimestamps?: Record<string, number> };
+      const committedPinTs = indexJsonAfterCommit.exportedVariantTimestamps?.[p16bItem.id] ?? 0;
+      assert.ok(committedPinTs > frozenNow);
+      // Simulate unreadable & unwritable old pin marker during next invalidation with FROZEN clock
+      await rm(p16bMarkerPath, { recursive: true, force: true });
+      await mkdir(join(p16bMarkerPath, "lock"), { recursive: true });
+      await p16bStore.invalidateExportedVariant(p16bItem.id);
+      // Lock clears, leaving the old pin:exported.mp4:<committedPinTs> and old exported.mp4 on disk
+      await rm(p16bMarkerPath, { recursive: true, force: true });
+      await writeFile(p16bMp4Path, Buffer.from("OLD-PINNED-UNREDACTED"));
+      await writeFile(p16bMarkerPath, `pin:exported.mp4:${committedPinTs}`, "utf8");
+
+      const p16bRestart = new CaptureLibraryStore({
+        baseDir: p16bDir,
+        now: () => frozenNow,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p16bRestart.init();
+      assert.equal(p16bRestart.getItem(p16bItem.id)?.savedPath, null);
+      assert.equal(await p16bRestart.resolveMediaFilePath(p16bItem.id, "exported"), null);
+      assert.equal(await p16bRestart.getTrustedSavedPath(p16bItem.id), null);
+
+      // 5) Round-10 P1-7: History Copy / getTrustedSavedPath MUST block stale external savedPath A
+      // BOTH while .exported-invalidated is locked (EISDIR) AND after unlocking!
+      const p17Dir = join(workDir, "r10-p1-7");
+      const extOldA = join(workDir, "external-old-unredacted-A.mp4");
+      await writeFile(extOldA, Buffer.from("EXTERNAL-OLD-UNREDACTED-A"));
+      const p17Store = new CaptureLibraryStore({
+        baseDir: p17Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p17Store.init();
+      const p17Item = await p17Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      await p17Store.recordExportedVariant(p17Item.id, extOldA, {
+        mediaKind: "video",
+        savedPath: extOldA,
+        moveSource: false,
+      });
+      // Save-As B succeeded, index update failed (ENOSPC), .exported-invalidated written
+      const p17Internal = p17Store as unknown as { persistIndex: () => Promise<void> };
+      const origP17Persist = p17Internal.persistIndex.bind(p17Store);
+      p17Internal.persistIndex = async () => {
+        throw new Error("ENOSPC");
+      };
+      try {
+        await p17Store.invalidateExportedVariant(p17Item.id);
+      } finally {
+        p17Internal.persistIndex = origP17Persist;
+      }
+      const p17MarkerPath = join(
+        dirname(p17Store.getExportedTargetPath(p17Item.id, ".mp4")!),
+        ".exported-invalidated",
+      );
+      const savedInvalidatedContent = await readFile(p17MarkerPath, "utf8");
+      // Make marker transiently unreadable at restart (EISDIR)
+      await rm(p17MarkerPath, { recursive: true, force: true });
+      await mkdir(p17MarkerPath, { recursive: true });
+      const p17Restarted = new CaptureLibraryStore({
+        baseDir: p17Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p17Restarted.init();
+      // While locked: item.savedPath in index is still A, but getTrustedSavedPath + variant resolution MUST block A!
+      assert.equal(p17Restarted.getItem(p17Item.id)?.savedPath, extOldA);
+      assert.equal(await p17Restarted.getTrustedSavedPath(p17Item.id), null);
+      assert.equal(
+        await resolveVideoMediaVariantPath({
+          variant: "exported",
+          exportedLibraryPath: await p17Restarted.resolveMediaFilePath(p17Item.id, "exported"),
+          savedPath: await p17Restarted.getTrustedSavedPath(p17Item.id),
+          primaryPath: await p17Restarted.getPrimaryMediaFilePath(p17Item.id),
+          rawVideoPath: await p17Restarted.resolveMediaFilePath(p17Item.id, "raw"),
+        }),
+        null,
+        "While marker is locked, History Copy MUST NOT select stale external file A",
+      );
+      // Unlock marker back to invalidated:<ts> -> STILL MUST NOT select stale external file A!
+      await rm(p17MarkerPath, { recursive: true, force: true });
+      await writeFile(p17MarkerPath, savedInvalidatedContent, "utf8");
+      assert.equal(await p17Restarted.getTrustedSavedPath(p17Item.id), null);
+      assert.equal(
+        await resolveVideoMediaVariantPath({
+          variant: "exported",
+          exportedLibraryPath: await p17Restarted.resolveMediaFilePath(p17Item.id, "exported"),
+          savedPath: await p17Restarted.getTrustedSavedPath(p17Item.id),
+          primaryPath: await p17Restarted.getPrimaryMediaFilePath(p17Item.id),
+          rawVideoPath: await p17Restarted.resolveMediaFilePath(p17Item.id, "raw"),
+        }),
+        null,
+        "After unlocking invalidated marker, History Copy MUST STILL NOT select stale external file A",
+      );
+
+      // 6) Round-10 P2-5: Legacy GIF index missing exportedVariants + unreadable marker MUST return
+      // /exported URL immediately on first getItem() without rewriting index.json
+      const p25Dir = join(workDir, "r10-p2-5");
+      const p25Store = new CaptureLibraryStore({
+        baseDir: p25Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p25Store.init();
+      const p25Item = await p25Store.createVideoItem({
+        mediaKind: "gif",
+        sourceVideoPath: rawSrc,
+        sourceExportedPath: newGifSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 15,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      // Strip exportedVariants & exportedVariantTimestamps to simulate legacy index.json
+      const p25IndexPath = join(p25Dir, "index.json");
+      const legacyIndexObj = JSON.parse(await readFile(p25IndexPath, "utf8")) as Record<
+        string,
+        unknown
+      >;
+      delete legacyIndexObj.exportedVariants;
+      delete legacyIndexObj.exportedVariantTimestamps;
+      const legacyIndexRaw = JSON.stringify(legacyIndexObj, null, 2);
+      await writeFile(p25IndexPath, legacyIndexRaw, "utf8");
+      const p25MarkerPath = join(
+        dirname(p25Store.getExportedTargetPath(p25Item.id, ".gif")!),
+        ".exported-invalidated",
+      );
+      await mkdir(p25MarkerPath, { recursive: true });
+      try {
+        const p25Restarted = new CaptureLibraryStore({
+          baseDir: p25Dir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await p25Restarted.init();
+        const firstRead = p25Restarted.getItem(p25Item.id);
+        assert.equal(firstRead?.mediaKind, "gif");
+        assert.ok(
+          firstRead?.mediaUrl?.includes("/exported?"),
+          `First getItem() on legacy GIF with unreadable marker MUST return /exported URL, got ${firstRead?.mediaUrl}`,
+        );
+        assert.equal(await p25Restarted.resolveMediaFilePath(p25Item.id, "exported"), null);
+        assert.equal(
+          await readFile(p25IndexPath, "utf8"),
+          legacyIndexRaw,
+          "init() must NOT rewrite index.json during transient unreadable marker lock",
+        );
+      } finally {
+        await rm(p25MarkerPath, { recursive: true, force: true });
+      }
+
+      // 7) Round-10 P2-6: Stranded .exported.gif.<txId>.bak after rollback EBUSY self-heals on read & restart
+      const p26Dir = join(workDir, "r10-p2-6");
+      const p26Store = new CaptureLibraryStore({
+        baseDir: p26Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p26Store.init();
+      const p26Item = await p26Store.createVideoItem({
+        mediaKind: "gif",
+        sourceVideoPath: rawSrc,
+        sourceExportedPath: newGifSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 15,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const p26GifPath = p26Store.getExportedTargetPath(p26Item.id, ".gif")!;
+      const p26BakPath = join(dirname(p26GifPath), ".exported.gif.tx-ebusy-1.bak");
+      // Simulate rollback rename/copy EBUSY leaving only hidden .bak on disk
+      await rename(p26GifPath, p26BakPath);
+      assert.equal(existsSync(p26GifPath), false);
+      const p26Restarted = new CaptureLibraryStore({
+        baseDir: p26Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p26Restarted.init();
+      assert.equal(
+        p26Restarted.getItem(p26Item.id)?.mediaKind,
+        "gif",
+        "Restart with stranded .exported.gif.<tx>.bak MUST self-heal and NOT demote GIF to video",
+      );
+      assert.equal(existsSync(p26GifPath), true);
+      assert.equal(existsSync(p26BakPath), false);
+      assert.equal(await readFile(p26GifPath, "utf8"), "GIF89a-R10-NEW");
+      assert.equal(await p26Restarted.getPrimaryMediaFilePath(p26Item.id), p26GifPath);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

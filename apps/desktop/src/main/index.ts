@@ -5,6 +5,7 @@ import { basename, join, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   INITIAL_CAPTURE_SESSION,
+  hasVideoEdits,
   isVideoAsset,
   transitionCaptureSession,
   WORKSPACE_NAME,
@@ -372,7 +373,10 @@ const recordingHost: RecordingHost = {
     const bridgedSessionId = overlayPool.consumeSavedStillSessionId();
     if (bridgedSessionId) {
       sessionFrameStore.clearSession(bridgedSessionId);
-      if (sessionState.phase !== "idle") {
+      if (overlayPool.getActiveSessionId() === bridgedSessionId) {
+        overlayPool.hideAll();
+      }
+      if (sessionState.phase !== "idle" && sessionState.sessionId === bridgedSessionId) {
         unregisterCaptureEscapeShortcut();
         sessionState = transitionCaptureSession(sessionState, { type: "CANCEL" });
       }
@@ -944,13 +948,14 @@ function expandStudioToStandard(): void {
 
 async function resolveVideoItemMediaPath(
   itemId: string,
-  item: CaptureItemSummary,
+  _item: CaptureItemSummary,
   variant: StudioMediaDragVariant | undefined,
 ): Promise<string | null> {
-  const [exportedLibraryPath, primaryPath, rawVideoPath] = await Promise.all([
+  const [exportedLibraryPath, trustedSavedPath, primaryPath, rawVideoPath] = await Promise.all([
     variant === "exported"
       ? libraryStore.resolveMediaFilePath(itemId, "exported")
       : Promise.resolve(null),
+    libraryStore.getTrustedSavedPath(itemId),
     libraryStore.getPrimaryMediaFilePath(itemId),
     libraryStore.resolveMediaFilePath(itemId, "raw"),
   ]);
@@ -958,7 +963,7 @@ async function resolveVideoItemMediaPath(
     variant,
     latestExportedPath: recordingManager.getLatestExportedPath(itemId),
     exportedLibraryPath,
-    savedPath: item.savedPath,
+    savedPath: trustedSavedPath,
     primaryPath,
     rawVideoPath,
   });
@@ -1922,19 +1927,20 @@ function registerIpcHandlers(): void {
           return { ok: false };
         }
       }
-      if (item.hasVideoEdits || recordingManager.getLatestExportedPath(itemId)) {
-        const loaded = await recordingManager.getVideoDocument(itemId);
-        if (!item.hasVideoEdits && !loaded?.document) {
+      const loadedDoc = await recordingManager.getVideoDocument(itemId);
+      const docHasEdits = Boolean(loadedDoc?.document && hasVideoEdits(loadedDoc.document));
+      if (item.hasVideoEdits || docHasEdits || recordingManager.getLatestExportedPath(itemId)) {
+        if (!item.hasVideoEdits && !loadedDoc?.document) {
           return { ok: false };
         }
         const preset =
-          loaded?.document.exportPreset ??
+          loadedDoc?.document.exportPreset ??
           (item.mediaKind === "gif" ? "gif-compact" : "mp4-original");
         const exported = await recordingManager.exportVideo({
           itemId,
           preset,
           mode: "copy",
-          ...(loaded?.document ? { document: loaded.document } : {}),
+          ...(loadedDoc?.document ? { document: loadedDoc.document } : {}),
         });
         return { ok: exported.ok };
       }
@@ -2268,7 +2274,9 @@ function registerIpcHandlers(): void {
       const item = libraryStore.getItem(itemId);
       if (action === "copy-path") {
         if (!item) return;
-        const targetPath = item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId));
+        const targetPath = isVideoAsset(item)
+          ? await resolveVideoItemMediaPath(itemId, item, undefined)
+          : (item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId)));
         if (targetPath) {
           await clipboard.writeText(targetPath);
         }
@@ -2287,7 +2295,9 @@ function registerIpcHandlers(): void {
       }
       if (action === "reveal") {
         if (!item) return;
-        const targetPath = item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId));
+        const targetPath = isVideoAsset(item)
+          ? await resolveVideoItemMediaPath(itemId, item, undefined)
+          : (item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId)));
         if (targetPath) {
           shell.showItemInFolder(targetPath);
         }

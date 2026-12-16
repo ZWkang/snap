@@ -690,4 +690,81 @@ describe("@snap/core recording & generic history contracts", () => {
       ).toBe(estimateVideoExportBytes(trimmedNoAudio, "mp4-original").estimatedBytes);
     });
   });
+
+  describe("bridged screenshot countdown transitions", () => {
+    const regionTarget: RecordingTarget = {
+      kind: "region",
+      displayId: 1,
+      localRect: { x: 20, y: 20, width: 400, height: 300 },
+      scaleFactor: 2,
+    };
+
+    test("preserves bridgedFromFrozenStill during countdown and clears it upon entering recording", () => {
+      let state = transitionRecordingSession(INITIAL_RECORDING_SESSION, {
+        type: "START_SELECTION",
+        sessionId: "still-bridge-1",
+        bridgedFromFrozenStill: true,
+        initialTarget: regionTarget,
+        countdownSeconds: 3,
+      });
+      expect(state.bridgedFromFrozenStill).toBe(true);
+
+      // Entering countdown preserves bridgedFromFrozenStill so CANCEL_COUNTDOWN can still revert
+      state = transitionRecordingSession(state, {
+        type: "BEGIN_RECORDING",
+        target: regionTarget,
+        nowMs: 1_000,
+      });
+      expect(state.phase).toBe("countdown");
+      expect(state.bridgedFromFrozenStill).toBe(true);
+
+      const cancelled = transitionRecordingSession(state, { type: "CANCEL_COUNTDOWN" });
+      expect(cancelled.phase).toBe("selecting");
+      expect(cancelled.bridgedFromFrozenStill).toBe(true);
+
+      // Reaching recording via SKIP_COUNTDOWN clears bridgedFromFrozenStill
+      const skipped = transitionRecordingSession(state, {
+        type: "SKIP_COUNTDOWN",
+        nowMs: 1_500,
+      });
+      expect(skipped.phase).toBe("recording");
+      expect(skipped.bridgedFromFrozenStill).toBe(false);
+
+      // Reaching recording via COUNTDOWN_TICK to 0 clears bridgedFromFrozenStill
+      let ticked = transitionRecordingSession(state, {
+        type: "COUNTDOWN_TICK",
+        remaining: 2,
+        nowMs: 2_000,
+      });
+      expect(ticked.phase).toBe("countdown");
+      expect(ticked.bridgedFromFrozenStill).toBe(true);
+      ticked = transitionRecordingSession(ticked, {
+        type: "COUNTDOWN_TICK",
+        remaining: 1,
+        nowMs: 3_000,
+      });
+      expect(ticked.phase).toBe("countdown");
+      expect(ticked.bridgedFromFrozenStill).toBe(true);
+      ticked = transitionRecordingSession(ticked, {
+        type: "COUNTDOWN_TICK",
+        remaining: 0,
+        nowMs: 4_000,
+      });
+      expect(ticked.phase).toBe("recording");
+      expect(ticked.bridgedFromFrozenStill).toBe(false);
+
+      // Direct countdownSeconds=0 entry clears bridgedFromFrozenStill immediately
+      const zeroCountdown = transitionRecordingSession(cancelled, {
+        type: "UPDATE_CONFIG",
+        countdownSeconds: 0,
+      });
+      const direct = transitionRecordingSession(zeroCountdown, {
+        type: "BEGIN_RECORDING",
+        target: regionTarget,
+        nowMs: 5_000,
+      });
+      expect(direct.phase).toBe("recording");
+      expect(direct.bridgedFromFrozenStill).toBe(false);
+    });
+  });
 });

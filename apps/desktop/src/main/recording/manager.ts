@@ -167,6 +167,18 @@ export interface RecordingManagerDeps {
 
 type StoppedRecordEvent = Extract<RecordHelperEvent, { readonly type: "stopped" }>;
 
+function isChildKillFailedError(error: unknown): boolean {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    return (error as { code?: unknown }).code === "SNAP_CHILD_KILL_FAILED";
+  }
+  return false;
+}
+
+interface LingeringRecordingEntry {
+  readonly stagingId: string;
+  readonly checkExited: () => Promise<boolean>;
+}
+
 interface ActiveHelperSession {
   readonly sessionId: string;
   readonly staging: StagingSessionPaths;
@@ -386,6 +398,12 @@ export class RecordingManager {
   private teardownInFlight = false;
   private pendingAbortPromise: Promise<{ readonly ok: boolean; readonly error?: string }> | null =
     null;
+  private pendingLaunchWork: Promise<{
+    readonly ok: boolean;
+    readonly killFailed?: boolean;
+    readonly error?: string;
+  }> | null = null;
+  private readonly lingeringSessions = new Set<LingeringRecordingEntry>();
   private launchGeneration = 0;
   private launchingGeneration: number | null = null;
   private launchAbortController: AbortController | null = null;
@@ -687,6 +705,17 @@ export class RecordingManager {
       return { ok: false, error: "正在打开录屏选区，请稍候" };
     }
 
+    const lingeringCheck = await this.ensureNoLingeringProcesses();
+    if (!lingeringCheck.ok) {
+      this.emitToast({
+        tone: "error",
+        title: "无法开始新录屏",
+        detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
+        durationMs: 5_000,
+      });
+      return { ok: false, error: lingeringCheck.error };
+    }
+
     const screenPermission = this.host.getScreenPermission();
     if (screenPermission !== "granted") {
       this.host.openScreenPermissionGuide();
@@ -785,6 +814,17 @@ export class RecordingManager {
       return { ok: false, error: "无效的截屏会话 ID" };
     }
 
+    const lingeringCheck = await this.ensureNoLingeringProcesses();
+    if (!lingeringCheck.ok) {
+      this.emitToast({
+        tone: "error",
+        title: "无法切换录屏",
+        detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
+        durationMs: 5_000,
+      });
+      return { ok: false, error: lingeringCheck.error };
+    }
+
     if (!this.backend.isAvailable()) {
       const error = this.getBackendUnavailableMessage("录屏组件不可用");
       this.emitToast({ tone: "error", title: "无法切换录屏", detail: error });
@@ -880,8 +920,27 @@ export class RecordingManager {
     if (this.state.phase !== "selecting" || !this.state.bridgedFromFrozenStill) {
       return { ok: false, error: "当前录屏选区并非从冻屏截屏桥接而来" };
     }
+    const sessionId = this.state.sessionId;
+    const generation = this.launchGeneration;
     await this.testMicStop();
+    if (
+      this.disposed ||
+      this.launchGeneration !== generation ||
+      this.state.phase !== "selecting" ||
+      this.state.sessionId !== sessionId ||
+      !this.state.bridgedFromFrozenStill
+    ) {
+      return { ok: false, error: "已取消退回截屏" };
+    }
     const restored = await this.host.revertOverlayToScreenshot();
+    if (
+      this.disposed ||
+      this.launchGeneration !== generation ||
+      this.state.phase !== "selecting" ||
+      this.state.sessionId !== sessionId
+    ) {
+      return { ok: false, error: "已取消退回截屏" };
+    }
     if (!restored) {
       return { ok: false, error: "无法恢复原冻屏截屏帧" };
     }
@@ -996,6 +1055,17 @@ export class RecordingManager {
     }
     if (request.sessionId && this.state.sessionId && request.sessionId !== this.state.sessionId) {
       return { ok: false, error: "当前选区会话已失效" };
+    }
+
+    const lingeringCheck = await this.ensureNoLingeringProcesses();
+    if (!lingeringCheck.ok) {
+      this.emitToast({
+        tone: "error",
+        title: "无法开始录屏",
+        detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
+        durationMs: 5_000,
+      });
+      return { ok: false, error: lingeringCheck.error };
     }
 
     const startSessionId = this.state.sessionId;
@@ -1317,13 +1387,41 @@ export class RecordingManager {
     const session = this.activeSession;
     if (!session) {
       if (this.launchingGeneration !== null && this.launchingGeneration === this.launchGeneration) {
-        this.launchGeneration += 1;
+        const generation = ++this.launchGeneration;
         this.launchingGeneration = null;
+        const inFlightLaunch = this.pendingLaunchWork;
         this.abortPendingLaunch();
         this.clearActiveRecordingTimers();
         this.unregisterDynamicShortcuts();
         this.host.hideBorderWindow();
         this.host.hideHud();
+        let killFailedError: string | null = null;
+        if (inFlightLaunch && this.backend.reapLingeringProcesses) {
+          const launchRes = await inFlightLaunch;
+          if (launchRes.killFailed) {
+            killFailedError = launchRes.error ?? "无法终止启动中的录屏子进程，已保留暂存目录";
+          }
+        }
+        if (!killFailedError) {
+          const lingeringCheck = await this.ensureNoLingeringProcesses();
+          if (!lingeringCheck.ok) {
+            killFailedError = lingeringCheck.error ?? "无法终止启动中的录屏子进程，已保留暂存目录";
+          }
+        }
+        if (this.disposed || this.launchGeneration !== generation) {
+          return { ok: false, error: killFailedError ?? "录屏尚未完成启动，已取消录制" };
+        }
+        if (killFailedError) {
+          this.dispatch({ type: "FAIL", message: killFailedError });
+          this.broadcastState();
+          this.emitToast({
+            tone: "error",
+            title: "停止录屏失败",
+            detail: killFailedError,
+            durationMs: 5_000,
+          });
+          return { ok: false, error: killFailedError };
+        }
         this.dispatch({ type: "DISCARD" });
         this.broadcastState();
         return { ok: false, error: "录屏尚未完成启动，已取消录制" };
@@ -1367,6 +1465,7 @@ export class RecordingManager {
       return { ok: false, error: "正在重置录屏会话，请稍候" };
     }
     const generation = ++this.launchGeneration;
+    const inFlightLaunch = this.pendingLaunchWork;
     this.abortPendingLaunch();
     const existing = this.activeSession;
     this.clearActiveRecordingTimers();
@@ -1387,6 +1486,32 @@ export class RecordingManager {
         }
         this.teardownInFlight = false;
       }
+    } else if (inFlightLaunch) {
+      this.teardownInFlight = true;
+      try {
+        if (this.backend.reapLingeringProcesses) {
+          const launchRes = await inFlightLaunch;
+          if (launchRes.killFailed) {
+            abortResult = {
+              ok: false,
+              error: launchRes.error ?? "无法终止启动中的录屏子进程，已取消重新录制",
+            };
+          }
+        } else {
+          const launchRes = await this.raceWithTimeout(inFlightLaunch, 1_200);
+          if (!launchRes || launchRes.killFailed) {
+            abortResult = {
+              ok: false,
+              error: launchRes?.error ?? "无法终止启动中的录屏子进程，已取消重新录制",
+            };
+          }
+        }
+      } finally {
+        this.teardownInFlight = false;
+      }
+    }
+    if (abortResult.ok) {
+      abortResult = await this.ensureNoLingeringProcesses();
     }
 
     if (!abortResult.ok) {
@@ -1509,6 +1634,7 @@ export class RecordingManager {
     }
 
     const generation = ++this.launchGeneration;
+    const inFlightLaunch = this.pendingLaunchWork;
     this.abortPendingLaunch();
     const session = this.activeSession;
     this.clearActiveRecordingTimers();
@@ -1531,6 +1657,22 @@ export class RecordingManager {
       }
     } else if (this.pendingAbortPromise) {
       abortResult = await this.pendingAbortPromise;
+    } else if (inFlightLaunch && this.backend.reapLingeringProcesses) {
+      this.teardownInFlight = true;
+      try {
+        const launchRes = await inFlightLaunch;
+        if (launchRes.killFailed) {
+          abortResult = {
+            ok: false,
+            error: launchRes.error ?? "无法终止启动中的录屏子进程，已保留暂存目录",
+          };
+        }
+      } finally {
+        this.teardownInFlight = false;
+      }
+    }
+    if (abortResult.ok) {
+      abortResult = await this.ensureNoLingeringProcesses();
     }
 
     if (!abortResult.ok) {
@@ -1760,6 +1902,17 @@ export class RecordingManager {
     }
     if (this.state.phase !== "idle" && this.state.phase !== "failed") {
       return { ok: false, error: "当前已有录屏任务正在运行" };
+    }
+
+    const lingeringCheck = await this.ensureNoLingeringProcesses();
+    if (!lingeringCheck.ok) {
+      this.emitToast({
+        tone: "error",
+        title: "无法开始同选区重录",
+        detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
+        durationMs: 5_000,
+      });
+      return { ok: false, error: lingeringCheck.error };
     }
 
     let rawTarget: RecordingTarget | null = null;
@@ -2809,6 +2962,7 @@ export class RecordingManager {
   }
 
   async listRecoverableRecordings(): Promise<readonly RecoverableRecordingInfo[]> {
+    await this.reapLingeringSessions();
     const excluded = new Set<string>([...this.activeStagingIds, ...this.quarantinedStagingIds]);
     return this.libraryStore.listRecoverableStagingDirs(excluded);
   }
@@ -2820,6 +2974,7 @@ export class RecordingManager {
     quarantinedPath?: string;
     error?: string;
   }> {
+    await this.reapLingeringSessions();
     if (this.activeStagingIds.has(recoverableId)) {
       return { ok: false, error: "该录屏会话仍在运行中" };
     }
@@ -2940,6 +3095,7 @@ export class RecordingManager {
   }
 
   async discardRecoverableRecording(recoverableId: string): Promise<{ ok: boolean }> {
+    await this.reapLingeringSessions();
     if (this.activeStagingIds.has(recoverableId)) {
       return { ok: false };
     }
@@ -3302,136 +3458,173 @@ export class RecordingManager {
     this.launchAbortController = launchController;
 
     const excludeWindowIds = this.host.collectExclusionWindowIds(prefs.excludePins);
-    let staging: Awaited<ReturnType<typeof this.libraryStore.createStagingSession>> | null = null;
-    try {
-      staging = await this.libraryStore.createStagingSession(sessionId);
-      if (isLaunchCancelled()) {
-        await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
-        this.hideActiveRecordingUiIfUnowned();
-        return { ok: false, error: "录屏已取消" };
-      }
-      this.activeStagingIds.add(staging.stagingId);
-
-      const hidesCursorInRaw = this.backend.getCapabilities?.().hidesCursorInRaw ?? true;
-      const helperConfig: RecordHelperConfig = {
-        sessionId,
-        outputPath: staging.rawVideoPath,
-        posterPath: staging.posterPath,
-        telemetryPath: staging.telemetryPath,
-        hideSystemCursor: hidesCursorInRaw,
-        target: toRecordHelperTarget(effectiveTarget),
-        excludeWindowIds,
-        fps: this.state.fps,
-        captureSystemAudio: this.state.audio.captureSystemAudio,
-        captureMicrophone: this.state.audio.captureMicrophone,
-        microphoneDeviceId: this.state.audio.microphoneDeviceId,
-        maxWidth: RECORDING_LIMITS.maxVideoWidth,
-        maxHeight: RECORDING_LIMITS.maxVideoHeight,
-      };
-
-      const handle = await this.backend.startRecording(helperConfig, {
-        signal: launchController.signal,
-      });
-      if (this.launchAbortController === launchController) {
-        this.launchAbortController = null;
-      }
-      if (isLaunchCancelled()) {
-        let abortErr = false;
-        let killFailedEvent = false;
-        const unsubCancelWatch = handle.onEvent((ev) => {
-          if (
-            ev.type === "error" &&
-            (ev.code === "segment_kill_failed" || ev.code === "kill_failed")
-          ) {
-            killFailedEvent = true;
-          }
-        });
-        try {
-          await handle.sendCommand({ type: "abort" });
-        } catch {
-          abortErr = true;
-        }
-        handle.kill();
-        const exited = await this.raceWithTimeout(handle.waitForExit(), 1_200);
-        unsubCancelWatch();
-        const killFailed =
-          !exited ||
-          killFailedEvent ||
-          (abortErr && exited.code !== null && exited.code !== 0 && exited.signal === null);
-        this.activeStagingIds.delete(staging.stagingId);
-        if (!killFailed) {
+    const launchWork = (async (): Promise<{
+      ok: boolean;
+      killFailed?: boolean;
+      error?: string;
+    }> => {
+      let staging: Awaited<ReturnType<typeof this.libraryStore.createStagingSession>> | null = null;
+      try {
+        staging = await this.libraryStore.createStagingSession(sessionId);
+        if (isLaunchCancelled()) {
           await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
+          this.hideActiveRecordingUiIfUnowned();
+          return { ok: false, error: "录屏已取消" };
+        }
+        this.activeStagingIds.add(staging.stagingId);
+
+        const hidesCursorInRaw = this.backend.getCapabilities?.().hidesCursorInRaw ?? true;
+        const helperConfig: RecordHelperConfig = {
+          sessionId,
+          outputPath: staging.rawVideoPath,
+          posterPath: staging.posterPath,
+          telemetryPath: staging.telemetryPath,
+          hideSystemCursor: hidesCursorInRaw,
+          target: toRecordHelperTarget(effectiveTarget),
+          excludeWindowIds,
+          fps: this.state.fps,
+          captureSystemAudio: this.state.audio.captureSystemAudio,
+          captureMicrophone: this.state.audio.captureMicrophone,
+          microphoneDeviceId: this.state.audio.microphoneDeviceId,
+          maxWidth: RECORDING_LIMITS.maxVideoWidth,
+          maxHeight: RECORDING_LIMITS.maxVideoHeight,
+        };
+
+        const handle = await this.backend.startRecording(helperConfig, {
+          signal: launchController.signal,
+        });
+        if (this.launchAbortController === launchController) {
+          this.launchAbortController = null;
+        }
+        if (isLaunchCancelled()) {
+          let abortErr = false;
+          let killFailedEvent = false;
+          const unsubCancelWatch = handle.onEvent((ev) => {
+            if (
+              ev.type === "error" &&
+              (ev.code === "segment_kill_failed" || ev.code === "kill_failed")
+            ) {
+              killFailedEvent = true;
+            }
+          });
+          try {
+            await handle.sendCommand({ type: "abort" });
+          } catch {
+            abortErr = true;
+          }
+          handle.kill();
+          const exited = await this.raceWithTimeout(handle.waitForExit(), 1_200);
+          unsubCancelWatch();
+          const backendReaped = this.backend.reapLingeringProcesses
+            ? await this.backend.reapLingeringProcesses(200)
+            : true;
+          const killFailed =
+            !exited ||
+            killFailedEvent ||
+            !backendReaped ||
+            (abortErr && exited.code !== null && exited.code !== 0 && exited.signal === null);
+          if (killFailed) {
+            this.registerLingeringSession(staging.stagingId, handle);
+          } else {
+            this.activeStagingIds.delete(staging.stagingId);
+            await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
+          }
+          this.hideActiveRecordingUiIfUnowned();
+          return {
+            ok: false,
+            ...(killFailed ? { killFailed: true } : {}),
+            error: killFailed ? "无法终止已取消的录屏子进程" : "录屏已取消",
+          };
+        }
+
+        const session: ActiveHelperSession = {
+          sessionId,
+          staging,
+          target: effectiveTarget,
+          format: this.state.format,
+          handle,
+          targetDisplaySnapshot: display
+            ? {
+                id: display.id,
+                bounds: { ...display.bounds },
+                scaleFactor: display.scaleFactor,
+              }
+            : null,
+          topologyRevision: 0,
+          unsubscribe: () => undefined,
+          stopping: false,
+          aborting: false,
+          resolvedStop: false,
+          pauseResumeInFlight: false,
+          pendingPauseReason: null,
+          stopWaiters: [],
+        };
+
+        this.activeSession = session;
+        session.unsubscribe = handle.onEvent((event) => {
+          this.handleHelperEvent(session, event);
+        });
+        if (this.activeSession !== session) {
+          session.unsubscribe();
+          return {
+            ok: false,
+            error: this.state.lastError ?? "启动原生录屏失败",
+          };
+        }
+        if (this.state.phase !== "recording" && this.state.phase !== "paused") {
+          return { ok: true };
+        }
+
+        this.registerDynamicShortcuts();
+        this.startDiskGuardMonitor();
+        this.broadcastState();
+        return { ok: true };
+      } catch (error) {
+        const backendReaped = this.backend.reapLingeringProcesses
+          ? await this.backend.reapLingeringProcesses(200)
+          : true;
+        const killFailed = isChildKillFailedError(error) || !backendReaped;
+        const message = error instanceof Error ? error.message : "启动原生录屏失败";
+        if (staging) {
+          if (killFailed) {
+            this.registerLingeringSession(staging.stagingId);
+          } else {
+            this.activeStagingIds.delete(staging.stagingId);
+            await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
+          }
         }
         this.hideActiveRecordingUiIfUnowned();
-        return { ok: false, error: killFailed ? "无法终止已取消的录屏子进程" : "录屏已取消" };
+        if (isLaunchCancelled()) {
+          return {
+            ok: false,
+            ...(killFailed ? { killFailed: true } : {}),
+            error: killFailed ? message : "录屏已取消",
+          };
+        }
+        this.dispatch({ type: "FAIL", message });
+        this.broadcastState();
+        this.emitToast({
+          tone: "error",
+          title: "启动录屏失败",
+          detail: message,
+        });
+        return { ok: false, ...(killFailed ? { killFailed: true } : {}), error: message };
+      } finally {
+        if (this.launchAbortController === launchController) {
+          this.launchAbortController = null;
+        }
+        if (this.launchingGeneration === generation) {
+          this.launchingGeneration = null;
+        }
       }
+    })();
 
-      const session: ActiveHelperSession = {
-        sessionId,
-        staging,
-        target: effectiveTarget,
-        format: this.state.format,
-        handle,
-        targetDisplaySnapshot: display
-          ? {
-              id: display.id,
-              bounds: { ...display.bounds },
-              scaleFactor: display.scaleFactor,
-            }
-          : null,
-        topologyRevision: 0,
-        unsubscribe: () => undefined,
-        stopping: false,
-        aborting: false,
-        resolvedStop: false,
-        pauseResumeInFlight: false,
-        pendingPauseReason: null,
-        stopWaiters: [],
-      };
-
-      this.activeSession = session;
-      session.unsubscribe = handle.onEvent((event) => {
-        this.handleHelperEvent(session, event);
-      });
-      if (this.activeSession !== session) {
-        session.unsubscribe();
-        return {
-          ok: false,
-          error: this.state.lastError ?? "启动原生录屏失败",
-        };
-      }
-      if (this.state.phase !== "recording" && this.state.phase !== "paused") {
-        return { ok: true };
-      }
-
-      this.registerDynamicShortcuts();
-      this.startDiskGuardMonitor();
-      this.broadcastState();
-      return { ok: true };
-    } catch (error) {
-      if (staging) {
-        this.activeStagingIds.delete(staging.stagingId);
-        await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
-      }
-      this.hideActiveRecordingUiIfUnowned();
-      if (isLaunchCancelled()) {
-        return { ok: false, error: "录屏已取消" };
-      }
-      const message = error instanceof Error ? error.message : "启动原生录屏失败";
-      this.dispatch({ type: "FAIL", message });
-      this.broadcastState();
-      this.emitToast({
-        tone: "error",
-        title: "启动录屏失败",
-        detail: message,
-      });
-      return { ok: false, error: message };
+    this.pendingLaunchWork = launchWork;
+    try {
+      return await launchWork;
     } finally {
-      if (this.launchAbortController === launchController) {
-        this.launchAbortController = null;
-      }
-      if (this.launchingGeneration === generation) {
-        this.launchingGeneration = null;
+      if (this.pendingLaunchWork === launchWork) {
+        this.pendingLaunchWork = null;
       }
     }
   }
@@ -3663,8 +3856,11 @@ export class RecordingManager {
         this.host.hideHud();
         this.host.dismissPreviewChip();
         session.unsubscribe();
-        session.handle.kill();
-        this.activeStagingIds.delete(session.staging.stagingId);
+        this.releaseStagingAfterForceKill(
+          session.staging.stagingId,
+          session.handle,
+          event.code === "segment_kill_failed" || event.code === "kill_failed",
+        );
         this.dispatch({ type: "FAIL", message: event.message });
         this.broadcastState();
         this.emitToast({
@@ -3695,8 +3891,7 @@ export class RecordingManager {
     this.host.hideHud();
     this.host.dismissPreviewChip();
     session.unsubscribe();
-    session.handle.kill();
-    this.activeStagingIds.delete(session.staging.stagingId);
+    this.releaseStagingAfterForceKill(session.staging.stagingId, session.handle, false);
     this.dispatch({ type: "FAIL", message });
     this.broadcastState();
     this.emitToast({
@@ -3736,15 +3931,32 @@ export class RecordingManager {
 
     const stoppedEvent = await this.raceWithTimeout(stopEventPromise, HELPER_STOP_TIMEOUT_MS);
     if (!stoppedEvent) {
+      let killFailedOnStopTimeout = false;
+      const unsubStopKillWatch = session.handle.onEvent((ev) => {
+        if (
+          ev.type === "error" &&
+          (ev.code === "segment_kill_failed" || ev.code === "kill_failed")
+        ) {
+          killFailedOnStopTimeout = true;
+        }
+      });
       session.handle.kill();
-      await this.raceWithTimeout(session.handle.waitForExit(), 1_500);
+      const exitedAfterKill = await this.raceWithTimeout(session.handle.waitForExit(), 1_500);
+      unsubStopKillWatch();
+      const backendReaped = this.backend.reapLingeringProcesses
+        ? await this.backend.reapLingeringProcesses(200)
+        : true;
       this.clearFinalizingChipTimer();
       this.host.dismissPreviewChip();
       session.unsubscribe();
       if (this.activeSession?.sessionId === session.sessionId) {
         this.activeSession = null;
       }
-      this.activeStagingIds.delete(session.staging.stagingId);
+      if (!exitedAfterKill || killFailedOnStopTimeout || !backendReaped) {
+        this.registerLingeringSession(session.staging.stagingId, session.handle);
+      } else {
+        this.activeStagingIds.delete(session.staging.stagingId);
+      }
       if (this.state.phase !== "failed") {
         this.dispatch({
           type: "FAIL",
@@ -3808,15 +4020,32 @@ export class RecordingManager {
 
     const stoppedEvent = await this.raceWithTimeout(stopEventPromise, HELPER_STOP_TIMEOUT_MS);
     if (!stoppedEvent) {
+      let killFailedOnStopTimeout = false;
+      const unsubStopKillWatch = session.handle.onEvent((ev) => {
+        if (
+          ev.type === "error" &&
+          (ev.code === "segment_kill_failed" || ev.code === "kill_failed")
+        ) {
+          killFailedOnStopTimeout = true;
+        }
+      });
       session.handle.kill();
-      await this.raceWithTimeout(session.handle.waitForExit(), 1_500);
+      const exitedAfterKill = await this.raceWithTimeout(session.handle.waitForExit(), 1_500);
+      unsubStopKillWatch();
+      const backendReaped = this.backend.reapLingeringProcesses
+        ? await this.backend.reapLingeringProcesses(200)
+        : true;
       this.clearFinalizingChipTimer();
       this.host.dismissPreviewChip();
       session.unsubscribe();
       if (this.activeSession?.sessionId === session.sessionId) {
         this.activeSession = null;
       }
-      this.activeStagingIds.delete(session.staging.stagingId);
+      if (!exitedAfterKill || killFailedOnStopTimeout || !backendReaped) {
+        this.registerLingeringSession(session.staging.stagingId, session.handle);
+      } else {
+        this.activeStagingIds.delete(session.staging.stagingId);
+      }
       if (this.state.phase !== "failed") {
         this.dispatch({
           type: "FAIL",
@@ -4054,6 +4283,115 @@ export class RecordingManager {
     }
   }
 
+  private releaseStagingAfterForceKill(
+    stagingId: string,
+    handle: RecordingSessionHandle,
+    initialKillFailed: boolean,
+  ): void {
+    let killFailed = initialKillFailed;
+    const unsubErrKill = handle.onEvent((ev) => {
+      if (ev.type === "error" && (ev.code === "segment_kill_failed" || ev.code === "kill_failed")) {
+        killFailed = true;
+      }
+    });
+    handle.kill();
+    if (killFailed) {
+      unsubErrKill();
+      this.registerLingeringSession(stagingId, handle);
+      return;
+    }
+    this.activeStagingIds.add(stagingId);
+    const entry: LingeringRecordingEntry = {
+      stagingId,
+      checkExited: async (): Promise<boolean> => {
+        if (this.backend.reapLingeringProcesses) {
+          return this.backend.reapLingeringProcesses(200);
+        }
+        if (killFailed) {
+          handle.kill();
+        }
+        const exited = await this.raceWithTimeout(handle.waitForExit(), 200);
+        return Boolean(exited) && !killFailed;
+      },
+    };
+    this.lingeringSessions.add(entry);
+    void handle.waitForExit().then(async () => {
+      unsubErrKill();
+      const backendReaped = this.backend.reapLingeringProcesses
+        ? await this.backend.reapLingeringProcesses(0).catch(() => false)
+        : true;
+      if (!killFailed && backendReaped) {
+        this.lingeringSessions.delete(entry);
+        if (this.activeSession?.staging.stagingId !== stagingId) {
+          this.activeStagingIds.delete(stagingId);
+        }
+      }
+    });
+  }
+
+  private registerLingeringSession(stagingId: string, handle?: RecordingSessionHandle): void {
+    this.activeStagingIds.add(stagingId);
+    const checkExited = async (): Promise<boolean> => {
+      if (this.backend.reapLingeringProcesses) {
+        return this.backend.reapLingeringProcesses(200);
+      }
+      if (!handle) {
+        return true;
+      }
+      let failed = false;
+      const unsub = handle.onEvent((ev) => {
+        if (
+          ev.type === "error" &&
+          (ev.code === "segment_kill_failed" || ev.code === "kill_failed")
+        ) {
+          failed = true;
+        }
+      });
+      try {
+        handle.kill();
+        const exited = await this.raceWithTimeout(handle.waitForExit(), 200);
+        return Boolean(exited) && !failed;
+      } finally {
+        unsub();
+      }
+    };
+    this.lingeringSessions.add({ stagingId, checkExited });
+  }
+
+  private async reapLingeringSessions(): Promise<boolean> {
+    if (this.lingeringSessions.size > 0) {
+      for (const entry of Array.from(this.lingeringSessions)) {
+        const exited = await entry.checkExited().catch(() => false);
+        if (exited) {
+          this.lingeringSessions.delete(entry);
+          if (this.activeSession?.staging.stagingId !== entry.stagingId) {
+            this.activeStagingIds.delete(entry.stagingId);
+          }
+        }
+      }
+    }
+    if (this.lingeringSessions.size > 0) {
+      return false;
+    }
+    if (this.backend.reapLingeringProcesses) {
+      return this.backend.reapLingeringProcesses(200);
+    }
+    return true;
+  }
+
+  private async ensureNoLingeringProcesses(): Promise<{
+    readonly ok: boolean;
+    readonly error?: string;
+  }> {
+    if (await this.reapLingeringSessions()) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      error: "上一次录屏子进程尚未退出，暂无法开始新的录制，请稍后重试",
+    };
+  }
+
   private async abortHelperSession(
     session: ActiveHelperSession,
   ): Promise<{ readonly ok: boolean; readonly error?: string }> {
@@ -4085,17 +4423,22 @@ export class RecordingManager {
       }
     }
     unsubKillWatch();
+    const backendReaped = this.backend.reapLingeringProcesses
+      ? await this.backend.reapLingeringProcesses(200)
+      : true;
     const killFailed =
       !exited ||
       killFailedError !== null ||
+      !backendReaped ||
       (abortError !== null && exited.code !== null && exited.code !== 0 && exited.signal === null);
-    this.activeStagingIds.delete(session.staging.stagingId);
     if (killFailed) {
+      this.registerLingeringSession(session.staging.stagingId, session.handle);
       return {
         ok: false,
         error: killFailedError ?? abortError ?? "无法强制终止录屏子进程，已保留暂存目录",
       };
     }
+    this.activeStagingIds.delete(session.staging.stagingId);
     await this.libraryStore.discardStagingSession(session.staging.stagingId);
     return { ok: true };
   }

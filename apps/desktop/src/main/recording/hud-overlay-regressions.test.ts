@@ -290,8 +290,13 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
         revertOverlayToScreenshot: () => pool.revertToStill(),
         releaseBridgedScreenshotFrames: () => {
           const bridgedId = pool.consumeSavedStillSessionId();
-          if (bridgedId && stillPhase !== "idle") {
-            stillPhase = "idle";
+          if (bridgedId) {
+            if (pool.getActiveSessionId() === bridgedId) {
+              pool.hideAll();
+            }
+            if (stillPhase !== "idle") {
+              stillPhase = "idle";
+            }
           }
         },
         showBorderWindow: () => undefined,
@@ -450,7 +455,7 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
       );
       await manager.discard(true);
 
-      // Flow 4: Cancel countdown, then cancel selection
+      // Flow 4: Cancel countdown preserves bridgedFromFrozenStill, then cancelSelection hides overlay
       await setupBridgedStill("still-cancel-cd");
       await manager.begin({
         sessionId: "still-cancel-cd",
@@ -461,9 +466,10 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
         audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
       });
       assert.equal(manager.getStateSnapshot().phase, "countdown");
-      assert.equal(manager.getStateSnapshot().bridgedFromFrozenStill, false);
+      assert.equal(manager.getStateSnapshot().bridgedFromFrozenStill, true);
       await manager.cancelSelection(); // cancels countdown -> returns to selecting
       assert.equal(manager.getStateSnapshot().phase, "selecting");
+      assert.equal(manager.getStateSnapshot().bridgedFromFrozenStill, true);
       await manager.cancelSelection(); // cancels selection -> MUST hide overlay!
       assert.equal(
         slotWin.isVisible(),
@@ -479,8 +485,300 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
       assert.equal(pool.hideMotionOverlay("late-rec-A"), false);
       assert.equal(slotWin.isVisible(), true);
 
+      // Round-10 P2-4a: Cancel countdown -> revertToScreenshot() restores frozen still overlay
+      await setupBridgedStill("still-cd-revert");
+      await manager.begin({
+        sessionId: "still-cd-revert",
+        target,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 3,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(manager.getStateSnapshot().phase, "countdown");
+      await manager.cancelSelection();
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      assert.equal(manager.getStateSnapshot().bridgedFromFrozenStill, true);
+      assert.equal((await manager.revertToScreenshot()).ok, true);
+      assert.equal(pool.getActiveIntent(), "still");
+      assert.equal(pool.getActiveSessionId(), "still-cd-revert");
+      assert.equal(slotWin.isVisible(), true);
+
+      // Round-10 P2-4b: enterArranging -> resumeFromArranging -> revertToScreenshot() restores still overlay
+      await setupBridgedStill("still-arrange-revert");
+      assert.equal((await manager.enterArranging(target)).ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "arranging");
+      assert.equal((await manager.resumeFromArranging()).ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      assert.equal(manager.getStateSnapshot().bridgedFromFrozenStill, true);
+      assert.equal(pool.hasSavedStillState(), true);
+      assert.equal((await manager.revertToScreenshot()).ok, true);
+      assert.equal(pool.getActiveIntent(), "still");
+      assert.equal(pool.getActiveSessionId(), "still-arrange-revert");
+      assert.equal(slotWin.isVisible(), true);
+
       // Keep DEFAULT_RECORDING_PREFERENCES checked via direct bridgeToMotion check
       assert.equal(DEFAULT_RECORDING_PREFERENCES.fps, 30);
+      manager.dispose();
+    } finally {
+      pool.destroyAll();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("re-enables state & meter delivery after HUD reload and queues consecutive cold-start toasts in FIFO order (Round-10 P2-1 & P2-2)", () => {
+    FakeBrowserWindow.instances = [];
+    const hud = new RecordingHudWindow();
+    const stateA = {
+      phase: "recording" as const,
+      sessionId: "hud-reload-1",
+      target: null,
+      format: "mp4" as const,
+      fps: 30 as const,
+      countdownSeconds: 0 as const,
+      countdownRemaining: 0,
+      startedAtMs: 1_000,
+      pausedAtMs: null,
+      elapsedMs: 1_000,
+      pausedMs: 0,
+      pauseReason: null,
+      audio: {
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        micMuted: false,
+        sysAudioMuted: false,
+      },
+      hudCollapsed: false,
+      bridgedFromFrozenStill: false,
+      lastSelection: null,
+      pendingSelection: null,
+      lastError: null,
+      discardConfirmExpiresAtMs: null,
+      micTestActive: false,
+      recordHotkeyRegistered: true,
+    };
+
+    // P2-2: Two distinct cold-start toasts before subscription MUST BOTH be delivered in FIFO order,
+    // while same-id toast updates deduplicate cleanly.
+    hud.pushToast({
+      id: "toast-a",
+      tone: "warning",
+      title: "Toast-A",
+      detail: "first",
+      durationMs: 4_000,
+    });
+    hud.pushToast({ id: "dup", tone: "info", title: "Dup-Old", durationMs: 4_000 });
+    hud.pushToast({
+      id: "toast-b",
+      tone: "error",
+      title: "Toast-B",
+      detail: "second",
+      durationMs: 4_000,
+    });
+    hud.pushToast({ id: "dup", tone: "info", title: "Dup-New", durationMs: 4_000 });
+
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    assert.equal(
+      win.webContents.sent.filter((m) => m.channel === IPC_CHANNELS.recordingToast).length,
+      0,
+    );
+    hud.flushPendingToast(win.webContents as unknown as Electron.WebContents);
+    const flushedTitles = win.webContents.sent
+      .filter((m) => m.channel === IPC_CHANNELS.recordingToast)
+      .map((m) => (m.payload as RecordingToastPayload).title);
+    assert.deepEqual(flushedTitles, ["Toast-A", "Toast-B", "Dup-New"]);
+
+    // P2-1: Initial load -> reload (did-start-loading -> did-finish-load) MUST resume state & meter delivery
+    hud.showForRecording(stateA, null, fakeDisplay.workArea);
+    win.webContents.emit("did-finish-load");
+    win.webContents.sent.length = 0;
+
+    // Simulate renderer reload
+    win.webContents.emit("did-start-loading");
+    const stateB = { ...stateA, elapsedMs: 2_500 };
+    hud.pushState(stateB);
+    assert.equal(
+      win.webContents.sent.filter((m) => m.channel === IPC_CHANNELS.recordingStateChanged).length,
+      0,
+      "State pushed mid-reload must wait for did-finish-load",
+    );
+
+    win.webContents.emit("did-finish-load");
+    hud.flushPendingToast(win.webContents as unknown as Electron.WebContents);
+    const stateAfterReload = win.webContents.sent.filter(
+      (m) => m.channel === IPC_CHANNELS.recordingStateChanged,
+    );
+    assert.equal(
+      stateAfterReload.length,
+      1,
+      "Reloaded HUD MUST receive latest state on second did-finish-load",
+    );
+
+    hud.pushState({ ...stateA, elapsedMs: 3_500 });
+    hud.pushMeter({
+      sessionId: "hud-reload-1",
+      elapsedMs: 3_500,
+      micRms: 0.4,
+      sysRms: 0.2,
+      bytesWritten: 2048,
+    });
+    assert.equal(
+      win.webContents.sent.filter((m) => m.channel === IPC_CHANNELS.recordingStateChanged).length,
+      2,
+      "Reloaded HUD MUST continue receiving pushState updates",
+    );
+    assert.equal(
+      win.webContents.sent.filter((m) => m.channel === IPC_CHANNELS.recordingMeter).length,
+      1,
+      "Reloaded HUD MUST continue receiving pushMeter updates",
+    );
+    hud.destroy();
+  });
+
+  it("leaves no visible fullscreen overlay when revertToScreenshot is cancelled mid-flight by fullscreen capture (Round-10 P1-4)", async () => {
+    FakeBrowserWindow.instances = [];
+    const pool = new OverlayPool();
+    pool.init();
+    const slotWin = FakeBrowserWindow.instances.at(-1)!;
+    const origSend = slotWin.webContents.send.bind(slotWin.webContents);
+
+    let deferStillReady = false;
+    let releaseDeferredStillReady: (() => void) | null = null;
+    slotWin.webContents.send = (channel: string, payload?: unknown) => {
+      origSend(channel, payload);
+      if (channel === IPC_CHANNELS.overlayPrepare && payload && typeof payload === "object") {
+        const p = payload as OverlayPreparePayload;
+        if (deferStillReady && p.intent === "still") {
+          releaseDeferredStillReady = () => pool.notifyFrameReady(p.sessionId, p.displayId);
+        } else {
+          queueMicrotask(() => pool.notifyFrameReady(p.sessionId, p.displayId));
+        }
+      }
+    };
+    pool.notifyMounted(slotWin.webContents as unknown as Electron.WebContents);
+
+    const workDir = await mkdtemp(join(tmpdir(), "snap-r10-revert-race-"));
+    try {
+      const store = new CaptureLibraryStore({
+        baseDir: join(workDir, "lib"),
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      let stillPhase: "idle" | "selecting" = "idle";
+      let stillSessionId: string | null = null;
+      let manager!: RecordingManager;
+      const host: RecordingHost = {
+        getDisplays: () => [
+          {
+            id: 1,
+            bounds: fakeDisplay.bounds,
+            workArea: fakeDisplay.workArea,
+            scaleFactor: fakeDisplay.scaleFactor,
+            isFocused: true,
+          },
+        ],
+        getCursorScreenPoint: () => ({ x: 400, y: 300 }),
+        listWindows: async () => [],
+        getScreenPermission: () => "granted",
+        openScreenPermissionGuide: () => undefined,
+        requestMicrophoneAccess: async () => "granted",
+        showMotionOverlay: (payloads, focusedDisplayId) =>
+          pool.prepareAndShow(payloads, focusedDisplayId),
+        hideOverlay: (expectedSessionId?: string) => {
+          const ownerSessionId = expectedSessionId ?? manager.getStateSnapshot().sessionId;
+          pool.hideMotionOverlay(ownerSessionId);
+        },
+        bridgeOverlayFromScreenshot: (request, prefs, lastSelection, downgraded) =>
+          pool.bridgeToMotion(request, prefs, lastSelection, downgraded),
+        revertOverlayToScreenshot: () => pool.revertToStill(),
+        releaseBridgedScreenshotFrames: () => {
+          const bridgedId = pool.consumeSavedStillSessionId();
+          if (bridgedId) {
+            if (pool.getActiveSessionId() === bridgedId) {
+              pool.hideAll();
+            }
+            if (stillPhase !== "idle" && stillSessionId === bridgedId) {
+              stillPhase = "idle";
+              stillSessionId = null;
+            }
+          }
+        },
+        showBorderWindow: () => undefined,
+        hideBorderWindow: () => undefined,
+        showHudForArranging: () => undefined,
+        showHudForRecording: () => undefined,
+        updateHudCollapsed: () => undefined,
+        moveHudBy: () => undefined,
+        hideHud: () => undefined,
+        showPreviewChip: () => undefined,
+        dismissPreviewChip: () => undefined,
+        notifyCaptureCreated: () => undefined,
+        notifyHistoryChanged: () => undefined,
+        openItemInStudio: () => undefined,
+        createPinForImageItem: async () => ({ ok: true }),
+        writePngToClipboard: async () => undefined,
+        showSaveVideoDialog: async () => null,
+        openQuickLook: async () => ({ ok: true }),
+        broadcastState: () => undefined,
+        broadcastMeter: () => undefined,
+        broadcastToast: () => undefined,
+        broadcastExportProgress: () => undefined,
+        collectExclusionWindowIds: () => [],
+        registerShortcut: () => true,
+        unregisterShortcut: () => undefined,
+      };
+      manager = new RecordingManager({
+        backend: createNoopBackend(),
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host,
+      });
+
+      // 1) Screenshot selection -> bridge to recording
+      stillPhase = "selecting";
+      stillSessionId = "still-race-1";
+      await pool.prepareAndShow([makeStillPayload("still-race-1")], 1);
+      assert.equal(
+        (
+          await manager.bridgeFromScreenshot({
+            sessionId: "still-race-1",
+            displayId: 1,
+            selection: { x: 20, y: 20, width: 400, height: 300 },
+            scaleFactor: 2,
+          })
+        ).ok,
+        true,
+      );
+
+      // 2) Start revertToScreenshot while holding still overlay:ready in flight
+      deferStillReady = true;
+      const revertPromise = manager.revertToScreenshot();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(pool.getActiveIntent(), "still");
+      assert.ok(releaseDeferredStillReady, "Expected still overlay prepare to be awaiting ready");
+
+      // 3) Trigger fullscreen screenshot hotkey path: cancelSelection() runs while revert is in flight
+      await manager.cancelSelection();
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(stillPhase, "idle");
+      assert.equal(slotWin.isVisible(), false);
+
+      // 4) Late overlay:ready arrives after cancelSelection -> MUST NOT show fullscreen overlay!
+      const fireLateReady = releaseDeferredStillReady as () => void;
+      fireLateReady();
+      const revertResult = await revertPromise;
+      assert.equal(revertResult.ok, false);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(stillPhase, "idle");
+      assert.equal(pool.getActiveIntent(), null);
+      assert.equal(pool.getActiveSessionId(), null);
+      assert.equal(
+        slotWin.isVisible(),
+        false,
+        "Late overlay:ready after cancelled revertToScreenshot MUST NOT show fullscreen overlay",
+      );
       manager.dispose();
     } finally {
       pool.destroyAll();

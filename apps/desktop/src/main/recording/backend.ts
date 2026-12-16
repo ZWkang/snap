@@ -248,6 +248,7 @@ export interface RecordingBackend {
     config: RecordHelperConfig,
     options?: StartRecordingOptions,
   ): Promise<RecordingSessionHandle>;
+  reapLingeringProcesses?(timeoutMs?: number): Promise<boolean>;
   startTranscode(config: TranscodeHelperConfig, jobId?: string): TranscodeJobHandle;
   recoverRecording(
     damagedPath: string,

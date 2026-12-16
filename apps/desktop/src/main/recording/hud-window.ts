@@ -100,6 +100,8 @@ function needsPersistentBanner(snapshot: RecordingStateSnapshot | null, nowMs: n
   return snapshot.discardConfirmExpiresAtMs !== null && snapshot.discardConfirmExpiresAtMs > nowMs;
 }
 
+const MAX_PENDING_TOASTS = 8;
+
 export class RecordingHudWindow {
   private window: BrowserWindow | null = null;
   private loaded = false;
@@ -131,8 +133,10 @@ export class RecordingHudWindow {
   private hasActiveToast = false;
   private hasPersistentBanner = false;
   private pendingState: RecordingStateSnapshot | null = null;
-  private pendingToast: RecordingToastPayload | null = null;
-  private pendingToastExpiresAtMs = 0;
+  private readonly pendingToasts: Array<{
+    readonly toast: RecordingToastPayload;
+    readonly expiresAtMs: number;
+  }> = [];
 
   showForArranging(snapshot: RecordingStateSnapshot, displayWorkArea: Rect): void {
     this.mode = "arranging";
@@ -364,31 +368,40 @@ export class RecordingHudWindow {
       this.expandForToast(durationMs);
     }
     if (this.rendererSubscribed && this.window && !this.window.isDestroyed()) {
-      this.pendingToast = null;
-      this.pendingToastExpiresAtMs = 0;
+      this.pendingToasts.length = 0;
       this.window.webContents.send(IPC_CHANNELS.recordingToast, toast);
     } else {
-      this.pendingToast = toast;
-      this.pendingToastExpiresAtMs = Date.now() + safeDuration;
+      const now = Date.now();
+      const hasToastId = typeof toast.id === "string" && toast.id.length > 0;
+      for (let i = this.pendingToasts.length - 1; i >= 0; i -= 1) {
+        const entry = this.pendingToasts[i];
+        if (!entry || now > entry.expiresAtMs || (hasToastId && entry.toast.id === toast.id)) {
+          this.pendingToasts.splice(i, 1);
+        }
+      }
+      this.pendingToasts.push({ toast, expiresAtMs: now + safeDuration });
+      if (this.pendingToasts.length > MAX_PENDING_TOASTS) {
+        this.pendingToasts.splice(0, this.pendingToasts.length - MAX_PENDING_TOASTS);
+      }
     }
   }
 
   /**
    * Marks the HUD renderer as subscribed (called on `recording:get-state`) and replays any
-   * unexpired pending toast exactly once, preventing both cold-start drops and duplicate sends.
+   * unexpired pending toasts in FIFO order exactly once, preventing both cold-start drops and
+   * duplicate sends.
    */
   flushPendingToast(sender?: Electron.WebContents): void {
     if (!this.window || this.window.isDestroyed()) return;
     if (sender && sender !== this.window.webContents) return;
     this.rendererSubscribed = true;
-    const toast = this.pendingToast;
-    const expiresAt = this.pendingToastExpiresAtMs;
-    this.pendingToast = null;
-    this.pendingToastExpiresAtMs = 0;
-    if (!toast || Date.now() > expiresAt) {
-      return;
+    const queued = this.pendingToasts.splice(0, this.pendingToasts.length);
+    const now = Date.now();
+    for (const entry of queued) {
+      if (now <= entry.expiresAtMs) {
+        this.window.webContents.send(IPC_CHANNELS.recordingToast, entry.toast);
+      }
     }
-    this.window.webContents.send(IPC_CHANNELS.recordingToast, toast);
   }
 
   hide(): void {
@@ -405,8 +418,7 @@ export class RecordingHudWindow {
     this.userDragged = false;
     this.dragAnchor = null;
     this.clearToastExpansion();
-    this.pendingToast = null;
-    this.pendingToastExpiresAtMs = 0;
+    this.pendingToasts.length = 0;
     if (this.window && !this.window.isDestroyed()) {
       this.window.hide();
     }
@@ -431,8 +443,7 @@ export class RecordingHudWindow {
     this.dragAnchor = null;
     this.clearToastExpansion();
     this.pendingState = null;
-    this.pendingToast = null;
-    this.pendingToastExpiresAtMs = 0;
+    this.pendingToasts.length = 0;
     this.loaded = false;
     this.rendererSubscribed = false;
     if (this.window && !this.window.isDestroyed()) {
@@ -679,7 +690,7 @@ export class RecordingHudWindow {
       }
     });
 
-    win.webContents.once("did-finish-load", () => {
+    win.webContents.on("did-finish-load", () => {
       if (win.isDestroyed() || this.window !== win) return;
       this.loaded = true;
       if (this.pendingState) {
@@ -692,6 +703,7 @@ export class RecordingHudWindow {
         this.window = null;
         this.loaded = false;
         this.rendererSubscribed = false;
+        this.pendingToasts.length = 0;
         this.mode = "hidden";
       }
       if (!win.isDestroyed()) {
@@ -704,6 +716,7 @@ export class RecordingHudWindow {
         this.window = null;
         this.loaded = false;
         this.rendererSubscribed = false;
+        this.pendingToasts.length = 0;
         this.mode = "hidden";
       }
     });

@@ -385,7 +385,7 @@ export function transitionRecordingSession(
           pendingSelection: null,
           lastSelection: activeTarget,
           countdownRemaining: state.countdownSeconds,
-          bridgedFromFrozenStill: false,
+          bridgedFromFrozenStill: state.bridgedFromFrozenStill,
           pauseReason: null,
           startedAtMs: null,
           elapsedMs: 0,
@@ -421,6 +421,7 @@ export function transitionRecordingSession(
           ...state,
           phase: "recording",
           countdownRemaining: 0,
+          bridgedFromFrozenStill: false,
           startedAtMs: event.nowMs ?? state.startedAtMs,
           pauseReason: null,
         };
@@ -439,6 +440,7 @@ export function transitionRecordingSession(
         ...state,
         phase: "recording",
         countdownRemaining: 0,
+        bridgedFromFrozenStill: false,
         startedAtMs: event.nowMs ?? state.startedAtMs,
         pauseReason: null,
       };
