@@ -296,6 +296,19 @@ describe("studio-window-helpers", () => {
         null,
       );
 
+      // Round-14 P1-3: Default resolution (variant === undefined) prefers exportedLibraryPath over raw primaryPath
+      assert.equal(
+        await resolveVideoMediaVariantPath({
+          variant: undefined,
+          latestExportedPath: null,
+          exportedLibraryPath: exportedPath,
+          savedPath: null,
+          primaryPath: rawPath,
+          rawVideoPath: rawPath,
+        }),
+        exportedPath,
+      );
+
       // P0-2B: Exported GIF whose primaryPath IS exported.gif must NOT be skipped in favor of stale savedPath
       const exportedGifPath = join(workDir, "exported.gif");
       await writeFile(exportedGifPath, Buffer.from("GIF89a"));

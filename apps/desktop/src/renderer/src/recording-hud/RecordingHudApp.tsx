@@ -83,13 +83,49 @@ export function RecordingHudApp() {
   const discardExpiresAtRef = useRef<number | null>(null);
 
   const dismissToast = useCallback(
-    (id: string, options?: { readonly cancelDiscardConfirm?: boolean }) => {
-      setToastQueue((prev) => dismissHudToast(prev, id, Date.now()));
+    (
+      id: string,
+      options?: {
+        readonly cancelDiscardConfirm?: boolean;
+        readonly sessionId?: string;
+        readonly expiresAtMs?: number;
+        readonly seq?: number;
+      },
+    ) => {
+      setToastQueue((prev) => {
+        if (options?.seq !== undefined && !prev.some((entry) => entry.seq === options.seq)) {
+          return prev;
+        }
+        return dismissHudToast(prev, id, Date.now());
+      });
       if (id === "discard-confirm") {
-        setLocalDiscardConfirmUntilMs(null);
-        setDismissedDiscardUntilMs(discardExpiresAtRef.current ?? Date.now());
+        const targetExpiresAt = options?.expiresAtMs;
+        setLocalDiscardConfirmUntilMs((prev) =>
+          prev === null || targetExpiresAt === undefined || prev === targetExpiresAt ? null : prev,
+        );
+        setDismissedDiscardUntilMs((prev) => {
+          if (targetExpiresAt === undefined) {
+            return discardExpiresAtRef.current ?? Date.now();
+          }
+          if (
+            discardExpiresAtRef.current !== null &&
+            discardExpiresAtRef.current !== targetExpiresAt
+          ) {
+            return prev;
+          }
+          return targetExpiresAt;
+        });
         if (options?.cancelDiscardConfirm !== false) {
-          void window.desktop?.recording.clearDiscardConfirm();
+          const context =
+            options?.sessionId !== undefined || options?.expiresAtMs !== undefined
+              ? {
+                  ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+                  ...(options.expiresAtMs !== undefined
+                    ? { expiresAtMs: options.expiresAtMs }
+                    : {}),
+                }
+              : undefined;
+          void window.desktop?.recording.clearDiscardConfirm(context);
         }
       }
     },
@@ -110,13 +146,21 @@ export function RecordingHudApp() {
   useEffect(() => {
     if (!activeToast || activeToast.durationMs <= 0) return;
     const activeId = activeToast.id;
+    const activeSeq = activeToast.seq;
+    const activeSessionId = activeToast.sessionId;
+    const activeExpiresAtMs = activeToast.expiresAtMs;
+    const dismissOptions = {
+      seq: activeSeq,
+      ...(activeSessionId !== undefined ? { sessionId: activeSessionId } : {}),
+      ...(activeExpiresAtMs !== undefined ? { expiresAtMs: activeExpiresAtMs } : {}),
+    };
     const remainingMs = computeHudToastDisplayMs(activeToast, Date.now());
     if (remainingMs <= 0) {
-      dismissToast(activeId);
+      dismissToast(activeId, dismissOptions);
       return;
     }
     const timerId = window.setTimeout(() => {
-      dismissToast(activeId);
+      dismissToast(activeId, dismissOptions);
     }, remainingMs);
     return () => {
       window.clearTimeout(timerId);
@@ -124,6 +168,7 @@ export function RecordingHudApp() {
   }, [
     activeToast?.id,
     activeToast?.seq,
+    activeToast?.sessionId,
     activeToast?.durationMs,
     activeToast?.expiresAtMs,
     dismissToast,
@@ -309,6 +354,9 @@ export function RecordingHudApp() {
       const desktop = window.desktop;
       dismissToast(toastItem.id, {
         cancelDiscardConfirm: action.id !== "confirm-discard",
+        seq: toastItem.seq,
+        ...(toastItem.sessionId !== undefined ? { sessionId: toastItem.sessionId } : {}),
+        ...(toastItem.expiresAtMs !== undefined ? { expiresAtMs: toastItem.expiresAtMs } : {}),
       });
       if (!desktop) return;
       switch (action.id) {
@@ -803,7 +851,17 @@ export function RecordingHudApp() {
             <button
               type="button"
               aria-label="关闭通知"
-              onClick={() => dismissToast(activeToast.id)}
+              onClick={() =>
+                dismissToast(activeToast.id, {
+                  seq: activeToast.seq,
+                  ...(activeToast.sessionId !== undefined
+                    ? { sessionId: activeToast.sessionId }
+                    : {}),
+                  ...(activeToast.expiresAtMs !== undefined
+                    ? { expiresAtMs: activeToast.expiresAtMs }
+                    : {}),
+                })
+              }
               className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
             >
               <XIcon className="size-3" />

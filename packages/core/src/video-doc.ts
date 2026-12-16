@@ -716,7 +716,14 @@ export function synthesizeInitialVideoDocument(
 
 export function isVideoProjectDocumentV1(value: unknown): value is VideoProjectDocumentV1 {
   if (!value || typeof value !== "object") return false;
-  const candidate = value as Partial<VideoProjectDocumentV1>;
+  const candidate = value as Partial<VideoProjectDocumentV1> & Record<string, unknown>;
+  if (
+    candidate.clips !== undefined ||
+    candidate.effects !== undefined ||
+    candidate.globalEffects !== undefined
+  ) {
+    return false;
+  }
   return (
     candidate.version === 1 &&
     Boolean(candidate.source && typeof candidate.source === "object") &&
@@ -728,7 +735,10 @@ export function isVideoProjectDocumentV1(value: unknown): value is VideoProjectD
 
 export function isVideoProjectDocumentV2(value: unknown): value is VideoProjectDocumentV2 {
   if (!value || typeof value !== "object") return false;
-  const candidate = value as Partial<VideoProjectDocumentV2>;
+  const candidate = value as Partial<VideoProjectDocumentV2> & Record<string, unknown>;
+  if (candidate.trim !== undefined || candidate.cutSegments !== undefined) {
+    return false;
+  }
   return (
     candidate.version === 2 &&
     Boolean(candidate.source && typeof candidate.source === "object") &&

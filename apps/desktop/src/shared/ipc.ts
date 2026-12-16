@@ -605,7 +605,10 @@ export interface DesktopApi {
       confirmExpiresAtMs?: number;
       error?: string;
     }>;
-    clearDiscardConfirm(): Promise<void>;
+    clearDiscardConfirm(context?: {
+      readonly sessionId?: string;
+      readonly expiresAtMs?: number;
+    }): Promise<void>;
     toggleMicMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
     toggleSysAudioMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
     markHighlight(): Promise<{ ok: boolean }>;

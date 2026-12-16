@@ -9,6 +9,8 @@ import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import {
   RECORDING_LIMITS,
+  isVideoProjectDocumentV1,
+  isVideoProjectDocumentV2,
   type RecordingTarget,
   type Rect,
   type RedactEffectBlock,
@@ -7857,26 +7859,35 @@ describe("RecordingManager full lifecycle & guards", () => {
       assert.equal(existsSync(join(recoverable[0]!.stagingPath, "parts-abnormal.json")), true);
       p110Manager.dispose();
 
-      // 6) Round-13 P2-5: flushForQuit(timeoutMs) MUST stay strictly within its timeout budget even
-      // under a stubborn unkillable process + slow backend reap.
+      // 6) Round-13 P2-5 / Round-14 P2-4: flushForQuit(timeoutMs) MUST genuinely launch & try to
+      // kill a stubborn session AND stay strictly within both 500ms and 50ms timeout budgets.
       const p25Store = new CaptureLibraryStore({
         baseDir: join(workDir, "p25-budget-lib"),
         now: () => clock.nowMs,
         statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
       });
       await p25Store.init();
+      let p25SpawnCount = 0;
+      let p25KillCount = 0;
       const p25StubbornBackend: RecordingBackend = Object.assign(new MockRecordingBackend(), {
         reapLingeringProcesses: async (waitMs = 200): Promise<boolean> => {
+          // Only block AFTER a stubborn session has actually spawned so begin() succeeds cleanly.
+          if (p25SpawnCount === 0) {
+            return true;
+          }
           await new Promise((r) => setTimeout(r, waitMs));
           return false;
         },
       });
       const origP25Start = p25StubbornBackend.startRecording.bind(p25StubbornBackend);
       p25StubbornBackend.startRecording = async (cfg, opts) => {
+        p25SpawnCount += 1;
         const inner = await origP25Start(cfg, opts);
         inner.sendCommand = () => new Promise<void>(() => undefined);
         inner.waitForExit = () => new Promise(() => undefined);
-        inner.kill = () => undefined;
+        inner.kill = () => {
+          p25KillCount += 1;
+        };
         return inner;
       };
       const p25Manager = new RecordingManager({
@@ -7886,8 +7897,9 @@ describe("RecordingManager full lifecycle & guards", () => {
         host: createMockHost().host,
         now: () => clock.nowMs,
       });
-      await p25Manager.startSelection();
-      await p25Manager.begin({
+      const p25Sel = await p25Manager.startSelection();
+      assert.equal(p25Sel.ok, true);
+      const p25Begin = await p25Manager.begin({
         sessionId: p25Manager.getStateSnapshot().sessionId ?? undefined,
         target: regionTarget,
         format: "mp4",
@@ -7895,16 +7907,983 @@ describe("RecordingManager full lifecycle & guards", () => {
         countdownSeconds: 0,
         audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
       });
-      const budgetMs = 500;
-      const t0 = Date.now();
-      const quitRes = await p25Manager.flushForQuit(budgetMs);
-      const elapsedMs = Date.now() - t0;
-      assert.deepEqual(quitRes, { ok: false, remainingProcesses: true });
+      assert.equal(p25Begin.ok, true, "P2-4: Stubborn session MUST actually launch before quit");
+      assert.equal(p25SpawnCount, 1);
+
+      const budget500 = 500;
+      const t500 = Date.now();
+      const quitRes500 = await p25Manager.flushForQuit(budget500);
+      const elapsed500 = Date.now() - t500;
+      assert.deepEqual(quitRes500, { ok: false, remainingProcesses: true });
+      assert.ok(p25KillCount >= 1, `P2-4: Expected kill() attempt(s), got ${p25KillCount}`);
       assert.ok(
-        elapsedMs <= budgetMs + 40,
-        `P2-5: flushForQuit(${budgetMs}) MUST stay within budget, took ${elapsedMs}ms`,
+        elapsed500 <= budget500 + 40,
+        `P2-4: flushForQuit(${budget500}) MUST stay within budget, took ${elapsed500}ms`,
+      );
+
+      // Small budget (50ms) MUST NOT be floored to 100ms or overshoot
+      const budget50 = 50;
+      const t50 = Date.now();
+      const quitRes50 = await p25Manager.flushForQuit(budget50);
+      const elapsed50 = Date.now() - t50;
+      assert.deepEqual(quitRes50, { ok: false, remainingProcesses: true });
+      assert.ok(
+        elapsed50 <= budget50 + 30,
+        `P2-4: flushForQuit(${budget50}) MUST respect small budget without 100ms floor, took ${elapsed50}ms`,
       );
       p25Manager.dispose();
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-14 storage, redaction, share-path & tombstone regressions (P1-1..P1-6, P1-10, P2-3)", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-r14-storage-"));
+    const clock = { nowMs: Date.parse("2026-12-17T06:00:00.000Z") };
+    const rawSrc = join(workDir, "raw-src.mp4");
+    const posterSrc = join(workDir, "poster-src.jpg");
+    const cleanSrc = join(workDir, "clean-a.mp4");
+    await writeFile(rawSrc, Buffer.from("RAW_UNREDACTED"));
+    await writeFile(posterSrc, Buffer.from("POSTER_BYTES"));
+    await writeFile(cleanSrc, Buffer.from("A_COMMITTED_GOOD"));
+
+    const unlockTree = async (dirPath: string): Promise<void> => {
+      await chmod(dirPath, 0o755).catch(() => undefined);
+      const entries = await readdir(dirPath).catch(() => []);
+      for (const name of entries) {
+        const p = join(dirPath, name);
+        await chmod(p, 0o755).catch(() => undefined);
+        await unlockTree(p).catch(() => undefined);
+      }
+    };
+
+    try {
+      // 1) Round-14 P1-1: Two uncommitted .bak files (A earlier pre-tx version, B redundant newer
+      // backup). If deleting B fails on first recovery, A MUST stay on disk so unlocking B and
+      // restarting restores A (never replaying B over A).
+      const p11Dir = join(workDir, "r14-p1-1-multi-bak");
+      const p11Store = new CaptureLibraryStore({
+        baseDir: p11Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p11Store.init();
+      const p11Item = await p11Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc,
+        sourcePosterPath: posterSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      await p11Store.recordExportedVariant(p11Item.id, cleanSrc, { moveSource: false });
+      const p11ItemDir = join(p11Dir, "captures", p11Item.id);
+      const p11LiveMp4 = join(p11ItemDir, "exported.mp4");
+      const futureTxA = clock.nowMs + 10_000;
+      const futureTxB = clock.nowMs + 20_000;
+      const bakAPath = join(p11ItemDir, `.exported.mp4.${futureTxA}.txA.bak`);
+      const bakBPath = join(p11ItemDir, `.exported.mp4.${futureTxB}.txB.bak`);
+      await writeFile(p11LiveMp4, Buffer.from("CORRUPT_UNCOMMITTED"));
+      await writeFile(bakAPath, Buffer.from("A_COMMITTED_GOOD"));
+      // Make bakB a non-empty directory so non-recursive rm(bakB, { force: true }) fails (EISDIR)
+      await mkdir(bakBPath, { recursive: true });
+      await writeFile(join(bakBPath, "lock"), Buffer.from("busy"));
+
+      // First recovery attempt: deleting redundant B fails -> MUST fail closed & keep bakA intact!
+      assert.equal(await p11Store.resolveMediaFilePath(p11Item.id, "exported"), null);
+      assert.equal(
+        existsSync(bakAPath),
+        true,
+        "P1-1: Winning rollback backup A MUST remain on disk while redundant backup B cannot be deleted",
+      );
+
+      // Unlock B (replace directory blocker with actual wrong-version file B) and restart
+      await rm(bakBPath, { recursive: true, force: true });
+      await writeFile(bakBPath, Buffer.from("B_WRONG_VERSION"));
+      const p11Restarted = new CaptureLibraryStore({
+        baseDir: p11Dir,
+        now: () => clock.nowMs + 30_000,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p11Restarted.init();
+      const p11Resolved = await p11Restarted.resolveMediaFilePath(p11Item.id, "exported");
+      assert.equal(p11Resolved, p11LiveMp4);
+      assert.equal(
+        await readFile(p11LiveMp4, "utf8"),
+        "A_COMMITTED_GOOD",
+        "P1-1: Recovery after redundant backup unlocks MUST restore A, never replay B",
+      );
+
+      // 2) Round-14 P1-2: Corrupt index + unknown preserve: marker .bak; if BOTH marker write and
+      // index write fail during recovery, evidence .bak MUST NOT be deleted and restarting after
+      // recovery MUST NOT resurrect old exported.mp4 or raw.mp4.
+      if (process.platform !== "win32") {
+        const p12Dir = join(workDir, "r14-p1-2-unknown-enospc");
+        const p12Store = new CaptureLibraryStore({
+          baseDir: p12Dir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await p12Store.init();
+        const p12Item = await p12Store.createVideoItem({
+          mediaKind: "video",
+          sourceVideoPath: rawSrc,
+          sourcePosterPath: posterSrc,
+          moveSource: false,
+          width: 640,
+          height: 360,
+          durationMs: 2_000,
+          fps: 30,
+          codec: "h264",
+          hasSystemAudio: false,
+          hasMicAudio: false,
+        });
+        const p12ItemDir = join(p12Dir, "captures", p12Item.id);
+        await writeFile(join(p12ItemDir, "exported.mp4"), Buffer.from("A_UNREDACTED"));
+        const p12MarkerBak = join(
+          p12ItemDir,
+          `.exported-invalidated.${clock.nowMs + 5_000}.txU.bak`,
+        );
+        await writeFile(p12MarkerBak, `preserve:exported.mp4:${clock.nowMs + 5_000}`, "utf8");
+        // Corrupt index.json and lock itemDir during first init -> persists unknownCommitItems
+        await writeFile(join(p12Dir, "index.json"), "{corrupt", "utf8");
+        await chmod(p12ItemDir, 0o000);
+        try {
+          const p12First = new CaptureLibraryStore({
+            baseDir: p12Dir,
+            now: () => clock.nowMs + 6_000,
+            statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+          });
+          // First init rebuilds from disk while itemDir is unreadable; simulate corrupt index
+          // rebuild with readable raw.mp4 + unreadable bak by unlocking itemDir and locking bak!
+          await chmod(p12ItemDir, 0o755);
+          await chmod(p12MarkerBak, 0o000);
+          await p12First.init();
+          const idxAfterFirst = JSON.parse(await readFile(join(p12Dir, "index.json"), "utf8")) as {
+            unknownCommitItems?: string[];
+          };
+          assert.ok(
+            idxAfterFirst.unknownCommitItems?.includes(p12Item.id),
+            "P1-2: First init MUST persist unknownCommitItems when unknown marker backup is unreadable",
+          );
+          // Now unlock bak for reading, but make BOTH itemDir AND baseDir read-only (simulating
+          // simultaneous marker write + index.json write failure such as ENOSPC)
+          await chmod(p12MarkerBak, 0o444);
+          await chmod(p12ItemDir, 0o555);
+          await chmod(p12Dir, 0o555);
+          assert.equal(await p12First.resolveMediaFilePath(p12Item.id, "exported"), null);
+          assert.equal(await p12First.getPrimaryMediaFilePath(p12Item.id), null);
+          assert.equal(
+            existsSync(p12MarkerBak),
+            true,
+            "P1-2: Unknown-commit .bak evidence MUST NOT be deleted when both marker and index writes fail",
+          );
+          // Restore write permissions and restart cleanly
+          await chmod(p12Dir, 0o755);
+          await chmod(p12ItemDir, 0o755);
+          await chmod(p12MarkerBak, 0o644);
+          const p12Restarted = new CaptureLibraryStore({
+            baseDir: p12Dir,
+            now: () => clock.nowMs + 10_000,
+            statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+          });
+          await p12Restarted.init();
+          assert.equal(
+            await p12Restarted.resolveMediaFilePath(p12Item.id, "exported"),
+            null,
+            "P1-2: Restart after failed invalidation write MUST NOT resurrect A_UNREDACTED",
+          );
+          assert.equal(
+            await p12Restarted.getPrimaryMediaFilePath(p12Item.id),
+            null,
+            "P1-2: Restart after failed invalidation write MUST NOT resurrect raw.mp4",
+          );
+        } finally {
+          await unlockTree(p12Dir);
+        }
+      }
+
+      // 3) Round-14 P1-3: Default share/drag resolution (variant === undefined) MUST prefer
+      // verified library exported.mp4 after restart (never RAW_UNREDACTED), verify external
+      // savedPath SHA-256, and fail closed instead of returning V2_UNREDACTED_BYTES or raw.mp4.
+      const p13Dir = join(workDir, "r14-p1-3-share-default");
+      const p13Store = new CaptureLibraryStore({
+        baseDir: p13Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p13Store.init();
+      const sV1 = await p13Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc,
+        sourcePosterPath: posterSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const sV2 = await p13Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc,
+        sourcePosterPath: posterSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const sV1Doc0 = (await p13Store.getVideoDocument(sV1.id, { strict: true }))!;
+      await p13Store.saveVideoDocument(sV1.id, {
+        ...sV1Doc0.document,
+        effects: [
+          {
+            id: "r14-redact-1",
+            kind: "redact",
+            clipId: sV1Doc0.document.clips[0]!.id,
+            sourceStartMs: 0,
+            sourceEndMs: 2_000,
+            enabled: true,
+            origin: "manual",
+            rect: { x: 0.1, y: 0.1, width: 0.25, height: 0.25 },
+            mode: "solid",
+            intensity: 16,
+          },
+        ],
+      });
+      const sharedExtA = join(workDir, "r14-shared-a.mp4");
+      let p13Tag = "V1_REDACTED_BYTES";
+      const p13Backend = new MockRecordingBackend();
+      p13Backend.startTranscode = (cfg, reqId) => {
+        const tag = p13Tag;
+        const done = (async () => {
+          await writeFile(cfg.outputPath, Buffer.from(tag));
+          return {
+            type: "done" as const,
+            outputPath: cfg.outputPath,
+            durationMs: 2_000,
+            width: 640,
+            height: 360,
+            sizeBytes: tag.length,
+            format: cfg.format,
+          };
+        })();
+        return {
+          jobId: reqId ?? "p13-job",
+          onEvent: () => () => undefined,
+          cancel: () => undefined,
+          done,
+        };
+      };
+      const p13HostCtx = createMockHost();
+      p13HostCtx.host.showSaveVideoDialog = async () => sharedExtA;
+      const p13Manager = new RecordingManager({
+        backend: p13Backend,
+        libraryStore: p13Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: p13HostCtx.host,
+        now: () => clock.nowMs,
+      });
+      assert.equal(
+        (await p13Manager.exportVideo({ itemId: sV1.id, preset: "mp4-original", mode: "save" })).ok,
+        true,
+      );
+      // Video 2 overwrites sharedExtA and evicts V1's latestExportedPaths
+      p13Tag = "V2_UNREDACTED_BYTES";
+      assert.equal(
+        (await p13Manager.exportVideo({ itemId: sV2.id, preset: "mp4-original", mode: "save" })).ok,
+        true,
+      );
+      const v1ShareAfterV2Overwrite = await p13Manager.resolveVerifiedVideoMediaPath(
+        sV1.id,
+        undefined,
+      );
+      assert.ok(v1ShareAfterV2Overwrite !== null);
+      assert.equal(
+        await readFile(v1ShareAfterV2Overwrite, "utf8"),
+        "V1_REDACTED_BYTES",
+        "P1-3: Default share path MUST return V1's verified library export, never V2_UNREDACTED_BYTES",
+      );
+      // Restart (clears latestExportedPaths) -> default share path MUST still return V1_REDACTED_BYTES (never raw.mp4!)
+      const p13RestartedStore = new CaptureLibraryStore({
+        baseDir: p13Dir,
+        now: () => clock.nowMs + 1_000,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p13RestartedStore.init();
+      const p13RestartedMgr = new RecordingManager({
+        backend: p13Backend,
+        libraryStore: p13RestartedStore,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs + 1_000,
+      });
+      const v1ShareAfterRestart = await p13RestartedMgr.resolveVerifiedVideoMediaPath(
+        sV1.id,
+        undefined,
+      );
+      assert.ok(v1ShareAfterRestart !== null);
+      assert.equal(
+        await readFile(v1ShareAfterRestart, "utf8"),
+        "V1_REDACTED_BYTES",
+        "P1-3: After restart, default share path for redacted project MUST return library exported.mp4, never RAW_UNREDACTED",
+      );
+      // If V1's library copy is removed leaving only overwritten savedPath (V2_UNREDACTED_BYTES),
+      // default share path MUST fail closed to null!
+      await rm(p13RestartedStore.getExportedTargetPath(sV1.id, ".mp4")!, { force: true });
+      assert.equal(
+        await p13RestartedMgr.resolveVerifiedVideoMediaPath(sV1.id, undefined),
+        null,
+        "P1-3: With library export missing and external savedPath overwritten by V2, default share MUST return null",
+      );
+      p13Manager.dispose();
+      p13RestartedMgr.dispose();
+
+      // 4) Round-14 P1-4: Cache-hit copyVideoItem() with valid digest + hash export B (1 redaction)
+      // MUST detect concurrent saveVideoDocument(C, 2 redactions) before clipboard delivery and
+      // re-export C instead of copying stale B_ONLY_1_REDACTION.
+      const p14Dir = join(workDir, "r14-p1-4-cache-hit-race");
+      const p14Store = new CaptureLibraryStore({
+        baseDir: p14Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p14Store.init();
+      const p14Item = await p14Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc,
+        sourcePosterPath: posterSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const p14Doc0 = (await p14Store.getVideoDocument(p14Item.id, { strict: true }))!;
+      const p14DocB = {
+        ...p14Doc0.document,
+        effects: [
+          {
+            id: "r14-b",
+            kind: "redact" as const,
+            clipId: p14Doc0.document.clips[0]!.id,
+            sourceStartMs: 0,
+            sourceEndMs: 2_000,
+            enabled: true,
+            origin: "manual" as const,
+            rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+            mode: "solid" as const,
+            intensity: 16,
+          },
+        ],
+      };
+      const p14DocC = {
+        ...p14DocB,
+        effects: [
+          ...p14DocB.effects,
+          {
+            id: "r14-c",
+            kind: "redact" as const,
+            clipId: p14Doc0.document.clips[0]!.id,
+            sourceStartMs: 0,
+            sourceEndMs: 2_000,
+            enabled: true,
+            origin: "manual" as const,
+            rect: { x: 0.5, y: 0.5, width: 0.3, height: 0.3 },
+            mode: "solid" as const,
+            intensity: 16,
+          },
+        ],
+      };
+      await p14Store.saveVideoDocument(p14Item.id, p14DocB);
+      let p14Transcodes = 0;
+      const p14Copied: string[] = [];
+      const p14Backend = new MockRecordingBackend();
+      p14Backend.startTranscode = (cfg, reqId) => {
+        p14Transcodes += 1;
+        const count = cfg.effects?.length ?? 0;
+        const payload = count === 2 ? "C_TWO_REDACTIONS" : "B_ONLY_1_REDACTION";
+        const done = (async () => {
+          await writeFile(cfg.outputPath, Buffer.from(payload));
+          return {
+            type: "done" as const,
+            outputPath: cfg.outputPath,
+            durationMs: 2_000,
+            width: 640,
+            height: 360,
+            sizeBytes: payload.length,
+            format: cfg.format,
+          };
+        })();
+        return {
+          jobId: reqId ?? `p14-job-${p14Transcodes}`,
+          onEvent: () => () => undefined,
+          cancel: () => undefined,
+          done,
+        };
+      };
+      p14Backend.copyFileToClipboard = async (filePath) => {
+        p14Copied.push(await readFile(filePath, "utf8"));
+        return { ok: true };
+      };
+      const p14Manager = new RecordingManager({
+        backend: p14Backend,
+        libraryStore: p14Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      // First export produces valid digest+hash cached B_ONLY_1_REDACTION
+      assert.equal((await p14Manager.copyVideoItem(p14Item.id)).ok, true);
+      assert.equal(p14Transcodes, 1);
+      assert.equal(p14Copied.at(-1), "B_ONLY_1_REDACTION");
+
+      // Inject concurrent saveVideoDocument(C) during copyVideoItem's pre-check
+      let injectedC = false;
+      const origP14Resolve = p14Store.resolveMediaFilePath.bind(p14Store);
+      p14Store.resolveMediaFilePath = async (id, variant) => {
+        if (!injectedC && id === p14Item.id && variant === "exported") {
+          injectedC = true;
+          await p14Store.saveVideoDocument(p14Item.id, p14DocC);
+        }
+        return origP14Resolve(id, variant);
+      };
+      p14Copied.length = 0;
+      const p14RaceCopy = await p14Manager.copyVideoItem(p14Item.id);
+      assert.equal(p14RaceCopy.ok, true);
+      assert.equal(
+        p14Transcodes,
+        2,
+        "P1-4: Cache-hit copy MUST re-transcode when concurrent saveVideoDocument(C) landed",
+      );
+      assert.equal(
+        p14Copied.at(-1),
+        "C_TWO_REDACTIONS",
+        "P1-4: Clipboard MUST receive C_TWO_REDACTIONS, never stale B_ONLY_1_REDACTION",
+      );
+      p14Manager.dispose();
+
+      // 5) Round-14 P1-5a (TOCTOU external swap) & P1-5b (missing hash on tampered library file)
+      const p15Dir = join(workDir, "r14-p1-5-toctou-and-missing-hash");
+      const p15Store = new CaptureLibraryStore({
+        baseDir: p15Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p15Store.init();
+      const tV1 = await p15Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc,
+        sourcePosterPath: posterSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const tV2 = await p15Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc,
+        sourcePosterPath: posterSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const toctouExternal = join(workDir, "toctou-shared.mp4");
+      let p15Bytes = "V1_SAFE";
+      const p15CopiedBytes: string[] = [];
+      const p15Backend = new MockRecordingBackend();
+      p15Backend.startTranscode = (cfg, reqId) => {
+        const payload = p15Bytes;
+        const done = (async () => {
+          await writeFile(cfg.outputPath, Buffer.from(payload));
+          return {
+            type: "done" as const,
+            outputPath: cfg.outputPath,
+            durationMs: 2_000,
+            width: 640,
+            height: 360,
+            sizeBytes: payload.length,
+            format: cfg.format,
+          };
+        })();
+        return {
+          jobId: reqId ?? "p15-toctou-job",
+          onEvent: () => () => undefined,
+          cancel: () => undefined,
+          done,
+        };
+      };
+      p15Backend.copyFileToClipboard = async (filePath) => {
+        p15CopiedBytes.push(await readFile(filePath, "utf8"));
+        return { ok: true };
+      };
+      const p15HostCtx = createMockHost();
+      p15HostCtx.host.showSaveVideoDialog = async () => toctouExternal;
+      const p15Manager = new RecordingManager({
+        backend: p15Backend,
+        libraryStore: p15Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: p15HostCtx.host,
+        now: () => clock.nowMs,
+      });
+      // Save V1 to toctouExternal, then remove V1's library copy so ONLY external path is cached
+      assert.equal(
+        (await p15Manager.exportVideo({ itemId: tV1.id, preset: "mp4-original", mode: "save" })).ok,
+        true,
+      );
+      await rm(p15Store.getExportedTargetPath(tV1.id, ".mp4")!, { force: true });
+      // During V1's copyVideoItem pre-check, have V2 atomically overwrite toctouExternal
+      let swappedByV2 = false;
+      const origP15Resolve = p15Store.resolveMediaFilePath.bind(p15Store);
+      p15Store.resolveMediaFilePath = async (id, variant) => {
+        const res = await origP15Resolve(id, variant);
+        if (!swappedByV2 && id === tV1.id && variant === "exported") {
+          swappedByV2 = true;
+          p15Bytes = "V2_UNREDACTED_BYTES";
+          await p15Manager.exportVideo({ itemId: tV2.id, preset: "mp4-original", mode: "save" });
+          p15Bytes = "V1_REEXPORTED_SAFE";
+        }
+        return res;
+      };
+      p15CopiedBytes.length = 0;
+      const v1ToctouCopy = await p15Manager.copyVideoItem(tV1.id);
+      assert.equal(v1ToctouCopy.ok, true);
+      assert.equal(
+        p15CopiedBytes.at(-1),
+        "V1_REEXPORTED_SAFE",
+        "P1-5a: Concurrent external overwrite MUST NOT let V1 copy V2_UNREDACTED_BYTES",
+      );
+
+      // P1-5b: Strip exportedFileHashes for an unedited item and tamper with library exported.mp4
+      const idxPath15 = join(p15Dir, "index.json");
+      const rawIdx15 = JSON.parse(await readFile(idxPath15, "utf8")) as Record<string, unknown>;
+      delete rawIdx15.exportedFileHashes;
+      await writeFile(idxPath15, JSON.stringify(rawIdx15, null, 2), "utf8");
+      await writeFile(
+        p15Store.getExportedTargetPath(tV2.id, ".mp4")!,
+        Buffer.from("TAMPERED_LIBRARY_BYTES"),
+      );
+      const p15Reloaded = new CaptureLibraryStore({
+        baseDir: p15Dir,
+        now: () => clock.nowMs + 2_000,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p15Reloaded.init();
+      p15Bytes = "V2_FRESH_REEXPORT";
+      p15CopiedBytes.length = 0;
+      const p15ReloadedMgr = new RecordingManager({
+        backend: p15Backend,
+        libraryStore: p15Reloaded,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs + 2_000,
+      });
+      assert.equal((await p15ReloadedMgr.copyVideoItem(tV2.id)).ok, true);
+      assert.equal(
+        p15CopiedBytes.at(-1),
+        "V2_FRESH_REEXPORT",
+        "P1-5b: Missing exportedFileHash MUST NOT reuse tampered unedited library file",
+      );
+      p15Manager.dispose();
+      p15ReloadedMgr.dispose();
+
+      // 6) Round-14 P1-6: Hybrid V1 document carrying V2 clips/effects, hybrid V2 carrying trim/cuts,
+      // and sub-millisecond 0.49ms durations MUST all be rejected.
+      const hybridV1 = {
+        version: 1,
+        source: {
+          durationMs: 2_000,
+          width: 640,
+          height: 360,
+          fps: 30,
+          codec: "h264",
+          hasSystemAudio: false,
+          hasMicAudio: false,
+          byteSize: 100,
+        },
+        trim: { startMs: 0, endMs: 2_000 },
+        cutSegments: [],
+        audio: { mute: false },
+        exportPreset: "mp4-original",
+        clips: p14DocB.clips,
+        effects: p14DocB.effects,
+      };
+      assert.equal(isVideoProjectDocumentV1(hybridV1), false);
+      assert.equal(isValidVideoProjectDocument(hybridV1), false);
+      assert.equal(
+        isValidVideoProjectDocument({
+          ...hybridV1,
+          source: { ...hybridV1.source, durationMs: 0.49 },
+        }),
+        false,
+      );
+      assert.equal(
+        isValidVideoProjectDocument({
+          version: 1,
+          source: { ...hybridV1.source, durationMs: 0.49 },
+          trim: { startMs: 0, endMs: 0 },
+          cutSegments: [],
+          audio: { mute: false },
+          exportPreset: "mp4-original",
+        }),
+        false,
+      );
+      const hybridV2 = {
+        ...p14DocB,
+        trim: { startMs: 0, endMs: 1_000 },
+      };
+      assert.equal(isVideoProjectDocumentV2(hybridV2), false);
+      assert.equal(isValidVideoProjectDocument(hybridV2), false);
+      assert.equal(
+        isValidVideoProjectDocument({
+          ...p14Doc0.document,
+          clips: [],
+          effects: [],
+          source: { ...p14Doc0.document.source, durationMs: 0.49 },
+        }),
+        false,
+      );
+
+      // 7) Round-14 P1-10 & P2-3: Unreadable .discarded probe MUST NOT delete valid recordings;
+      // partial rm or tombstone EPERM MUST suppress discarded staging dirs across restarts.
+      if (process.platform !== "win32") {
+        const p110Dir = join(workDir, "r14-p1-10-tombstone");
+        const p110Store = new CaptureLibraryStore({
+          baseDir: p110Dir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await p110Store.init();
+        const validStaging = await p110Store.createStagingSession("valid-keep");
+        await writeFile(validStaging.rawVideoPath, Buffer.from("KEEP_VALID_VIDEO"));
+        // Create an unreadable .discarded entry (chmod 0o000 -> probeFilePresence returns "unreadable")
+        const unreadableMarker = join(validStaging.dirPath, ".discarded");
+        await writeFile(unreadableMarker, "x", "utf8");
+        await chmod(unreadableMarker, 0o000);
+        try {
+          const p110Restarted = new CaptureLibraryStore({
+            baseDir: p110Dir,
+            now: () => clock.nowMs + 1_000,
+            statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+          });
+          await p110Restarted.init();
+          assert.equal(
+            existsSync(validStaging.rawVideoPath),
+            true,
+            "P1-10: init() MUST NOT delete staging raw.mp4 when .discarded probe returns unreadable",
+          );
+          const listed = await p110Restarted.listRecoverableStagingDirs();
+          assert.equal(
+            existsSync(validStaging.rawVideoPath),
+            true,
+            "P1-10: listRecoverableStagingDirs() MUST NOT delete staging raw.mp4 on unreadable tombstone probe",
+          );
+          assert.equal(
+            listed.some((r) => r.id === "valid-keep"),
+            true,
+          );
+        } finally {
+          await chmod(unreadableMarker, 0o644).catch(() => undefined);
+          await rm(unreadableMarker, { force: true }).catch(() => undefined);
+        }
+
+        // P2-3: Read-only discarded staging dir (EACCES on writing .discarded AND deleting raw.mp4)
+        // MUST persist discardedStagingIds in index.json and stay hidden after restart!
+        const roStaging = await p110Store.createStagingSession("discarded-readonly");
+        await writeFile(roStaging.rawVideoPath, Buffer.from("DISCARDED_FOOTAGE"));
+        await chmod(roStaging.dirPath, 0o555);
+        try {
+          assert.equal(await p110Store.discardStagingSession("discarded-readonly"), false);
+          assert.equal(
+            (await p110Store.listRecoverableStagingDirs()).some(
+              (r) => r.id === "discarded-readonly",
+            ),
+            false,
+          );
+          // Restart fresh store -> index.json discardedStagingIds keeps discarded footage suppressed
+          const p23Restarted = new CaptureLibraryStore({
+            baseDir: p110Dir,
+            now: () => clock.nowMs + 2_000,
+            statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+          });
+          await p23Restarted.init();
+          assert.equal(
+            (await p23Restarted.listRecoverableStagingDirs()).some(
+              (r) => r.id === "discarded-readonly",
+            ),
+            false,
+            "P2-3: Discarded staging footage with tombstone write EACCES MUST NOT resurface after restart",
+          );
+        } finally {
+          await unlockTree(roStaging.dirPath);
+        }
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-14 lifecycle regressions: async kill_failed recovery (P1-7), quit finalization/abort preservation (P1-8), and context-bound clearDiscardConfirm (P2-1)", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-r14-lifecycle-"));
+    const clock = { nowMs: Date.parse("2026-12-17T06:30:00.000Z") };
+    const regionTarget: RecordingTarget = {
+      kind: "region",
+      displayId: 1,
+      localRect: { x: 100, y: 100, width: 320, height: 240 },
+      scaleFactor: 2,
+    };
+
+    try {
+      // 1) Round-14 P1-7: Async kill_failed (e.g. delayed SIGKILL EPERM) inside
+      // releaseStagingAfterForceKill MUST NOT permanently lock isBusy()/startSelection()/quit
+      // once the child genuinely exits and backend.reapLingeringProcesses() returns true.
+      const p17Store = new CaptureLibraryStore({
+        baseDir: join(workDir, "p17-async-kill-fail"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p17Store.init();
+      let p17ChildAlive = false;
+      let p17HandleRef: MockRecordingSessionHandle | null = null;
+      const p17BaseBackend = new MockRecordingBackend();
+      const origP17Start = p17BaseBackend.startRecording.bind(p17BaseBackend);
+      const p17Backend: RecordingBackend = Object.assign(p17BaseBackend, {
+        reapLingeringProcesses: async (): Promise<boolean> => !p17ChildAlive,
+      });
+      p17Backend.startRecording = async (cfg, opts) => {
+        const inner = (await origP17Start(cfg, opts)) as MockRecordingSessionHandle;
+        if (p17HandleRef === null) {
+          p17ChildAlive = true;
+          p17HandleRef = inner;
+          inner.kill = () => {
+            inner.killed = true;
+            // Simulate macOS delayed SIGKILL returning EPERM asynchronously while child still runs
+            setTimeout(() => {
+              inner.emit({
+                type: "error",
+                code: "kill_failed",
+                message: "kill EPERM",
+              });
+            }, 10);
+          };
+        }
+        return inner;
+      };
+      const p17Manager = new RecordingManager({
+        backend: p17Backend,
+        libraryStore: p17Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      await p17Manager.startSelection();
+      const p17Begin = await p17Manager.begin({
+        sessionId: p17Manager.getStateSnapshot().sessionId ?? undefined,
+        target: regionTarget,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(p17Begin.ok, true);
+      // Emit fatal stream error (triggers releaseStagingAfterForceKill without calling finishProcess yet)
+      p17HandleRef!.emit({
+        type: "error",
+        code: "stream_failed",
+        message: "stream crashed",
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(p17Manager.isBusy(), true, "P1-7: Must remain busy while child is still alive");
+
+      // Now the child genuinely exits and backend confirms zero lingering processes
+      p17ChildAlive = false;
+      p17HandleRef!.finishProcess(0);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(
+        p17Manager.isBusy(),
+        false,
+        "P1-7: Confirmed real exit + backend reap MUST clear lingering state even after async kill_failed",
+      );
+      const nextSel = await p17Manager.startSelection();
+      assert.equal(nextSel.ok, true, "P1-7: New recording selection MUST succeed after real exit");
+      const quitAfterExit = await p17Manager.flushForQuit(500);
+      assert.deepEqual(quitAfterExit, { ok: true, remainingProcesses: false });
+      p17Manager.dispose();
+
+      // 2) Round-14 P1-8: flushForQuit() MUST wait for in-flight library finalization using the
+      // remaining budget, and if still writing at budget expiry, MUST cancel quit cleanly instead
+      // of calling dispose() / allowing app.exit(0) to truncate video.json commit.
+      const p18Dir = join(workDir, "p18-quit-finalize");
+      const p18Store = new CaptureLibraryStore({
+        baseDir: p18Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p18Store.init();
+      let releaseCreateVideo: (() => void) | null = null;
+      const origCreateVideo = p18Store.createVideoItem.bind(p18Store);
+      p18Store.createVideoItem = async (input) => {
+        await new Promise<void>((resolve) => {
+          releaseCreateVideo = resolve;
+        });
+        return origCreateVideo(input);
+      };
+      const p18Backend = new MockRecordingBackend();
+      const origP18Start = p18Backend.startRecording.bind(p18Backend);
+      p18Backend.startRecording = async (cfg, opts) => {
+        const inner = (await origP18Start(cfg, opts)) as MockRecordingSessionHandle;
+        inner.sendCommand = async (cmd) => {
+          inner.commands.push(cmd);
+          if (cmd.type === "stop") {
+            await writeFile(cfg.outputPath, Buffer.from("REAL_VIDEO_DATA"));
+            await writeFile(cfg.posterPath, Buffer.from("POSTER_DATA"));
+            inner.emit({
+              type: "stopped",
+              sessionId: cfg.sessionId,
+              outputPath: cfg.outputPath,
+              posterPath: cfg.posterPath,
+              durationMs: 2_000,
+              width: 640,
+              height: 360,
+              fps: 30,
+              codec: "h264",
+              hasSystemAudio: false,
+              hasMicAudio: false,
+              sizeBytes: 15,
+              aborted: false,
+            });
+            inner.finishProcess(0);
+          }
+        };
+        return inner;
+      };
+      const p18Manager = new RecordingManager({
+        backend: p18Backend,
+        libraryStore: p18Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      await p18Manager.startSelection();
+      await p18Manager.begin({
+        sessionId: p18Manager.getStateSnapshot().sessionId ?? undefined,
+        target: regionTarget,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      // First quit attempt with 180ms budget while createVideoItem is still blocked -> MUST refuse quit!
+      const blockedQuit = await p18Manager.flushForQuit(180);
+      assert.deepEqual(
+        blockedQuit,
+        { ok: false, remainingProcesses: true },
+        "P1-8: flushForQuit MUST NOT report ok:true while createVideoItem is still in flight",
+      );
+      assert.equal(p18Manager.isBusy(), true, "P1-8: isBusy() MUST stay true during finalization");
+      // Release delayed createVideoItem while a second flushForQuit(800) waits on remaining budget
+      setTimeout(() => {
+        releaseCreateVideo?.();
+      }, 150);
+      const cleanQuit = await p18Manager.flushForQuit(800);
+      assert.deepEqual(
+        cleanQuit,
+        { ok: true, remainingProcesses: false },
+        "P1-8: flushForQuit MUST succeed cleanly once delayed finalization commits within budget",
+      );
+      // Verify recording was durably persisted on restart (1 library item, 0 lost)
+      const p18Restarted = new CaptureLibraryStore({
+        baseDir: p18Dir,
+        now: () => clock.nowMs + 5_000,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p18Restarted.init();
+      assert.equal(
+        p18Restarted.listItems().length,
+        1,
+        "P1-8: Recording MUST be persisted in library after quit flush completes",
+      );
+      p18Manager.dispose();
+
+      // 3) Round-14 P2-1: Stale clearDiscardConfirm({ sessionId, expiresAtMs }) MUST NOT clear a
+      // newly armed confirmation; only matching sessionId + expiresAtMs clears it.
+      const p21Store = new CaptureLibraryStore({
+        baseDir: join(workDir, "p21-discard-context"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p21Store.init();
+      const p21Backend = new MockRecordingBackend();
+      const p21Manager = new RecordingManager({
+        backend: p21Backend,
+        libraryStore: p21Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      await p21Manager.startSelection();
+      await p21Manager.begin({
+        sessionId: p21Manager.getStateSnapshot().sessionId ?? undefined,
+        target: regionTarget,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      p21Backend.lastSession!.emit({
+        type: "meter",
+        elapsedMs: 5_000,
+        bytesWritten: 2048,
+        micRms: 0,
+        sysRms: 0,
+      });
+      const sid = p21Manager.getStateSnapshot().sessionId!;
+      const arm1 = await p21Manager.discard(false, { armOnly: true });
+      assert.equal(arm1.needsConfirm, true);
+      const t1 = arm1.confirmExpiresAtMs!;
+      // Advance clock past T1 and re-arm confirmation #2 at T2
+      clock.nowMs += RECORDING_LIMITS.discardConfirmWindowMs + 500;
+      const arm2 = await p21Manager.discard(false, { armOnly: true });
+      assert.equal(arm2.needsConfirm, true);
+      const t2 = arm2.confirmExpiresAtMs!;
+      assert.notEqual(t2, t1);
+      // Late timeout/dismiss for old T1, wrong session, or empty context MUST NOT clear T2!
+      p21Manager.clearDiscardConfirm({ sessionId: sid, expiresAtMs: t1 });
+      p21Manager.clearDiscardConfirm({ sessionId: "other-session", expiresAtMs: t2 });
+      p21Manager.clearDiscardConfirm({});
+      assert.equal(
+        p21Manager.getStateSnapshot().discardConfirmExpiresAtMs,
+        t2,
+        "P2-1: Stale or mismatched clearDiscardConfirm context MUST NOT wipe newly armed confirmation",
+      );
+      // Matching context clears T2 cleanly
+      p21Manager.clearDiscardConfirm({ sessionId: sid, expiresAtMs: t2 });
+      assert.equal(p21Manager.getStateSnapshot().discardConfirmExpiresAtMs, null);
+      await p21Manager.discard(true);
+      p21Manager.dispose();
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

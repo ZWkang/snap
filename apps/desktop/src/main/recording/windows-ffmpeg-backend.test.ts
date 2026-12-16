@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, type ChildProcess, type spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3789,6 +3789,7 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
                     height: 240,
                     avg_frame_rate: "30/1",
                     nb_frames: "60",
+                    nb_read_packets: "60",
                   },
                 ],
               }),
@@ -3961,6 +3962,7 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
                     height: 240,
                     avg_frame_rate: "30/1",
                     nb_frames: "60",
+                    nb_read_packets: "60",
                   },
                 ],
               }),
@@ -4062,6 +4064,7 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
                     height: 240,
                     avg_frame_rate: "30/1",
                     nb_frames: "60",
+                    nb_read_packets: "60",
                   },
                 ],
               }),
@@ -4107,6 +4110,17 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         "SIGINT fallback when stdin is closed MUST NOT emit clean stopped",
       );
       assert.equal(sigintExit.code, 1);
+      const sigintErrorEvent = sigintEvents.find((e) => e.type === "error");
+      assert.equal(sigintErrorEvent?.type, "error");
+      assert.equal(
+        sigintErrorEvent.code,
+        "segment_incomplete",
+        "SIGINT fallback MUST fail specifically via segment_incomplete (not finalize_truncated)",
+      );
+      assert.ok(
+        sigintErrorEvent.message.includes("中断信号"),
+        `Expected SIGINT fallback stop detail, got: ${sigintErrorEvent.message}`,
+      );
       assert.equal(
         existsSync(join(sigintPartsDir, "part-000.mp4")),
         true,
@@ -4245,6 +4259,90 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         true,
         "parts-abnormal.json MUST be persisted synchronously before rejection",
       );
+
+      // 27) Round-14 P1-9: Non-ENOENT statSync error (e.g. EBUSY/EACCES) during startup timeout
+      // MUST preserve the segment file and report preserveStaging=true instead of deleting media.
+      if (process.platform !== "win32") {
+        const r14StatErrDir = join(workDir, "r14-p1-9-stat-err");
+        await mkdir(r14StatErrDir, { recursive: true });
+        const r14StatErrPartsDir = join(r14StatErrDir, WINDOWS_RECORDING_PARTS_DIR);
+        const r14StatErrPartPath = join(r14StatErrPartsDir, "part-000.mp4");
+        const r14StatErrBackend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: "/fake/ffmpeg.exe",
+          ffprobePath: "/fake/ffprobe.exe",
+          startupTimeoutMs: 40,
+          gracefulStopTimeoutMs: 60,
+          searchOptions: { isExecutable: () => true },
+          spawnProcess: (() => {
+            const mock = createMockChild();
+            const rawChild = mock.child as ChildProcess & {
+              kill: (signal?: NodeJS.Signals | number) => boolean;
+            };
+            rawChild.kill = () => {
+              // Lock partsDir right before finishStartupTimeout calls statSync(partPath) so
+              // statSync throws EACCES (non-ENOENT).
+              try {
+                chmodSync(r14StatErrPartsDir, 0o000);
+              } catch {
+                // Ignore if chmod unsupported
+              }
+              queueMicrotask(() => mock.emitClose(1));
+              return true;
+            };
+            queueMicrotask(async () => {
+              mock.emitSpawn();
+              await writeFile(r14StatErrPartPath, Buffer.alloc(5000, 0x55));
+            });
+            return mock.child;
+          }) as unknown as typeof spawn,
+        });
+        let r14StatErr: unknown = null;
+        try {
+          await r14StatErrBackend.startRecording({
+            sessionId: "r14-p1-9-stat-err",
+            outputPath: join(r14StatErrDir, "raw.mp4"),
+            posterPath: join(r14StatErrDir, "poster.jpg"),
+            telemetryPath: join(r14StatErrDir, "telemetry.jsonl"),
+            target: {
+              kind: "region",
+              displayId: 1,
+              localRect: { x: 0, y: 0, width: 320, height: 240 },
+              scaleFactor: 1,
+            },
+            excludeWindowIds: [],
+            fps: 30,
+            captureSystemAudio: false,
+            captureMicrophone: false,
+            microphoneDeviceId: null,
+            maxWidth: 1920,
+            maxHeight: 1080,
+          });
+        } catch (err) {
+          r14StatErr = err;
+        } finally {
+          try {
+            chmodSync(r14StatErrPartsDir, 0o755);
+          } catch {
+            // Ignore cleanup error
+          }
+        }
+        assert.ok(
+          r14StatErr instanceof Error,
+          "P1-9: Startup timeout with statSync error MUST reject",
+        );
+        assert.equal(
+          (r14StatErr as { preserveStaging?: unknown }).preserveStaging,
+          true,
+          "P1-9: Non-ENOENT statSync error MUST fail closed with preserveStaging=true",
+        );
+        assert.equal(
+          existsSync(r14StatErrPartPath),
+          true,
+          "P1-9: Non-ENOENT statSync error MUST NOT delete 5000-byte part-000.mp4",
+        );
+        assert.equal(statSync(r14StatErrPartPath).size, 5000);
+      }
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

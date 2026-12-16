@@ -103,7 +103,6 @@ import {
   isSafeRevealCandidatePath,
   normalizeStudioMediaVariant,
   resolveExistingRegularFile,
-  resolveVideoMediaVariantPath,
   restoreStandardBoundsState,
   type StudioWindowBoundsState,
 } from "./studio-window-helpers";
@@ -951,22 +950,7 @@ async function resolveVideoItemMediaPath(
   _item: CaptureItemSummary,
   variant: StudioMediaDragVariant | undefined,
 ): Promise<string | null> {
-  const [exportedLibraryPath, trustedSavedPath, primaryPath, rawVideoPath] = await Promise.all([
-    variant === "exported"
-      ? libraryStore.resolveMediaFilePath(itemId, "exported")
-      : Promise.resolve(null),
-    libraryStore.getTrustedSavedPath(itemId),
-    libraryStore.getPrimaryMediaFilePath(itemId),
-    libraryStore.resolveMediaFilePath(itemId, "raw"),
-  ]);
-  return resolveVideoMediaVariantPath({
-    variant,
-    latestExportedPath: recordingManager.getLatestExportedPath(itemId),
-    exportedLibraryPath,
-    savedPath: trustedSavedPath,
-    primaryPath,
-    rawVideoPath,
-  });
+  return recordingManager.resolveVerifiedVideoMediaPath(itemId, variant);
 }
 
 function collectAllowedRevealPaths(): readonly string[] {
@@ -1638,9 +1622,12 @@ function registerIpcHandlers(): void {
       recordingManager.discard(Boolean(force), confirmContext),
   );
 
-  ipcMain.handle(IPC_CHANNELS.recordingClearDiscardConfirm, () => {
-    recordingManager.clearDiscardConfirm();
-  });
+  ipcMain.handle(
+    IPC_CHANNELS.recordingClearDiscardConfirm,
+    (_event, context?: { readonly sessionId?: string; readonly expiresAtMs?: number }) => {
+      recordingManager.clearDiscardConfirm(context);
+    },
+  );
 
   ipcMain.handle(IPC_CHANNELS.recordingToggleMicMute, (_event, muted?: boolean) =>
     recordingManager.toggleMicMute(muted),
@@ -1820,7 +1807,8 @@ function registerIpcHandlers(): void {
       if (!item) return;
 
       if (isVideoAsset(item)) {
-        const normalizedVariant = normalizeStudioMediaVariant(variant);
+        const normalizedVariant =
+          variant === undefined ? undefined : normalizeStudioMediaVariant(variant);
         void Promise.all([
           resolveVideoItemMediaPath(itemId, item, normalizedVariant),
           libraryStore.readPosterBuffer(itemId),

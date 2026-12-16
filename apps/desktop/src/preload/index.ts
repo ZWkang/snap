@@ -143,7 +143,10 @@ const desktopApi: DesktopApi = {
     retakeLast: (itemId?: string) => ipcRenderer.invoke(IPC_CHANNELS.recordingRetakeLast, itemId),
     discard: (force?: boolean, confirmContext?: RecordingDiscardConfirmContext) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingDiscard, force, confirmContext),
-    clearDiscardConfirm: () => ipcRenderer.invoke(IPC_CHANNELS.recordingClearDiscardConfirm),
+    clearDiscardConfirm: (context?: {
+      readonly sessionId?: string;
+      readonly expiresAtMs?: number;
+    }) => ipcRenderer.invoke(IPC_CHANNELS.recordingClearDiscardConfirm, context),
     toggleMicMute: (muted?: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingToggleMicMute, muted),
     toggleSysAudioMute: (muted?: boolean) =>

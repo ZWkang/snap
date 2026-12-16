@@ -284,7 +284,11 @@ export async function resolveVideoMediaVariantPath(
     return resolveExistingRegularFile([input.latestExportedPath]);
   }
 
-  return resolveExistingRegularFile([input.savedPath, input.primaryPath]);
+  return resolveExistingRegularFile([
+    input.exportedLibraryPath,
+    input.savedPath,
+    input.primaryPath,
+  ]);
 }
 
 function clampNumeric(value: number, min: number, max: number): number {

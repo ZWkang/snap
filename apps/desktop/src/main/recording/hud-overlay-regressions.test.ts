@@ -1341,4 +1341,91 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
     assert.equal(rendererQueue[0]?.id, "launch-fail-error");
     hudP23.destroy();
   });
+
+  it("closes Round-14 P2-2: true HUD reload replays surviving active + pending toasts in sync", async () => {
+    FakeBrowserWindow.instances = [];
+    const hud = new RecordingHudWindow();
+    hud.pushToast({
+      id: "toast-a",
+      tone: "info",
+      title: "通知 A",
+      durationMs: 5_000,
+    });
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    // Initial page load subscribes and receives A
+    hud.flushPendingToast(win.webContents as unknown as Electron.WebContents);
+    assert.equal(
+      win.webContents.sent.filter((m) => m.channel === IPC_CHANNELS.recordingToast).length,
+      1,
+    );
+
+    // Wait briefly so A's remaining duration advances, then trigger a REAL page reload
+    await new Promise((r) => setTimeout(r, 40));
+    win.webContents.emit("did-start-loading");
+
+    // Push toast B while the reloaded page is still loading
+    hud.pushToast({
+      id: "toast-b",
+      tone: "warning",
+      title: "通知 B",
+      durationMs: 2_500,
+    });
+
+    // Reload finishes and new renderer (empty toast queue) subscribes via getState -> flushPendingToast
+    win.webContents.emit("did-finish-load");
+    const beforeReloadFlushIdx = win.webContents.sent.length;
+    hud.flushPendingToast(win.webContents as unknown as Electron.WebContents);
+
+    const replayed = win.webContents.sent
+      .slice(beforeReloadFlushIdx)
+      .filter((m) => m.channel === IPC_CHANNELS.recordingToast)
+      .map((m) => m.payload as RecordingToastPayload);
+
+    assert.equal(
+      replayed.length,
+      2,
+      "Reloaded HUD page MUST receive both surviving active toast A and pending toast B",
+    );
+    assert.equal(replayed[0]?.id, "toast-a");
+    assert.equal(replayed[0]?.resetQueue, true);
+    assert.ok(
+      typeof replayed[0]?.durationMs === "number" &&
+        replayed[0].durationMs > 0 &&
+        replayed[0].durationMs <= 5_000,
+      `Replayed A duration should reflect remaining time, got ${replayed[0]?.durationMs}`,
+    );
+    assert.equal(replayed[1]?.id, "toast-b");
+    assert.equal(replayed[1]?.durationMs, 2_500);
+
+    // Mirror into fresh reloaded renderer queue and confirm both entries exist in FIFO order
+    let reloadedRendererQueue: readonly HudToastEntry[] = [];
+    let seq = 0;
+    const now = Date.now();
+    for (const payload of replayed) {
+      reloadedRendererQueue = enqueueHudToast(
+        reloadedRendererQueue,
+        payload,
+        ++seq,
+        3_500,
+        undefined,
+        now,
+      );
+    }
+    assert.deepEqual(
+      reloadedRendererQueue.map((item) => item.id),
+      ["toast-a", "toast-b"],
+    );
+
+    // A subsequent same-page duplicate flushPendingToast() MUST NOT re-send A or B
+    const afterReloadFlushIdx = win.webContents.sent.length;
+    hud.flushPendingToast(win.webContents as unknown as Electron.WebContents);
+    assert.equal(
+      win.webContents.sent
+        .slice(afterReloadFlushIdx)
+        .filter((m) => m.channel === IPC_CHANNELS.recordingToast).length,
+      0,
+      "Duplicate same-page flushPendingToast MUST NOT duplicate already-replayed toasts",
+    );
+    hud.destroy();
+  });
 });

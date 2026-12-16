@@ -2169,8 +2169,21 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
               } else {
                 void rm(partPath, { force: true }).catch(() => undefined);
               }
-            } catch {
-              void rm(partPath, { force: true }).catch(() => undefined);
+            } catch (statError) {
+              const code =
+                statError && typeof statError === "object" && "code" in statError
+                  ? (statError as { code?: unknown }).code
+                  : undefined;
+              if (code !== "ENOENT") {
+                // Fail closed when statSync hits EBUSY/EPERM/EACCES: preserve the segment instead
+                // of deleting media whose non-zero size cannot be disproven.
+                preservePartOnLateClose = true;
+                preservedMedia = true;
+                persistPartsMetaSync(
+                  true,
+                  `ffmpeg 启动超时且无法探测分段状态 (${typeof code === "string" ? code : "unknown"})，已保留供恢复`,
+                );
+              }
             }
           } else {
             preservePartOnLateClose = true;
@@ -2395,8 +2408,31 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           }
           if (!spawnSettled) {
             spawnSettled = true;
-            void rm(partPath, { force: true }).catch(() => undefined);
-            rejectSpawn(new Error(stderrTail.trim() || `ffmpeg 启动失败 (code=${code ?? -1})`));
+            let preservedMedia = false;
+            try {
+              const st = statSync(partPath);
+              if (st.isFile() && st.size > 0) {
+                preservedMedia = true;
+                persistPartsMetaSync(true, "ffmpeg 启动异常退出但已写入非空分段，已保留供恢复");
+              } else {
+                void rm(partPath, { force: true }).catch(() => undefined);
+              }
+            } catch (statError) {
+              const errCode =
+                statError && typeof statError === "object" && "code" in statError
+                  ? (statError as { code?: unknown }).code
+                  : undefined;
+              if (errCode !== "ENOENT") {
+                preservedMedia = true;
+                persistPartsMetaSync(true, "ffmpeg 启动异常退出且无法探测分段状态，已保留供恢复");
+              }
+            }
+            rejectSpawn(
+              Object.assign(
+                new Error(stderrTail.trim() || `ffmpeg 启动失败 (code=${code ?? -1})`),
+                preservedMedia ? { preserveStaging: true as const } : {},
+              ),
+            );
             return;
           }
           if (!segmentPaths.includes(partPath)) {
@@ -2411,8 +2447,17 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   persistPartsMetaSync(true, "录屏分段迟到退出但已写入非空内容，已保留供恢复");
                   return undefined;
                 })
-                .catch(() => {
-                  void rm(partPath, { force: true }).catch(() => undefined);
+                .catch((statError) => {
+                  const errCode =
+                    statError && typeof statError === "object" && "code" in statError
+                      ? (statError as { code?: unknown }).code
+                      : undefined;
+                  if (errCode !== "ENOENT") {
+                    persistPartsMetaSync(
+                      true,
+                      `录屏分段迟到退出且无法探测分段状态 (${typeof errCode === "string" ? errCode : "unknown"})，已保留供恢复`,
+                    );
+                  }
                 });
             }
           }
