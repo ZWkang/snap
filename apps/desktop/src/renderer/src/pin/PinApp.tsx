@@ -437,7 +437,7 @@ export function PinApp() {
   return (
     <div
       className={cn(
-        "fixed inset-0 select-none overflow-hidden rounded-[10px] shadow-[var(--shadow-overlay)]",
+        "fixed inset-0 select-none overflow-hidden rounded-[10px]",
         dragging ? "cursor-grabbing" : "cursor-grab",
       )}
       onPointerEnter={() => setHovered(true)}
@@ -463,24 +463,32 @@ export function PinApp() {
         void window.desktop?.pin.showContextMenu(pinState.pinId);
       }}
     >
-      {/* Borderless draggable screenshot surface */}
+      {/* Borderless draggable screenshot surface filling 100% of the aspect-locked pin window */}
       <img
         src={pinState.imageUrl}
         alt=""
         draggable={false}
-        className="pointer-events-none block h-full w-full select-none object-contain"
+        className="pointer-events-none block h-full w-full select-none"
       />
 
-      {/* Crisp inset hairline frame (shifts to amber when click-through or highlight ring on dedupe pulse) */}
+      {/* Crisp dual-contrast hairline rim (zero blurry halo; readable over both light and dark backgrounds) */}
       <div
         className={cn(
           "pointer-events-none fixed inset-0 rounded-[10px] transition-shadow duration-150",
           pulsing
             ? "ring-2 ring-inset ring-foreground"
             : pinState.clickThrough
-              ? "ring-1 ring-inset ring-warning/70"
-              : "ring-1 ring-inset ring-border",
+              ? "ring-1 ring-inset ring-warning/80"
+              : null,
         )}
+        style={
+          !pulsing && !pinState.clickThrough
+            ? {
+                boxShadow:
+                  "inset 0 0 0 1px rgba(0, 0, 0, 0.24), inset 0 0 0 2px rgba(255, 255, 255, 0.14)",
+              }
+            : undefined
+        }
       />
 
       {/* Scheme P1: Top-Right Light Corner Capsule (never blocks top-center content; collapses to [×] < 220px) */}

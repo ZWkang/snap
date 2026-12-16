@@ -73,6 +73,7 @@ import {
   PermissionGuideManager,
 } from "./permission-guide";
 import { PinManager } from "./pin-manager";
+import { resolvePinLogicalDimensions } from "./pin-bounds";
 import { PreviewChipManager } from "./preview-chip";
 import { installMediaProtocol, registerMediaSchemePrivileges, SessionFrameStore } from "./protocol";
 import { RecordingBorderWindow } from "./recording/border-window";
@@ -940,11 +941,18 @@ async function createPinForItem(
     }
   }
 
+  const pinDims = resolvePinLogicalDimensions({
+    fallbackWidth: item.width,
+    fallbackHeight: item.height,
+    scaleFactor: item.scaleFactor,
+    pngBytes,
+  });
+
   const { state, deduplicated } = pinManager.createPin({
     itemId: item.id,
     imageUrl: item.imageUrl,
-    width: item.width,
-    height: item.height,
+    width: pinDims.width,
+    height: pinDims.height,
     scaleFactor: item.scaleFactor,
     bounds,
   });
@@ -1564,7 +1572,17 @@ function registerIpcHandlers(): void {
         Buffer.from(renderedPngBytes),
       );
       if (!updated) return { ok: false };
-      pinManager.refreshItemPins(updated);
+      const pinDims = resolvePinLogicalDimensions({
+        fallbackWidth: updated.width,
+        fallbackHeight: updated.height,
+        scaleFactor: updated.scaleFactor,
+        pngBytes: renderedPngBytes,
+      });
+      pinManager.refreshItemPins({
+        ...updated,
+        width: pinDims.width,
+        height: pinDims.height,
+      });
       notifyStudioHistoryChanged();
       return { ok: true, item: updated };
     },
@@ -1582,7 +1600,17 @@ function registerIpcHandlers(): void {
         Buffer.from(burnedPngBytes),
       );
       if (!updated) return { ok: false };
-      pinManager.refreshItemPins(updated);
+      const pinDims = resolvePinLogicalDimensions({
+        fallbackWidth: updated.width,
+        fallbackHeight: updated.height,
+        scaleFactor: updated.scaleFactor,
+        pngBytes: burnedPngBytes,
+      });
+      pinManager.refreshItemPins({
+        ...updated,
+        width: pinDims.width,
+        height: pinDims.height,
+      });
       notifyStudioHistoryChanged();
       return { ok: true, item: updated };
     },

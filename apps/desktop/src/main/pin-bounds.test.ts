@@ -3,6 +3,9 @@ import { describe, it } from "node:test";
 import {
   clampBoundsToWorkArea,
   computeAnchoredDragBounds,
+  computePinProportionalSize,
+  readPngDimensionsFromBytes,
+  resolvePinLogicalDimensions,
   selectPinForClickThroughToggle,
   type PinDisplayArea,
 } from "./pin-bounds";
@@ -109,5 +112,63 @@ describe("selectPinForClickThroughToggle", () => {
       { x: 1200, y: 800 },
     );
     assert.equal(selected, "pin-locked");
+  });
+});
+
+function makeFakePngHeader(width: number, height: number): Uint8Array {
+  const buf = new Uint8Array(24);
+  buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  buf.set([0x49, 0x48, 0x44, 0x52], 12); // IHDR
+  const view = new DataView(buf.buffer);
+  view.setUint32(16, width, false);
+  view.setUint32(20, height, false);
+  return buf;
+}
+
+describe("pin PNG sizing and exact-aspect proportional zoom", () => {
+  it("reads rendered PNG IHDR dimensions and resolves logical cropped/framed size", () => {
+    const png = makeFakePngHeader(1200, 1400);
+    assert.deepEqual(readPngDimensionsFromBytes(png), { width: 1200, height: 1400 });
+    assert.equal(readPngDimensionsFromBytes(new Uint8Array([1, 2, 3])), null);
+
+    // Cropped/framed 2x PNG overrides stale original item dimensions (1440x900)
+    const logical = resolvePinLogicalDimensions({
+      fallbackWidth: 1440,
+      fallbackHeight: 900,
+      scaleFactor: 2,
+      pngBytes: png,
+    });
+    assert.deepEqual(logical, { width: 600, height: 700 });
+  });
+
+  it("preserves exact source aspect ratio at 100%, 110%, and 150% zoom within 2D workArea bounds", () => {
+    const trueAspect = 1440 / 810; // 16:9
+    const base = computePinProportionalSize({
+      baseWidth: 1440,
+      baseHeight: 810,
+      aspectRatio: trueAspect,
+      zoom: 1,
+      maxWidth: Math.round(1512 * 0.72),
+      maxHeight: Math.round(944 * 0.72),
+    });
+    // Landscape uses full 72% width (1089) instead of being capped at 72% height (680)
+    assert.equal(base.width, 1089);
+    assert.equal(base.height, 613);
+
+    for (const zoom of [1, 1.1, 1.2, 1.5]) {
+      const zoomed = computePinProportionalSize({
+        baseWidth: base.width,
+        baseHeight: base.height,
+        aspectRatio: trueAspect,
+        zoom,
+        maxWidth: 1512,
+        maxHeight: 944,
+      });
+      assert.ok(zoomed.width <= 1512);
+      assert.ok(zoomed.height <= 944);
+      // Window ratio stays locked within 0.005 of true PNG ratio -> zero letterbox gap
+      const actualRatio = zoomed.width / zoomed.height;
+      assert.ok(Math.abs(actualRatio - trueAspect) < 0.005);
+    }
   });
 });

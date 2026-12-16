@@ -14,6 +14,7 @@ import {
 import {
   clampBoundsToWorkArea,
   computeAnchoredDragBounds,
+  computePinProportionalSize,
   selectPinForClickThroughToggle,
   type PinDisplayArea,
   type PinDragAnchor,
@@ -60,6 +61,7 @@ interface PinEntry {
   readonly window: BrowserWindow;
   baseWidth: number;
   baseHeight: number;
+  aspectRatio: number;
   state: PinWindowState;
   loaded: boolean;
   shown: boolean;
@@ -94,35 +96,21 @@ function computeEffectiveZoom(
 function computeProportionalSize(
   baseWidth: number,
   baseHeight: number,
+  aspectRatio: number,
   zoom: number,
-  maxCap = MAX_PIN_DIMENSION,
+  maxWidth = MAX_PIN_DIMENSION,
+  maxHeight = MAX_PIN_DIMENSION,
 ): { readonly width: number; readonly height: number; readonly effectiveZoom: number } {
-  const safeBaseW = Math.max(1, baseWidth);
-  const safeBaseH = Math.max(1, baseHeight);
-  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
-  const effectiveMax = clampNumber(maxCap, MIN_PIN_DIMENSION, MAX_PIN_DIMENSION);
-
-  let targetW = safeBaseW * safeZoom;
-  let targetH = safeBaseH * safeZoom;
-
-  const maxEdge = Math.max(targetW, targetH);
-  if (maxEdge > effectiveMax) {
-    const scaleDown = effectiveMax / maxEdge;
-    targetW *= scaleDown;
-    targetH *= scaleDown;
-  }
-
-  const minCheckEdge = Math.max(targetW, targetH);
-  if (minCheckEdge < MIN_PIN_DIMENSION) {
-    const scaleUp = MIN_PIN_DIMENSION / minCheckEdge;
-    targetW *= scaleUp;
-    targetH *= scaleUp;
-  }
-
-  const width = Math.round(clampNumber(targetW, MIN_SHORT_DIMENSION, effectiveMax));
-  const height = Math.round(clampNumber(targetH, MIN_SHORT_DIMENSION, effectiveMax));
-  const effectiveZoom = computeEffectiveZoom(safeBaseW, safeBaseH, width, height);
-  return { width, height, effectiveZoom };
+  return computePinProportionalSize({
+    baseWidth,
+    baseHeight,
+    aspectRatio,
+    zoom,
+    maxWidth: clampNumber(maxWidth, MIN_PIN_DIMENSION, MAX_PIN_DIMENSION),
+    maxHeight: clampNumber(maxHeight, MIN_PIN_DIMENSION, MAX_PIN_DIMENSION),
+    minLongestEdge: MIN_PIN_DIMENSION,
+    minShortEdge: MIN_SHORT_DIMENSION,
+  });
 }
 
 function computeInitialBounds(
@@ -135,6 +123,7 @@ function computeInitialBounds(
   readonly height: number;
   readonly baseWidth: number;
   readonly baseHeight: number;
+  readonly aspectRatio: number;
 } {
   const logicalW = Math.max(1, Math.round(input.width));
   const logicalH = Math.max(1, Math.round(input.height));
@@ -142,18 +131,22 @@ function computeInitialBounds(
   if (input.bounds) {
     const sourceW = input.bounds.width > 0 ? input.bounds.width : logicalW;
     const sourceH = input.bounds.height > 0 ? input.bounds.height : logicalH;
+    const aspectRatio = sourceW / Math.max(1, sourceH);
     const targetDisplay = screen.getDisplayMatching({
       x: Math.round(input.bounds.x),
       y: Math.round(input.bounds.y),
       width: Math.max(1, Math.round(sourceW)),
       height: Math.max(1, Math.round(sourceH)),
     });
-    const maxCap = Math.min(
+    const maxW = Math.min(
       MAX_PIN_DIMENSION,
       Math.max(MIN_PIN_DIMENSION, targetDisplay.workArea.width),
+    );
+    const maxH = Math.min(
+      MAX_PIN_DIMENSION,
       Math.max(MIN_PIN_DIMENSION, targetDisplay.workArea.height),
     );
-    const sized = computeProportionalSize(sourceW, sourceH, 1, maxCap);
+    const sized = computeProportionalSize(sourceW, sourceH, aspectRatio, 1, maxW, maxH);
     const clamped = clampBoundsToWorkArea(
       {
         x: Math.round(input.bounds.x),
@@ -170,16 +163,23 @@ function computeInitialBounds(
       height: clamped.height,
       baseWidth: clamped.width,
       baseHeight: clamped.height,
+      aspectRatio,
     };
   }
 
+  const aspectRatio = logicalW / Math.max(1, logicalH);
   const cursorPoint = screen.getCursorScreenPoint();
   const workArea = screen.getDisplayNearestPoint(cursorPoint).workArea;
-  const maxFitW = Math.max(MIN_PIN_DIMENSION, Math.round(workArea.width * 0.72));
-  const maxFitH = Math.max(MIN_PIN_DIMENSION, Math.round(workArea.height * 0.72));
-  const maxCap = Math.min(MAX_PIN_DIMENSION, maxFitW, maxFitH);
+  const maxFitW = Math.min(
+    MAX_PIN_DIMENSION,
+    Math.max(MIN_PIN_DIMENSION, Math.round(workArea.width * 0.72)),
+  );
+  const maxFitH = Math.min(
+    MAX_PIN_DIMENSION,
+    Math.max(MIN_PIN_DIMENSION, Math.round(workArea.height * 0.72)),
+  );
 
-  const sized = computeProportionalSize(logicalW, logicalH, 1, maxCap);
+  const sized = computeProportionalSize(logicalW, logicalH, aspectRatio, 1, maxFitW, maxFitH);
   const cascadeOffset = (existingCount % CASCADE_MODULO) * CASCADE_STEP_PX;
   const centeredX = workArea.x + Math.round((workArea.width - sized.width) / 2) + cascadeOffset;
   const centeredY = workArea.y + Math.round((workArea.height - sized.height) / 2) + cascadeOffset;
@@ -201,6 +201,7 @@ function computeInitialBounds(
     height: clamped.height,
     baseWidth: clamped.width,
     baseHeight: clamped.height,
+    aspectRatio,
   };
 }
 
@@ -272,6 +273,14 @@ export class PinManager {
         win.moveTop();
       }
 
+      this.refreshItemPins({
+        id: input.itemId,
+        imageUrl: input.imageUrl,
+        width: input.width,
+        height: input.height,
+        scaleFactor: input.scaleFactor > 0 ? input.scaleFactor : existing.state.scaleFactor,
+      });
+
       const nextPulse = (existing.state.pulseToken ?? 0) + 1;
       existing.state = {
         ...existing.state,
@@ -313,7 +322,9 @@ export class PinManager {
       frame: false,
       transparent: true,
       backgroundColor: "#00000000",
-      hasShadow: true,
+      // Disable native AppKit shadow on transparent frameless windows so programmatic setBounds
+      // zoom (e.g. 100% -> 110%) never leaves stale translucent gray shadow bands around the edges.
+      hasShadow: false,
       alwaysOnTop: true,
       resizable: true,
       minimizable: false,
@@ -331,8 +342,8 @@ export class PinManager {
     });
 
     applyMacPinWindowBehavior(win);
-    if (initial.baseWidth > 0 && initial.baseHeight > 0) {
-      win.setAspectRatio(initial.baseWidth / initial.baseHeight);
+    if (initial.aspectRatio > 0) {
+      win.setAspectRatio(initial.aspectRatio);
     }
 
     const state: PinWindowState = {
@@ -353,6 +364,7 @@ export class PinManager {
       window: win,
       baseWidth: initial.baseWidth,
       baseHeight: initial.baseHeight,
+      aspectRatio: initial.aspectRatio,
       state,
       loaded: false,
       shown: false,
@@ -437,35 +449,43 @@ export class PinManager {
       const targetDisplay = screen.getDisplayMatching(currentBounds);
       const workArea = targetDisplay.workArea;
 
-      const prevAspect = entry.baseWidth / Math.max(1, entry.baseHeight);
+      const prevAspect = entry.aspectRatio;
       const nextAspect = logicalW / Math.max(1, logicalH);
       let nextWidth = entry.state.width;
       let nextHeight = entry.state.height;
       let nextZoom = entry.state.zoom;
 
-      if (Math.abs(prevAspect - nextAspect) > 0.01) {
-        const maxFitW = Math.max(MIN_PIN_DIMENSION, Math.round(workArea.width * 0.72));
-        const maxFitH = Math.max(MIN_PIN_DIMENSION, Math.round(workArea.height * 0.72));
+      if (Math.abs(prevAspect - nextAspect) > 0.005) {
+        const maxFitW = Math.min(
+          MAX_PIN_DIMENSION,
+          Math.max(MIN_PIN_DIMENSION, Math.round(workArea.width * 0.72)),
+        );
+        const maxFitH = Math.min(
+          MAX_PIN_DIMENSION,
+          Math.max(MIN_PIN_DIMENSION, Math.round(workArea.height * 0.72)),
+        );
         const baseSized = computeProportionalSize(
           logicalW,
           logicalH,
+          nextAspect,
           1,
-          Math.min(MAX_PIN_DIMENSION, maxFitW, maxFitH),
+          maxFitW,
+          maxFitH,
         );
         entry.baseWidth = baseSized.width;
         entry.baseHeight = baseSized.height;
-        win.setAspectRatio(entry.baseWidth / entry.baseHeight);
+        entry.aspectRatio = nextAspect;
+        win.setAspectRatio(nextAspect);
 
-        const zoomCap = Math.min(
-          MAX_PIN_DIMENSION,
-          Math.max(MIN_PIN_DIMENSION, workArea.width),
-          Math.max(MIN_PIN_DIMENSION, workArea.height),
-        );
+        const maxZoomW = Math.min(MAX_PIN_DIMENSION, Math.max(MIN_PIN_DIMENSION, workArea.width));
+        const maxZoomH = Math.min(MAX_PIN_DIMENSION, Math.max(MIN_PIN_DIMENSION, workArea.height));
         const zoomed = computeProportionalSize(
           entry.baseWidth,
           entry.baseHeight,
+          nextAspect,
           entry.state.zoom,
-          zoomCap,
+          maxZoomW,
+          maxZoomH,
         );
         const centered = clampBoundsToWorkArea(
           {
@@ -528,12 +548,16 @@ export class PinManager {
       const currentBounds = win.getBounds();
       const targetDisplay = screen.getDisplayMatching(currentBounds);
       const workArea = targetDisplay.workArea;
-      const maxCap = Math.min(
-        MAX_PIN_DIMENSION,
-        Math.max(MIN_PIN_DIMENSION, workArea.width),
-        Math.max(MIN_PIN_DIMENSION, workArea.height),
+      const maxZoomW = Math.min(MAX_PIN_DIMENSION, Math.max(MIN_PIN_DIMENSION, workArea.width));
+      const maxZoomH = Math.min(MAX_PIN_DIMENSION, Math.max(MIN_PIN_DIMENSION, workArea.height));
+      const sized = computeProportionalSize(
+        entry.baseWidth,
+        entry.baseHeight,
+        entry.aspectRatio,
+        clampedZoom,
+        maxZoomW,
+        maxZoomH,
       );
-      const sized = computeProportionalSize(entry.baseWidth, entry.baseHeight, clampedZoom, maxCap);
       const centeredRaw = {
         x: Math.round(currentBounds.x + (currentBounds.width - sized.width) / 2),
         y: Math.round(currentBounds.y + (currentBounds.height - sized.height) / 2),

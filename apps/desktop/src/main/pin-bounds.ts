@@ -236,3 +236,137 @@ export function selectPinForClickThroughToggle(
 
   return mruOrderedPins[mruOrderedPins.length - 1]?.pinId ?? null;
 }
+
+export interface PinProportionalSizeParams {
+  readonly baseWidth: number;
+  readonly baseHeight: number;
+  readonly aspectRatio?: number;
+  readonly zoom: number;
+  readonly maxWidth: number;
+  readonly maxHeight: number;
+  readonly minLongestEdge?: number;
+  readonly minShortEdge?: number;
+}
+
+/**
+ * Parses PNG IHDR dimensions directly from raw PNG bytes without allocating an image decoder.
+ */
+export function readPngDimensionsFromBytes(
+  bytes: Uint8Array,
+): { readonly width: number; readonly height: number } | null {
+  if (bytes.byteLength < 24) return null;
+  if (
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a ||
+    bytes[12] !== 0x49 ||
+    bytes[13] !== 0x48 ||
+    bytes[14] !== 0x44 ||
+    bytes[15] !== 0x52
+  ) {
+    return null;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(16, false);
+  const height = view.getUint32(20, false);
+  if (width === 0 || height === 0) return null;
+  return { width, height };
+}
+
+/**
+ * Resolves logical display dimensions for a Pin window from rendered PNG bytes (which reflect
+ * Studio crops and backdrop frames) falling back to stored item dimensions when unavailable.
+ */
+export function resolvePinLogicalDimensions(params: {
+  readonly fallbackWidth: number;
+  readonly fallbackHeight: number;
+  readonly scaleFactor: number;
+  readonly pngBytes?: Uint8Array;
+}): { readonly width: number; readonly height: number } {
+  const safeScale =
+    Number.isFinite(params.scaleFactor) && params.scaleFactor > 0 ? params.scaleFactor : 1;
+  if (params.pngBytes) {
+    const dim = readPngDimensionsFromBytes(params.pngBytes);
+    if (dim) {
+      return {
+        width: Math.max(1, Math.round(dim.width / safeScale)),
+        height: Math.max(1, Math.round(dim.height / safeScale)),
+      };
+    }
+  }
+  return {
+    width: Math.max(1, Math.round(params.fallbackWidth)),
+    height: Math.max(1, Math.round(params.fallbackHeight)),
+  };
+}
+
+/**
+ * Computes integer pin window dimensions at `zoom` while preserving the exact source `aspectRatio`
+ * within the display's 2D `(maxWidth, maxHeight)` cap so zoomed pins never drift into letterbox gaps.
+ */
+export function computePinProportionalSize({
+  baseWidth,
+  baseHeight,
+  aspectRatio,
+  zoom,
+  maxWidth,
+  maxHeight,
+  minLongestEdge = 160,
+  minShortEdge = 48,
+}: PinProportionalSizeParams): {
+  readonly width: number;
+  readonly height: number;
+  readonly effectiveZoom: number;
+} {
+  const safeBaseW = Math.max(1, baseWidth);
+  const safeBaseH = Math.max(1, baseHeight);
+  const safeRatio =
+    aspectRatio !== undefined && Number.isFinite(aspectRatio) && aspectRatio > 0
+      ? aspectRatio
+      : safeBaseW / safeBaseH;
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const effMaxW = Math.max(minShortEdge, Math.round(maxWidth));
+  const effMaxH = Math.max(minShortEdge, Math.round(maxHeight));
+
+  let targetW = safeBaseW * safeZoom;
+  let targetH = targetW / safeRatio;
+
+  if (targetW > effMaxW || targetH > effMaxH) {
+    const scaleDown = Math.min(effMaxW / targetW, effMaxH / targetH);
+    targetW *= scaleDown;
+    targetH *= scaleDown;
+  }
+
+  const longest = Math.max(targetW, targetH);
+  const effMinLongest = Math.min(minLongestEdge, Math.max(effMaxW, effMaxH));
+  if (longest < effMinLongest) {
+    const scaleUp = effMinLongest / Math.max(longest, 1);
+    targetW *= scaleUp;
+    targetH *= scaleUp;
+    if (targetW > effMaxW || targetH > effMaxH) {
+      const reClamp = Math.min(effMaxW / targetW, effMaxH / targetH);
+      targetW *= reClamp;
+      targetH *= reClamp;
+    }
+  }
+
+  let width: number;
+  let height: number;
+  if (safeRatio >= 1) {
+    width = Math.round(clampNumber(targetW, minShortEdge, effMaxW));
+    height = Math.round(clampNumber(width / safeRatio, minShortEdge, effMaxH));
+  } else {
+    height = Math.round(clampNumber(targetH, minShortEdge, effMaxH));
+    width = Math.round(clampNumber(height * safeRatio, minShortEdge, effMaxW));
+  }
+
+  const baseMax = Math.max(safeBaseW, safeBaseH, 1);
+  const currentMax = Math.max(width, height, 1);
+  const effectiveZoom = Number((currentMax / baseMax).toFixed(3));
+  return { width, height, effectiveZoom };
+}
