@@ -2,7 +2,9 @@ import {
   ANNOTATION_INKS,
   FRAME_PRESETS,
   VIDEO_CLIP_SPEEDS,
+  computeVideoStageDimensions,
   hasUnexportedPrivacyProtections,
+  hasVideoEdits,
   type CalloutEffectBlock,
   type FramePresetId,
   type InkTokenId,
@@ -64,7 +66,7 @@ import {
   XIcon,
   ZoomInIcon,
 } from "lucide-react";
-import type { CSSProperties, DragEvent } from "react";
+import { useEffect, useState, type CSSProperties, type DragEvent } from "react";
 import type { CaptureItemSummary } from "../../../shared/ipc";
 import { formatByteSizeCompact, formatDurationPrecise } from "../lib/format-media";
 import type { VideoTimelineSelection } from "./VideoTimelineV2";
@@ -112,7 +114,7 @@ const EXPORT_PRESET_SEGMENTS: readonly {
 }[] = [
   {
     id: "mp4-original",
-    label: "原画 MP4",
+    label: "MP4 原画",
     shortLabel: "MP4 原画",
     subtitle: "原生分辨率 · 硬件编码",
   },
@@ -120,7 +122,7 @@ const EXPORT_PRESET_SEGMENTS: readonly {
     id: "mp4-pr-10mb",
     label: "PR <10M",
     shortLabel: "PR <10M",
-    subtitle: "自动平衡码率适配 GitHub",
+    subtitle: "自动控码率 · 适配 GitHub",
   },
   {
     id: "gif-compact",
@@ -505,24 +507,44 @@ export function VideoHeaderRightControls({
   onRetake,
   onResetAll,
 }: VideoHeaderRightControlsProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  useEffect(() => {
+    if (!confirmReset) return;
+    const timer = window.setTimeout(() => setConfirmReset(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [confirmReset]);
+
   const hasPrivacyProtections = hasUnexportedPrivacyProtections(doc);
-  const activeEstimate =
-    doc.exportPreset === "mp4-pr-10mb"
-      ? prEstimate
-      : doc.exportPreset === "gif-compact"
-        ? gifEstimate
-        : originalEstimate;
+  const hasEdits = hasVideoEdits(doc);
+  const stage = computeVideoStageDimensions(doc);
+
+  const presetEstimates: Record<VideoExportPreset, VideoExportEstimate> = {
+    "mp4-original": originalEstimate,
+    "mp4-pr-10mb": prEstimate,
+    "gif-compact": gifEstimate,
+  };
+  const activeEstimate = presetEstimates[doc.exportPreset];
   const activeSpecMeta =
     EXPORT_PRESET_SEGMENTS.find((s) => s.id === doc.exportPreset) ?? EXPORT_PRESET_SEGMENTS[0]!;
-  const disabledPresets = gifEstimate.gifTooLong
-    ? new Set<VideoExportPreset>(["gif-compact"])
-    : undefined;
   const primaryBlocked = doc.exportPreset === "gif-compact" && activeEstimate.gifTooLong;
+
+  const closeMenu = () => {
+    setMenuOpen(false);
+    setConfirmReset(false);
+  };
 
   return (
     <div className="flex shrink-0 items-center gap-1.5">
       {/* Export Spec & Delivery Menu Popover */}
-      <Popover>
+      <Popover
+        open={menuOpen}
+        onOpenChange={(nextOpen) => {
+          setMenuOpen(nextOpen);
+          if (!nextOpen) setConfirmReset(false);
+        }}
+      >
         <PopoverTrigger
           render={
             <Button
@@ -539,143 +561,227 @@ export function VideoHeaderRightControls({
             </Button>
           }
         />
-        <PopoverContent align="end" sideOffset={8} className="w-64 gap-2.5 p-2.5 text-xs">
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between">
-              <span className="font-medium text-foreground">导出规格</span>
-              <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                约 {formatByteSizeCompact(activeEstimate.estimatedBytes)}
-              </span>
-            </div>
-            <SegmentedRow
-              ariaLabel="导出规格"
-              options={EXPORT_PRESET_SEGMENTS}
-              value={doc.exportPreset}
-              onChange={onChangeExportPreset}
-              disabledIds={disabledPresets}
-            />
-            <span className="text-[10px] text-muted-foreground">{activeSpecMeta.subtitle}</span>
-            {doc.exportPreset === "gif-compact" && gifEstimate.gifWarnLong ? (
-              <div className="flex items-start gap-1.5 rounded-md bg-warning/10 px-2 py-1.5 text-[10px] text-warning">
-                <AlertTriangleIcon className="mt-0.5 size-3 shrink-0" />
-                <span>
-                  {gifEstimate.gifTooLong
-                    ? "有效时长超过 30 秒，请拆删片段或提速后再导出 GIF。"
-                    : "超过 15 秒的动图文件较大，可提速或改用 PR 压缩。"}
-                </span>
-              </div>
-            ) : null}
+        <PopoverContent align="end" sideOffset={8} className="w-[272px] gap-0 p-1.5 text-xs">
+          {/* Zone 1 · Export Format Spec (All 3 live estimates scannable in one glance) */}
+          <div className="flex items-center justify-between gap-2 px-2 pt-1 pb-1.5">
+            <span className="text-[11px] font-medium text-muted-foreground">导出规格</span>
+            <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+              {stage.stageWidth}×{stage.stageHeight} ·{" "}
+              {formatDurationPrecise(activeEstimate.effectiveDurationMs)}
+            </span>
           </div>
 
-          {/* Privacy-guarded Drag-out Delivery Strip */}
+          <div role="radiogroup" aria-label="导出规格" className="flex flex-col gap-0.5">
+            {EXPORT_PRESET_SEGMENTS.map((opt) => {
+              const active = doc.exportPreset === opt.id;
+              const est = presetEstimates[opt.id];
+              const disabled = opt.id === "gif-compact" && est.gifTooLong;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={disabled}
+                  onClick={() => onChangeExportPreset(opt.id)}
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors",
+                    active
+                      ? "bg-secondary text-foreground shadow-[inset_0_0_0_1px_var(--border)]"
+                      : "text-foreground hover:bg-muted/70",
+                    disabled && "cursor-not-allowed opacity-45 hover:bg-transparent",
+                  )}
+                >
+                  <span className="inline-flex size-3.5 shrink-0 items-center justify-center">
+                    {active ? <CheckIcon className="size-3.5 text-foreground" /> : null}
+                  </span>
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="text-[12px] leading-tight font-medium text-foreground">
+                      {opt.label}
+                    </span>
+                    <span className="mt-0.5 truncate text-[10.5px] leading-tight text-muted-foreground">
+                      {opt.subtitle}
+                    </span>
+                  </span>
+                  <span
+                    className={cn(
+                      "shrink-0 font-mono text-[11px] tabular-nums",
+                      active ? "font-medium text-foreground" : "text-muted-foreground",
+                    )}
+                  >
+                    {disabled ? "超 30s" : formatByteSizeCompact(est.estimatedBytes)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {doc.exportPreset === "gif-compact" && gifEstimate.gifWarnLong ? (
+            <div className="mt-1 flex items-center gap-1.5 rounded-md bg-warning-soft px-2 py-1 text-[10.5px] text-warning">
+              <AlertTriangleIcon className="size-3 shrink-0" />
+              <span>
+                {gifEstimate.gifTooLong
+                  ? "超过 30 秒无法导出 GIF，请先删减或提速"
+                  : "超过 15 秒动图偏大，建议提速或改用 PR <10M"}
+              </span>
+            </div>
+          ) : null}
+
+          <Separator className="-mx-1.5 my-1.5 w-auto" />
+
+          {/* Zone 2 · Delivery (Machined File Proxy + Save / Reveal) */}
           {needsExportSync ? (
             <button
               type="button"
               disabled={Boolean(exportJob) || primaryBlocked}
-              onClick={() => onExport("copy")}
-              className={cn(
-                "flex items-center gap-2 rounded-lg border border-dashed p-2 text-left transition-colors hover:bg-muted/60 disabled:opacity-50",
-                hasPrivacyProtections
-                  ? "border-warning/60 bg-warning/5"
-                  : "border-border bg-background/40",
-              )}
+              onClick={() => {
+                closeMenu();
+                onExport("copy");
+              }}
+              className="mb-1 flex w-full items-center gap-2 rounded-md border border-border bg-muted/45 px-2 py-1.5 text-left transition-colors hover:bg-muted disabled:opacity-45"
             >
-              <ShieldCheckIcon
-                className={cn(
-                  "size-3.5 shrink-0",
-                  hasPrivacyProtections ? "text-warning" : "text-muted-foreground",
-                )}
-              />
-              <div className="flex min-w-0 flex-col">
-                <span className="text-[11px] font-medium text-foreground">
-                  {hasPrivacyProtections ? "含隐私遮罩/删减 · 先合成" : "点此合成后解锁文件拖出"}
+              {hasPrivacyProtections ? (
+                <ShieldCheckIcon className="size-3.5 shrink-0 text-warning" />
+              ) : (
+                <SparklesIcon className="size-3.5 shrink-0 text-muted-foreground" />
+              )}
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate text-[11.5px] leading-tight font-medium text-foreground">
+                  {hasPrivacyProtections ? "需先合成脱敏成片" : "合成后支持拖出成片"}
                 </span>
-                <span className="text-[10px] text-muted-foreground">
-                  合成完成自动复制并可拖入 GitHub / Slack
+                <span className="mt-0.5 truncate text-[10px] leading-tight text-muted-foreground">
+                  完成后自动复制并可拖入 PR / Slack
                 </span>
-              </div>
+              </span>
+              <span className="shrink-0 rounded border border-border bg-card px-1.5 py-0.5 text-[10.5px] font-medium text-foreground shadow-[var(--shadow-btn-secondary)]">
+                去合成
+              </span>
             </button>
           ) : (
             <div
               draggable
               onDragStart={onDragDeliveryStart}
-              className="flex cursor-grab items-center gap-2 rounded-lg border border-border bg-background/60 p-2 transition-colors hover:border-foreground/40 active:cursor-grabbing"
+              className="group mb-1 flex cursor-grab items-center gap-2 rounded-md border border-border bg-muted/45 px-2 py-1.5 transition-colors hover:border-foreground/30 hover:bg-muted/75 active:cursor-grabbing"
             >
-              <GripVerticalIcon className="size-3.5 shrink-0 text-muted-foreground" />
+              <GripVerticalIcon className="size-3.5 shrink-0 text-muted-foreground/75 transition-colors group-hover:text-foreground" />
               <div className="flex min-w-0 flex-1 flex-col">
-                <span className="truncate text-[11px] font-medium text-foreground">
-                  拖出成片到 GitHub / Slack / 访达
+                <span className="truncate text-[11.5px] leading-tight font-medium text-foreground">
+                  拖出成片文件
                 </span>
-                <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                  {formatDurationPrecise(activeEstimate.effectiveDurationMs)} ·{" "}
-                  {formatByteSizeCompact(activeEstimate.estimatedBytes)}
+                <span className="mt-0.5 truncate text-[10px] leading-tight text-muted-foreground">
+                  拖入 GitHub · Slack · 访达
                 </span>
               </div>
+              <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                {formatByteSizeCompact(activeEstimate.estimatedBytes)}
+              </span>
             </div>
           )}
 
-          <Separator />
-
-          {/* Secondary Delivery Actions */}
           <div className="flex flex-col gap-0.5">
             <button
               type="button"
               disabled={Boolean(exportJob)}
-              onClick={() => onExport("save")}
+              onClick={() => {
+                closeMenu();
+                onExport("save");
+              }}
               className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[11.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-45"
             >
               <span className="inline-flex items-center gap-2">
-                <DownloadIcon className="size-3.5 text-muted-foreground" />
+                <DownloadIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <span>另存为文件</span>
               </span>
               <Kbd>⌘S</Kbd>
             </button>
             <button
               type="button"
-              disabled={extractingFrame}
-              onClick={onExtractFrame}
-              className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[11.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-45"
-            >
-              <span className="inline-flex items-center gap-2">
-                <CameraIcon className="size-3.5 text-muted-foreground" />
-                <span>{extractingFrame ? "抽帧中…" : "抽取当前帧精修"}</span>
-              </span>
-              <Kbd>F</Kbd>
-            </button>
-            <button
-              type="button"
-              onClick={onRevealInFinder}
+              onClick={() => {
+                closeMenu();
+                onRevealInFinder();
+              }}
               className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[11.5px] text-foreground transition-colors hover:bg-muted"
             >
               <span className="inline-flex items-center gap-2">
-                <FolderOpenIcon className="size-3.5 text-muted-foreground" />
+                <FolderOpenIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <span>在访达中显示</span>
               </span>
+            </button>
+          </div>
+
+          <Separator className="-mx-1.5 my-1.5 w-auto" />
+
+          {/* Zone 3 · Capture & Frame Actions */}
+          <div className="flex flex-col gap-0.5">
+            <button
+              type="button"
+              disabled={extractingFrame}
+              onClick={() => {
+                closeMenu();
+                onExtractFrame();
+              }}
+              className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[11.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-45"
+            >
+              <span className="inline-flex items-center gap-2">
+                <CameraIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                <span>{extractingFrame ? "抽帧中…" : "抽取当前帧精修"}</span>
+              </span>
+              <Kbd>F</Kbd>
             </button>
             {item.recordingTarget ? (
               <button
                 type="button"
                 disabled={retaking}
-                onClick={onRetake}
+                onClick={() => {
+                  closeMenu();
+                  onRetake();
+                }}
                 className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[11.5px] text-foreground transition-colors hover:bg-muted disabled:opacity-45"
               >
                 <span className="inline-flex items-center gap-2">
-                  <RotateCcwIcon className="size-3.5 text-muted-foreground" />
+                  <RotateCcwIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <span>{retaking ? "准备重录…" : "重录同一区域"}</span>
                 </span>
               </button>
             ) : null}
           </div>
 
-          <Separator />
-
-          <button
-            type="button"
-            onClick={onResetAll}
-            className="flex w-full items-center justify-center rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-destructive"
-          >
-            重置全部剪辑与特效
-          </button>
+          {hasEdits ? (
+            <>
+              <Separator className="-mx-1.5 my-1.5 w-auto" />
+              <button
+                type="button"
+                onClick={() => {
+                  if (!confirmReset) {
+                    setConfirmReset(true);
+                    return;
+                  }
+                  closeMenu();
+                  onResetAll();
+                }}
+                className={cn(
+                  "flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[11.5px] transition-colors",
+                  confirmReset
+                    ? "bg-destructive/10 font-medium text-destructive"
+                    : "text-muted-foreground hover:bg-muted hover:text-destructive",
+                )}
+              >
+                <span className="inline-flex items-center gap-2">
+                  {confirmReset ? (
+                    <AlertTriangleIcon className="size-3.5 shrink-0 text-destructive" />
+                  ) : (
+                    <Trash2Icon className="size-3.5 shrink-0" />
+                  )}
+                  <span>{confirmReset ? "再次点击确认重置" : "重置全部剪辑与特效"}</span>
+                </span>
+                {confirmReset ? (
+                  <span className="rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-medium text-destructive">
+                    确认
+                  </span>
+                ) : null}
+              </button>
+            </>
+          ) : null}
         </PopoverContent>
       </Popover>
 
