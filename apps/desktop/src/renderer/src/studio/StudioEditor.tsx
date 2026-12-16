@@ -38,6 +38,10 @@ import {
 import {
   ArrowUpRightIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  ChevronUpIcon,
   CircleIcon,
   CopyIcon,
   CropIcon,
@@ -47,9 +51,11 @@ import {
   FocusIcon,
   FrameIcon,
   Grid2x2Icon,
+  HandIcon,
   HighlighterIcon,
   ListOrderedIcon,
   Loader2Icon,
+  Maximize2Icon,
   MinusIcon,
   MousePointer2Icon,
   PinIcon,
@@ -68,15 +74,23 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import type { CaptureItemSummary } from "../../../shared/ipc";
 import { AnnotationCanvas, type PrivacyCandidate, type StudioTool } from "./AnnotationCanvas";
+import {
+  computeFitZoomPercent,
+  computeSteppedZoomPercent,
+  computeViewportOverflowEdges,
+  type ViewportOverflowState,
+} from "./image-viewport-math";
 import {
   computeBackdropLayout,
   exportBurnedRawPngBytes,
@@ -370,6 +384,32 @@ interface ImageStudioEditorProps extends StudioEditorProps {
   readonly initialDocument: SnapDocument;
 }
 
+type ImageZoomMode = "fit" | "manual";
+
+const VIEWPORT_PADDING_PX = 24;
+
+const EMPTY_OVERFLOW_STATE: ViewportOverflowState = {
+  overflowX: false,
+  overflowY: false,
+  isOverflowing: false,
+  canScrollLeft: false,
+  canScrollRight: false,
+  canScrollTop: false,
+  canScrollBottom: false,
+};
+
+function isSameOverflowState(a: ViewportOverflowState, b: ViewportOverflowState): boolean {
+  return (
+    a.overflowX === b.overflowX &&
+    a.overflowY === b.overflowY &&
+    a.isOverflowing === b.isOverflowing &&
+    a.canScrollLeft === b.canScrollLeft &&
+    a.canScrollRight === b.canScrollRight &&
+    a.canScrollTop === b.canScrollTop &&
+    a.canScrollBottom === b.canScrollBottom
+  );
+}
+
 function ImageStudioEditor({
   item,
   initialDocument,
@@ -389,7 +429,15 @@ function ImageStudioEditor({
   const [strokeWidth, setStrokeWidth] = useState<number>(3.5);
   const [haloEnabled, setHaloEnabled] = useState<boolean>(true);
   const [redactMode, setRedactMode] = useState<RedactMode>("mosaic");
-  const [zoom, setZoom] = useState<number>(100);
+  const [zoomMode, setZoomMode] = useState<ImageZoomMode>("fit");
+  const [manualZoom, setManualZoom] = useState<number>(100);
+  const [viewportSize, setViewportSize] = useState<{
+    readonly width: number;
+    readonly height: number;
+  }>({ width: 0, height: 0 });
+  const [overflowEdges, setOverflowEdges] = useState<ViewportOverflowState>(EMPTY_OVERFLOW_STATE);
+  const [spaceHeld, setSpaceHeld] = useState<boolean>(false);
+  const [isPanning, setIsPanning] = useState<boolean>(false);
   const [exportScale, setExportScale] = useState<ExportScaleOption>(() =>
     item.scaleFactor >= 2 ? "2x" : "1x",
   );
@@ -429,6 +477,18 @@ function ImageStudioEditor({
   const fallbackImageUrlRef = useRef<string>(item.rawImageUrl || item.imageUrl);
   fallbackImageUrlRef.current = item.rawImageUrl || item.imageUrl;
   const copiedTimerRef = useRef<number | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const panSessionRef = useRef<{
+    readonly pointerId: number;
+    readonly startX: number;
+    readonly startY: number;
+    readonly startScrollLeft: number;
+    readonly startScrollTop: number;
+  } | null>(null);
+  const spaceHeldRef = useRef<boolean>(false);
+  spaceHeldRef.current = spaceHeld;
+  const isOverflowingRef = useRef<boolean>(false);
+  isOverflowingRef.current = overflowEdges.isOverflowing;
 
   const loadedImageReadyForSave = Boolean(
     loadedImageState &&
@@ -440,6 +500,21 @@ function ImageStudioEditor({
   const doc = history.present;
   const selectedNode = selectedNodeId ? (doc.nodes[selectedNodeId] ?? null) : null;
   const isFramed = doc.backdrop.preset !== "none";
+  const canvasLayout = useMemo(() => computeBackdropLayout(doc, true), [doc]);
+  const fitZoom = useMemo(
+    () =>
+      computeFitZoomPercent({
+        canvasWidth: canvasLayout.canvasWidth,
+        canvasHeight: canvasLayout.canvasHeight,
+        viewportWidth: viewportSize.width,
+        viewportHeight: viewportSize.height,
+        paddingPx: VIEWPORT_PADDING_PX,
+      }),
+    [canvasLayout.canvasWidth, canvasLayout.canvasHeight, viewportSize.width, viewportSize.height],
+  );
+  const effectiveZoom = zoomMode === "fit" ? fitZoom : manualZoom;
+  const effectiveZoomRef = useRef<number>(effectiveZoom);
+  effectiveZoomRef.current = effectiveZoom;
 
   const redactCount = useMemo(() => {
     let count = 0;
@@ -470,7 +545,12 @@ function ImageStudioEditor({
     setRunningOcr(false);
     setSaveTick(0);
     setSaving(false);
-    setZoom(100);
+    setZoomMode("fit");
+    setManualZoom(100);
+    setSpaceHeld(false);
+    setIsPanning(false);
+    panSessionRef.current = null;
+    viewportRef.current?.scrollTo({ left: 0, top: 0 });
     setExportScale(item.scaleFactor >= 2 ? "2x" : "1x");
     if (initialDocument.backdrop.preset !== "none") {
       setLastFramePreset(initialDocument.backdrop.preset);
@@ -982,6 +1062,203 @@ function ImageStudioEditor({
     ],
   );
 
+  const handleZoomIn = useCallback(() => {
+    const next = computeSteppedZoomPercent(effectiveZoomRef.current, "in");
+    setZoomMode("manual");
+    setManualZoom(next);
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    const next = computeSteppedZoomPercent(effectiveZoomRef.current, "out");
+    setZoomMode("manual");
+    setManualZoom(next);
+  }, []);
+
+  const handleZoomActual = useCallback(() => {
+    setZoomMode("manual");
+    setManualZoom(100);
+  }, []);
+
+  const handleFitToWindow = useCallback(() => {
+    setZoomMode("fit");
+    viewportRef.current?.scrollTo({ left: 0, top: 0 });
+  }, []);
+
+  const syncOverflowEdges = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const next = computeViewportOverflowEdges({
+      scrollLeft: el.scrollLeft,
+      scrollTop: el.scrollTop,
+      scrollWidth: el.scrollWidth,
+      scrollHeight: el.scrollHeight,
+      clientWidth: el.clientWidth,
+      clientHeight: el.clientHeight,
+    });
+    setOverflowEdges((prev) => (isSameOverflowState(prev, next) ? prev : next));
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      const width = el.clientWidth;
+      const height = el.clientHeight;
+      setViewportSize((prev) =>
+        prev.width === width && prev.height === height ? prev : { width, height },
+      );
+      syncOverflowEdges();
+    };
+
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [syncOverflowEdges]);
+
+  useLayoutEffect(() => {
+    syncOverflowEdges();
+  }, [
+    syncOverflowEdges,
+    effectiveZoom,
+    canvasLayout.canvasWidth,
+    canvasLayout.canvasHeight,
+    loadedImage,
+    viewportSize.width,
+    viewportSize.height,
+  ]);
+
+  useEffect(() => {
+    if (!overflowEdges.isOverflowing) {
+      setSpaceHeld(false);
+      if (panSessionRef.current) {
+        panSessionRef.current = null;
+        setIsPanning(false);
+      }
+    }
+  }, [overflowEdges.isOverflowing]);
+
+  // Hold Space (when canvas overflows) to drag-pan without interfering with text inputs or annotation tools
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== "Space" && event.key !== " ") return;
+      if (!isOverflowingRef.current) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (
+        isEditableElement(event.target) ||
+        isInsideMenuOrDialog(event.target) ||
+        hasOpenMenuOrDialog()
+      ) {
+        return;
+      }
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.matches(":focus-visible") &&
+        event.target.closest("button, a, [role='button'], [role='radio']")
+      ) {
+        return;
+      }
+      event.preventDefault();
+      if (!event.repeat) {
+        setSpaceHeld(true);
+      }
+    };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code !== "Space" && event.key !== " ") return;
+      if (spaceHeldRef.current) {
+        setSpaceHeld(false);
+      }
+    };
+
+    const onBlur = () => {
+      setSpaceHeld(false);
+      panSessionRef.current = null;
+      setIsPanning(false);
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
+
+  const handleViewportPointerDownCapture = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!isOverflowingRef.current) return;
+      const isMiddleButton = event.button === 1;
+      const isSpaceDrag = event.button === 0 && spaceHeldRef.current;
+      if (!isMiddleButton && !isSpaceDrag) return;
+      const el = viewportRef.current;
+      if (!el) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      panSessionRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        startScrollLeft: el.scrollLeft,
+        startScrollTop: el.scrollTop,
+      };
+      try {
+        el.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore synthetic pointer events without an active pointer ID
+      }
+      setIsPanning(true);
+    },
+    [],
+  );
+
+  const handleViewportPointerMoveCapture = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const session = panSessionRef.current;
+      if (!session || session.pointerId !== event.pointerId) return;
+      const el = viewportRef.current;
+      if (!el) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      el.scrollLeft = session.startScrollLeft - (event.clientX - session.startX);
+      el.scrollTop = session.startScrollTop - (event.clientY - session.startY);
+      syncOverflowEdges();
+    },
+    [syncOverflowEdges],
+  );
+
+  const endViewportPan = useCallback((pointerId?: number) => {
+    const session = panSessionRef.current;
+    if (!session) return;
+    if (pointerId !== undefined && session.pointerId !== pointerId) return;
+    panSessionRef.current = null;
+    setIsPanning(false);
+    const el = viewportRef.current;
+    if (el && el.hasPointerCapture(session.pointerId)) {
+      try {
+        el.releasePointerCapture(session.pointerId);
+      } catch {
+        // Ignore if pointer capture already ended
+      }
+    }
+  }, []);
+
+  const handleViewportPointerUpCapture = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!panSessionRef.current || panSessionRef.current.pointerId !== event.pointerId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      endViewportPan(event.pointerId);
+    },
+    [endViewportPan],
+  );
+
   // Studio keyboard shortcuts (bound on document so Esc resolves before App window listener)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1040,17 +1317,22 @@ function ImageStudioEditor({
         }
         if (key === "=" || key === "+") {
           event.preventDefault();
-          setZoom((z) => Math.min(200, z + 25));
+          handleZoomIn();
           return;
         }
         if (key === "-") {
           event.preventDefault();
-          setZoom((z) => Math.max(25, z - 25));
+          handleZoomOut();
           return;
         }
         if (key === "0") {
           event.preventDefault();
-          setZoom(100);
+          handleZoomActual();
+          return;
+        }
+        if (key === "9") {
+          event.preventDefault();
+          handleFitToWindow();
           return;
         }
         return;
@@ -1141,6 +1423,7 @@ function ImageStudioEditor({
     framePickerOpen,
     handleCopyImage,
     handleCopyMarkdownPath,
+    handleFitToWindow,
     handlePinCurrent,
     handleRedo,
     handleRunAutoRedact,
@@ -1150,6 +1433,9 @@ function ImageStudioEditor({
     handleSelectTool,
     handleToggleFrame,
     handleUndo,
+    handleZoomActual,
+    handleZoomIn,
+    handleZoomOut,
     onOpenCommandPalette,
     selectedNodeId,
     strokeWidth,
@@ -1157,13 +1443,12 @@ function ImageStudioEditor({
 
   // Derived display dimensions for Bottom Status Rail
   const outputDimensions = useMemo(() => {
-    const layout = computeBackdropLayout(doc, true);
     const scale = resolveExportScale(doc, { scale: exportScale, includeBackdrop: true });
-    const width = Math.max(1, Math.round(layout.canvasWidth * scale));
-    const height = Math.max(1, Math.round(layout.canvasHeight * scale));
+    const width = Math.max(1, Math.round(canvasLayout.canvasWidth * scale));
+    const height = Math.max(1, Math.round(canvasLayout.canvasHeight * scale));
     const scaleLabel = exportScale === "ai-1568" ? "AI" : `${Number(scale.toFixed(1))}x`;
     return { width, height, scaleLabel };
-  }, [doc, exportScale]);
+  }, [canvasLayout.canvasHeight, canvasLayout.canvasWidth, doc, exportScale]);
 
   const effectiveInk = selectedNode ? selectedNode.ink : activeInk;
   const effectiveStrokeWidth = selectedNode ? selectedNode.strokeWidth : strokeWidth;
@@ -1756,71 +2041,184 @@ function ImageStudioEditor({
         </nav>
 
         {/* Full-Height Unobstructed Dot-Grid Canvas Viewport */}
-        <div
-          className="relative flex min-h-0 min-w-0 flex-1 overflow-auto p-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          style={{
-            backgroundImage: "radial-gradient(var(--dot-grid) 1px, transparent 1px)",
-            backgroundSize: "16px 16px",
-          }}
-        >
-          {loadedImage ? (
-            <div className="m-auto shrink-0">
-              <AnnotationCanvas
-                image={loadedImage}
-                document={doc}
-                activeTool={activeTool}
-                activeInk={activeInk}
-                strokeWidth={strokeWidth}
-                haloEnabled={haloEnabled}
-                redactMode={redactMode}
-                zoom={zoom}
-                selectedNodeId={selectedNodeId}
-                privacyCandidates={privacyCandidates}
-                onSelectNode={setSelectedNodeId}
-                onCommitDocument={commitDocument}
-                onDismissCandidate={handleDismissCandidate}
-                onApplyCandidate={handleApplyCandidate}
-              />
+        <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
+          <div
+            ref={viewportRef}
+            onScroll={syncOverflowEdges}
+            onPointerDownCapture={handleViewportPointerDownCapture}
+            onPointerMoveCapture={handleViewportPointerMoveCapture}
+            onPointerUpCapture={handleViewportPointerUpCapture}
+            onPointerCancelCapture={handleViewportPointerUpCapture}
+            onLostPointerCapture={() => endViewportPan()}
+            className={cn(
+              "relative flex min-h-0 min-w-0 flex-1 overflow-auto p-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+              isPanning
+                ? "cursor-grabbing select-none [&_*]:!cursor-grabbing"
+                : spaceHeld && overflowEdges.isOverflowing
+                  ? "cursor-grab [&_*]:!cursor-grab"
+                  : null,
+            )}
+            style={{
+              backgroundImage: "radial-gradient(var(--dot-grid) 1px, transparent 1px)",
+              backgroundSize: "16px 16px",
+            }}
+          >
+            {loadedImage ? (
+              <div className="m-auto shrink-0">
+                <AnnotationCanvas
+                  image={loadedImage}
+                  document={doc}
+                  activeTool={activeTool}
+                  activeInk={activeInk}
+                  strokeWidth={strokeWidth}
+                  haloEnabled={haloEnabled}
+                  redactMode={redactMode}
+                  zoom={effectiveZoom}
+                  selectedNodeId={selectedNodeId}
+                  privacyCandidates={privacyCandidates}
+                  onSelectNode={setSelectedNodeId}
+                  onCommitDocument={commitDocument}
+                  onDismissCandidate={handleDismissCandidate}
+                  onApplyCandidate={handleApplyCandidate}
+                />
+              </div>
+            ) : (
+              <div className="m-auto flex items-center gap-2 rounded-lg border bg-card px-3 py-2 text-xs text-muted-foreground shadow-[var(--shadow-card)]">
+                <Loader2Icon className="size-3.5 animate-spin" />
+                <span>正在载入高清画布…</span>
+              </div>
+            )}
+          </div>
+
+          {/* Non-blocking directional overflow cues when zoomed past viewport bounds */}
+          {overflowEdges.canScrollLeft ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 left-0 z-10 flex w-7 items-center justify-start bg-gradient-to-r from-foreground/[0.08] via-foreground/[0.025] to-transparent pl-1 dark:from-black/45 dark:via-black/15"
+            >
+              <span className="inline-flex size-5 items-center justify-center rounded-full border border-border/60 bg-background/80 text-muted-foreground shadow-xs backdrop-blur-[2px]">
+                <ChevronLeftIcon className="size-3" />
+              </span>
             </div>
-          ) : (
-            <div className="m-auto flex items-center gap-2 rounded-lg border bg-card px-3 py-2 text-xs text-muted-foreground shadow-[var(--shadow-card)]">
-              <Loader2Icon className="size-3.5 animate-spin" />
-              <span>正在载入高清画布…</span>
+          ) : null}
+          {overflowEdges.canScrollRight ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-end bg-gradient-to-l from-foreground/[0.08] via-foreground/[0.025] to-transparent pr-1 dark:from-black/45 dark:via-black/15"
+            >
+              <span className="inline-flex size-5 items-center justify-center rounded-full border border-border/60 bg-background/80 text-muted-foreground shadow-xs backdrop-blur-[2px]">
+                <ChevronRightIcon className="size-3" />
+              </span>
             </div>
-          )}
+          ) : null}
+          {overflowEdges.canScrollTop ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-6 items-start justify-center bg-gradient-to-b from-foreground/[0.08] via-foreground/[0.025] to-transparent pt-1 dark:from-black/45 dark:via-black/15"
+            >
+              <span className="inline-flex size-4.5 items-center justify-center rounded-full border border-border/60 bg-background/80 text-muted-foreground shadow-xs backdrop-blur-[2px]">
+                <ChevronUpIcon className="size-3" />
+              </span>
+            </div>
+          ) : null}
+          {overflowEdges.canScrollBottom ? (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex h-6 items-end justify-center bg-gradient-to-t from-foreground/[0.08] via-foreground/[0.025] to-transparent pb-1 dark:from-black/45 dark:via-black/15"
+            >
+              <span className="inline-flex size-4.5 items-center justify-center rounded-full border border-border/60 bg-background/80 text-muted-foreground shadow-xs backdrop-blur-[2px]">
+                <ChevronDownIcon className="size-3" />
+              </span>
+            </div>
+          ) : null}
         </div>
       </div>
 
       {/* 36px Bottom Status Rail */}
       <footer className="flex h-9 shrink-0 items-center justify-between gap-2 border-t bg-card px-3">
-        {/* Left: Zoom + Tabular Dimensions */}
+        {/* Left: Zoom + Fit + Pan Hint + Tabular Dimensions */}
         <div className="flex min-w-0 items-center gap-2">
           <div className="inline-flex h-6 shrink-0 items-center rounded-md border bg-background px-0.5 whitespace-nowrap">
             <button
               type="button"
               aria-label="缩小画布"
-              onClick={() => setZoom((z) => Math.max(25, z - 25))}
-              className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
+              disabled={effectiveZoom <= 25}
+              onClick={handleZoomOut}
+              className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
             >
               <MinusIcon className="size-3" />
             </button>
-            <button
-              type="button"
-              aria-label="重置缩放到 100%"
-              onClick={() => setZoom(100)}
-              className="px-1.5 font-mono text-[11px] font-medium text-foreground tabular-nums hover:text-muted-foreground"
-            >
-              {zoom}%
-            </button>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label="实际大小 100% (⌘0)"
+                    onClick={handleZoomActual}
+                    className="px-1.5 font-mono text-[11px] font-medium text-foreground tabular-nums hover:text-muted-foreground"
+                  >
+                    {effectiveZoom}%
+                  </button>
+                }
+              />
+              <TooltipContent>
+                <span>实际大小 100%</span>
+                <Kbd>⌘0</Kbd>
+              </TooltipContent>
+            </Tooltip>
             <button
               type="button"
               aria-label="放大画布"
-              onClick={() => setZoom((z) => Math.min(200, z + 25))}
-              className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
+              disabled={effectiveZoom >= 200}
+              onClick={handleZoomIn}
+              className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
             >
               <PlusIcon className="size-3" />
             </button>
           </div>
+
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-pressed={zoomMode === "fit"}
+                  aria-label="适配窗口 (⌘9)"
+                  onClick={handleFitToWindow}
+                  className={cn(
+                    "inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    zoomMode === "fit"
+                      ? "border-border bg-secondary text-foreground shadow-[var(--shadow-btn-secondary)]"
+                      : "border-transparent text-muted-foreground hover:border-border/60 hover:bg-muted hover:text-foreground",
+                  )}
+                >
+                  <Maximize2Icon className="size-3 shrink-0" />
+                  <span>适配</span>
+                </button>
+              }
+            />
+            <TooltipContent>
+              <span>
+                {zoomMode === "fit" ? `已适配窗口 (${fitZoom}%)` : "适配当前窗口完整显示"}
+              </span>
+              <Kbd>⌘9</Kbd>
+            </TooltipContent>
+          </Tooltip>
+
+          {overflowEdges.isOverflowing ? (
+            <span
+              className={cn(
+                "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md border px-1.5 text-[10px] whitespace-nowrap transition-colors",
+                isPanning || spaceHeld
+                  ? "border-border bg-secondary text-foreground"
+                  : "border-border/70 bg-muted/60 text-muted-foreground",
+              )}
+              title="可直接使用触控板或滚轮滚动，或按住空格键 / 鼠标中键拖移画布"
+            >
+              <HandIcon className="size-3 shrink-0" />
+              <span>{isPanning ? "拖移画布中" : "可滚动 · 空格拖移"}</span>
+            </span>
+          ) : null}
 
           <Separator orientation="vertical" className="h-4 shrink-0" />
 
