@@ -131,6 +131,7 @@ export class RecordingHudWindow {
   private hasPersistentBanner = false;
   private pendingState: RecordingStateSnapshot | null = null;
   private pendingToast: RecordingToastPayload | null = null;
+  private pendingToastExpiresAtMs = 0;
 
   showForArranging(snapshot: RecordingStateSnapshot, displayWorkArea: Rect): void {
     this.mode = "arranging";
@@ -337,8 +338,10 @@ export class RecordingHudWindow {
   }
 
   pushToast(toast: RecordingToastPayload): void {
-    this.pendingToast = toast;
     const durationMs = toast.durationMs ?? 3_200;
+    const safeDuration = Math.max(1_000, Math.min(10_000, Math.round(durationMs))) + 300;
+    this.pendingToast = toast;
+    this.pendingToastExpiresAtMs = Date.now() + safeDuration;
     if (this.mode === "hidden" || this.mode === "toast-only") {
       const workAreas = getAllDisplayWorkAreas();
       const targetWorkArea = workAreas[0] ?? { x: 0, y: 0, width: 1440, height: 900 };
@@ -352,11 +355,10 @@ export class RecordingHudWindow {
         clearTimeout(this.activeToastTimer);
         this.activeToastTimer = null;
       }
-      const safeDuration = Math.max(1_000, Math.min(10_000, Math.round(durationMs))) + 300;
       this.activeToastTimer = setTimeout(() => {
         this.activeToastTimer = null;
         if (this.mode === "toast-only") {
-          this.hide();
+          this.forceHide();
         }
       }, safeDuration);
     } else if (this.window && !this.window.isDestroyed()) {
@@ -367,12 +369,37 @@ export class RecordingHudWindow {
     }
   }
 
+  /**
+   * Replays an unexpired pending toast once the HUD renderer subscribes (via `recording:get-state`)
+   * so cold-start `did-finish-load` racing ahead of React's `useEffect` never drops a notification.
+   */
+  flushPendingToast(sender?: Electron.WebContents): void {
+    if (!this.pendingToast || Date.now() > this.pendingToastExpiresAtMs) {
+      this.pendingToast = null;
+      this.pendingToastExpiresAtMs = 0;
+      return;
+    }
+    if (!this.window || this.window.isDestroyed()) return;
+    if (sender && sender !== this.window.webContents) return;
+    this.window.webContents.send(IPC_CHANNELS.recordingToast, this.pendingToast);
+  }
+
   hide(): void {
+    // Preserve an active standalone toast pill when async recording teardown calls hideHud()
+    // right after emitToast() displayed a topology/failure alert.
+    if (this.mode === "toast-only" && this.activeToastTimer !== null) {
+      return;
+    }
+    this.forceHide();
+  }
+
+  private forceHide(): void {
     this.mode = "hidden";
     this.userDragged = false;
     this.dragAnchor = null;
     this.clearToastExpansion();
     this.pendingToast = null;
+    this.pendingToastExpiresAtMs = 0;
     if (this.window && !this.window.isDestroyed()) {
       this.window.hide();
     }

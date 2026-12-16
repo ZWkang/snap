@@ -786,8 +786,13 @@ async function resolveComparableFilePath(filePath: string): Promise<string> {
 }
 
 type ExportedInvalidationState =
-  | { readonly invalidated: false }
-  | { readonly invalidated: true; readonly preservedName: string | null };
+  | { readonly status: "none" }
+  | { readonly status: "unreadable" }
+  | {
+      readonly status: "invalidated";
+      readonly preservedName: string | null;
+      readonly preservedMode: "preserve" | "pin" | null;
+    };
 
 async function readExportedInvalidationState(itemDir: string): Promise<ExportedInvalidationState> {
   let raw: string;
@@ -799,19 +804,26 @@ async function readExportedInvalidationState(itemDir: string): Promise<ExportedI
         ? (error as { code?: unknown }).code
         : undefined;
     if (code === "ENOENT") {
-      return { invalidated: false };
+      return { status: "none" };
     }
-    // Fail closed on non-ENOENT read errors (e.g. EBUSY/EPERM) so stale exports are never exposed.
-    return { invalidated: true, preservedName: null };
+    // Distinguish transient read errors (EBUSY/EMFILE/EACCES) from permanent invalidation so
+    // reads fail closed without permanently mutating index.json on a transient lock.
+    return { status: "unreadable" };
   }
   const trimmed = raw.trim();
   if (trimmed.startsWith("preserve:")) {
     const candidate = trimmed.slice("preserve:".length).trim();
     if (SAFE_EXPORTED_FILENAME_PATTERN.test(candidate)) {
-      return { invalidated: true, preservedName: candidate };
+      return { status: "invalidated", preservedName: candidate, preservedMode: "preserve" };
     }
   }
-  return { invalidated: true, preservedName: null };
+  if (trimmed.startsWith("pin:")) {
+    const candidate = trimmed.slice("pin:".length).trim();
+    if (SAFE_EXPORTED_FILENAME_PATTERN.test(candidate)) {
+      return { status: "invalidated", preservedName: candidate, preservedMode: "pin" };
+    }
+  }
+  return { status: "invalidated", preservedName: null, preservedMode: null };
 }
 
 async function moveOrCopyFile(
@@ -995,7 +1007,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
           }
           let exportedName: string | null = null;
           const invalidation = await readExportedInvalidationState(itemDir);
-          if (!invalidation.invalidated) {
+          if (invalidation.status === "none") {
             for (const candidate of ["exported.gif", "exported.mp4"]) {
               if (await pathExists(join(itemDir, candidate))) {
                 exportedName = candidate;
@@ -1003,6 +1015,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
               }
             }
           } else if (
+            invalidation.status === "invalidated" &&
             invalidation.preservedName &&
             (await pathExists(join(itemDir, invalidation.preservedName)))
           ) {
@@ -1141,12 +1154,17 @@ export class CaptureLibraryStore implements MediaFileResolver {
             const requiredFile = isVideoAsset(mediaKind) ? "raw.mp4" : "rendered.png";
             const exists =
               (await pathExists(itemDir)) && (await pathExists(join(itemDir, requiredFile)));
-            const invalidation = exists
-              ? await readExportedInvalidationState(itemDir)
-              : ({ invalidated: false } as const);
-            let resolvedExportedName = invalidation.invalidated
-              ? (invalidation.preservedName ?? undefined)
-              : exportedVariants.get(item.id);
+            const videoAsset = isVideoAsset(mediaKind);
+            const invalidation: ExportedInvalidationState =
+              exists && videoAsset
+                ? await readExportedInvalidationState(itemDir)
+                : { status: "none" };
+            let resolvedExportedName =
+              invalidation.status === "none"
+                ? exportedVariants.get(item.id)
+                : invalidation.status === "invalidated"
+                  ? (invalidation.preservedName ?? undefined)
+                  : undefined;
             if (
               exists &&
               resolvedExportedName &&
@@ -1156,7 +1174,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
             }
             if (
               exists &&
-              !invalidation.invalidated &&
+              invalidation.status === "none" &&
               mediaKind === "gif" &&
               !resolvedExportedName &&
               (await pathExists(join(itemDir, "exported.gif")))
@@ -1165,11 +1183,12 @@ export class CaptureLibraryStore implements MediaFileResolver {
             }
             const preservedTargetActive =
               exists &&
-              invalidation.invalidated &&
+              invalidation.status === "invalidated" &&
               Boolean(invalidation.preservedName) &&
               resolvedExportedName === invalidation.preservedName;
             const demoteMissingGif =
               exists &&
+              invalidation.status !== "unreadable" &&
               !preservedTargetActive &&
               mediaKind === "gif" &&
               !(
@@ -1204,22 +1223,29 @@ export class CaptureLibraryStore implements MediaFileResolver {
             }
             let baseItem = item;
             let forceReapplyUrls = false;
-            if (preservedTargetActive && resolvedExportedName) {
+            if (invalidation.status === "unreadable") {
+              // Transient EBUSY/EMFILE reading .exported-invalidated: fail closed at resolution
+              // time without permanently rewriting index.json or demoting mediaKind.
+            } else if (preservedTargetActive && resolvedExportedName) {
               const preservedMediaKind = resolvedExportedName.toLowerCase().endsWith(".gif")
                 ? ("gif" as const)
                 : ("video" as const);
+              const preservedSavedPath = join(itemDir, resolvedExportedName);
+              const needsSavedPathOverwrite =
+                invalidation.status === "invalidated" && invalidation.preservedMode === "preserve";
               const indexOutOfSync =
                 baseItem.mediaKind !== preservedMediaKind ||
-                exportedVariants.get(item.id) !== resolvedExportedName;
+                exportedVariants.get(item.id) !== resolvedExportedName ||
+                (needsSavedPathOverwrite && baseItem.savedPath !== preservedSavedPath);
               if (indexOutOfSync) {
                 baseItem = {
                   ...baseItem,
                   mediaKind: preservedMediaKind,
-                  savedPath: join(itemDir, resolvedExportedName),
+                  ...(needsSavedPathOverwrite ? { savedPath: preservedSavedPath } : {}),
                 };
                 forceReapplyUrls = true;
               }
-            } else if (invalidation.invalidated) {
+            } else if (invalidation.status === "invalidated") {
               // Stale index.json survived ENOSPC while .exported-invalidated was persisted:
               // clear any stale savedPath and demote gif -> video so old exports are never exposed.
               const nextMediaKind =
@@ -1779,10 +1805,17 @@ export class CaptureLibraryStore implements MediaFileResolver {
         sourcePath === targetPath ||
         (await resolveComparableFilePath(sourcePath)) ===
           (await resolveComparableFilePath(targetPath));
-      const targetExistedBefore = !isSameTarget && (await pathExists(targetPath));
 
-      await moveOrCopyFile(sourcePath, targetPath, options.moveSource ?? false);
-      const fileStats = await stat(targetPath);
+      // Stage into a sibling temp file BEFORE persistIndex() so an ENOSPC index failure can
+      // never overwrite an existing exported.* file of the same or other format on disk.
+      const stagedPath = isSameTarget
+        ? targetPath
+        : join(itemDir, `.${fileName}.${randomUUID()}.tmp`);
+      if (!isSameTarget) {
+        await moveOrCopyFile(sourcePath, stagedPath, options.moveSource ?? false);
+      }
+
+      const fileStats = await stat(stagedPath);
       const byteSize = fileStats.size;
 
       const prevExported = this.exportedVariants.get(itemId);
@@ -1800,26 +1833,41 @@ export class CaptureLibraryStore implements MediaFileResolver {
         fileName,
       );
 
-      this.items.set(itemId, updated);
-      try {
-        await this.persistIndex();
-      } catch (persistError) {
+      const rollbackMemory = (): void => {
         this.items.set(itemId, existing);
         if (prevExported !== undefined) {
           this.exportedVariants.set(itemId, prevExported);
         } else {
           this.exportedVariants.delete(itemId);
         }
-        if (!isSameTarget && !targetExistedBefore) {
-          await rm(targetPath, { force: true }).catch(() => undefined);
+      };
+
+      this.items.set(itemId, updated);
+      try {
+        await this.persistIndex();
+      } catch (persistError) {
+        rollbackMemory();
+        if (!isSameTarget) {
+          await rm(stagedPath, { force: true }).catch(() => undefined);
         }
         throw persistError;
       }
 
-      // Only clean up stale sibling exported.* variants AFTER index.json commit succeeds so a
-      // failed cross-format export (e.g. ENOSPC on copy-GIF) can never destroy a user's earlier
-      // saved exported.mp4. If a locked stale sibling still remains on disk (EBUSY), pin this
-      // committed variant via `preserve:<fileName>` so index rebuilds never rediscover the stale file.
+      if (!isSameTarget) {
+        try {
+          await rename(stagedPath, targetPath);
+        } catch (renameError) {
+          await rm(stagedPath, { force: true }).catch(() => undefined);
+          rollbackMemory();
+          await this.persistIndex().catch(() => undefined);
+          throw renameError;
+        }
+      }
+
+      // Clean up stale sibling exported.* variants AFTER commit succeeds. If a locked stale
+      // sibling remains on disk (EBUSY), strictly write `pin:<fileName>` to .exported-invalidated;
+      // otherwise strictly delete any prior .exported-invalidated marker. Never swallow marker
+      // write/remove errors, or a stale `preserve:<old>` marker could resurrect an unredacted file!
       let anyStaleSiblingRemains = false;
       for (const sibling of ["exported.mp4", "exported.gif"]) {
         if (sibling !== fileName) {
@@ -1830,16 +1878,25 @@ export class CaptureLibraryStore implements MediaFileResolver {
           }
         }
       }
-      if (anyStaleSiblingRemains) {
-        await writeFile(
-          join(itemDir, EXPORTED_INVALIDATED_MARKER),
-          `preserve:${fileName}`,
-          "utf8",
-        ).catch(() => undefined);
-      } else {
-        await rm(join(itemDir, EXPORTED_INVALIDATED_MARKER), { force: true }).catch(
-          () => undefined,
-        );
+      const markerPath = join(itemDir, EXPORTED_INVALIDATED_MARKER);
+      try {
+        if (anyStaleSiblingRemains) {
+          await writeFileAtomic(markerPath, `pin:${fileName}`);
+        } else {
+          await rm(markerPath).catch((rmErr: unknown) => {
+            const code =
+              typeof rmErr === "object" && rmErr !== null && "code" in rmErr
+                ? (rmErr as { code?: unknown }).code
+                : undefined;
+            if (code !== "ENOENT") {
+              throw rmErr;
+            }
+          });
+        }
+      } catch (markerError) {
+        rollbackMemory();
+        await this.persistIndex().catch(() => undefined);
+        throw markerError;
       }
       return {
         item: updated,
@@ -2107,11 +2164,23 @@ export class CaptureLibraryStore implements MediaFileResolver {
     if (mediaKind === "image") {
       return join(this.getItemDir(itemId), "rendered.png");
     }
+    const itemDir = this.getItemDir(itemId);
+    const invalidation = await readExportedInvalidationState(itemDir);
+    if (invalidation.status === "unreadable") {
+      return null;
+    }
+    if (
+      invalidation.status === "invalidated" &&
+      invalidation.preservedName?.toLowerCase().endsWith(".gif")
+    ) {
+      const preservedGifPath = join(itemDir, invalidation.preservedName);
+      return (await pathExists(preservedGifPath)) ? preservedGifPath : null;
+    }
     if (mediaKind === "gif") {
       const exported = await this.resolveExportedFilePath(itemId);
       return exported && exported.toLowerCase().endsWith(".gif") ? exported : null;
     }
-    return join(this.getItemDir(itemId), "raw.mp4");
+    return join(itemDir, "raw.mp4");
   }
 
   getExportedTargetPath(itemId: string, extension: ".mp4" | ".gif"): string | null {
@@ -2146,7 +2215,10 @@ export class CaptureLibraryStore implements MediaFileResolver {
   private async resolveExportedFilePath(itemId: string): Promise<string | null> {
     const itemDir = this.getItemDir(itemId);
     const invalidation = await readExportedInvalidationState(itemDir);
-    if (invalidation.invalidated) {
+    if (invalidation.status === "unreadable") {
+      return null;
+    }
+    if (invalidation.status === "invalidated") {
       if (invalidation.preservedName) {
         const preservedPath = join(itemDir, invalidation.preservedName);
         if (await pathExists(preservedPath)) {

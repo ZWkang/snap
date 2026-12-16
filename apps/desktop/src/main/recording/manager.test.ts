@@ -3668,10 +3668,154 @@ describe("RecordingManager full lifecycle & guards", () => {
         );
         assert.equal(manager.getStateSnapshot().phase, "selecting");
         await manager.cancelSelection();
+
+        // Round-8 P2-4: Late cancelled retake A while recording is idle (e.g. screenshot capture B
+        // owns overlay) MUST NOT call hideOverlay() when listWindows finally resolves
+        listCallIdx = 0;
+        let hideCountAfterCancel = 0;
+        const origHideOverlay = hostCtx.host.hideOverlay;
+        hostCtx.host.hideOverlay = () => {
+          hideCountAfterCancel += 1;
+          origHideOverlay();
+        };
+        try {
+          const retakeStillP = manager.retakeLastTarget();
+          await new Promise((r) => setTimeout(r, 10));
+          await manager.cancelSelection();
+          hideCountAfterCancel = 0;
+          hostCtx.overlayVisible = true; // Simulate screenshot capture B now owning the overlay
+          releaseRetakeListWin();
+          const retakeStillRes = await retakeStillP;
+          assert.equal(retakeStillRes.ok, false);
+          assert.equal(hideCountAfterCancel, 0);
+          assert.equal(hostCtx.overlayVisible, true);
+        } finally {
+          hostCtx.host.hideOverlay = origHideOverlay;
+          hostCtx.overlayVisible = false;
+        }
       } finally {
         prefs.update({ countdownSeconds: 0 });
         hostCtx.host.listWindows = origListWin;
         hostCtx.host.showMotionOverlay = origShowMotion2;
+      }
+
+      // 23) Round-8 P1-1, P1-2, P1-3a/b:
+      // - Same-format recordExportedVariant ENOSPC preserves existing exported.mp4 bytes untouched
+      // - Double ENOSPC after self-Save-As exported.mp4 clears stale external savedPath on restart
+      // - Transient unreadable preserve:exported.gif does NOT permanently demote GIF or rewrite index
+      // - Marker update/removal failure in recordExportedVariant throws instead of silent ok:true
+      const r8Dir = join(workDir, "round8-storage");
+      const r8Store = new CaptureLibraryStore({
+        baseDir: r8Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await r8Store.init();
+      const r8Raw = join(workDir, "r8-raw.mp4");
+      const r8ExtOld = join(workDir, "r8-old-external.mp4");
+      const r8NewCopy = join(workDir, "r8-new-copy.mp4");
+      const r8GifFile = join(workDir, "r8-new.gif");
+      await writeFile(r8Raw, Buffer.from("R8-RAW"));
+      await writeFile(r8ExtOld, Buffer.from("R8-OLD-EXTERNAL"));
+      await writeFile(r8NewCopy, Buffer.from("R8-NEW-COPY-BYTES"));
+      await writeFile(r8GifFile, Buffer.from("GIF89a-R8"));
+      const r8Item = await r8Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: r8Raw,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      // Commit external MP4 first
+      await r8Store.recordExportedVariant(r8Item.id, r8ExtOld, {
+        mediaKind: "video",
+        savedPath: r8ExtOld,
+        moveSource: false,
+      });
+      const r8Mp4Path = r8Store.getExportedTargetPath(r8Item.id, ".mp4")!;
+      assert.equal(await readFile(r8Mp4Path, "utf8"), "R8-OLD-EXTERNAL");
+
+      // P1-3b: Same-format copy failing persistIndex(ENOSPC) MUST NOT overwrite existing exported.mp4
+      const r8Internal = r8Store as unknown as { persistIndex: () => Promise<void> };
+      const origR8Persist = r8Internal.persistIndex.bind(r8Store);
+      r8Internal.persistIndex = async () => {
+        throw new Error("ENOSPC");
+      };
+      try {
+        await assert.rejects(
+          r8Store.recordExportedVariant(r8Item.id, r8NewCopy, {
+            mediaKind: "video",
+            moveSource: false,
+          }),
+          /ENOSPC/,
+        );
+      } finally {
+        r8Internal.persistIndex = origR8Persist;
+      }
+      assert.equal(await readFile(r8Mp4Path, "utf8"), "R8-OLD-EXTERNAL");
+
+      // P1-3a: Self-Save-As directly over exported.mp4 with double ENOSPC clears stale external savedPath on restart
+      await writeFile(r8Mp4Path, Buffer.from("R8-SELF-SAVED-REDACTED"));
+      r8Internal.persistIndex = async () => {
+        throw new Error("ENOSPC");
+      };
+      try {
+        await r8Store.invalidateExportedVariant(r8Item.id, { preservePaths: [r8Mp4Path] });
+      } finally {
+        r8Internal.persistIndex = origR8Persist;
+      }
+      const r8Restarted = new CaptureLibraryStore({
+        baseDir: r8Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await r8Restarted.init();
+      assert.equal(r8Restarted.getItem(r8Item.id)?.savedPath, r8Mp4Path);
+
+      // P1-2: Transient unreadable preserve:exported.gif during init() fails closed without permanently
+      // demoting mediaKind or wiping index, and recovers once readable in the same process
+      const r8GifPath = r8Restarted.getExportedTargetPath(r8Item.id, ".gif")!;
+      const r8MarkerPath = join(dirname(r8GifPath), ".exported-invalidated");
+      await r8Restarted.recordExportedVariant(r8Item.id, r8GifFile, {
+        mediaKind: "gif",
+        savedPath: r8GifPath,
+        moveSource: false,
+      });
+      await writeFile(r8MarkerPath, "preserve:exported.gif", "utf8");
+      await chmod(r8MarkerPath, 0o000);
+      const r8Transient = new CaptureLibraryStore({
+        baseDir: r8Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      try {
+        await r8Transient.init();
+        assert.equal(r8Transient.getItem(r8Item.id)?.mediaKind, "gif");
+        assert.equal(await r8Transient.getPrimaryMediaFilePath(r8Item.id), null);
+        assert.equal(await r8Transient.resolveMediaFilePath(r8Item.id, "exported"), null);
+      } finally {
+        await chmod(r8MarkerPath, 0o644);
+      }
+      assert.equal(await r8Transient.getPrimaryMediaFilePath(r8Item.id), r8GifPath);
+      assert.equal(await r8Transient.resolveMediaFilePath(r8Item.id, "exported"), r8GifPath);
+
+      // P1-1: If removing/updating stale .exported-invalidated fails, recordExportedVariant MUST throw
+      await rm(r8MarkerPath, { force: true });
+      await mkdir(join(r8MarkerPath, "non-empty-lock"), { recursive: true });
+      try {
+        await assert.rejects(
+          r8Transient.recordExportedVariant(r8Item.id, r8NewCopy, {
+            mediaKind: "video",
+            moveSource: false,
+          }),
+        );
+      } finally {
+        await rm(r8MarkerPath, { recursive: true, force: true });
       }
     } finally {
       await rm(workDir, { recursive: true, force: true });

@@ -120,17 +120,6 @@ export function RecordingHudApp() {
     if (!desktop) return;
 
     let cancelled = false;
-    void desktop.recording
-      .getState()
-      .then((initial) => {
-        if (cancelled) return;
-        setSnapshot(initial);
-        setClockAnchor({ elapsedMs: initial.elapsedMs, atMs: Date.now() });
-      })
-      .catch(() => {
-        // Ignore if recording service is not initialized yet
-      });
-
     const unsubState = desktop.recording.onStateChanged((next) => {
       setSnapshot(next);
       setClockAnchor({ elapsedMs: next.elapsedMs, atMs: Date.now() });
@@ -155,6 +144,19 @@ export function RecordingHudApp() {
     const unsubToast = desktop.recording.onToast((payload) => {
       pushToast(payload);
     });
+
+    // Subscribe to toast/state IPC listeners BEFORE calling getState() so main's
+    // flushPendingToast() delivers any cold-start pending toast reliably.
+    void desktop.recording
+      .getState()
+      .then((initial) => {
+        if (cancelled) return;
+        setSnapshot(initial);
+        setClockAnchor({ elapsedMs: initial.elapsedMs, atMs: Date.now() });
+      })
+      .catch(() => {
+        // Ignore if recording service is not initialized yet
+      });
 
     const timersMap = toastTimersRef.current;
     return () => {

@@ -886,8 +886,8 @@ export function VideoStudioWorkspace({
       } finally {
         if (activeExportJobRef.current === jobId) {
           activeExportJobRef.current = null;
+          setExportJob(null);
         }
-        setExportJob(null);
       }
     },
     [item.id, onDocumentSaved],

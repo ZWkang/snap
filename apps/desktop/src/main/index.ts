@@ -341,7 +341,12 @@ const recordingHost: RecordingHost = {
   showMotionOverlay: (payloads, focusedDisplayId) =>
     overlayPool.prepareAndShow(payloads, focusedDisplayId),
   hideOverlay: () => {
-    overlayPool.hideAll();
+    if (
+      sessionState.phase === "idle" ||
+      recordingManager.getStateSnapshot().bridgedFromFrozenStill
+    ) {
+      overlayPool.hideAll();
+    }
   },
   bridgeOverlayFromScreenshot: async (
     request: BridgeFromScreenshotRequest,
@@ -1640,7 +1645,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.recordingMarkHighlight, () => recordingManager.markHighlight());
 
-  ipcMain.handle(IPC_CHANNELS.recordingGetState, () => recordingManager.getStateSnapshot());
+  ipcMain.handle(IPC_CHANNELS.recordingGetState, (event) => {
+    recordingHudWindow.flushPendingToast(event.sender);
+    return recordingManager.getStateSnapshot();
+  });
 
   ipcMain.on(IPC_CHANNELS.recordingHudMoveBy, (_event, payload: { dx: number; dy: number }) => {
     if (!isRecord(payload)) return;

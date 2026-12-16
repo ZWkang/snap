@@ -742,10 +742,15 @@ export class RecordingManager {
       this.broadcastState();
 
       try {
-        await this.presentMotionOverlay(sessionId, options.initialTarget ?? null, prefs, false);
+        const shown = await this.presentMotionOverlay(
+          sessionId,
+          options.initialTarget ?? null,
+          prefs,
+          false,
+        );
         const phase = this.currentPhase();
         if (this.disposed || phase !== "selecting" || this.state.sessionId !== sessionId) {
-          if (phase !== "selecting" && phase !== "countdown") {
+          if (shown && phase !== "selecting" && phase !== "countdown") {
             this.host.hideOverlay();
           }
           return { ok: false, error: "录屏选区已取消" };
@@ -1399,8 +1404,9 @@ export class RecordingManager {
 
     if (nextState.phase === "countdown") {
       this.broadcastState();
+      let shownCountdownOverlay = false;
       try {
-        await this.presentMotionOverlay(
+        shownCountdownOverlay = await this.presentMotionOverlay(
           nextSessionId,
           nextState.target,
           this.preferencesStore.get(),
@@ -1408,9 +1414,11 @@ export class RecordingManager {
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : "重录倒计时覆盖层准备失败";
-        this.host.hideOverlay();
-        this.dispatch({ type: "FAIL", message });
-        this.broadcastState();
+        if (this.state.sessionId === nextSessionId) {
+          this.host.hideOverlay();
+          this.dispatch({ type: "FAIL", message });
+          this.broadcastState();
+        }
         this.emitToast({ tone: "error", title: "重新录制失败", detail: message });
         return { ok: false, error: message };
       }
@@ -1421,7 +1429,11 @@ export class RecordingManager {
         current.phase !== "countdown" ||
         current.sessionId !== nextSessionId
       ) {
-        if (current.phase !== "selecting" && current.phase !== "countdown") {
+        if (
+          shownCountdownOverlay &&
+          current.phase !== "selecting" &&
+          current.phase !== "countdown"
+        ) {
           this.host.hideOverlay();
         }
         return { ok: true };
@@ -1919,10 +1931,10 @@ export class RecordingManager {
         this.broadcastState();
 
         if (prefs.countdownSeconds > 0) {
-          await this.presentMotionOverlay(sessionId, resolvedTarget, prefs, false);
+          const shown = await this.presentMotionOverlay(sessionId, resolvedTarget, prefs, false);
           const currentState = this.getStateSnapshot();
           if (currentState.sessionId !== sessionId || currentState.phase !== "selecting") {
-            if (currentState.phase !== "selecting" && currentState.phase !== "countdown") {
+            if (shown && currentState.phase !== "selecting" && currentState.phase !== "countdown") {
               this.host.hideOverlay();
             }
             return { ok: false, error: "重录已取消" };
@@ -3006,9 +3018,9 @@ export class RecordingManager {
     initialTarget: RecordingTarget | null,
     prefs: RecordingPreferences,
     bridgedFromFrozenStill: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const displays = this.host.getDisplays();
-    if (displays.length === 0) return;
+    if (displays.length === 0) return false;
 
     const cursorPoint = this.host.getCursorScreenPoint();
     const focusedDisplay =
@@ -3030,7 +3042,7 @@ export class RecordingManager {
       (livePhase !== "selecting" && livePhase !== "countdown") ||
       this.state.sessionId !== sessionId
     ) {
-      return;
+      return false;
     }
     const initialSelection = this.extractOverlayInitialSelection(initialTarget);
 
@@ -3066,6 +3078,7 @@ export class RecordingManager {
     }));
 
     await this.host.showMotionOverlay(payloads, focusedDisplay.id);
+    return true;
   }
 
   private extractOverlayInitialSelection(target: RecordingTarget | null): Rect | null {
@@ -3695,12 +3708,29 @@ export class RecordingManager {
       false,
     );
 
+    let helperExitedEarly = false;
     const stopEventPromise = new Promise<StoppedRecordEvent | null>((resolve) => {
       if (session.resolvedStop) {
         resolve(null);
         return;
       }
-      session.stopWaiters.push(resolve);
+      let settled = false;
+      const finish = (ev: StoppedRecordEvent | null): void => {
+        if (settled) return;
+        settled = true;
+        resolve(ev);
+      };
+      session.stopWaiters.push(finish);
+      // If the helper process already exited (e.g. after force kill on pause failure) without
+      // emitting a `stopped` event, wake immediately instead of hanging for the full 8s timeout.
+      void session.handle.waitForExit().then(() => {
+        queueMicrotask(() => {
+          if (!settled) {
+            helperExitedEarly = true;
+            finish(null);
+          }
+        });
+      });
     });
 
     try {
@@ -3723,7 +3753,9 @@ export class RecordingManager {
       if (this.state.phase !== "failed") {
         this.dispatch({
           type: "FAIL",
-          message: "等待录屏封装超时，可在历史库尝试恢复暂存片段",
+          message: helperExitedEarly
+            ? "录屏进程已异常结束，可在历史库尝试恢复暂存片段"
+            : "等待录屏封装超时，可在历史库尝试恢复暂存片段",
         });
         this.broadcastState();
       }
@@ -3961,13 +3993,14 @@ export class RecordingManager {
     if (this.activeSession?.sessionId === session.sessionId) {
       this.activeSession = null;
     }
+    let abortCommandFailed = false;
     try {
       await session.handle.sendCommand({ type: "abort" });
     } catch {
-      // Ignore write error if already closed
+      abortCommandFailed = true;
     }
     const exited = await this.raceWithTimeout(session.handle.waitForExit(), 1_200);
-    if (!exited) {
+    if (!exited || abortCommandFailed) {
       session.handle.kill();
     }
     this.activeStagingIds.delete(session.staging.stagingId);

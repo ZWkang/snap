@@ -1231,11 +1231,16 @@ async function readWindowsPartsMeta(partsDir: string): Promise<WindowsPartsMeta 
   ]);
   const progressMeta = progressRes.status === "ok" ? parsePartsMetaJson(progressRes.raw) : null;
   const abnormalMeta = abnormalRes.status === "ok" ? parsePartsMetaJson(abnormalRes.raw) : null;
-  // Fail closed on any non-ENOENT read error (e.g. EBUSY/EPERM on parts-abnormal.json or
-  // parts-meta.json) so recovery never misclassifies an abnormal/partial session as complete.
+  // Fail closed on any non-ENOENT read error OR corrupt/empty parts-meta.json (e.g. truncated
+  // JSON `{` or `{}` missing expectedSegmentCount >= 1) so recovery never misclassifies an
+  // abnormal/corrupt session as complete and deletes original segments.
   const hasAbnormalFile = abnormalRes.status === "ok" || abnormalRes.status === "error";
-  const progressUnreadable = progressRes.status === "error";
-  if (!progressMeta && !abnormalMeta && !hasAbnormalFile && !progressUnreadable) {
+  const progressCorruptOrUnreadable =
+    progressRes.status === "error" ||
+    (progressRes.status === "ok" &&
+      (progressMeta === null ||
+        (progressMeta.expectedSegmentCount <= 0 && !progressMeta.abnormalStop)));
+  if (!progressMeta && !abnormalMeta && !hasAbnormalFile && !progressCorruptOrUnreadable) {
     return null;
   }
   const expectedSegmentCount = Math.max(
@@ -1248,7 +1253,7 @@ async function readWindowsPartsMeta(partsDir: string): Promise<WindowsPartsMeta 
   );
   const abnormalStop = Boolean(
     hasAbnormalFile ||
-    progressUnreadable ||
+    progressCorruptOrUnreadable ||
     progressMeta?.abnormalStop ||
     abnormalMeta?.abnormalStop,
   );
@@ -2637,13 +2642,33 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           pendingResumeAbortController?.abort();
           retryUnterminatedChildren();
           if (finalizePromise) return finalizePromise;
-          return enqueueTransition(() => finalizeOutputs(false));
+          return enqueueTransition(async () => {
+            if (!retryUnterminatedChildren()) {
+              finished = true;
+              const detail = "无法终止旧坐标录屏子进程，已中止封装并保留原始分段供恢复";
+              await persistPartsMeta({ abnormalStop: true, stopErrorDetail: detail });
+              emit({ type: "error", code: "segment_kill_failed", message: detail });
+              resolveExitOnce({ code: 1, signal: null });
+              throw new Error(detail);
+            }
+            await finalizeOutputs(false);
+          });
         }
         if (command.type === "abort") {
           pendingResumeAbortController?.abort();
           retryUnterminatedChildren();
           if (finalizePromise) return finalizePromise;
-          return enqueueTransition(() => finalizeOutputs(true));
+          return enqueueTransition(async () => {
+            if (!retryUnterminatedChildren()) {
+              finished = true;
+              const detail = "无法终止旧坐标录屏子进程";
+              await persistPartsMeta({ abnormalStop: true, stopErrorDetail: detail });
+              emit({ type: "error", code: "segment_kill_failed", message: detail });
+              resolveExitOnce({ code: 1, signal: null });
+              throw new Error(detail);
+            }
+            await finalizeOutputs(true);
+          });
         }
         if (command.type === "pause") {
           pendingResumeAbortController?.abort();
@@ -2710,14 +2735,21 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         pendingResumeAbortController?.abort();
         stopTelemetryPolling();
         persistPartsMetaSync(true, "录屏进程被强制终止");
+        let activeKilled = true;
         if (activeChildEntry) {
           activeChildEntry.stoppedByUs = true;
-          tryKillChild(activeChildEntry.child);
+          activeKilled = tryKillChild(activeChildEntry.child);
           activeChildEntry = null;
         }
-        retryUnterminatedChildren();
-        // Preserve win-parts/ on force kill so crash recovery can salvage recorded segments.
-        resolveExitOnce({ code: null, signal: "SIGKILL" });
+        const allKilled = retryUnterminatedChildren() && activeKilled;
+        if (allKilled) {
+          emit({ type: "error", code: "killed", message: "录屏进程被强制终止" });
+          // Preserve win-parts/ on force kill so crash recovery can salvage recorded segments.
+          resolveExitOnce({ code: null, signal: "SIGKILL" });
+        } else {
+          emit({ type: "error", code: "kill_failed", message: "无法强制终止录屏子进程" });
+          resolveExitOnce({ code: 1, signal: null });
+        }
       },
     };
   }
@@ -3010,7 +3042,12 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           .catch(() => 0);
         let probedInfo: ProbedMediaInfo | null = null;
         try {
-          probedInfo = await this.probeMedia(file, { countPackets: true });
+          // Allow zero/N/A duration during initial probe so damaged segments still preserve
+          // their counted source `videoPackets` even if duration metadata is missing/corrupt.
+          probedInfo = await this.probeMedia(file, { countPackets: true, allowZeroDuration: true });
+          if (probedInfo.durationMs <= 0) {
+            throw new Error("无法解析有效的视频时长");
+          }
           await this.verifyMediaDecode(
             ffmpegPath,
             file,
@@ -3216,9 +3253,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                 entry.durationMs === undefined ||
                 !isDurationSignificantlyShort(segProbed.durationMs, entry.durationMs);
               const salvagePacketsOk =
+                entry.videoPackets !== undefined &&
+                entry.videoPackets > 0 &&
                 segProbed.videoPackets !== undefined &&
-                segProbed.videoPackets > 0 &&
-                (entry.videoPackets === undefined || segProbed.videoPackets >= entry.videoPackets);
+                segProbed.videoPackets >= entry.videoPackets;
               if (!salvageDurationOk || !salvagePacketsOk) {
                 throw new Error("受损分段直拷修复后帧数或时长异常缺失");
               }
@@ -3284,10 +3322,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   entry.durationMs === undefined ||
                   !isDurationSignificantlyShort(segProbed.durationMs, entry.durationMs);
                 const salvagePacketsOk =
+                  entry.videoPackets !== undefined &&
+                  entry.videoPackets > 0 &&
                   segProbed.videoPackets !== undefined &&
-                  segProbed.videoPackets > 0 &&
-                  (entry.videoPackets === undefined ||
-                    segProbed.videoPackets >= entry.videoPackets);
+                  segProbed.videoPackets >= entry.videoPackets;
                 if (!salvageDurationOk || !salvagePacketsOk) {
                   throw new Error("受损分段重编码修复后帧数或时长异常缺失");
                 }

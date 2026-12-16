@@ -3047,6 +3047,199 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         stubbornKillAttempts > attemptsBeforeHandleKill,
         "handle.kill() must retry killing previously unterminated resume child",
       );
+      const stubbornExit = await stubbornSession.waitForExit();
+      assert.equal(
+        stubbornExit.code,
+        1,
+        "handle.kill() with persistent kill failure must resolve with error code 1, not SIGKILL",
+      );
+      assert.equal(stubbornExit.signal, null);
+
+      // Round-8 P1-5: Persistent kill(false) during resume startup MUST cause stop AND abort to fail
+      // (never emit stopped / exitCode 0 while stale capture child is still alive)
+      for (const cmd of ["stop", "abort"] as const) {
+        const p5Children: Array<ReturnType<typeof createMockChild>> = [];
+        const p5Backend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: "/fake/ffmpeg.exe",
+          ffprobePath: "/fake/ffprobe.exe",
+          startupTimeoutMs: 5_000,
+          searchOptions: { isExecutable: () => true },
+          resolveCaptureGeometry: async () => ({
+            logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+            physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          }),
+          spawnProcess: (() => {
+            const mock = createMockChild();
+            const idx = p5Children.length;
+            p5Children.push(mock);
+            if (idx === 1) {
+              (mock.child as unknown as { kill: () => boolean }).kill = () => false;
+            }
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              if (idx === 0) {
+                mock.emitProgress("frame=5\nout_time_us=100000\nprogress=continue\n");
+              }
+            });
+            return mock.child;
+          }) as unknown as typeof spawn,
+        });
+        const p5Session = await p5Backend.startRecording({
+          sessionId: `stubborn-${cmd}`,
+          outputPath: join(workDir, `stubborn-${cmd}`, "raw.mp4"),
+          posterPath: join(workDir, `stubborn-${cmd}`, "poster.jpg"),
+          target: {
+            kind: "region",
+            displayId: 1,
+            localRect: { x: 0, y: 0, width: 640, height: 360 },
+            scaleFactor: 1,
+          },
+          excludeWindowIds: [],
+          fps: 30,
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+          maxWidth: 1920,
+          maxHeight: 1080,
+        });
+        const p5Events: RecordHelperEvent[] = [];
+        p5Session.onEvent((ev) => p5Events.push(ev));
+        const p5PauseP = p5Session.sendCommand({ type: "pause" });
+        await new Promise((r) => setTimeout(r, 15));
+        p5Children[0]!.emitClose(0);
+        await p5PauseP;
+        const p5ResumeP = p5Session.sendCommand({ type: "resume" });
+        await new Promise((r) => setTimeout(r, 15));
+        const p5EndP = p5Session.sendCommand({ type: cmd });
+        await assert.rejects(p5ResumeP, /已取消/);
+        await assert.rejects(p5EndP, /无法终止旧坐标录屏子进程/);
+        assert.equal(
+          p5Events.some((e) => e.type === "stopped"),
+          false,
+          `${cmd} must NOT emit stopped when stale child survived kill()`,
+        );
+        const p5Exit = await p5Session.waitForExit();
+        assert.equal(p5Exit.code, 1);
+      }
+
+      // 13) Round-8 P1-4: Damaged segment with N/A duration + 180 packets salvaged to 179 packets,
+      // OR damaged segment with missing source packets, MUST be rejected!
+      for (const variant of ["na-duration-180", "missing-src-packets"] as const) {
+        const dDir = join(workDir, `r8-dmg-${variant}`);
+        const dParts = join(dDir, WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(dParts, { recursive: true });
+        await writeFile(join(dParts, "part-000.mp4"), Buffer.alloc(1024, 0x33));
+        const dBackend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: "/fake/ffmpeg.exe",
+          ffprobePath: "/fake/ffprobe.exe",
+          searchOptions: { isExecutable: () => true },
+          execCommand: async (binary, args) => {
+            if (binary === "/fake/ffprobe.exe") {
+              const target = args.at(-1) ?? "";
+              const isSource = target.endsWith("part-000.mp4");
+              return {
+                stdout: JSON.stringify({
+                  format: {
+                    duration: isSource && variant === "na-duration-180" ? "N/A" : "6.0",
+                    size: "1024",
+                  },
+                  streams: [
+                    {
+                      codec_type: "video",
+                      codec_name: "h264",
+                      width: 640,
+                      height: 360,
+                      avg_frame_rate: "30/1",
+                      ...(isSource && variant === "missing-src-packets"
+                        ? {}
+                        : { nb_read_packets: isSource ? "180" : "179" }),
+                    },
+                  ],
+                }),
+                stderr: "",
+                exitCode: 0,
+              };
+            }
+            if (args.includes("-f") && args.includes("null")) {
+              const inIdx = args.indexOf("-i");
+              const inPath = inIdx >= 0 ? (args[inIdx + 1] ?? "") : "";
+              return {
+                stdout: "",
+                stderr: inPath.endsWith("part-000.mp4") ? "corrupt" : "",
+                exitCode: inPath.endsWith("part-000.mp4") ? 1 : 0,
+              };
+            }
+            const outArg = args.at(-1);
+            if (outArg && outArg.endsWith(".mp4")) {
+              await writeFile(outArg, Buffer.alloc(512, 0x44));
+            }
+            return { stdout: "", stderr: "", exitCode: 0 };
+          },
+        });
+        const dRes = await dBackend.recoverRecording(
+          join(dDir, "raw.mp4"),
+          join(dDir, "out.mp4"),
+          join(dDir, "poster.jpg"),
+        );
+        assert.equal(dRes.recovered, false, `Damaged salvage ${variant} must NOT pass`);
+      }
+
+      // 14) Round-8 P1-6: Corrupt parts-meta.json ("{" or "{}") MUST fail closed as partial: true
+      for (const [label, rawJson] of [
+        ["truncated", "{"],
+        ["empty-obj", "{}"],
+      ] as const) {
+        const cDir = join(workDir, `corrupt-meta-${label}`);
+        const cParts = join(cDir, WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(cParts, { recursive: true });
+        await writeFile(join(cParts, "part-000.mp4"), Buffer.alloc(1024, 0x77));
+        await writeFile(join(cParts, WINDOWS_RECORDING_PARTS_META_FILE), rawJson, "utf8");
+        const cBackend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: "/fake/ffmpeg.exe",
+          ffprobePath: "/fake/ffprobe.exe",
+          searchOptions: { isExecutable: () => true },
+          execCommand: async (binary, args) => {
+            if (binary === "/fake/ffprobe.exe") {
+              return {
+                stdout: JSON.stringify({
+                  format: { duration: "2.0", size: "1024" },
+                  streams: [
+                    {
+                      codec_type: "video",
+                      codec_name: "h264",
+                      width: 640,
+                      height: 360,
+                      avg_frame_rate: "30/1",
+                      nb_read_packets: "60",
+                    },
+                  ],
+                }),
+                stderr: "",
+                exitCode: 0,
+              };
+            }
+            const outArg = args.at(-1);
+            if (outArg && (outArg.endsWith(".mp4") || outArg.endsWith(".jpg"))) {
+              await writeFile(outArg, Buffer.alloc(512, 0x88));
+            }
+            return { stdout: "", stderr: "", exitCode: 0 };
+          },
+        });
+        const cRes = await cBackend.recoverRecording(
+          join(cDir, "raw.mp4"),
+          join(cDir, "out.mp4"),
+          join(cDir, "poster.jpg"),
+        );
+        assert.equal(cRes.ok, true);
+        assert.equal(
+          cRes.partial,
+          true,
+          `Corrupt parts-meta.json (${label}) must return partial: true`,
+        );
+      }
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
