@@ -299,7 +299,7 @@ export function RecordingHudApp() {
     [dismissToast],
   );
 
-  if (!snapshot) {
+  if (!snapshot && toasts.length === 0) {
     return null;
   }
 
@@ -308,11 +308,11 @@ export function RecordingHudApp() {
   const isArranging = phase === "arranging";
   const isFinalizing = phase === "finalizing";
   const isFullscreenCompact =
-    snapshot.target?.kind === "fullscreen" || (viewportWidth > 80 && viewportWidth < 360);
+    snapshot?.target?.kind === "fullscreen" || (viewportWidth > 80 && viewportWidth < 360);
 
   const displayElapsedMs = isRecording
     ? clockAnchor.elapsedMs + Math.max(0, nowMs - clockAnchor.atMs)
-    : (meter?.elapsedMs ?? snapshot.elapsedMs);
+    : (meter?.elapsedMs ?? snapshot?.elapsedMs ?? 0);
 
   const discardConfirmActive =
     discardExpiresAt !== null &&
@@ -320,7 +320,7 @@ export function RecordingHudApp() {
     nowMs <= discardExpiresAt;
   const showSpacePausedBanner =
     isPaused &&
-    snapshot.pauseReason === "space-changed" &&
+    snapshot?.pauseReason === "space-changed" &&
     !spaceBannerDismissed &&
     toasts.length === 0;
 
@@ -377,7 +377,7 @@ export function RecordingHudApp() {
         ) : null}
 
         {/* Sub-state 2: Recording / Paused Island (Collapsed vs Fullscreen Compact vs Region Full) */}
-        {isRecording || isPaused ? (
+        {snapshot && (isRecording || isPaused) ? (
           snapshot.hudCollapsed ? (
             <button
               type="button"
@@ -672,7 +672,7 @@ export function RecordingHudApp() {
         ) : null}
 
         {/* Sub-state 3: Finalizing Status Pill */}
-        {isFinalizing ? (
+        {snapshot && isFinalizing ? (
           <div className="flex h-7 items-center gap-1.5 rounded-xl bg-popover px-2.5 text-[11px] text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
             <Spinner className="size-3 shrink-0 text-muted-foreground" />
             <span className="font-medium text-foreground">正在封装录屏</span>

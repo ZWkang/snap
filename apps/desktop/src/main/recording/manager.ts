@@ -1640,14 +1640,30 @@ export class RecordingManager {
         if (usesVirtualDesktopCapture) {
           if (this.state.phase === "paused" && session.pauseResumeInFlight) {
             // Abort any in-flight resume() segment spawn started with stale pre-shift coordinates.
-            void session.handle.sendCommand({ type: "pause" }).catch(() => undefined);
-            this.emitToast({
-              id: "recording-display-topology-changed",
-              tone: "warning",
-              title: "检测到显示器排列变化，已保持暂停状态",
-              detail: "已中止旧坐标恢复以避免跨屏误录，确认位置后可重新继续",
-              durationMs: 4_500,
-            });
+            try {
+              await session.handle.sendCommand({ type: "pause" });
+              this.emitToast({
+                id: "recording-display-topology-changed",
+                tone: "warning",
+                title: "检测到显示器排列变化，已保持暂停状态",
+                detail: "已中止旧坐标恢复以避免跨屏误录，确认位置后可重新继续",
+                durationMs: 4_500,
+              });
+            } catch (pauseErr) {
+              session.handle.kill();
+              const stopRes = await this.stop();
+              const errDetail =
+                pauseErr instanceof Error
+                  ? pauseErr.message
+                  : (stopRes.error ?? "旧坐标录屏子进程中止失败，已强制终止会话");
+              this.emitToast({
+                id: "recording-display-topology-changed",
+                tone: "error",
+                title: "检测到显示器排列变化，中止旧坐标恢复失败",
+                detail: errDetail,
+                durationMs: 5_000,
+              });
+            }
           } else if (this.state.phase === "recording") {
             const paused = await this.pause("user");
             if (paused.ok) {
@@ -1906,7 +1922,9 @@ export class RecordingManager {
           await this.presentMotionOverlay(sessionId, resolvedTarget, prefs, false);
           const currentState = this.getStateSnapshot();
           if (currentState.sessionId !== sessionId || currentState.phase !== "selecting") {
-            this.host.hideOverlay();
+            if (currentState.phase !== "selecting" && currentState.phase !== "countdown") {
+              this.host.hideOverlay();
+            }
             return { ok: false, error: "重录已取消" };
           }
         }
@@ -1924,10 +1942,13 @@ export class RecordingManager {
           },
         });
         if (!result.ok) {
-          this.host.hideOverlay();
-          if (this.getStateSnapshot().phase !== "idle") {
-            this.dispatch({ type: "RESET" });
-            this.broadcastState();
+          const currentState = this.getStateSnapshot();
+          if (currentState.sessionId === sessionId || currentState.phase === "failed") {
+            this.host.hideOverlay();
+            if (currentState.phase !== "idle") {
+              this.dispatch({ type: "RESET" });
+              this.broadcastState();
+            }
           }
         }
         retakeResult = result;
@@ -2243,76 +2264,89 @@ export class RecordingManager {
           );
         }
 
+        if (!recorded && userSavePath === null) {
+          await rm(tempOutputPath, { force: true }).catch(() => undefined);
+          const errorMessage = "原视频已被删除，无法保存导出文件";
+          this.host.broadcastExportProgress({
+            jobId,
+            itemId: request.itemId,
+            preset: request.preset,
+            progress: 0,
+            status: "error",
+            error: errorMessage,
+          });
+          return {
+            kind: "error" as const,
+            result: { ok: false, jobId, error: errorMessage } as VideoExportResult,
+          };
+        }
+
         if (isSuperseded()) {
           cancelled = true;
           throw new Error("导出已被更新的导出任务替代");
         }
 
         const finalOutputPath = userSavePath ?? recorded?.exportedPath ?? doneEvent.outputPath;
+        let copiedToClipboard: boolean | undefined;
+        let clipboardError: string | undefined;
+        if (request.mode === "copy") {
+          // Run clipboard write inside the per-item commit lock so an older superseded export
+          // can never finish its async clipboard call AFTER a newer redacted export for the
+          // same item and overwrite the user's clipboard with unredacted output.
+          const clip = await this.backend
+            .copyFileToClipboard(finalOutputPath)
+            .catch((clipError: unknown) => ({
+              ok: false as const,
+              error: clipError instanceof Error ? clipError.message : "写入剪贴板失败",
+            }));
+          copiedToClipboard = clip.ok;
+          if (!clip.ok && !isSuperseded()) {
+            clipboardError = clip.error ?? getPlatformLabels(process.platform).fallbackRevealHint;
+            this.emitToast({
+              tone: "warning",
+              title: "文件已导出，但写入剪贴板失败",
+              detail: clipboardError,
+            });
+          }
+        }
+
+        if (isSuperseded()) {
+          cancelled = true;
+          throw new Error("导出已被更新的导出任务替代");
+        }
+
         if (finalOutputPath && (recorded || renamedToUserSavePath)) {
           this.latestExportedPaths.set(request.itemId, finalOutputPath);
           this.itemCommittedExportSeq.set(request.itemId, exportSeq);
         }
-        return { recorded, refreshedItem, exportWarning, finalOutputPath };
-      });
 
-      const { recorded, refreshedItem, exportWarning, finalOutputPath } = commitOutcome;
-
-      if (!recorded && userSavePath === null) {
-        await rm(tempOutputPath, { force: true }).catch(() => undefined);
-        const errorMessage = "原视频已被删除，无法保存导出文件";
         this.host.broadcastExportProgress({
           jobId,
           itemId: request.itemId,
           preset: request.preset,
-          progress: 0,
-          status: "error",
-          error: errorMessage,
+          progress: 1,
+          status: "done",
+          outputPath: finalOutputPath,
         });
-        return { ok: false, jobId, error: errorMessage };
-      }
+        this.host.notifyHistoryChanged();
 
-      let copiedToClipboard: boolean | undefined;
-      let clipboardError: string | undefined;
-      if (request.mode === "copy") {
-        const clip = await this.backend
-          .copyFileToClipboard(finalOutputPath)
-          .catch((clipError: unknown) => ({
-            ok: false as const,
-            error: clipError instanceof Error ? clipError.message : "写入剪贴板失败",
-          }));
-        copiedToClipboard = clip.ok;
-        if (!clip.ok) {
-          clipboardError = clip.error ?? getPlatformLabels(process.platform).fallbackRevealHint;
-          this.emitToast({
-            tone: "warning",
-            title: "文件已导出，但写入剪贴板失败",
-            detail: clipboardError,
-          });
-        }
-      }
-
-      this.host.broadcastExportProgress({
-        jobId,
-        itemId: request.itemId,
-        preset: request.preset,
-        progress: 1,
-        status: "done",
-        outputPath: finalOutputPath,
+        const returnedItem = recorded?.item ?? refreshedItem;
+        return {
+          kind: "ok" as const,
+          result: {
+            ok: true,
+            jobId,
+            ...(returnedItem ? { item: returnedItem } : {}),
+            outputPath: finalOutputPath,
+            byteSize: doneEvent.sizeBytes,
+            ...(copiedToClipboard !== undefined ? { copiedToClipboard } : {}),
+            ...(clipboardError ? { clipboardError } : {}),
+            ...(exportWarning ? { warning: exportWarning } : {}),
+          } as VideoExportResult,
+        };
       });
-      this.host.notifyHistoryChanged();
 
-      const returnedItem = recorded?.item ?? refreshedItem;
-      return {
-        ok: true,
-        jobId,
-        ...(returnedItem ? { item: returnedItem } : {}),
-        outputPath: finalOutputPath,
-        byteSize: doneEvent.sizeBytes,
-        ...(copiedToClipboard !== undefined ? { copiedToClipboard } : {}),
-        ...(clipboardError ? { clipboardError } : {}),
-        ...(exportWarning ? { warning: exportWarning } : {}),
-      };
+      return commitOutcome.result;
     } catch (error) {
       if (tempOutputPath) {
         await rm(tempOutputPath, { force: true }).catch(() => undefined);

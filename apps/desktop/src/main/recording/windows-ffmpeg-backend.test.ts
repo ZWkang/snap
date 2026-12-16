@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, type ChildProcess, type spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -2730,6 +2730,322 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       assert.ok(
         dmgTimeouts.length >= 1 && dmgTimeouts.every((t) => t >= 1_800_000),
         `Expected damaged 1h segment salvage timeout >= 1_800_000ms, got ${JSON.stringify(dmgTimeouts)}`,
+      );
+
+      // 9) Round-7 P1-3: Trailing `progress=end` out_time_us emitted AFTER `q\n` during pause MUST update
+      // expectedDurationMs so a subsequent 2000ms moof truncation is caught instead of passing!
+      const tailDir = join(workDir, "tail-progress-pause");
+      const tailChildren: Array<ReturnType<typeof createMockChild>> = [];
+      const tailBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        resolveCaptureGeometry: async () => ({
+          logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+        }),
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          tailChildren.push(mock);
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=60\nout_time_us=2033000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const tailSession = await tailBackend.startRecording({
+        sessionId: "tail-progress",
+        outputPath: join(tailDir, "raw.mp4"),
+        posterPath: join(tailDir, "poster.jpg"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 640, height: 360 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      const tailPauseP = tailSession.sendCommand({ type: "pause" });
+      await new Promise((r) => setTimeout(r, 15));
+      // FFmpeg flushes final 500ms after receiving `q\n` and emits progress=end at 2533ms
+      tailChildren[0]!.emitProgress("frame=76\nout_time_us=2533000\nprogress=end\n");
+      tailChildren[0]!.emitClose(0);
+      await tailPauseP;
+      const tailMeta = JSON.parse(
+        await readFile(
+          join(tailDir, WINDOWS_RECORDING_PARTS_DIR, WINDOWS_RECORDING_PARTS_META_FILE),
+          "utf8",
+        ),
+      ) as { expectedDurationMs: number };
+      assert.ok(
+        tailMeta.expectedDurationMs >= 2_533,
+        `Pause must preserve trailing progress=end duration (got ${tailMeta.expectedDurationMs})`,
+      );
+      await tailSession.sendCommand({ type: "abort" });
+
+      // 10) Round-7 P1-4: Missing source/output videoPackets in finalizeOutputs AND damaged segment salvage
+      // dropping packets (180 -> 179) MUST be rejected!
+      const noPktDir = join(workDir, "no-pkt-finalize");
+      const noPktParts = join(noPktDir, WINDOWS_RECORDING_PARTS_DIR);
+      const noPktChildren: Array<ReturnType<typeof createMockChild>> = [];
+      const noPktBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        resolveCaptureGeometry: async () => ({
+          logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+        }),
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          noPktChildren.push(mock);
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=30\nout_time_us=1000000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+        execCommand: async (binary, args) => {
+          if (binary === "/fake/ffprobe.exe") {
+            return {
+              stdout: JSON.stringify({
+                format: { duration: "1.0", size: "1024" },
+                streams: [
+                  {
+                    codec_type: "video",
+                    codec_name: "h264",
+                    width: 640,
+                    height: 360,
+                    avg_frame_rate: "30/1",
+                    // nb_read_packets intentionally omitted on BOTH source & output
+                  },
+                ],
+              }),
+              stderr: "",
+              exitCode: 0,
+            };
+          }
+          const outArg = args.at(-1);
+          if (outArg && outArg.endsWith(".mp4")) {
+            await writeFile(outArg, Buffer.alloc(512, 0x22));
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        },
+      });
+      const noPktSession = await noPktBackend.startRecording({
+        sessionId: "no-pkt",
+        outputPath: join(noPktDir, "raw.mp4"),
+        posterPath: join(noPktDir, "poster.jpg"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 640, height: 360 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      await writeFile(join(noPktParts, "part-000.mp4"), Buffer.alloc(1024, 0x11));
+      const noPktEvents: RecordHelperEvent[] = [];
+      noPktSession.onEvent((ev) => noPktEvents.push(ev));
+      const noPktStopP = noPktSession.sendCommand({ type: "stop" });
+      await new Promise((r) => setTimeout(r, 15));
+      noPktChildren[0]!.emitClose(0);
+      await noPktStopP;
+      assert.ok(noPktEvents.some((e) => e.type === "error" && e.code === "finalize_truncated"));
+      assert.equal(existsSync(join(noPktParts, "part-000.mp4")), true);
+
+      // Damaged segment probed as 180 packets (decode fails), salvage produces 179 packets -> MUST reject
+      const dmgDropDir = join(workDir, "dmg-drop-180-179");
+      const dmgDropParts = join(dmgDropDir, WINDOWS_RECORDING_PARTS_DIR);
+      await mkdir(dmgDropParts, { recursive: true });
+      await writeFile(join(dmgDropParts, "part-000.mp4"), Buffer.alloc(1024, 0x33));
+      const dmgDropBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        execCommand: async (binary, args) => {
+          if (binary === "/fake/ffprobe.exe") {
+            const target = args.at(-1) ?? "";
+            const isSource = target.endsWith("part-000.mp4");
+            return {
+              stdout: JSON.stringify({
+                format: { duration: "6.0", size: "1024" },
+                streams: [
+                  {
+                    codec_type: "video",
+                    codec_name: "h264",
+                    width: 640,
+                    height: 360,
+                    avg_frame_rate: "30/1",
+                    nb_read_packets: isSource ? "180" : "179",
+                  },
+                ],
+              }),
+              stderr: "",
+              exitCode: 0,
+            };
+          }
+          if (args.includes("-f") && args.includes("null")) {
+            const inIdx = args.indexOf("-i");
+            const inPath = inIdx >= 0 ? (args[inIdx + 1] ?? "") : "";
+            return {
+              stdout: "",
+              stderr: inPath.endsWith("part-000.mp4") ? "corrupt" : "",
+              exitCode: inPath.endsWith("part-000.mp4") ? 1 : 0,
+            };
+          }
+          const outArg = args.at(-1);
+          if (outArg && outArg.endsWith(".mp4")) {
+            await writeFile(outArg, Buffer.alloc(512, 0x44));
+          }
+          return { stdout: "", stderr: "", exitCode: 0 };
+        },
+      });
+      const dmgDropRes = await dmgDropBackend.recoverRecording(
+        join(dmgDropDir, "raw.mp4"),
+        join(dmgDropDir, "out.mp4"),
+        join(dmgDropDir, "poster.jpg"),
+      );
+      assert.equal(dmgDropRes.recovered, false);
+
+      // 11) Round-7 P1-5: Unreadable parts-abnormal.json (non-ENOENT) MUST fail closed as partial: true
+      const unreadAbnDir = join(workDir, "unreadable-abnormal");
+      const unreadAbnParts = join(unreadAbnDir, WINDOWS_RECORDING_PARTS_DIR);
+      await mkdir(unreadAbnParts, { recursive: true });
+      await writeFile(join(unreadAbnParts, "part-000.mp4"), Buffer.alloc(1024, 0x55));
+      const abnFilePath = join(unreadAbnParts, WINDOWS_RECORDING_PARTS_ABNORMAL_FILE);
+      await writeFile(
+        abnFilePath,
+        JSON.stringify({ expectedSegmentCount: 1, expectedDurationMs: 2000, abnormalStop: true }),
+        "utf8",
+      );
+      await chmod(abnFilePath, 0o000);
+      try {
+        const unreadBackend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: "/fake/ffmpeg.exe",
+          ffprobePath: "/fake/ffprobe.exe",
+          searchOptions: { isExecutable: () => true },
+          execCommand: async (binary, args) => {
+            if (binary === "/fake/ffprobe.exe") {
+              return {
+                stdout: JSON.stringify({
+                  format: { duration: "2.0", size: "1024" },
+                  streams: [
+                    {
+                      codec_type: "video",
+                      codec_name: "h264",
+                      width: 640,
+                      height: 360,
+                      avg_frame_rate: "30/1",
+                      nb_read_packets: "60",
+                    },
+                  ],
+                }),
+                stderr: "",
+                exitCode: 0,
+              };
+            }
+            const outArg = args.at(-1);
+            if (outArg && (outArg.endsWith(".mp4") || outArg.endsWith(".jpg"))) {
+              await writeFile(outArg, Buffer.alloc(512, 0x66));
+            }
+            return { stdout: "", stderr: "", exitCode: 0 };
+          },
+        });
+        const unreadRes = await unreadBackend.recoverRecording(
+          join(unreadAbnDir, "raw.mp4"),
+          join(unreadAbnDir, "out.mp4"),
+          join(unreadAbnDir, "poster.jpg"),
+        );
+        assert.equal(unreadRes.ok, true);
+        assert.equal(unreadRes.partial, true);
+      } finally {
+        await chmod(abnFilePath, 0o644).catch(() => undefined);
+      }
+
+      // 12) Round-7 P1-6: If child.kill() returns false during resume abort, pause MUST reject AND
+      // subsequent handle.kill() MUST retry SIGKILL on the still-alive child!
+      const stubbornChildren: Array<ReturnType<typeof createMockChild>> = [];
+      let stubbornKillAttempts = 0;
+      const stubbornBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        startupTimeoutMs: 5_000,
+        searchOptions: { isExecutable: () => true },
+        resolveCaptureGeometry: async () => ({
+          logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+        }),
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          const idx = stubbornChildren.length;
+          stubbornChildren.push(mock);
+          if (idx === 1) {
+            (mock.child as unknown as { kill: () => boolean }).kill = () => {
+              stubbornKillAttempts += 1;
+              return false;
+            };
+          }
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            if (idx === 0) {
+              mock.emitProgress("frame=5\nout_time_us=100000\nprogress=continue\n");
+            }
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const stubbornSession = await stubbornBackend.startRecording({
+        sessionId: "stubborn-kill",
+        outputPath: join(workDir, "stubborn", "raw.mp4"),
+        posterPath: join(workDir, "stubborn", "poster.jpg"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 640, height: 360 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      const sp0 = stubbornSession.sendCommand({ type: "pause" });
+      await new Promise((r) => setTimeout(r, 15));
+      stubbornChildren[0]!.emitClose(0);
+      await sp0;
+      const stubbornResumeP = stubbornSession.sendCommand({ type: "resume" });
+      await new Promise((r) => setTimeout(r, 15));
+      const stubbornPauseP = stubbornSession.sendCommand({ type: "pause" });
+      await assert.rejects(stubbornResumeP, /已取消/);
+      await assert.rejects(stubbornPauseP, /无法中止旧坐标录屏子进程/);
+      const attemptsBeforeHandleKill = stubbornKillAttempts;
+      assert.ok(attemptsBeforeHandleKill >= 2);
+      stubbornSession.kill();
+      assert.ok(
+        stubbornKillAttempts > attemptsBeforeHandleKill,
+        "handle.kill() must retry killing previously unterminated resume child",
       );
     } finally {
       await rm(workDir, { recursive: true, force: true });

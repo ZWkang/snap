@@ -19,7 +19,13 @@ const TOAST_EXTRA_HEIGHT = 84;
 const EDGE_MARGIN_PX = 12;
 const REGION_HUD_GAP_PX = 10;
 
-type HudDisplayMode = "hidden" | "arranging" | "region" | "fullscreen-pill" | "collapsed";
+type HudDisplayMode =
+  | "hidden"
+  | "toast-only"
+  | "arranging"
+  | "region"
+  | "fullscreen-pill"
+  | "collapsed";
 
 function loadHudRenderer(win: BrowserWindow): void {
   const rendererUrl = process.env.ELECTRON_RENDERER_URL;
@@ -332,8 +338,29 @@ export class RecordingHudWindow {
 
   pushToast(toast: RecordingToastPayload): void {
     this.pendingToast = toast;
-    if (this.mode !== "hidden" && this.window && !this.window.isDestroyed()) {
-      this.expandForToast(toast.durationMs ?? 3_200);
+    const durationMs = toast.durationMs ?? 3_200;
+    if (this.mode === "hidden" || this.mode === "toast-only") {
+      const workAreas = getAllDisplayWorkAreas();
+      const targetWorkArea = workAreas[0] ?? { x: 0, y: 0, width: 1440, height: 900 };
+      const toastSize: Size = { width: TOAST_MIN_WIDTH, height: TOAST_EXTRA_HEIGHT + 8 };
+      const bounds = computeTopRightBounds(toastSize, targetWorkArea);
+      this.mode = "toast-only";
+      this.hasActiveToast = false;
+      this.applyFixedBounds(bounds, true);
+      this.showWindowInactive();
+      if (this.activeToastTimer !== null) {
+        clearTimeout(this.activeToastTimer);
+        this.activeToastTimer = null;
+      }
+      const safeDuration = Math.max(1_000, Math.min(10_000, Math.round(durationMs))) + 300;
+      this.activeToastTimer = setTimeout(() => {
+        this.activeToastTimer = null;
+        if (this.mode === "toast-only") {
+          this.hide();
+        }
+      }, safeDuration);
+    } else if (this.window && !this.window.isDestroyed()) {
+      this.expandForToast(durationMs);
     }
     if (this.loaded && this.window && !this.window.isDestroyed()) {
       this.window.webContents.send(IPC_CHANNELS.recordingToast, toast);
@@ -403,6 +430,8 @@ export class RecordingHudWindow {
         return COLLAPSED_PILL_SIZE;
       case "fullscreen-pill":
         return FULLSCREEN_PILL_SIZE;
+      case "toast-only":
+        return { width: TOAST_MIN_WIDTH, height: TOAST_EXTRA_HEIGHT + 8 };
       case "region":
       case "hidden":
         return REGION_HUD_SIZE;

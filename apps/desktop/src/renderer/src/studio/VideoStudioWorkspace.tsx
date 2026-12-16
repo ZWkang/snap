@@ -836,6 +836,10 @@ export function VideoStudioWorkspace({
           jobId,
         });
 
+        if (activeExportJobRef.current !== jobId) {
+          return;
+        }
+
         if (res.cancelled) {
           toast.info("已取消导出");
           return;

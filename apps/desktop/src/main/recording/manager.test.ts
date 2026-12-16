@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import {
   RECORDING_LIMITS,
@@ -3418,6 +3418,260 @@ describe("RecordingManager full lifecycle & guards", () => {
         );
       } finally {
         hostCtx.host.listWindows = origListWin;
+      }
+
+      // 20) Round-7 P0-1: Superseded export A suspended in copyFileToClipboard MUST NOT overwrite
+      // newer redacted export B's clipboard or emit a late `done` event
+      const clipHistory: string[] = [];
+      const doneEvents: string[] = [];
+      let releaseClipA!: () => void;
+      let clipAEntered!: () => void;
+      const clipAGate = new Promise<void>((resolve) => {
+        clipAEntered = resolve;
+      });
+      const origCopyClip = backend.copyFileToClipboard.bind(backend);
+      const origStartTranscodeClip = backend.startTranscode.bind(backend);
+      const origBroadcastProgress = hostCtx.host.broadcastExportProgress;
+      let clipCallNum = 0;
+      backend.startTranscode = (config, jid) => ({
+        jobId: jid ?? "clip-job",
+        onEvent: () => () => undefined,
+        cancel: () => undefined,
+        done: (async () => {
+          await writeFile(config.outputPath, Buffer.from(`CONTENT-${jid}`));
+          return {
+            type: "done" as const,
+            outputPath: config.outputPath,
+            durationMs: 2_000,
+            width: 640,
+            height: 360,
+            sizeBytes: 16,
+            format: config.format,
+          };
+        })(),
+      });
+      backend.copyFileToClipboard = async (filePath) => {
+        clipCallNum += 1;
+        if (clipCallNum === 1) {
+          clipAEntered();
+          await new Promise<void>((resolve) => {
+            releaseClipA = resolve;
+          });
+          clipHistory.push(`A:${await readFile(filePath, "utf8").catch(() => "missing")}`);
+          return { ok: true };
+        }
+        clipHistory.push(`B:${await readFile(filePath, "utf8").catch(() => "missing")}`);
+        return { ok: true };
+      };
+      hostCtx.host.broadcastExportProgress = (ev) => {
+        if (ev.status === "done") {
+          doneEvents.push(ev.jobId);
+        }
+        origBroadcastProgress(ev);
+      };
+      try {
+        const clipAP = manager.exportVideo({
+          itemId: videoId,
+          preset: "mp4-original",
+          mode: "copy",
+          jobId: "clip-race-A",
+        });
+        await clipAGate;
+        const clipBP = manager.exportVideo({
+          itemId: videoId,
+          preset: "mp4-original",
+          mode: "copy",
+          jobId: "clip-race-B",
+        });
+        await new Promise((r) => setTimeout(r, 15));
+        releaseClipA();
+        const [clipARes, clipBRes] = await Promise.all([clipAP, clipBP]);
+        assert.equal(clipARes.ok, false);
+        assert.equal(clipARes.cancelled, true);
+        assert.equal(clipBRes.ok, true);
+        assert.equal(clipHistory.at(-1), "B:CONTENT-clip-race-B");
+        assert.deepEqual(doneEvents, ["clip-race-B"]);
+      } finally {
+        backend.copyFileToClipboard = origCopyClip;
+        backend.startTranscode = origStartTranscodeClip;
+        hostCtx.host.broadcastExportProgress = origBroadcastProgress;
+      }
+
+      // 21) Round-7 P1-1 + P1-2 + P2-1:
+      // - Restart with .exported-invalidated clears stale savedPath in index.json
+      // - Failed cross-format copy-GIF (ENOSPC) preserves earlier saved exported.mp4
+      // - Locked stale exported.gif behind committed exported.mp4 is never rediscovered on index rebuild
+      // - Self-Save-As exported.gif with ENOSPC restarts with mediaKind="gif" and primary=exported.gif
+      const p1StoreDir = join(workDir, "round7-storage");
+      const p1Store = new CaptureLibraryStore({
+        baseDir: p1StoreDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p1Store.init();
+      const rawSrc7 = join(workDir, "round7-raw.mp4");
+      const expOld7 = join(workDir, "round7-old.mp4");
+      const expNew7 = join(workDir, "round7-new.mp4");
+      const expGif7 = join(workDir, "round7-new.gif");
+      await writeFile(rawSrc7, Buffer.from("RAW-7"));
+      await writeFile(expOld7, Buffer.from("OLD-UNREDACTED-7"));
+      await writeFile(expNew7, Buffer.from("NEW-REDACTED-7"));
+      await writeFile(expGif7, Buffer.from("GIF89a-NEW-7"));
+
+      const v7 = await p1Store.createVideoItem({
+        mediaKind: "video",
+        sourceVideoPath: rawSrc7,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      await p1Store.recordExportedVariant(v7.id, expOld7, {
+        mediaKind: "video",
+        savedPath: expOld7,
+        moveSource: false,
+      });
+      assert.equal(p1Store.getItem(v7.id)?.savedPath, expOld7);
+      // Simulate ENOSPC on persistIndex during invalidate -> index.json retains old savedPath,
+      // while .exported-invalidated is written on disk.
+      const p1Internal = p1Store as unknown as { persistIndex: () => Promise<void> };
+      const origPersist7 = p1Internal.persistIndex.bind(p1Store);
+      p1Internal.persistIndex = async () => {
+        throw new Error("ENOSPC");
+      };
+      try {
+        await p1Store.invalidateExportedVariant(v7.id);
+      } finally {
+        p1Internal.persistIndex = origPersist7;
+      }
+      const restartedP1 = new CaptureLibraryStore({
+        baseDir: p1StoreDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await restartedP1.init();
+      assert.equal(restartedP1.getItem(v7.id)?.savedPath, null);
+      assert.equal(await restartedP1.resolveMediaFilePath(v7.id, "exported"), null);
+
+      // Cross-format copy-GIF failing with ENOSPC MUST NOT delete existing exported.mp4
+      const v7Mp4Path = restartedP1.getExportedTargetPath(v7.id, ".mp4")!;
+      await restartedP1.recordExportedVariant(v7.id, expNew7, {
+        mediaKind: "video",
+        savedPath: v7Mp4Path,
+        moveSource: false,
+      });
+      const r1Internal = restartedP1 as unknown as { persistIndex: () => Promise<void> };
+      const origPersistR1 = r1Internal.persistIndex.bind(restartedP1);
+      r1Internal.persistIndex = async () => {
+        throw new Error("ENOSPC");
+      };
+      try {
+        await assert.rejects(
+          restartedP1.recordExportedVariant(v7.id, expGif7, {
+            mediaKind: "gif",
+            moveSource: false,
+          }),
+          /ENOSPC/,
+        );
+      } finally {
+        r1Internal.persistIndex = origPersistR1;
+      }
+      assert.equal(await readFile(v7Mp4Path, "utf8"), "NEW-REDACTED-7");
+
+      // Self-Save-As exported.gif with ENOSPC persists preserve:exported.gif and restarts as GIF
+      const v7GifPath = restartedP1.getExportedTargetPath(v7.id, ".gif")!;
+      await writeFile(v7GifPath, Buffer.from("GIF89a-PRESERVED"));
+      r1Internal.persistIndex = async () => {
+        throw new Error("ENOSPC");
+      };
+      try {
+        await restartedP1.invalidateExportedVariant(v7.id, { preservePaths: [v7GifPath] });
+      } finally {
+        r1Internal.persistIndex = origPersistR1;
+      }
+      const restartedGifPreserved = new CaptureLibraryStore({
+        baseDir: p1StoreDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await restartedGifPreserved.init();
+      assert.equal(restartedGifPreserved.getItem(v7.id)?.mediaKind, "gif");
+      assert.equal(await restartedGifPreserved.getPrimaryMediaFilePath(v7.id), v7GifPath);
+
+      // Unreadable .exported-invalidated fails closed (never exposes stale exported.*)
+      const invMarkerPath = join(dirname(v7GifPath), ".exported-invalidated");
+      await writeFile(invMarkerPath, "", "utf8");
+      await chmod(invMarkerPath, 0o000);
+      try {
+        assert.equal(await restartedGifPreserved.resolveMediaFilePath(v7.id, "exported"), null);
+      } finally {
+        await chmod(invMarkerPath, 0o644).catch(() => undefined);
+      }
+
+      // Locked stale exported.gif behind committed exported.mp4 is pinned via preserve:exported.mp4
+      // so index.json corruption rebuild MUST pick exported.mp4 (video) and never rediscover stale GIF
+      await writeFile(invMarkerPath, "preserve:exported.mp4", "utf8");
+      await writeFile(v7Mp4Path, Buffer.from("COMMITTED-MP4"));
+      await writeFile(v7GifPath, Buffer.from("STALE-LOCKED-GIF"));
+      await writeFile(join(p1StoreDir, "index.json"), "{corrupt-rebuild", "utf8");
+      const rebuiltPinned = new CaptureLibraryStore({
+        baseDir: p1StoreDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await rebuiltPinned.init();
+      assert.equal(rebuiltPinned.getItem(v7.id)?.mediaKind, "video");
+      assert.equal(await rebuiltPinned.resolveMediaFilePath(v7.id, "exported"), v7Mp4Path);
+
+      // 22) Round-7 P2-3: Late cancelled retakeLastTarget must NOT hide a newly opened selection B
+      const origShowMotion2 = hostCtx.host.showMotionOverlay;
+      let releaseRetakeListWin!: () => void;
+      let retakeListEntered!: () => void;
+      const retakeListGate = new Promise<void>((resolve) => {
+        retakeListEntered = resolve;
+      });
+      let listCallIdx = 0;
+      hostCtx.host.listWindows = async () => {
+        listCallIdx += 1;
+        if (listCallIdx === 1) {
+          retakeListEntered();
+          await new Promise<void>((resolve) => {
+            releaseRetakeListWin = resolve;
+          });
+        }
+        return [];
+      };
+      hostCtx.host.showMotionOverlay = async () => {
+        hostCtx.overlayVisible = true;
+      };
+      prefs.update({ countdownSeconds: 3 });
+      try {
+        const retakeAP = manager.retakeLastTarget();
+        await retakeListGate;
+        await manager.cancelSelection();
+        assert.equal(manager.getStateSnapshot().phase, "idle");
+        const startBRes = await manager.startSelection();
+        assert.equal(startBRes.ok, true);
+        assert.equal(manager.getStateSnapshot().phase, "selecting");
+        assert.equal(hostCtx.overlayVisible, true);
+        releaseRetakeListWin();
+        const retakeARes = await retakeAP;
+        assert.equal(retakeARes.ok, false);
+        assert.equal(
+          hostCtx.overlayVisible,
+          true,
+          "Late cancelled retake A must NOT hide selection B's active overlay",
+        );
+        assert.equal(manager.getStateSnapshot().phase, "selecting");
+        await manager.cancelSelection();
+      } finally {
+        prefs.update({ countdownSeconds: 0 });
+        hostCtx.host.listWindows = origListWin;
+        hostCtx.host.showMotionOverlay = origShowMotion2;
       }
     } finally {
       await rm(workDir, { recursive: true, force: true });

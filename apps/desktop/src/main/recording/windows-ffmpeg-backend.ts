@@ -1202,15 +1202,40 @@ function parsePartsMetaJson(raw: string): WindowsPartsMeta | null {
   }
 }
 
+async function readOptionalMetaFile(
+  filePath: string,
+): Promise<
+  | { readonly status: "ok"; readonly raw: string }
+  | { readonly status: "missing" }
+  | { readonly status: "error" }
+> {
+  try {
+    const raw = await readFile(filePath, "utf8");
+    return { status: "ok", raw };
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") {
+      return { status: "missing" };
+    }
+    return { status: "error" };
+  }
+}
+
 async function readWindowsPartsMeta(partsDir: string): Promise<WindowsPartsMeta | null> {
-  const [progressRaw, abnormalRaw] = await Promise.all([
-    readFile(join(partsDir, WINDOWS_RECORDING_PARTS_META_FILE), "utf8").catch(() => null),
-    readFile(join(partsDir, WINDOWS_RECORDING_PARTS_ABNORMAL_FILE), "utf8").catch(() => null),
+  const [progressRes, abnormalRes] = await Promise.all([
+    readOptionalMetaFile(join(partsDir, WINDOWS_RECORDING_PARTS_META_FILE)),
+    readOptionalMetaFile(join(partsDir, WINDOWS_RECORDING_PARTS_ABNORMAL_FILE)),
   ]);
-  const progressMeta = progressRaw !== null ? parsePartsMetaJson(progressRaw) : null;
-  const abnormalMeta = abnormalRaw !== null ? parsePartsMetaJson(abnormalRaw) : null;
-  const hasAbnormalFile = abnormalRaw !== null;
-  if (!progressMeta && !abnormalMeta && !hasAbnormalFile) {
+  const progressMeta = progressRes.status === "ok" ? parsePartsMetaJson(progressRes.raw) : null;
+  const abnormalMeta = abnormalRes.status === "ok" ? parsePartsMetaJson(abnormalRes.raw) : null;
+  // Fail closed on any non-ENOENT read error (e.g. EBUSY/EPERM on parts-abnormal.json or
+  // parts-meta.json) so recovery never misclassifies an abnormal/partial session as complete.
+  const hasAbnormalFile = abnormalRes.status === "ok" || abnormalRes.status === "error";
+  const progressUnreadable = progressRes.status === "error";
+  if (!progressMeta && !abnormalMeta && !hasAbnormalFile && !progressUnreadable) {
     return null;
   }
   const expectedSegmentCount = Math.max(
@@ -1222,7 +1247,10 @@ async function readWindowsPartsMeta(partsDir: string): Promise<WindowsPartsMeta 
     abnormalMeta?.expectedDurationMs ?? 0,
   );
   const abnormalStop = Boolean(
-    hasAbnormalFile || progressMeta?.abnormalStop || abnormalMeta?.abnormalStop,
+    hasAbnormalFile ||
+    progressUnreadable ||
+    progressMeta?.abnormalStop ||
+    abnormalMeta?.abnormalStop,
   );
   const stopErrorDetail = abnormalMeta?.stopErrorDetail ?? progressMeta?.stopErrorDetail;
   return {
@@ -1674,7 +1702,43 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     const segmentPaths: string[] = [];
     let nextPartIndex = 0;
     let activeChildEntry: { readonly child: ChildProcess; stoppedByUs: boolean } | null = null;
+    const unterminatedChildren = new Set<ChildProcess>();
     let pendingResumeAbortController: AbortController | null = null;
+    const tryKillChild = (child: ChildProcess): boolean => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        unterminatedChildren.delete(child);
+        return true;
+      }
+      let sent = false;
+      try {
+        sent = child.kill("SIGKILL");
+      } catch {
+        sent = false;
+      }
+      if (!sent && child.exitCode === null && child.signalCode === null) {
+        try {
+          sent = child.kill();
+        } catch {
+          sent = false;
+        }
+      }
+      const terminated = sent || child.exitCode !== null || child.signalCode !== null;
+      if (terminated) {
+        unterminatedChildren.delete(child);
+      } else {
+        unterminatedChildren.add(child);
+      }
+      return terminated;
+    };
+    const retryUnterminatedChildren = (): boolean => {
+      let allTerminated = true;
+      for (const child of Array.from(unterminatedChildren)) {
+        if (!tryKillChild(child)) {
+          allTerminated = false;
+        }
+      }
+      return allTerminated;
+    };
     let segmentBaseMs = 0;
     let currentSegmentMs = 0;
     let expectedDurationMs = 0;
@@ -1937,11 +2001,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           if (activeChildEntry === childEntry) {
             activeChildEntry = null;
           }
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Ignore kill failure
-          }
+          tryKillChild(child);
           if (cleanupPartsDirOnAbort) {
             killed = true;
             finished = true;
@@ -2015,7 +2075,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
 
         child.stdout?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => {
-          if (childEntry.stoppedByUs || activeChildEntry !== childEntry) return;
+          // Isolate by active process identity (not stoppedByUs) so the current segment's
+          // final `progress=end` / `out_time_us` flush during graceful pause/stop still updates
+          // `currentSegmentMs` and `expectedDurationMs`, while old replaced segments are ignored.
+          if (activeChildEntry !== childEntry) return;
           progressBuf += chunk;
           const lines = progressBuf.split(/\r?\n/);
           progressBuf = lines.pop() ?? "";
@@ -2030,10 +2093,15 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           const hasRealCaptureProgress =
             (parsed.frame !== undefined && parsed.frame > 0) ||
             (parsed.outTimeMs !== undefined && parsed.outTimeMs > 0);
-          if (hasRealCaptureProgress) {
+          if (hasRealCaptureProgress && !childEntry.stoppedByUs) {
             confirmSegmentStarted();
           }
-          if (parsed.progress === "continue") {
+          if (
+            parsed.progress === "continue" &&
+            !childEntry.stoppedByUs &&
+            !stoppingSegment &&
+            !finished
+          ) {
             const elapsedMs = segmentBaseMs + currentSegmentMs;
             if (spawnSettled && elapsedMs - lastPersistedMetaMs >= 1_000) {
               lastPersistedMetaMs = elapsedMs;
@@ -2096,6 +2164,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         });
 
         child.once("close", (code) => {
+          unterminatedChildren.delete(child);
           clearStartupTimer();
           cleanupStartupAbortListener();
           const isCurrentActive = activeChildEntry === childEntry && !childEntry.stoppedByUs;
@@ -2464,9 +2533,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             Math.max(expectedTotalDurationMs, expectedDurationMs),
           );
           const packetsDropped =
-            allPartsHavePacketCounts &&
-            expectedTotalVideoPackets > 0 &&
-            (probed.videoPackets === undefined || probed.videoPackets < expectedTotalVideoPackets);
+            !allPartsHavePacketCounts ||
+            expectedTotalVideoPackets <= 0 ||
+            probed.videoPackets === undefined ||
+            probed.videoPackets < expectedTotalVideoPackets;
 
           if (durationShortened || packetsDropped) {
             await rm(tempFinalPath, { force: true }).catch(() => undefined);
@@ -2565,17 +2635,23 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         }
         if (command.type === "stop") {
           pendingResumeAbortController?.abort();
+          retryUnterminatedChildren();
           if (finalizePromise) return finalizePromise;
           return enqueueTransition(() => finalizeOutputs(false));
         }
         if (command.type === "abort") {
           pendingResumeAbortController?.abort();
+          retryUnterminatedChildren();
           if (finalizePromise) return finalizePromise;
           return enqueueTransition(() => finalizeOutputs(true));
         }
         if (command.type === "pause") {
           pendingResumeAbortController?.abort();
+          const terminatedAborted = retryUnterminatedChildren();
           return enqueueTransition(async () => {
+            if (!terminatedAborted && !retryUnterminatedChildren()) {
+              throw new Error("无法中止旧坐标录屏子进程");
+            }
             if (finished || paused) return;
             await stopActiveSegment();
             if (finished) return;
@@ -2636,13 +2712,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         persistPartsMetaSync(true, "录屏进程被强制终止");
         if (activeChildEntry) {
           activeChildEntry.stoppedByUs = true;
-          try {
-            activeChildEntry.child.kill("SIGKILL");
-          } catch {
-            // Ignore kill error
-          }
+          tryKillChild(activeChildEntry.child);
           activeChildEntry = null;
         }
+        retryUnterminatedChildren();
         // Preserve win-parts/ on force kill so crash recovery can salvage recorded segments.
         resolveExitOnce({ code: null, signal: "SIGKILL" });
       },
@@ -2922,6 +2995,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         readonly path: string;
         readonly sizeBytes: number;
         readonly durationMs?: number;
+        readonly videoPackets?: number;
         readonly healthy: boolean;
         readonly info: ProbedMediaInfo | null;
       }> = [];
@@ -2963,6 +3037,9 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             sizeBytes: probedInfo?.sizeBytes || fileSizeBytes,
             ...(probedInfo && probedInfo.durationMs > 0
               ? { durationMs: probedInfo.durationMs }
+              : {}),
+            ...(probedInfo?.videoPackets !== undefined && probedInfo.videoPackets > 0
+              ? { videoPackets: probedInfo.videoPackets }
               : {}),
             healthy: false,
             info: null,
@@ -3045,10 +3122,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
               healthyDurationMs,
             );
             const packetsOk =
-              !allHealthyHavePacketCounts ||
-              healthyVideoPackets <= 0 ||
-              (directInfo.videoPackets !== undefined &&
-                directInfo.videoPackets >= healthyVideoPackets);
+              allHealthyHavePacketCounts &&
+              healthyVideoPackets > 0 &&
+              directInfo.videoPackets !== undefined &&
+              directInfo.videoPackets >= healthyVideoPackets;
             if (durationOk && packetsOk) {
               recoverOk = true;
             } else {
@@ -3135,6 +3212,16 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                 segProbed.durationMs,
                 segProbed.sizeBytes,
               );
+              const salvageDurationOk =
+                entry.durationMs === undefined ||
+                !isDurationSignificantlyShort(segProbed.durationMs, entry.durationMs);
+              const salvagePacketsOk =
+                segProbed.videoPackets !== undefined &&
+                segProbed.videoPackets > 0 &&
+                (entry.videoPackets === undefined || segProbed.videoPackets >= entry.videoPackets);
+              if (!salvageDurationOk || !salvagePacketsOk) {
+                throw new Error("受损分段直拷修复后帧数或时长异常缺失");
+              }
               salvaged.push({
                 path: fixedCopyPath,
                 isTemp: true,
@@ -3143,11 +3230,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
               });
               salvagedDurationMs += segProbed.durationMs;
               salvagedBytes += segProbed.sizeBytes;
-              if (segProbed.videoPackets !== undefined) {
-                salvagedVideoPackets += segProbed.videoPackets;
-              } else {
-                allSalvagedHavePacketCounts = false;
-              }
+              salvagedVideoPackets += segProbed.videoPackets;
               segSaved = true;
             } catch {
               await rm(fixedCopyPath, { force: true }).catch(() => undefined);
@@ -3197,6 +3280,17 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   segProbed.durationMs,
                   segProbed.sizeBytes,
                 );
+                const salvageDurationOk =
+                  entry.durationMs === undefined ||
+                  !isDurationSignificantlyShort(segProbed.durationMs, entry.durationMs);
+                const salvagePacketsOk =
+                  segProbed.videoPackets !== undefined &&
+                  segProbed.videoPackets > 0 &&
+                  (entry.videoPackets === undefined ||
+                    segProbed.videoPackets >= entry.videoPackets);
+                if (!salvageDurationOk || !salvagePacketsOk) {
+                  throw new Error("受损分段重编码修复后帧数或时长异常缺失");
+                }
                 salvaged.push({
                   path: fixedReencPath,
                   isTemp: true,
@@ -3205,11 +3299,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                 });
                 salvagedDurationMs += segProbed.durationMs;
                 salvagedBytes += segProbed.sizeBytes;
-                if (segProbed.videoPackets !== undefined) {
-                  salvagedVideoPackets += segProbed.videoPackets;
-                } else {
-                  allSalvagedHavePacketCounts = false;
-                }
+                salvagedVideoPackets += segProbed.videoPackets;
               } catch {
                 await rm(fixedReencPath, { force: true }).catch(() => undefined);
               }
@@ -3270,10 +3360,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                     single.info.durationMs,
                   );
                   const packetsOk =
-                    single.info.videoPackets === undefined ||
-                    single.info.videoPackets <= 0 ||
-                    (remuxInfo.videoPackets !== undefined &&
-                      remuxInfo.videoPackets >= single.info.videoPackets);
+                    single.info.videoPackets !== undefined &&
+                    single.info.videoPackets > 0 &&
+                    remuxInfo.videoPackets !== undefined &&
+                    remuxInfo.videoPackets >= single.info.videoPackets;
                   if (durationOk && packetsOk) {
                     recoverOk = true;
                   } else {
@@ -3328,10 +3418,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                     single.info.durationMs,
                   );
                   const packetsOk =
-                    single.info.videoPackets === undefined ||
-                    single.info.videoPackets <= 0 ||
-                    (reencInfo.videoPackets !== undefined &&
-                      reencInfo.videoPackets >= single.info.videoPackets);
+                    single.info.videoPackets !== undefined &&
+                    single.info.videoPackets > 0 &&
+                    reencInfo.videoPackets !== undefined &&
+                    reencInfo.videoPackets >= single.info.videoPackets;
                   if (durationOk && packetsOk) {
                     recoverOk = true;
                   } else {
@@ -3393,10 +3483,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   salvagedDurationMs,
                 );
                 const packetsOk =
-                  !allSalvagedHavePacketCounts ||
-                  salvagedVideoPackets <= 0 ||
-                  (concatInfo.videoPackets !== undefined &&
-                    concatInfo.videoPackets >= salvagedVideoPackets);
+                  allSalvagedHavePacketCounts &&
+                  salvagedVideoPackets > 0 &&
+                  concatInfo.videoPackets !== undefined &&
+                  concatInfo.videoPackets >= salvagedVideoPackets;
                 if (durationOk && packetsOk) {
                   recoverOk = true;
                 } else {
@@ -3492,10 +3582,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   salvagedDurationMs,
                 );
                 const packetsOk =
-                  !allSalvagedHavePacketCounts ||
-                  salvagedVideoPackets <= 0 ||
-                  (reencInfo.videoPackets !== undefined &&
-                    reencInfo.videoPackets >= salvagedVideoPackets);
+                  allSalvagedHavePacketCounts &&
+                  salvagedVideoPackets > 0 &&
+                  reencInfo.videoPackets !== undefined &&
+                  reencInfo.videoPackets >= salvagedVideoPackets;
                 if (durationOk && packetsOk) {
                   recoverOk = true;
                 } else {
