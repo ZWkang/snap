@@ -92,6 +92,9 @@ export const IPC_CHANNELS = {
   recordingToggleSysAudioMute: "recording:toggle-sys-audio-mute",
   recordingGetState: "recording:get-state",
   recordingHudMoveBy: "recording:hud-move-by",
+  recordingHudDragStart: "recording:hud-drag-start",
+  recordingHudDragMove: "recording:hud-drag-move",
+  recordingHudDragEnd: "recording:hud-drag-end",
   recordingHudSetCollapsed: "recording:hud-set-collapsed",
   recordingStateChanged: "recording:state-changed",
   recordingMeter: "recording:meter",
@@ -572,6 +575,9 @@ export interface DesktopApi {
     toggleSysAudioMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
     getState(): Promise<RecordingStateSnapshot>;
     hudMoveBy(dx: number, dy: number): void;
+    hudStartDrag(): void;
+    hudDragMove(): void;
+    hudEndDrag(): void;
     hudSetCollapsed(collapsed: boolean): Promise<void>;
     onStateChanged(listener: (snapshot: RecordingStateSnapshot) => void): () => void;
     onMeter(listener: (meter: RecordingMeterPayload) => void): () => void;

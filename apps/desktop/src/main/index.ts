@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   INITIAL_CAPTURE_SESSION,
@@ -156,6 +156,35 @@ const permissionGuideManager = new PermissionGuideManager({
     void startCapture("area", "default");
   },
 });
+
+const RENDERER_ROOT_DIR = resolvePath(fileURLToPath(new URL("../renderer/", import.meta.url)));
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isByteArray(value: unknown): value is Uint8Array {
+  return value instanceof Uint8Array;
+}
+
+function isAllowedRendererNavigation(targetUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol === "file:") {
+      const targetPath = resolvePath(fileURLToPath(parsed));
+      return (
+        targetPath === RENDERER_ROOT_DIR || targetPath.startsWith(`${RENDERER_ROOT_DIR}${sep}`)
+      );
+    }
+    const devRendererUrl = process.env.ELECTRON_RENDERER_URL;
+    if (!app.isPackaged && devRendererUrl) {
+      return parsed.origin === new URL(devRendererUrl).origin;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function toRecordingDisplays(): readonly RecordingDisplayInfo[] {
   const cursor = screen.getCursorScreenPoint();
@@ -569,7 +598,7 @@ function getOrCreateStudioWindow(): BrowserWindow {
     if (!isQuitting && process.platform === "darwin") {
       event.preventDefault();
       notifyStudioWindowMode(win, "standard");
-      win.hide();
+      void hideStudioWindowSafely(win);
     }
   });
 
@@ -850,9 +879,12 @@ async function savePngWithDialog(
     studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()
       ? studioWindow
       : undefined;
+  const safeName = typeof suggestedName === "string" ? basename(suggestedName.trim()) : "";
+  const resolvedDefaultName =
+    safeName && safeName !== "." && safeName !== ".." ? safeName : formatDefaultFileName();
   const options: Electron.SaveDialogOptions = {
     title: "保存截屏为 PNG",
-    defaultPath: suggestedName || formatDefaultFileName(),
+    defaultPath: resolvedDefaultName,
     filters: [{ name: "PNG Image", extensions: ["png"] }],
   };
   const result = targetWindow
@@ -955,6 +987,10 @@ async function startCapture(
   const recPhase = recordingManager.getStateSnapshot().phase;
   if (recPhase === "selecting" || recPhase === "arranging") {
     await recordingManager.cancelSelection();
+  }
+
+  if (sessionState.phase === "exporting") {
+    return { ok: false, error: "正在处理上一次截屏，请稍候" };
   }
 
   if (sessionState.phase === "preparing" || sessionState.phase === "selecting") {
@@ -1187,7 +1223,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
       const ocrResult = await nativeBridge.recognizeImageBuffer(pngBuffer, "smart");
       if (ocrResult.ok && ocrResult.fullText.trim()) {
         ocrText = ocrResult.fullText;
-        await clipboard.writeText(ocrResult.fullText);
+        clipboard.writeText(ocrResult.fullText);
         item = (await libraryStore.updateOcrText(item.id, ocrResult.fullText)) ?? item;
         previewChipManager.show({ item, badgeText: "OCR 已复制", mediaKind: "image" });
       } else {
@@ -1201,7 +1237,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
     notifyStudioCaptureCreated(item);
 
     sessionState = transitionCaptureSession(sessionState, {
-      type: request.action === "studio" ? "OPEN_STUDIO" : "COMPLETE",
+      type: "COMPLETE",
     });
 
     if (request.action === "studio") {
@@ -1337,6 +1373,8 @@ function registerIpcHandlers(): void {
     IPC_CHANNELS.overlayFrameReady,
     (event, payload: { sessionId: string; displayId: number }) => {
       if (!overlayPool.isOverlayWebContents(event.sender)) return;
+      if (!isRecord(payload)) return;
+      if (typeof payload.sessionId !== "string" || typeof payload.displayId !== "number") return;
       overlayPool.notifyFrameReady(payload.sessionId, payload.displayId);
     },
   );
@@ -1345,7 +1383,10 @@ function registerIpcHandlers(): void {
     IPC_CHANNELS.overlayPrepareFailed,
     (event, payload: { sessionId: string; displayId: number; error: string }) => {
       if (!overlayPool.isOverlayWebContents(event.sender)) return;
-      overlayPool.notifyPrepareFailed(payload.sessionId, payload.displayId, payload.error);
+      if (!isRecord(payload)) return;
+      if (typeof payload.sessionId !== "string" || typeof payload.displayId !== "number") return;
+      const error = typeof payload.error === "string" ? payload.error : "覆盖层初始化失败";
+      overlayPool.notifyPrepareFailed(payload.sessionId, payload.displayId, error);
     },
   );
 
@@ -1359,7 +1400,11 @@ function registerIpcHandlers(): void {
       const frame = sessionFrameStore.getSessionFrameByDisplay(sessionId, displayId);
       if (!frame) return null;
       return {
-        bytes: new Uint8Array(frame.buffer),
+        bytes: new Uint8Array(
+          frame.buffer.buffer,
+          frame.buffer.byteOffset,
+          frame.buffer.byteLength,
+        ),
         mimeType: frame.mimeType,
       };
     },
@@ -1369,6 +1414,8 @@ function registerIpcHandlers(): void {
     IPC_CHANNELS.overlayClaimActiveDisplay,
     (event, payload: { sessionId: string; displayId: number }) => {
       if (!overlayPool.isOverlayWebContents(event.sender)) return;
+      if (!isRecord(payload)) return;
+      if (typeof payload.sessionId !== "string" || typeof payload.displayId !== "number") return;
       const slotDisplayId = overlayPool.getSlotDisplayId(event.sender);
       if (slotDisplayId === null || slotDisplayId !== payload.displayId) return;
       overlayPool.clearSelectionsExcept(payload.sessionId, payload.displayId);
@@ -1449,7 +1496,21 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.recordingGetState, () => recordingManager.getStateSnapshot());
 
   ipcMain.on(IPC_CHANNELS.recordingHudMoveBy, (_event, payload: { dx: number; dy: number }) => {
+    if (!isRecord(payload)) return;
+    if (typeof payload.dx !== "number" || typeof payload.dy !== "number") return;
     recordingManager.hudMoveBy(payload.dx, payload.dy);
+  });
+
+  ipcMain.on(IPC_CHANNELS.recordingHudDragStart, () => {
+    recordingHudWindow.beginDrag();
+  });
+
+  ipcMain.on(IPC_CHANNELS.recordingHudDragMove, () => {
+    recordingHudWindow.dragMove();
+  });
+
+  ipcMain.on(IPC_CHANNELS.recordingHudDragEnd, () => {
+    recordingHudWindow.endDrag();
   });
 
   ipcMain.handle(IPC_CHANNELS.recordingHudSetCollapsed, (_event, collapsed: boolean) =>
@@ -1491,6 +1552,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.studioSaveDocument,
     async (_event, itemId: string, document: SnapDocument, renderedPngBytes: Uint8Array) => {
+      if (typeof itemId !== "string" || !isByteArray(renderedPngBytes)) {
+        return { ok: false };
+      }
       const updated = await libraryStore.saveDocument(
         itemId,
         document,
@@ -1506,6 +1570,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.studioBurnInRedactions,
     async (_event, itemId: string, document: SnapDocument, burnedPngBytes: Uint8Array) => {
+      if (typeof itemId !== "string" || !isByteArray(burnedPngBytes)) {
+        return { ok: false };
+      }
       const updated = await libraryStore.burnInRedactions(
         itemId,
         document,
@@ -1575,23 +1642,28 @@ function registerIpcHandlers(): void {
         void Promise.all([
           resolveVideoItemMediaPath(itemId, item, normalizedVariant),
           libraryStore.readPosterBuffer(itemId),
-        ]).then(([dragPath, posterBuffer]) => {
-          if (!dragPath || event.sender.isDestroyed()) return;
-          const icon = buildSafeDragIcon(posterBuffer);
-          if (icon.isEmpty() || event.sender.isDestroyed()) return;
-          event.sender.startDrag({ file: dragPath, icon });
-        });
+        ])
+          .then(([dragPath, posterBuffer]) => {
+            if (!dragPath || event.sender.isDestroyed()) return;
+            const icon = buildSafeDragIcon(posterBuffer);
+            if (icon.isEmpty() || event.sender.isDestroyed()) return;
+            event.sender.startDrag({ file: dragPath, icon });
+          })
+          .catch(() => undefined);
         return;
       }
 
       const filePath = libraryStore.getImageFilePath(itemId, "rendered");
       if (!filePath) return;
-      void libraryStore.readImageBuffer(itemId, "rendered").then((buffer) => {
-        if (!buffer || event.sender.isDestroyed()) return;
-        const icon = buildSafeDragIcon(buffer);
-        if (icon.isEmpty()) return;
-        event.sender.startDrag({ file: filePath, icon });
-      });
+      void libraryStore
+        .readImageBuffer(itemId, "rendered")
+        .then((buffer) => {
+          if (!buffer || event.sender.isDestroyed()) return;
+          const icon = buildSafeDragIcon(buffer);
+          if (icon.isEmpty()) return;
+          event.sender.startDrag({ file: filePath, icon });
+        })
+        .catch(() => undefined);
     },
   );
 
@@ -1710,20 +1782,27 @@ function registerIpcHandlers(): void {
         );
         if (!targetPath) return { ok: false };
         const text = format === "markdown" ? `[snap](${targetPath})` : targetPath;
-        await clipboard.writeText(text);
+        clipboard.writeText(text);
         return { ok: true, text };
       }
 
       const renderedPath = libraryStore.getImageFilePath(itemId, "rendered");
       if (!renderedPath) return { ok: false };
 
-      if (pngBytes && pngBytes.byteLength > 0) {
-        await writeFile(renderedPath, Buffer.from(pngBytes));
+      let targetPath: string | null;
+      if (isByteArray(pngBytes) && pngBytes.byteLength > 0) {
+        const updated = await libraryStore.updateRenderedImage(itemId, Buffer.from(pngBytes));
+        if (!updated) return { ok: false };
+        pinManager.refreshItemPins(updated);
+        notifyStudioHistoryChanged();
+        targetPath = renderedPath;
+      } else {
+        targetPath = await resolveExistingRegularFile([item.savedPath, renderedPath]);
       }
 
-      const targetPath = item.savedPath ?? renderedPath;
+      if (!targetPath) return { ok: false };
       const text = format === "markdown" ? `![snap](${targetPath})` : targetPath;
-      await clipboard.writeText(text);
+      clipboard.writeText(text);
       return { ok: true, text };
     },
   );
@@ -1759,6 +1838,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     IPC_CHANNELS.studioSaveBytes,
     async (_event, pngBytes: Uint8Array, suggestedName?: string) => {
+      if (!isByteArray(pngBytes)) {
+        return { ok: false, savedPath: null, cancelled: false };
+      }
       const result = await savePngWithDialog(Buffer.from(pngBytes), suggestedName);
       return { ok: true, savedPath: result.savedPath, cancelled: result.cancelled };
     },
@@ -1808,6 +1890,8 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.on(IPC_CHANNELS.pinMoveBy, (event, payload: { dx: number; dy: number }) => {
+    if (!isRecord(payload)) return;
+    if (typeof payload.dx !== "number" || typeof payload.dy !== "number") return;
     pinManager.movePinBy(event.sender, payload.dx, payload.dy);
   });
 
@@ -1839,7 +1923,7 @@ function registerIpcHandlers(): void {
             if (!buffer) return;
             await writePngToClipboard(buffer);
             pinManager.sendActionFeedback(pinId, { label: "已复制图片", copied: true });
-          })();
+          })().catch(() => undefined);
         },
       },
       {
@@ -1867,7 +1951,7 @@ function registerIpcHandlers(): void {
             await libraryStore.updateOcrText(state.itemId, result.fullText);
             notifyStudioHistoryChanged();
             pinManager.sendActionFeedback(pinId, { label: "OCR 已复制" });
-          })();
+          })().catch(() => undefined);
         },
       },
       {
@@ -1951,21 +2035,26 @@ function registerIpcHandlers(): void {
       void Promise.all([
         libraryStore.getPrimaryMediaFilePath(itemId),
         libraryStore.readPosterBuffer(itemId),
-      ]).then(([filePath, posterBuffer]) => {
-        if (filePath) {
-          previewChipManager.startNativeDrag(filePath, posterBuffer);
-        }
-      });
+      ])
+        .then(([filePath, posterBuffer]) => {
+          if (filePath) {
+            previewChipManager.startNativeDrag(filePath, posterBuffer);
+          }
+        })
+        .catch(() => undefined);
       return;
     }
 
     const filePath = libraryStore.getImageFilePath(itemId, "rendered");
     if (!filePath) return;
-    void libraryStore.readImageBuffer(itemId, "rendered").then((buffer) => {
-      if (buffer) {
-        previewChipManager.startNativeDrag(filePath, buffer);
-      }
-    });
+    void libraryStore
+      .readImageBuffer(itemId, "rendered")
+      .then((buffer) => {
+        if (buffer) {
+          previewChipManager.startNativeDrag(filePath, buffer);
+        }
+      })
+      .catch(() => undefined);
   });
 
   ipcMain.handle(
@@ -2166,6 +2255,14 @@ function cleanupAllResources(): void {
 }
 
 installRuntimeDiagnostics();
+app.on("web-contents-created", (_event, contents) => {
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-navigate", (event, url) => {
+    if (!isAllowedRendererNavigation(url)) {
+      event.preventDefault();
+    }
+  });
+});
 registerIpcHandlers();
 
 void app.whenReady().then(async () => {
@@ -2176,9 +2273,11 @@ void app.whenReady().then(async () => {
       if (sessionState.phase === "selecting") {
         cancelActiveCapture(false);
       }
-      if (recordingManager.getStateSnapshot().phase === "selecting") {
+      const recPhase = recordingManager.getStateSnapshot().phase;
+      if (recPhase === "selecting" || recPhase === "countdown" || recPhase === "arranging") {
         void recordingManager.handleDisplayTopologyChanged();
       }
+      recordingHudWindow.reclampToDisplays();
     },
   });
 

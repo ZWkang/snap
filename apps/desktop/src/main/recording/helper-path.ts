@@ -1,4 +1,4 @@
-import { accessSync, constants as fsConstants } from "node:fs";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -14,6 +14,9 @@ export interface HelperPathSearchOptions {
 
 function isExecutableSync(candidate: string): boolean {
   try {
+    if (!statSync(candidate).isFile()) {
+      return false;
+    }
     accessSync(candidate, fsConstants.X_OK);
     return true;
   } catch {

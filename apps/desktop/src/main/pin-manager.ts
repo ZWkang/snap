@@ -5,7 +5,9 @@ import { app, BrowserWindow, screen, type Rectangle, type WebContents } from "el
 import {
   IPC_CHANNELS,
   PIN_MAX_OPACITY,
+  PIN_MAX_ZOOM,
   PIN_MIN_OPACITY,
+  PIN_MIN_ZOOM,
   type PinActionFeedbackPayload,
   type PinWindowState,
 } from "../shared/ipc";
@@ -522,6 +524,7 @@ export class PinManager {
     }
 
     if (patch.zoom !== undefined && Number.isFinite(patch.zoom) && patch.zoom > 0) {
+      const clampedZoom = clampNumber(patch.zoom, PIN_MIN_ZOOM, PIN_MAX_ZOOM);
       const currentBounds = win.getBounds();
       const targetDisplay = screen.getDisplayMatching(currentBounds);
       const workArea = targetDisplay.workArea;
@@ -530,7 +533,7 @@ export class PinManager {
         Math.max(MIN_PIN_DIMENSION, workArea.width),
         Math.max(MIN_PIN_DIMENSION, workArea.height),
       );
-      const sized = computeProportionalSize(entry.baseWidth, entry.baseHeight, patch.zoom, maxCap);
+      const sized = computeProportionalSize(entry.baseWidth, entry.baseHeight, clampedZoom, maxCap);
       const centeredRaw = {
         x: Math.round(currentBounds.x + (currentBounds.width - sized.width) / 2),
         y: Math.round(currentBounds.y + (currentBounds.height - sized.height) / 2),
@@ -721,11 +724,6 @@ export class PinManager {
     const entry = this.findEntryByWebContents(sender);
     if (entry) {
       this.closePin(entry.pinId);
-      return;
-    }
-    const win = BrowserWindow.fromWebContents(sender);
-    if (win && !win.isDestroyed()) {
-      win.close();
     }
   }
 

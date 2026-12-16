@@ -33,11 +33,11 @@ export function CopyButton({
   async function handleCopy() {
     try {
       await navigator.clipboard.writeText(text);
+      setCopied(true);
+      onCopied?.();
     } catch {
-      // Clipboard API may be unavailable in non-secure contexts; still show feedback.
+      setCopied(false);
     }
-    setCopied(true);
-    onCopied?.();
   }
 
   return (

@@ -100,7 +100,7 @@ export function AudioLevelMeter({
       aria-label="麦克风输入电平"
       aria-valuemin={0}
       aria-valuemax={100}
-      aria-valuenow={Math.round(clamped * 100)}
+      aria-valuenow={active ? Math.round(clamped * 100) : 0}
       className={cn("flex h-3 items-center gap-0.5", className)}
     >
       {Array.from({ length: bars }, (_, idx) => {

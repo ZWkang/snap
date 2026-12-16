@@ -140,6 +140,15 @@ const desktopApi: DesktopApi = {
     hudMoveBy: (dx: number, dy: number) => {
       ipcRenderer.send(IPC_CHANNELS.recordingHudMoveBy, { dx, dy });
     },
+    hudStartDrag: () => {
+      ipcRenderer.send(IPC_CHANNELS.recordingHudDragStart);
+    },
+    hudDragMove: () => {
+      ipcRenderer.send(IPC_CHANNELS.recordingHudDragMove);
+    },
+    hudEndDrag: () => {
+      ipcRenderer.send(IPC_CHANNELS.recordingHudDragEnd);
+    },
     hudSetCollapsed: (collapsed: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingHudSetCollapsed, collapsed),
     onStateChanged: (listener: (snapshot: RecordingStateSnapshot) => void) =>

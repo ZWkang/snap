@@ -157,6 +157,7 @@ export function App() {
   const videoStudioRef = useRef<VideoStudioHandle | null>(null);
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
+  const refreshSeqRef = useRef(0);
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const activeWorkspaceRef = useRef(activeWorkspace);
@@ -184,14 +185,21 @@ export function App() {
     async (queryOverride?: string) => {
       if (!window.desktop) return;
       const query = queryOverride ?? searchQueryRef.current;
+      const trimmedQuery = query.trim();
+      const seq = ++refreshSeqRef.current;
       const [perm, recent] = await Promise.all([
         window.desktop.capture.getPermissions(),
-        window.desktop.studio.listRecent(query.trim() || undefined),
+        window.desktop.studio.listRecent(trimmedQuery || undefined),
       ]);
+      if (seq !== refreshSeqRef.current) return;
       setPermissions(perm);
       setItems(recent);
       setActiveId((prev) => {
         if (prev && recent.some((entry) => entry.id === prev)) {
+          return prev;
+        }
+        // Keep the active item open while a search query filters the sidebar list
+        if (prev && trimmedQuery.length > 0) {
           return prev;
         }
         return recent[0]?.id ?? null;
@@ -201,9 +209,16 @@ export function App() {
     [refreshStorageAndRecovery],
   );
 
-  // Refresh library on search change
+  // Refresh library on search change (immediate when cleared/initial, debounced while typing)
   useEffect(() => {
-    void refreshLibrary(searchQuery);
+    if (searchQuery.trim().length === 0) {
+      void refreshLibrary(searchQuery);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void refreshLibrary(searchQuery);
+    }, 150);
+    return () => window.clearTimeout(timer);
   }, [refreshLibrary, searchQuery]);
 
   // Subscribe to main-process studio events and pull initial window state to eliminate creation IPC races
@@ -217,6 +232,10 @@ export function App() {
 
     const unsubCreated = desktop.studio.onCaptureCreated((item) => {
       receivedLiveOpen = true;
+      if (searchQueryRef.current.length > 0) {
+        searchQueryRef.current = "";
+        setSearchQuery("");
+      }
       setItems((prev) => [item, ...prev.filter((existing) => existing.id !== item.id)]);
       setActiveId(item.id);
       void refreshStorageAndRecovery();
@@ -228,6 +247,10 @@ export function App() {
 
     const unsubOpen = desktop.studio.onOpenItem((payload) => {
       receivedLiveOpen = true;
+      if (searchQueryRef.current.length > 0) {
+        searchQueryRef.current = "";
+        setSearchQuery("");
+      }
       if (typeof payload === "string") {
         setActiveId(payload);
       } else {
@@ -240,7 +263,7 @@ export function App() {
           setSidebarOpen(false);
         }
       }
-      void refreshLibrary();
+      void refreshLibrary("");
     });
 
     const unsubWindowMode = desktop.studio.onWindowModeChanged((mode) => {
@@ -1066,7 +1089,7 @@ export function App() {
 
               {useReviewChrome ? (
                 <>
-                  {activeImageItem ? (
+                  {activeWorkspace ? (
                     <Separator orientation="vertical" className="mx-0.5 h-4" />
                   ) : null}
                   <Button
@@ -1146,6 +1169,7 @@ export function App() {
                 </Button>
                 <Button
                   size="xs"
+                  variant="secondary"
                   onClick={() => void window.desktop?.capture.relaunchForPermission()}
                 >
                   <RefreshCwIcon data-icon="inline-start" className="size-3" />
@@ -1227,8 +1251,7 @@ export function App() {
                           snap · Precision Capture & Annotation Studio
                         </CardTitle>
                         <CardDescription>
-                          零感知冻屏捕获、智能窗口吸附、非破坏性矢量标注、离线 Vision
-                          OCR、自动密钥脱敏与悬浮贴图。
+                          零感知冻屏捕获、智能窗口吸附、非破坏性矢量标注、离线文字识别、自动密钥脱敏与悬浮贴图。
                         </CardDescription>
                       </CardHeader>
                       <CardContent className="flex flex-col gap-3">
@@ -1273,9 +1296,9 @@ export function App() {
                       </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums whitespace-nowrap">
-                      <span>2-2-1 Vercel Geist</span>
+                      <span>snap Studio</span>
                       <Separator orientation="vertical" className="h-3.5" />
-                      <span>{resolved === "dark" ? "Pure Black" : "Light"}</span>
+                      <span>{resolved === "dark" ? "深色" : "浅色"}</span>
                     </div>
                   </footer>
                 </>

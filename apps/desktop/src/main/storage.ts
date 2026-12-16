@@ -629,6 +629,8 @@ export class CaptureLibraryStore implements MediaFileResolver {
   private readonly items = new Map<string, CaptureItemSummary>();
   private readonly exportedVariants = new Map<string, string>();
   private readonly itemRefs = new Map<string, number>();
+  private readonly pendingDeleteDirs = new Set<string>();
+  private readonly itemLocks = new Map<string, Promise<void>>();
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(options: CaptureLibraryStoreOptions = {}) {
@@ -670,10 +672,6 @@ export class CaptureLibraryStore implements MediaFileResolver {
     return join(this.getBaseDir(), "index.json");
   }
 
-  private getIndexTmpPath(): string {
-    return join(this.getBaseDir(), "index.json.tmp");
-  }
-
   private getItemDir(itemId: string): string {
     return join(this.getCapturesDir(), itemId);
   }
@@ -688,6 +686,13 @@ export class CaptureLibraryStore implements MediaFileResolver {
     const current = this.itemRefs.get(itemId) ?? 0;
     if (current <= 1) {
       this.itemRefs.delete(itemId);
+      if (
+        this.pendingDeleteDirs.delete(itemId) &&
+        isSafeItemId(itemId) &&
+        !this.items.has(itemId)
+      ) {
+        void rm(this.getItemDir(itemId), { recursive: true, force: true }).catch(() => undefined);
+      }
       return 0;
     }
     const next = current - 1;
@@ -699,6 +704,151 @@ export class CaptureLibraryStore implements MediaFileResolver {
     return this.itemRefs.get(itemId) ?? 0;
   }
 
+  private runWithItemLock<T>(itemId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.itemLocks.get(itemId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate);
+    this.itemLocks.set(itemId, tail);
+
+    return previous
+      .then(() => fn())
+      .finally(() => {
+        release();
+        if (this.itemLocks.get(itemId) === tail) {
+          this.itemLocks.delete(itemId);
+        }
+      });
+  }
+
+  private async rebuildItemsFromDisk(): Promise<boolean> {
+    const capturesDir = this.getCapturesDir();
+    let entries: string[];
+    try {
+      entries = await readdir(capturesDir);
+    } catch {
+      return false;
+    }
+
+    let recoveredAny = false;
+    for (const entry of entries) {
+      if (!isSafeItemId(entry)) continue;
+      const itemDir = this.getItemDir(entry);
+      const rawVideoPath = join(itemDir, "raw.mp4");
+      const renderedImagePath = join(itemDir, "rendered.png");
+
+      if (await pathExists(rawVideoPath)) {
+        try {
+          const stats = await stat(rawVideoPath);
+          if (!stats.isFile()) continue;
+          let doc: VideoProjectDocument | null = null;
+          try {
+            const parsed: unknown = JSON.parse(await readFile(join(itemDir, "video.json"), "utf8"));
+            if (isValidVideoProjectDocument(parsed)) {
+              doc = parsed;
+            }
+          } catch {
+            // Reconstruct summary from media file metadata when video.json is absent.
+          }
+          let exportedName: string | null = null;
+          for (const candidate of ["exported.gif", "exported.mp4"]) {
+            if (await pathExists(join(itemDir, candidate))) {
+              exportedName = candidate;
+              break;
+            }
+          }
+          const mediaKind: MediaKind = exportedName === "exported.gif" ? "gif" : "video";
+          const mtimeIso = stats.mtime.toISOString();
+          const summary = applyItemUrls(
+            {
+              id: entry,
+              createdAt: mtimeIso,
+              updatedAt: mtimeIso,
+              width: doc?.source.width ?? 1280,
+              height: doc?.source.height ?? 720,
+              scaleFactor: 1,
+              byteSize: stats.size,
+              savedPath: null,
+              starred: false,
+              tags: [],
+              imageUrl: "",
+              rawImageUrl: "",
+              hasAnnotations: false,
+              burnedInRedactions: false,
+              mediaKind,
+              durationMs: doc?.source.durationMs ?? 0,
+              fps: doc?.source.fps ?? 30,
+              codec: doc?.source.codec ?? "h264",
+              hasSystemAudio: doc?.source.hasSystemAudio === true,
+              hasMicAudio: doc?.source.hasMicAudio === true,
+              hasVideoEdits: doc ? hasVideoEdits(doc) : false,
+              ...(doc?.source.appName ? { appName: doc.source.appName } : {}),
+              ...(doc?.source.windowTitle ? { windowTitle: doc.source.windowTitle } : {}),
+            },
+            mtimeIso,
+            exportedName,
+          );
+          if (exportedName) {
+            this.exportedVariants.set(entry, exportedName);
+          }
+          this.items.set(entry, summary);
+          recoveredAny = true;
+        } catch {
+          continue;
+        }
+        continue;
+      }
+
+      if (await pathExists(renderedImagePath)) {
+        try {
+          const stats = await stat(renderedImagePath);
+          if (!stats.isFile()) continue;
+          let doc: SnapDocument | null = null;
+          try {
+            const parsed: unknown = JSON.parse(await readFile(join(itemDir, "scene.json"), "utf8"));
+            if (isValidSnapDocument(parsed)) {
+              doc = parsed;
+            }
+          } catch {
+            // Reconstruct summary from image file metadata when scene.json is absent.
+          }
+          const createdAt = doc?.createdAt ?? stats.mtime.toISOString();
+          const updatedAt = stats.mtime.toISOString();
+          const summary = applyItemUrls(
+            {
+              id: entry,
+              createdAt,
+              updatedAt,
+              width: doc?.source.width ?? 1280,
+              height: doc?.source.height ?? 720,
+              scaleFactor: doc?.source.scaleFactor ?? 1,
+              byteSize: stats.size,
+              savedPath: null,
+              starred: false,
+              tags: [],
+              imageUrl: "",
+              rawImageUrl: "",
+              hasAnnotations: doc ? computeHasAnnotations(doc) : false,
+              burnedInRedactions: Boolean(doc?.burnedInRedactions),
+              mediaKind: "image",
+              ...(doc?.source.appName ? { appName: doc.source.appName } : {}),
+              ...(doc?.source.windowTitle ? { windowTitle: doc.source.windowTitle } : {}),
+            },
+            updatedAt,
+          );
+          this.items.set(entry, summary);
+          recoveredAny = true;
+        } catch {
+          continue;
+        }
+      }
+    }
+
+    return recoveredAny;
+  }
+
   async init(): Promise<void> {
     await mkdir(this.getCapturesDir(), { recursive: true });
     await mkdir(this.getStagingRootDir(), { recursive: true });
@@ -708,55 +858,76 @@ export class CaptureLibraryStore implements MediaFileResolver {
     const indexPath = this.getIndexPath();
     let dirty = false;
 
+    let rawText: string | null = null;
+    let indexUnreadable = false;
     try {
-      const rawText = await readFile(indexPath, "utf8");
-      const parsed: unknown = JSON.parse(rawText);
-      const { items, exportedVariants, needsMigration, hadInvalidEntries } =
-        parseIndexEntries(parsed);
-      if (needsMigration || hadInvalidEntries) {
-        dirty = true;
+      rawText = await readFile(indexPath, "utf8");
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      if (code !== "ENOENT") {
+        indexUnreadable = true;
       }
+    }
 
-      const existenceChecks = await Promise.all(
-        items.map(async (item) => {
-          const itemDir = this.getItemDir(item.id);
-          const mediaKind = normalizeMediaKind(item.mediaKind);
-          const requiredFile = isVideoAsset(mediaKind) ? "raw.mp4" : "rendered.png";
-          const exists =
-            (await pathExists(itemDir)) && (await pathExists(join(itemDir, requiredFile)));
-          let resolvedExportedName = exportedVariants.get(item.id);
-          if (
-            exists &&
-            mediaKind === "gif" &&
-            !resolvedExportedName &&
-            (await pathExists(join(itemDir, "exported.gif")))
-          ) {
-            resolvedExportedName = "exported.gif";
-          }
-          return { item, exists, resolvedExportedName };
-        }),
-      );
-
-      for (const { item, exists, resolvedExportedName } of existenceChecks) {
-        if (exists) {
-          if (resolvedExportedName) {
-            this.exportedVariants.set(item.id, resolvedExportedName);
-          }
-          const finalItem =
-            resolvedExportedName && !exportedVariants.has(item.id)
-              ? applyItemUrls(item, item.updatedAt, resolvedExportedName)
-              : item;
-          if (finalItem !== item) {
-            dirty = true;
-          }
-          this.items.set(item.id, finalItem);
-        } else {
+    if (rawText !== null) {
+      try {
+        const parsed: unknown = JSON.parse(rawText);
+        const { items, exportedVariants, needsMigration, hadInvalidEntries } =
+          parseIndexEntries(parsed);
+        if (needsMigration || hadInvalidEntries) {
           dirty = true;
         }
+
+        const existenceChecks = await Promise.all(
+          items.map(async (item) => {
+            const itemDir = this.getItemDir(item.id);
+            const mediaKind = normalizeMediaKind(item.mediaKind);
+            const requiredFile = isVideoAsset(mediaKind) ? "raw.mp4" : "rendered.png";
+            const exists =
+              (await pathExists(itemDir)) && (await pathExists(join(itemDir, requiredFile)));
+            let resolvedExportedName = exportedVariants.get(item.id);
+            if (
+              exists &&
+              mediaKind === "gif" &&
+              !resolvedExportedName &&
+              (await pathExists(join(itemDir, "exported.gif")))
+            ) {
+              resolvedExportedName = "exported.gif";
+            }
+            return { item, exists, resolvedExportedName };
+          }),
+        );
+
+        for (const { item, exists, resolvedExportedName } of existenceChecks) {
+          if (exists) {
+            if (resolvedExportedName) {
+              this.exportedVariants.set(item.id, resolvedExportedName);
+            }
+            const finalItem =
+              resolvedExportedName && !exportedVariants.has(item.id)
+                ? applyItemUrls(item, item.updatedAt, resolvedExportedName)
+                : item;
+            if (finalItem !== item) {
+              dirty = true;
+            }
+            this.items.set(item.id, finalItem);
+          } else {
+            dirty = true;
+          }
+        }
+      } catch {
+        const backupPath = join(this.getBaseDir(), `index.json.corrupt.${this.now()}`);
+        await rename(indexPath, backupPath).catch(() => undefined);
+        await this.rebuildItemsFromDisk();
+        dirty = true;
       }
-    } catch {
-      // Missing or corrupt index.json — start cleanly with an empty index
-      dirty = await pathExists(indexPath);
+    }
+
+    if (indexUnreadable) {
+      return;
     }
 
     const pruned = await this.pruneRetention();
@@ -970,39 +1141,70 @@ export class CaptureLibraryStore implements MediaFileResolver {
     document: SnapDocument,
     renderedPngBytes: Buffer,
   ): Promise<CaptureItemSummary | null> {
-    if (!isSafeItemId(itemId)) return null;
-    const existing = this.items.get(itemId);
-    if (!existing || isVideoAsset(existing)) return null;
+    if (!isSafeItemId(itemId) || !isValidSnapDocument(document)) return null;
+    return this.runWithItemLock(itemId, async () => {
+      const existing = this.items.get(itemId);
+      if (!existing || isVideoAsset(existing)) return null;
 
-    const itemDir = this.getItemDir(itemId);
-    await mkdir(itemDir, { recursive: true });
+      const itemDir = this.getItemDir(itemId);
+      await mkdir(itemDir, { recursive: true });
 
-    const burnedInRedactions = existing.burnedInRedactions || Boolean(document.burnedInRedactions);
-    const nextDocument: SnapDocument = {
-      ...document,
-      id: itemId,
-      burnedInRedactions,
-    };
-
-    await Promise.all([
-      writeFileAtomic(join(itemDir, "scene.json"), JSON.stringify(nextDocument, null, 2)),
-      writeFileAtomic(join(itemDir, "rendered.png"), renderedPngBytes),
-    ]);
-
-    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
-    const updated = applyItemUrls(
-      {
-        ...existing,
-        byteSize: renderedPngBytes.byteLength,
-        hasAnnotations: computeHasAnnotations(nextDocument),
+      const burnedInRedactions =
+        existing.burnedInRedactions || Boolean(document.burnedInRedactions);
+      const nextDocument: SnapDocument = {
+        ...document,
+        id: itemId,
         burnedInRedactions,
-      },
-      updatedAt,
-    );
+      };
 
-    this.items.set(itemId, updated);
-    await this.persistIndex();
-    return updated;
+      await Promise.all([
+        writeFileAtomic(join(itemDir, "scene.json"), JSON.stringify(nextDocument, null, 2)),
+        writeFileAtomic(join(itemDir, "rendered.png"), renderedPngBytes),
+      ]);
+
+      const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+      const updated = applyItemUrls(
+        {
+          ...existing,
+          byteSize: renderedPngBytes.byteLength,
+          hasAnnotations: computeHasAnnotations(nextDocument),
+          burnedInRedactions,
+        },
+        updatedAt,
+      );
+
+      this.items.set(itemId, updated);
+      await this.persistIndex();
+      return updated;
+    });
+  }
+
+  async updateRenderedImage(
+    itemId: string,
+    renderedPngBytes: Buffer,
+  ): Promise<CaptureItemSummary | null> {
+    if (!isSafeItemId(itemId) || renderedPngBytes.byteLength === 0) return null;
+    return this.runWithItemLock(itemId, async () => {
+      const existing = this.items.get(itemId);
+      if (!existing || isVideoAsset(existing)) return null;
+
+      const itemDir = this.getItemDir(itemId);
+      await mkdir(itemDir, { recursive: true });
+      await writeFileAtomic(join(itemDir, "rendered.png"), renderedPngBytes);
+
+      const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+      const updated = applyItemUrls(
+        {
+          ...existing,
+          byteSize: renderedPngBytes.byteLength,
+        },
+        updatedAt,
+      );
+
+      this.items.set(itemId, updated);
+      await this.persistIndex();
+      return updated;
+    });
   }
 
   async burnInRedactions(
@@ -1010,39 +1212,41 @@ export class CaptureLibraryStore implements MediaFileResolver {
     document: SnapDocument,
     burnedPngBytes: Buffer,
   ): Promise<CaptureItemSummary | null> {
-    if (!isSafeItemId(itemId)) return null;
-    const existing = this.items.get(itemId);
-    if (!existing || isVideoAsset(existing)) return null;
+    if (!isSafeItemId(itemId) || !isValidSnapDocument(document)) return null;
+    return this.runWithItemLock(itemId, async () => {
+      const existing = this.items.get(itemId);
+      if (!existing || isVideoAsset(existing)) return null;
 
-    const itemDir = this.getItemDir(itemId);
-    await mkdir(itemDir, { recursive: true });
+      const itemDir = this.getItemDir(itemId);
+      await mkdir(itemDir, { recursive: true });
 
-    const nextDocument: SnapDocument = {
-      ...document,
-      id: itemId,
-      burnedInRedactions: true,
-    };
-
-    await Promise.all([
-      writeFileAtomic(join(itemDir, "raw.png"), burnedPngBytes),
-      writeFileAtomic(join(itemDir, "rendered.png"), burnedPngBytes),
-      writeFileAtomic(join(itemDir, "scene.json"), JSON.stringify(nextDocument, null, 2)),
-    ]);
-
-    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
-    const updated = applyItemUrls(
-      {
-        ...existing,
-        byteSize: burnedPngBytes.byteLength,
-        hasAnnotations: computeHasAnnotations(nextDocument),
+      const nextDocument: SnapDocument = {
+        ...document,
+        id: itemId,
         burnedInRedactions: true,
-      },
-      updatedAt,
-    );
+      };
 
-    this.items.set(itemId, updated);
-    await this.persistIndex();
-    return updated;
+      await Promise.all([
+        writeFileAtomic(join(itemDir, "raw.png"), burnedPngBytes),
+        writeFileAtomic(join(itemDir, "rendered.png"), burnedPngBytes),
+        writeFileAtomic(join(itemDir, "scene.json"), JSON.stringify(nextDocument, null, 2)),
+      ]);
+
+      const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+      const updated = applyItemUrls(
+        {
+          ...existing,
+          byteSize: burnedPngBytes.byteLength,
+          hasAnnotations: computeHasAnnotations(nextDocument),
+          burnedInRedactions: true,
+        },
+        updatedAt,
+      );
+
+      this.items.set(itemId, updated);
+      await this.persistIndex();
+      return updated;
+    });
   }
 
   async getVideoDocument(
@@ -1075,48 +1279,50 @@ export class CaptureLibraryStore implements MediaFileResolver {
     itemId: string,
     document: VideoProjectDocument,
   ): Promise<CaptureItemSummary | null> {
-    if (!isSafeItemId(itemId)) return null;
-    const existing = this.items.get(itemId);
-    if (!existing || !isVideoAsset(existing)) return null;
+    if (!isSafeItemId(itemId) || !isValidVideoProjectDocument(document)) return null;
+    return this.runWithItemLock(itemId, async () => {
+      const existing = this.items.get(itemId);
+      if (!existing || !isVideoAsset(existing)) return null;
 
-    const itemDir = this.getItemDir(itemId);
-    await mkdir(itemDir, { recursive: true });
+      const itemDir = this.getItemDir(itemId);
+      await mkdir(itemDir, { recursive: true });
 
-    const normalizedDoc: VideoProjectDocument = {
-      version: 1,
-      source: {
-        ...document.source,
-        durationMs: Math.max(0, Math.round(document.source.durationMs)),
-      },
-      trim: {
-        startMs: Math.max(0, Math.round(document.trim.startMs)),
-        endMs: Math.max(0, Math.round(document.trim.endMs)),
-      },
-      cutSegments: document.cutSegments.map((seg) => ({
-        startMs: Math.max(0, Math.round(seg.startMs)),
-        endMs: Math.max(0, Math.round(seg.endMs)),
-      })),
-      audio: {
-        mute: Boolean(document.audio.mute),
-      },
-      exportPreset: document.exportPreset,
-    };
+      const normalizedDoc: VideoProjectDocument = {
+        version: 1,
+        source: {
+          ...document.source,
+          durationMs: Math.max(0, Math.round(document.source.durationMs)),
+        },
+        trim: {
+          startMs: Math.max(0, Math.round(document.trim.startMs)),
+          endMs: Math.max(0, Math.round(document.trim.endMs)),
+        },
+        cutSegments: document.cutSegments.map((seg) => ({
+          startMs: Math.max(0, Math.round(seg.startMs)),
+          endMs: Math.max(0, Math.round(seg.endMs)),
+        })),
+        audio: {
+          mute: Boolean(document.audio.mute),
+        },
+        exportPreset: document.exportPreset,
+      };
 
-    await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(normalizedDoc, null, 2));
+      await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(normalizedDoc, null, 2));
 
-    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
-    const updated = applyItemUrls(
-      {
-        ...existing,
-        hasVideoEdits: hasVideoEdits(normalizedDoc),
-      },
-      updatedAt,
-      this.exportedVariants.get(itemId),
-    );
+      const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+      const updated = applyItemUrls(
+        {
+          ...existing,
+          hasVideoEdits: hasVideoEdits(normalizedDoc),
+        },
+        updatedAt,
+        this.exportedVariants.get(itemId),
+      );
 
-    this.items.set(itemId, updated);
-    await this.persistIndex();
-    return updated;
+      this.items.set(itemId, updated);
+      await this.persistIndex();
+      return updated;
+    });
   }
 
   async recordExportedVariant(
@@ -1125,110 +1331,131 @@ export class CaptureLibraryStore implements MediaFileResolver {
     options: RecordExportedVariantOptions = {},
   ): Promise<RecordExportedVariantResult | null> {
     if (!isSafeItemId(itemId)) return null;
-    const existing = this.items.get(itemId);
-    if (!existing || !isVideoAsset(existing)) return null;
+    return this.runWithItemLock(itemId, async () => {
+      const existing = this.items.get(itemId);
+      if (!existing || !isVideoAsset(existing)) return null;
 
-    const itemDir = this.getItemDir(itemId);
-    await mkdir(itemDir, { recursive: true });
+      const itemDir = this.getItemDir(itemId);
+      await mkdir(itemDir, { recursive: true });
 
-    const ext = normalizeExportExtension(sourcePath);
-    const fileName = `exported${ext}`;
-    const targetPath = join(itemDir, fileName);
+      const ext = normalizeExportExtension(sourcePath);
+      const fileName = `exported${ext}`;
+      const targetPath = join(itemDir, fileName);
 
-    await moveOrCopyFile(sourcePath, targetPath, options.moveSource ?? false);
-    const fileStats = await stat(targetPath);
-    const byteSize = fileStats.size;
+      await moveOrCopyFile(sourcePath, targetPath, options.moveSource ?? false);
+      const fileStats = await stat(targetPath);
+      const byteSize = fileStats.size;
 
-    this.exportedVariants.set(itemId, fileName);
+      this.exportedVariants.set(itemId, fileName);
 
-    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
-    const nextMediaKind = options.mediaKind ?? existing.mediaKind ?? "video";
-    const updated = applyItemUrls(
-      {
-        ...existing,
-        mediaKind: nextMediaKind,
-        savedPath: options.savedPath !== undefined ? options.savedPath : existing.savedPath,
-      },
-      updatedAt,
-      fileName,
-    );
+      const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+      const nextMediaKind = options.mediaKind ?? existing.mediaKind ?? "video";
+      const updated = applyItemUrls(
+        {
+          ...existing,
+          mediaKind: nextMediaKind,
+          savedPath: options.savedPath !== undefined ? options.savedPath : existing.savedPath,
+        },
+        updatedAt,
+        fileName,
+      );
 
-    this.items.set(itemId, updated);
-    await this.persistIndex();
-    return {
-      item: updated,
-      exportedPath: targetPath,
-      byteSize,
-    };
+      this.items.set(itemId, updated);
+      await this.persistIndex();
+      return {
+        item: updated,
+        exportedPath: targetPath,
+        byteSize,
+      };
+    });
   }
 
   async updateOcrText(itemId: string, ocrText: string): Promise<CaptureItemSummary | null> {
-    const existing = this.items.get(itemId);
-    if (!existing) return null;
+    if (!isSafeItemId(itemId)) return null;
+    return this.runWithItemLock(itemId, async () => {
+      const existing = this.items.get(itemId);
+      if (!existing) return null;
 
-    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
-    const updated = applyItemUrls(
-      {
-        ...existing,
-        ocrText,
-      },
-      updatedAt,
-      this.exportedVariants.get(itemId),
-    );
+      const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+      const updated = applyItemUrls(
+        {
+          ...existing,
+          ocrText,
+        },
+        updatedAt,
+        this.exportedVariants.get(itemId),
+      );
 
-    this.items.set(itemId, updated);
-    await this.persistIndex();
-    return updated;
+      this.items.set(itemId, updated);
+      await this.persistIndex();
+      return updated;
+    });
   }
 
   async updateSavedPath(itemId: string, savedPath: string): Promise<CaptureItemSummary | null> {
-    const existing = this.items.get(itemId);
-    if (!existing) return null;
+    if (!isSafeItemId(itemId)) return null;
+    return this.runWithItemLock(itemId, async () => {
+      const existing = this.items.get(itemId);
+      if (!existing) return null;
 
-    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
-    const updated = applyItemUrls(
-      {
-        ...existing,
-        savedPath,
-      },
-      updatedAt,
-      this.exportedVariants.get(itemId),
-    );
+      const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+      const updated = applyItemUrls(
+        {
+          ...existing,
+          savedPath,
+        },
+        updatedAt,
+        this.exportedVariants.get(itemId),
+      );
 
-    this.items.set(itemId, updated);
-    await this.persistIndex();
-    return updated;
+      this.items.set(itemId, updated);
+      await this.persistIndex();
+      return updated;
+    });
   }
 
   async toggleStar(itemId: string): Promise<CaptureItemSummary | null> {
-    const existing = this.items.get(itemId);
-    if (!existing) return null;
+    if (!isSafeItemId(itemId)) return null;
+    return this.runWithItemLock(itemId, async () => {
+      const existing = this.items.get(itemId);
+      if (!existing) return null;
 
-    const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
-    const updated = applyItemUrls(
-      {
-        ...existing,
-        starred: !existing.starred,
-      },
-      updatedAt,
-      this.exportedVariants.get(itemId),
-    );
+      const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+      const updated = applyItemUrls(
+        {
+          ...existing,
+          starred: !existing.starred,
+        },
+        updatedAt,
+        this.exportedVariants.get(itemId),
+      );
 
-    this.items.set(itemId, updated);
-    await this.persistIndex();
-    return updated;
+      this.items.set(itemId, updated);
+      await this.persistIndex();
+      return updated;
+    });
   }
 
   async deleteItem(itemId: string): Promise<boolean> {
-    if (!isSafeItemId(itemId) || !this.items.has(itemId)) {
+    if (!isSafeItemId(itemId)) {
       return false;
     }
+    return this.runWithItemLock(itemId, async () => {
+      if (!this.items.has(itemId)) {
+        return false;
+      }
 
-    this.items.delete(itemId);
-    this.exportedVariants.delete(itemId);
-    await rm(this.getItemDir(itemId), { recursive: true, force: true }).catch(() => undefined);
-    await this.persistIndex();
-    return true;
+      this.items.delete(itemId);
+      this.exportedVariants.delete(itemId);
+      if (this.getItemRefCount(itemId) > 0) {
+        this.pendingDeleteDirs.add(itemId);
+      } else {
+        this.pendingDeleteDirs.delete(itemId);
+        await rm(this.getItemDir(itemId), { recursive: true, force: true }).catch(() => undefined);
+      }
+      await this.persistIndex();
+      return true;
+    });
   }
 
   async readImageBuffer(itemId: string, variant: "rendered" | "raw"): Promise<Buffer | null> {
@@ -1256,7 +1483,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     const item = this.items.get(itemId);
     if (!item) return null;
     if (isVideoAsset(item)) {
-      return join(this.getItemDir(itemId), variant === "raw" ? "raw.mp4" : "poster.jpg");
+      return variant === "rendered" ? join(this.getItemDir(itemId), "poster.jpg") : null;
     }
     const fileName = variant === "raw" ? "raw.png" : "rendered.png";
     return join(this.getItemDir(itemId), fileName);
@@ -1605,10 +1832,8 @@ export class CaptureLibraryStore implements MediaFileResolver {
           ? { exportedVariants: exportedVariantsObj }
           : {}),
       };
-      const tmpPath = this.getIndexTmpPath();
       const indexPath = this.getIndexPath();
-      await writeFile(tmpPath, JSON.stringify(payload, null, 2), "utf8");
-      await rename(tmpPath, indexPath);
+      await writeFileAtomic(indexPath, JSON.stringify(payload, null, 2));
     };
 
     const next = this.writeQueue.then(run, run);

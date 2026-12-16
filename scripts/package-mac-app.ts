@@ -18,6 +18,7 @@ const SOURCE_ELECTRON_APP = join(DESKTOP_DIR, "node_modules", "electron", "dist"
 
 const BUNDLE_ID = "com.snap.desktop";
 const APP_NAME = "snap";
+const APP_VERSION = "0.1.0";
 export const PREFERRED_LOCAL_CERT_NAME = "Snap Local Dev";
 
 export interface CodeSigningIdentity {
@@ -72,11 +73,12 @@ export function selectCodeSigningIdentity(options: {
       return { signArg: "-", label: "ad-hoc (-)", isAdHoc: true, source: "env" };
     }
     const envLower = envIdentity.toLowerCase();
+    const usableAll = allIdentities.filter(isUsableLocalIdentity);
     const matched =
       validIdentities.find(
         (id) => id.sha1.toLowerCase() === envLower || id.name.toLowerCase() === envLower,
       ) ??
-      allIdentities.find(
+      usableAll.find(
         (id) => id.sha1.toLowerCase() === envLower || id.name.toLowerCase() === envLower,
       );
     if (matched) {
@@ -376,105 +378,116 @@ async function main(): Promise<void> {
   }
 
   await mkdir(DIST_DIR, { recursive: true });
-  await rm(TARGET_APP_DIR, { recursive: true, force: true });
+  const stagedAppDir = `${TARGET_APP_DIR}.tmp-${process.pid}`;
+  await rm(stagedAppDir, { recursive: true, force: true });
 
-  // Use native `cp -R` to preserve macOS Framework symlinks cleanly
-  await execFileAsync("/bin/cp", ["-R", SOURCE_ELECTRON_APP, TARGET_APP_DIR]);
+  try {
+    // Use native `cp -R` to preserve macOS Framework symlinks cleanly
+    await execFileAsync("/bin/cp", ["-R", SOURCE_ELECTRON_APP, stagedAppDir]);
 
-  const contentsDir = join(TARGET_APP_DIR, "Contents");
-  const macOsDir = join(contentsDir, "MacOS");
-  const helpersDir = join(contentsDir, "Helpers");
-  const resourcesDir = join(contentsDir, "Resources");
-  const appResourcesDir = join(resourcesDir, "app");
+    const contentsDir = join(stagedAppDir, "Contents");
+    const macOsDir = join(contentsDir, "MacOS");
+    const helpersDir = join(contentsDir, "Helpers");
+    const resourcesDir = join(contentsDir, "Resources");
+    const appResourcesDir = join(resourcesDir, "app");
 
-  await rename(join(macOsDir, "Electron"), join(macOsDir, APP_NAME));
-  await rm(join(resourcesDir, "default_app.asar"), { force: true });
-  await rm(join(resourcesDir, "electron.icns"), { force: true });
+    await rename(join(macOsDir, "Electron"), join(macOsDir, APP_NAME));
+    await rm(join(resourcesDir, "default_app.asar"), { force: true });
+    await rm(join(resourcesDir, "electron.icns"), { force: true });
 
-  await mkdir(helpersDir, { recursive: true });
-  const targetHelperBinary = join(helpersDir, "snap-helper");
-  await copyFile(DESKTOP_HELPER_BINARY, targetHelperBinary);
-  await chmod(targetHelperBinary, 0o755);
+    await mkdir(helpersDir, { recursive: true });
+    const targetHelperBinary = join(helpersDir, "snap-helper");
+    await copyFile(DESKTOP_HELPER_BINARY, targetHelperBinary);
+    await chmod(targetHelperBinary, 0o755);
 
-  await mkdir(appResourcesDir, { recursive: true });
-  await cp(DESKTOP_OUT_DIR, join(appResourcesDir, "out"), { recursive: true });
+    await mkdir(appResourcesDir, { recursive: true });
+    await cp(DESKTOP_OUT_DIR, join(appResourcesDir, "out"), { recursive: true });
 
-  const packagedManifest = {
-    name: APP_NAME,
-    version: "0.1.0",
-    private: true,
-    type: "module",
-    main: "./out/main/index.js",
-  };
-  await writeFile(
-    join(appResourcesDir, "package.json"),
-    `${JSON.stringify(packagedManifest, null, 2)}\n`,
-    "utf8",
-  );
-
-  await generateIcns(join(resourcesDir, `${APP_NAME}.icns`));
-
-  const infoPlistPath = join(contentsDir, "Info.plist");
-  await setPlistValue(infoPlistPath, "CFBundleName", "string", APP_NAME);
-  await setPlistValue(infoPlistPath, "CFBundleDisplayName", "string", APP_NAME);
-  await setPlistValue(infoPlistPath, "CFBundleExecutable", "string", APP_NAME);
-  await setPlistValue(infoPlistPath, "CFBundleIdentifier", "string", BUNDLE_ID);
-  await setPlistValue(infoPlistPath, "CFBundleIconFile", "string", APP_NAME);
-  await setPlistValue(
-    infoPlistPath,
-    "NSScreenCaptureUsageDescription",
-    "string",
-    "snap 需要屏幕录制权限以捕获屏幕区域、识别窗口边界与离线 OCR。所有数据仅保存在本机。",
-  );
-  await setPlistValue(
-    infoPlistPath,
-    "NSMicrophoneUsageDescription",
-    "string",
-    "snap 仅在你手动开启麦克风录音或测试音量时使用麦克风。所有音频仅保存在本机。",
-  );
-  await setPlistValue(infoPlistPath, "ApplePersistenceIgnoreState", "bool", "true");
-
-  const signing = await resolveCodeSigningIdentity();
-
-  // Sign nested frameworks first, bind snap-helper with its own identifier, then seal outer snap.app with stable bundle ID
-  await execFileAsync("/usr/bin/codesign", [
-    "--force",
-    "--deep",
-    "--sign",
-    signing.signArg,
-    TARGET_APP_DIR,
-  ]);
-  await execFileAsync("/usr/bin/codesign", [
-    "--force",
-    "--sign",
-    signing.signArg,
-    "--identifier",
-    `${BUNDLE_ID}.helper`,
-    targetHelperBinary,
-  ]);
-  await execFileAsync("/usr/bin/codesign", [
-    "--force",
-    "--sign",
-    signing.signArg,
-    "--identifier",
-    BUNDLE_ID,
-    TARGET_APP_DIR,
-  ]);
-  await execFileAsync("/usr/bin/codesign", ["--verify", "--deep", "--strict", TARGET_APP_DIR]);
-
-  console.log(`Built standalone macOS app: ${TARGET_APP_DIR}`);
-  if (signing.isAdHoc) {
-    console.log(
-      `[codesign] Signed with ad-hoc identity ("-"). macOS TCC permissions reset on rebuild; create a local Code Signing certificate named "${PREFERRED_LOCAL_CERT_NAME}" in Keychain Access (or set SNAP_CODESIGN_IDENTITY) to persist permissions across rebuilds.`,
+    const packagedManifest = {
+      name: APP_NAME,
+      version: APP_VERSION,
+      private: true,
+      type: "module",
+      main: "./out/main/index.js",
+    };
+    await writeFile(
+      join(appResourcesDir, "package.json"),
+      `${JSON.stringify(packagedManifest, null, 2)}\n`,
+      "utf8",
     );
-  } else {
-    const trustNote =
-      signing.source === "keychain-local-untrusted"
-        ? " (local self-signed cert; mark 'Always Trust' for Code Signing in Keychain Access if desired)"
-        : "";
-    console.log(
-      `[codesign] Signed with stable identity: ${signing.label}${trustNote} — macOS TCC permissions persist across rebuilds.`,
+
+    await generateIcns(join(resourcesDir, `${APP_NAME}.icns`));
+
+    const infoPlistPath = join(contentsDir, "Info.plist");
+    await setPlistValue(infoPlistPath, "CFBundleName", "string", APP_NAME);
+    await setPlistValue(infoPlistPath, "CFBundleDisplayName", "string", APP_NAME);
+    await setPlistValue(infoPlistPath, "CFBundleExecutable", "string", APP_NAME);
+    await setPlistValue(infoPlistPath, "CFBundleIdentifier", "string", BUNDLE_ID);
+    await setPlistValue(infoPlistPath, "CFBundleShortVersionString", "string", APP_VERSION);
+    await setPlistValue(infoPlistPath, "CFBundleVersion", "string", APP_VERSION);
+    await setPlistValue(infoPlistPath, "CFBundleIconFile", "string", APP_NAME);
+    await setPlistValue(
+      infoPlistPath,
+      "NSScreenCaptureUsageDescription",
+      "string",
+      "snap 需要屏幕录制权限以捕获屏幕区域、识别窗口边界与离线 OCR。所有数据仅保存在本机。",
     );
+    await setPlistValue(
+      infoPlistPath,
+      "NSMicrophoneUsageDescription",
+      "string",
+      "snap 仅在你手动开启麦克风录音或测试音量时使用麦克风。所有音频仅保存在本机。",
+    );
+    await setPlistValue(infoPlistPath, "ApplePersistenceIgnoreState", "bool", "true");
+
+    const signing = await resolveCodeSigningIdentity();
+
+    // Sign nested frameworks first, bind snap-helper with its own identifier, then seal outer snap.app with stable bundle ID
+    await execFileAsync("/usr/bin/codesign", [
+      "--force",
+      "--deep",
+      "--sign",
+      signing.signArg,
+      stagedAppDir,
+    ]);
+    await execFileAsync("/usr/bin/codesign", [
+      "--force",
+      "--sign",
+      signing.signArg,
+      "--identifier",
+      `${BUNDLE_ID}.helper`,
+      targetHelperBinary,
+    ]);
+    await execFileAsync("/usr/bin/codesign", [
+      "--force",
+      "--sign",
+      signing.signArg,
+      "--identifier",
+      BUNDLE_ID,
+      stagedAppDir,
+    ]);
+    await execFileAsync("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedAppDir]);
+
+    await rm(TARGET_APP_DIR, { recursive: true, force: true });
+    await rename(stagedAppDir, TARGET_APP_DIR);
+
+    console.log(`Built standalone macOS app: ${TARGET_APP_DIR}`);
+    if (signing.isAdHoc) {
+      console.log(
+        `[codesign] Signed with ad-hoc identity ("-"). macOS TCC permissions reset on rebuild; create a local Code Signing certificate named "${PREFERRED_LOCAL_CERT_NAME}" in Keychain Access (or set SNAP_CODESIGN_IDENTITY) to persist permissions across rebuilds.`,
+      );
+    } else {
+      const trustNote =
+        signing.source === "keychain-local-untrusted"
+          ? " (local self-signed cert; mark 'Always Trust' for Code Signing in Keychain Access if desired)"
+          : "";
+      console.log(
+        `[codesign] Signed with stable identity: ${signing.label}${trustNote} — macOS TCC permissions persist across rebuilds.`,
+      );
+    }
+  } catch (error) {
+    await rm(stagedAppDir, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
   }
 }
 

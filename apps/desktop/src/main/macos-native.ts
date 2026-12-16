@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, existsSync } from "node:fs";
 import { access, mkdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -52,6 +52,7 @@ struct OcrResponsePayload: Encodable {
 }
 
 func clamp01(_ value: Double) -> Double {
+  guard value.isFinite else { return 0.0 }
   if value < 0.0 { return 0.0 }
   if value > 1.0 { return 1.0 }
   return value
@@ -542,7 +543,8 @@ export class MacOsNativeBridge {
   }
 
   private getLegacyBinaryPath(): string {
-    return join(this.getBinDir(), HELPER_BINARY_NAME);
+    const digest = createHash("sha256").update(SWIFT_HELPER_SOURCE).digest("hex").slice(0, 8);
+    return join(this.getBinDir(), `${HELPER_BINARY_NAME}-${digest}`);
   }
 
   private getPrecompiledBinaryPath(): string | null {
@@ -567,9 +569,9 @@ export class MacOsNativeBridge {
       return false;
     }
     try {
-      return existsSync(this.getLegacyBinaryPath()) || existsSync(SWIFTC_PATH);
+      return existsSync(this.getLegacyBinaryPath());
     } catch {
-      return existsSync(SWIFTC_PATH);
+      return false;
     }
   }
 
@@ -585,6 +587,9 @@ export class MacOsNativeBridge {
     }
     if (this.ready) {
       return true;
+    }
+    if (this.compileFailed) {
+      return false;
     }
     if (this.compilePromise) {
       return this.compilePromise;

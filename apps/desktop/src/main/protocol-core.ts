@@ -344,10 +344,13 @@ export function createMediaProtocolHandler(
       if (method === "HEAD") {
         return new Response(null, { status: 200, headers });
       }
-      return new Response(new Uint8Array(frame.buffer), {
-        status: 200,
-        headers,
-      });
+      return new Response(
+        new Uint8Array(frame.buffer.buffer, frame.buffer.byteOffset, frame.buffer.byteLength),
+        {
+          status: 200,
+          headers,
+        },
+      );
     }
 
     if (url.hostname === "item" && (segments.length === 1 || segments.length === 2)) {

@@ -363,4 +363,90 @@ describe("CaptureLibraryStore v2 (videos, refCount locks, independent LRU, stagi
       await rm(srcDir, { recursive: true, force: true });
     }
   });
+
+  it("preserves corrupt index.json backup, rebuilds items from disk, blocks locked deleteItem, and serializes concurrent mutations", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-storage-safety-"));
+    try {
+      const store = new CaptureLibraryStore({ baseDir: workDir });
+      await store.init();
+
+      const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+      const created = await store.createItem({
+        pngBuffer: png,
+        width: 320,
+        height: 200,
+        scaleFactor: 2,
+        savedPath: null,
+        appName: "Terminal",
+      });
+
+      // deleteItem removes from index immediately but defers physical directory deletion until refCount drops to 0
+      const lockedItem = await store.createItem({
+        pngBuffer: png,
+        width: 320,
+        height: 200,
+        scaleFactor: 2,
+        savedPath: null,
+      });
+      store.acquireItemRef(lockedItem.id);
+      assert.equal(await store.deleteItem(lockedItem.id), true);
+      assert.equal(store.getItem(lockedItem.id), null);
+      const lockedDir = join(workDir, "captures", lockedItem.id);
+      assert.equal((await import("node:fs")).existsSync(lockedDir), true);
+      store.releaseItemRef(lockedItem.id);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal((await import("node:fs")).existsSync(lockedDir), false);
+
+      // Concurrent saveDocument + updateOcrText + toggleStar preserve all updates without clobbering
+      const loaded = await store.getDocument(created.id);
+      assert.ok(loaded);
+      await Promise.all([
+        store.saveDocument(created.id, loaded.document, png),
+        store.updateOcrText(created.id, "hello ocr"),
+        store.toggleStar(created.id),
+      ]);
+      const merged = store.getItem(created.id);
+      assert.ok(merged);
+      assert.equal(merged.ocrText, "hello ocr");
+      assert.equal(merged.starred, true);
+
+      // Corrupt index.json is backed up and items are rebuilt from captures/* instead of wiped
+      await writeFile(join(workDir, "index.json"), "{corrupt json", "utf8");
+      const recoveredStore = new CaptureLibraryStore({ baseDir: workDir });
+      await recoveredStore.init();
+      assert.ok(recoveredStore.getItem(created.id));
+      const rootFiles = await (await import("node:fs/promises")).readdir(workDir);
+      assert.ok(rootFiles.some((name) => name.startsWith("index.json.corrupt.")));
+
+      // Rejects malformed SnapDocument on saveDocument
+      const badSave = await recoveredStore.saveDocument(
+        created.id,
+        {} as unknown as typeof loaded.document,
+        png,
+      );
+      assert.equal(badSave, null);
+
+      // getImageFilePath never returns raw.mp4 for video assets
+      const srcDir = await mkdtemp(join(tmpdir(), "snap-storage-safety-vid-"));
+      try {
+        const videoFiles = await writeDummyVideoFiles(srcDir, "v1", 256);
+        const videoItem = await recoveredStore.createVideoItem({
+          sourceVideoPath: videoFiles.videoPath,
+          sourcePosterPath: videoFiles.posterPath,
+          width: 640,
+          height: 360,
+          durationMs: 2_000,
+          fps: 30,
+          codec: "h264",
+          hasSystemAudio: false,
+          hasMicAudio: false,
+        });
+        assert.equal(recoveredStore.getImageFilePath(videoItem.id, "raw"), null);
+      } finally {
+        await rm(srcDir, { recursive: true, force: true });
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

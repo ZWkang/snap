@@ -54,6 +54,20 @@ public struct IsoBmffScanResult: Equatable, Sendable {
 /// Real ISO BMFF top-level box linear scanner supporting both 32-bit `size` and 64-bit `largesize`.
 /// Verifies `ftyp + moov` and locates `lastValidEnd` at the end of the last complete `(moof + mdat)`
 /// fragment pair (or complete standalone MP4) so damaged tails can be truncated cleanly without `-11800`.
+public enum IsoBmffError: LocalizedError {
+  case sameSourceAndDestination(String)
+  case unexpectedEOF(expected: UInt64, actual: UInt64)
+
+  public var errorDescription: String? {
+    switch self {
+    case let .sameSourceAndDestination(path):
+      return "Source and destination paths must differ: \(path)"
+    case let .unexpectedEOF(expected, actual):
+      return "Unexpected EOF while copying truncated MP4 (expected \(expected) bytes, got \(actual))"
+    }
+  }
+}
+
 public enum IsoBmffScanner {
   public static func scan(fileURL: URL) throws -> IsoBmffScanResult {
     let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
@@ -240,6 +254,9 @@ public enum IsoBmffScanner {
     to destinationURL: URL,
     validByteLength: UInt64
   ) throws {
+    if sourceURL.standardizedFileURL == destinationURL.standardizedFileURL {
+      throw IsoBmffError.sameSourceAndDestination(sourceURL.path)
+    }
     let fm = FileManager.default
     if fm.fileExists(atPath: destinationURL.path) {
       try fm.removeItem(at: destinationURL)
@@ -257,12 +274,21 @@ public enum IsoBmffScanner {
     var remaining = validByteLength
     let chunkSize = 1024 * 1024 // 1 MB chunks
     while remaining > 0 {
-      let toRead = Int(min(UInt64(chunkSize), remaining))
-      guard let data = try reader.read(upToCount: toRead), !data.isEmpty else {
+      let bytesCopied: UInt64 = try autoreleasepool {
+        let toRead = Int(min(UInt64(chunkSize), remaining))
+        guard let data = try reader.read(upToCount: toRead), !data.isEmpty else {
+          return 0
+        }
+        try writer.write(contentsOf: data)
+        return UInt64(data.count)
+      }
+      if bytesCopied == 0 {
         break
       }
-      try writer.write(contentsOf: data)
-      remaining -= UInt64(data.count)
+      remaining -= bytesCopied
+    }
+    if remaining > 0 {
+      throw IsoBmffError.unexpectedEOF(expected: validByteLength, actual: validByteLength - remaining)
     }
     try writer.truncate(atOffset: validByteLength)
   }

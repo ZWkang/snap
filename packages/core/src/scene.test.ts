@@ -331,12 +331,30 @@ describe("@snap/core privacy detector", () => {
       "Support: (415) 555-0199.",
       "CN mobile +86 138 0013 8000",
       "Direct 138-0013-8000",
+      "手机号 13800138000",
     ];
     for (const sample of phoneSamples) {
       const phoneMatches = detectSensitiveInText(sample);
       expect(phoneMatches).toHaveLength(1);
       expect(phoneMatches[0]?.category).toBe("phone");
     }
+
+    // 12-digit order/tracking IDs must not false-positive as Chinese mobile phones
+    expect(detectSensitiveInText("订单号 138001380001")).toEqual([]);
+
+    // Spaced assignments and JSON/YAML key-value secrets
+    const jsSecret = detectSensitiveInText('const password = "Hunter2Secret!";');
+    expect(jsSecret).toHaveLength(1);
+    expect(jsSecret[0]?.value).toBe("Hunter2Secret!");
+    expect('const password = "Hunter2Secret!";'.slice(jsSecret[0]!.start, jsSecret[0]!.end)).toBe(
+      "Hunter2Secret!",
+    );
+
+    const jsonSample = ['"api_key"', '"my_secret_value_123"'].join(": ");
+    const jsonSecret = detectSensitiveInText(jsonSample);
+    expect(jsonSecret).toHaveLength(1);
+    expect(jsonSecret[0]?.value).toBe("my_secret_value_123");
+    expect(jsonSample.slice(jsonSecret[0]!.start, jsonSecret[0]!.end)).toBe("my_secret_value_123");
 
     // Sentence-ending period after email should not break detection
     const sentenceEmail = detectSensitiveInText("Send reports to security@example.com.");
@@ -425,6 +443,18 @@ describe("@snap/core privacy detector", () => {
     expect((ipCandidate?.rect.x ?? 0) + (ipCandidate?.rect.width ?? 0)).toBeLessThanOrEqual(1000);
     expect((ipCandidate?.rect.y ?? 0) + (ipCandidate?.rect.height ?? 0)).toBeLessThanOrEqual(500);
     expect(emailCandidate?.rect.x ?? 0).toBeLessThan(ipCandidate?.rect.x ?? 0);
+
+    // Mixed CJK + ASCII lines weight wide glyphs ~2x so trailing digits stay inside the redaction box
+    const mixedLine = "客服电话联系手机号：138-0013-8000 (工作日 9:00-18:00)";
+    const mixedResults = findSensitiveRectsInOcrLines(
+      [{ text: mixedLine, box: { x: 0, y: 0, width: 1, height: 0.05 } }],
+      1000,
+      1000,
+    );
+    expect(mixedResults).toHaveLength(1);
+    const mixedRect = mixedResults[0]!.rect;
+    expect(mixedRect.x).toBeGreaterThanOrEqual(370);
+    expect(mixedRect.x + mixedRect.width).toBeGreaterThanOrEqual(620);
 
     // Invalid image dimensions return empty
     expect(

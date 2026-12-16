@@ -208,8 +208,14 @@ export function removeCutSegment(
     };
   }
 
-  const targetStart = Math.round(target.startMs);
-  const targetEnd = Math.round(target.endMs);
+  const durationMs = normalizeDurationMs(doc.source.durationMs);
+  const normalized = normalizeCutSegment(target, durationMs);
+  const targetStart = normalized
+    ? normalized.startMs
+    : Math.min(Math.round(target.startMs), Math.round(target.endMs));
+  const targetEnd = normalized
+    ? normalized.endMs
+    : Math.max(Math.round(target.startMs), Math.round(target.endMs));
   const nextSegments = doc.cutSegments.filter(
     (segment) => segment.startMs !== targetStart || segment.endMs !== targetEnd,
   );
@@ -301,7 +307,8 @@ export function hasVideoEdits(doc: VideoProjectDocument): boolean {
     const end = clampNumber(Math.round(segment.endMs), 0, durationMs);
     return Math.max(start, end) > Math.min(start, end);
   });
-  return hasTrim || hasCuts || doc.audio.mute;
+  const hasAudioTrack = Boolean(doc.source.hasSystemAudio || doc.source.hasMicAudio);
+  return hasTrim || hasCuts || (hasAudioTrack && doc.audio.mute);
 }
 
 export interface VideoExportEstimate {

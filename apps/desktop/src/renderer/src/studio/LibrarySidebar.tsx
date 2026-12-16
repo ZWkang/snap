@@ -195,6 +195,7 @@ export function LibrarySidebar({
             <Button
               type="button"
               size="xs"
+              variant="secondary"
               disabled={recoveringId === firstRecoverable.id}
               onClick={() => onRecoverRecording?.(firstRecoverable.id)}
               className="h-5.5 flex-1 px-1.5 text-[11px]"

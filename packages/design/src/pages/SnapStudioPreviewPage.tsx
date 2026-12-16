@@ -635,7 +635,7 @@ export function SnapStudioPreviewPage({ themeKey }: DesignPageProps) {
                           </span>
                           <span className="relative inline-flex items-center">
                             <span style={{ color: "#34d399" }}>
-                              &quot;sk-proj-9a8f4c12e7b0d55a19f0&quot;
+                              &quot;sk-proj-demo-0000-xxxx&quot;
                             </span>
                             <span
                               className="absolute inset-0 flex items-center justify-center rounded px-2 font-mono text-[10px] font-medium"
@@ -1598,7 +1598,7 @@ export function SnapStudioPreviewPage({ themeKey }: DesignPageProps) {
               <Card className="bg-card shadow-[var(--shadow-card)]">
                 <CardHeader className="gap-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <CardTitle className="text-sm">动作示意舞台（可选回放）</CardTitle>
+                    <CardTitle className="text-sm">拖拽操作示意（可选回放）</CardTitle>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <div className="inline-flex items-center gap-0.5 rounded-lg border bg-muted p-0.5">
                         {PERMISSION_APP_MODES.map((opt) => (

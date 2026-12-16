@@ -15,7 +15,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useState, type CSSProperties, type DragEvent } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import { cn } from "../../lib/utils";
 import { LiveBeacon } from "../motion/LiveStatus";
 import { SPRING_SNAPPY, TRANSITION_FAST } from "../motion/presets";
@@ -107,9 +107,19 @@ export function PermissionCompanionCard({
 }: PermissionCompanionCardProps) {
   const [dragging, setDragging] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const bundleLabel = `${appName}.app`;
-  const pointsLeft = dockSide !== "left";
+  const showLeftArrow = dockSide === "right";
+  const showRightArrow = dockSide === "left";
 
   function handleDragStart(event: DragEvent<HTMLDivElement>) {
     if (onStartAppDrag) {
@@ -126,7 +136,13 @@ export function PermissionCompanionCard({
     if (!onCopyAppPath) return;
     void onCopyAppPath();
     setCopiedPath(true);
-    window.setTimeout(() => setCopiedPath(false), 1600);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedPath(false);
+    }, 1600);
   }
 
   return (
@@ -243,7 +259,7 @@ export function PermissionCompanionCard({
               {/* Spatial Direction Header pointing straight at adjacent System Settings */}
               <div className="flex flex-col gap-3">
                 <div className="flex items-center justify-center gap-2 rounded-lg border bg-card px-3 py-2 text-xs font-medium text-foreground">
-                  {pointsLeft ? (
+                  {showLeftArrow ? (
                     <motion.span
                       animate={{ x: [0, -4, 0] }}
                       transition={{ duration: 1.4, repeat: Number.POSITIVE_INFINITY }}
@@ -259,7 +275,7 @@ export function PermissionCompanionCard({
                         ? "拖入左侧「录屏与系统录音」列表"
                         : "拖入「录屏与系统录音」列表"}
                   </span>
-                  {!pointsLeft ? (
+                  {showRightArrow ? (
                     <motion.span
                       animate={{ x: [0, 4, 0] }}
                       transition={{ duration: 1.4, repeat: Number.POSITIVE_INFINITY }}

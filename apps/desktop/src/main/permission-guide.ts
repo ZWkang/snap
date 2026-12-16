@@ -180,11 +180,16 @@ export async function consumeOnboardingPending(): Promise<boolean> {
   try {
     const raw = await readFile(filePath, "utf8");
     await rm(filePath, { force: true }).catch(() => undefined);
-    const parsed = JSON.parse(raw) as Partial<OnboardingPendingRecord>;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) {
+      return false;
+    }
+    const record = parsed as Record<string, unknown>;
     return (
-      parsed.pendingResumeCapture === true &&
-      typeof parsed.expiresAt === "number" &&
-      Date.now() < parsed.expiresAt
+      record.pendingResumeCapture === true &&
+      typeof record.expiresAt === "number" &&
+      Number.isFinite(record.expiresAt) &&
+      Date.now() < record.expiresAt
     );
   } catch {
     return false;
@@ -195,6 +200,9 @@ export class PermissionGuideManager {
   private readonly callbacks: PermissionGuideCallbacks;
   private window: BrowserWindow | null = null;
   private loaded = false;
+  private disposed = false;
+  private flowGeneration = 0;
+  private pendingShowMode: "focus" | "inactive" | null = null;
   private state: PermissionGuideState;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private dockTimers: ReturnType<typeof setTimeout>[] = [];
@@ -230,6 +238,8 @@ export class PermissionGuideManager {
   }
 
   open(initialPhase?: "intro" | "companion"): void {
+    if (this.disposed) return;
+    this.flowGeneration += 1;
     const permissions = this.callbacks.getPermissions();
     const phase: PermissionGuidePhase =
       permissions.screen === "granted" ? "granted" : (initialPhase ?? "intro");
@@ -254,11 +264,7 @@ export class PermissionGuideManager {
     }
 
     this.pushState();
-    win.show();
-    if (process.platform === "darwin") {
-      app.focus({ steal: true });
-    }
-    win.focus();
+    this.presentWindow(win, "focus");
   }
 
   async startFlow(): Promise<PermissionGuideState> {
@@ -270,6 +276,8 @@ export class PermissionGuideManager {
   }
 
   close(): void {
+    this.flowGeneration += 1;
+    this.pendingShowMode = null;
     this.stopPolling();
     this.clearDockTimers();
     if (this.window && !this.window.isDestroyed()) {
@@ -293,6 +301,9 @@ export class PermissionGuideManager {
   }
 
   destroy(): void {
+    this.disposed = true;
+    this.flowGeneration += 1;
+    this.pendingShowMode = null;
     this.stopPolling();
     this.clearDockTimers();
     if (this.window && !this.window.isDestroyed()) {
@@ -302,16 +313,40 @@ export class PermissionGuideManager {
     this.loaded = false;
   }
 
+  private presentWindow(win: BrowserWindow, mode: "focus" | "inactive"): void {
+    if (win.isDestroyed()) return;
+    if (!this.loaded) {
+      this.pendingShowMode = mode;
+      return;
+    }
+    this.pendingShowMode = null;
+    if (mode === "inactive") {
+      win.showInactive();
+      return;
+    }
+    win.show();
+    if (process.platform === "darwin") {
+      app.focus({ steal: true });
+    }
+    win.focus();
+  }
+
   private async openSettingsAndDock(): Promise<PermissionGuideState> {
+    if (this.disposed) return this.state;
+    const generation = ++this.flowGeneration;
+
     await markOnboardingPending();
+    if (this.disposed || this.flowGeneration !== generation) return this.state;
     this.callbacks.onHideStudio();
 
     if (process.platform === "darwin") {
       const before = this.callbacks.getPermissions();
       if (before.screen === "not-determined") {
         await probeScreenRecordingRegistration();
+        if (this.disposed || this.flowGeneration !== generation) return this.state;
       }
       await shell.openExternal(SYSTEM_SETTINGS_URL);
+      if (this.disposed || this.flowGeneration !== generation) return this.state;
     }
 
     const permissions = this.callbacks.getPermissions();
@@ -331,7 +366,7 @@ export class PermissionGuideManager {
     this.applyFloatingMode(win, true);
     win.setBounds(docked.bounds, true);
     this.pushState();
-    win.showInactive();
+    this.presentWindow(win, "inactive");
 
     this.startPolling();
     this.scheduleDockProbes();
@@ -352,15 +387,29 @@ export class PermissionGuideManager {
   }
 
   private async alignBesideSystemSettings(): Promise<void> {
-    if (!this.window || this.window.isDestroyed() || this.state.phase !== "companion") {
+    const generation = this.flowGeneration;
+    if (
+      this.disposed ||
+      !this.window ||
+      this.window.isDestroyed() ||
+      !this.window.isVisible() ||
+      this.state.phase !== "companion"
+    ) {
       return;
     }
     const windows = await this.callbacks.nativeBridge.listWindows(process.pid);
-    const settingsWin = findPrimarySystemSettingsWindow(windows);
-    if (!settingsWin || !this.window || this.window.isDestroyed()) {
+    if (
+      this.disposed ||
+      this.flowGeneration !== generation ||
+      !this.window ||
+      this.window.isDestroyed() ||
+      !this.window.isVisible() ||
+      this.state.phase !== "companion"
+    ) {
       return;
     }
-    if (this.state.phase !== "companion") {
+    const settingsWin = findPrimarySystemSettingsWindow(windows);
+    if (!settingsWin) {
       return;
     }
 
@@ -483,6 +532,11 @@ export class PermissionGuideManager {
       if (win.isDestroyed() || this.window !== win) return;
       this.loaded = true;
       this.pushState();
+      if (this.pendingShowMode && !this.disposed) {
+        const mode = this.pendingShowMode;
+        this.pendingShowMode = null;
+        this.presentWindow(win, mode);
+      }
     });
 
     win.on("focus", () => {

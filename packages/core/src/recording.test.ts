@@ -257,17 +257,27 @@ describe("@snap/core recording & generic history contracts", () => {
       ]);
       expect(computeEffectiveDurationMs(doc)).toBe(4500);
 
-      // Remove cut segment by index and by range
+      // Remove cut segment by index and by range (including reversed endpoints)
       doc = removeCutSegment(doc, 0);
       expect(doc.cutSegments).toEqual([{ startMs: 3000, endMs: 6000 }]);
-      doc = removeCutSegment(doc, { startMs: 3000, endMs: 6000 });
+      doc = removeCutSegment(doc, { startMs: 6000, endMs: 3000 });
       expect(doc.cutSegments).toEqual([]);
       expect(computeEffectiveDurationMs(doc)).toBe(8000);
 
-      // Mute toggle
+      // Mute toggle counts as an edit only when the source has an audio track
       let muteOnly = createVideoProjectDocument(baseSource);
       muteOnly = setVideoMuted(muteOnly, true);
       expect(hasVideoEdits(muteOnly)).toBe(true);
+
+      const silentMuted = setVideoMuted(
+        createVideoProjectDocument({
+          ...baseSource,
+          hasSystemAudio: false,
+          hasMicAudio: false,
+        }),
+        true,
+      );
+      expect(hasVideoEdits(silentMuted)).toBe(false);
     });
   });
 
@@ -425,6 +435,8 @@ describe("@snap/core recording & generic history contracts", () => {
 
       expect(shouldDebounceStopHotkey(1000, 1599)).toBe(true);
       expect(shouldDebounceStopHotkey(1000, 1600)).toBe(false);
+      // Backward clock step must not block the stop hotkey
+      expect(shouldDebounceStopHotkey(10_000, 9_500)).toBe(false);
       expect(requiresDiscardConfirmation(2999)).toBe(false);
       expect(requiresDiscardConfirmation(3000)).toBe(true);
       expect(isDiscardConfirmationActive(5000, 4999)).toBe(true);

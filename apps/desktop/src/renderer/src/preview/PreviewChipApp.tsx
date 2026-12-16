@@ -61,7 +61,8 @@ export function PreviewChipApp() {
   const [liveJobProgress, setLiveJobProgress] = useState<number | null>(null);
 
   const progressBarRef = useRef<HTMLDivElement | null>(null);
-  const pausedRef = useRef(false);
+  const hoveredRef = useRef(false);
+  const lockedRef = useRef(false);
   const dismissedRef = useRef(false);
   const hoverTimerRef = useRef<number | null>(null);
   const copyFlashTimerRef = useRef<number | null>(null);
@@ -99,7 +100,7 @@ export function PreviewChipApp() {
       }
 
       if (action === "compress-pr" || action === "convert-gif") {
-        pausedRef.current = true;
+        lockedRef.current = true;
         clearHoverTimer();
         setHoverPreviewActive(false);
         void window.desktop?.preview.performAction(payload.item.id, action);
@@ -124,7 +125,7 @@ export function PreviewChipApp() {
 
     const applyPayload = (nextPayload: PreviewChipPayload) => {
       clearHoverTimer();
-      pausedRef.current = false;
+      lockedRef.current = false;
       dismissedRef.current = false;
       activeJobIdRef.current = nextPayload.finalizingJob?.jobId ?? null;
       setLiveJobProgress(nextPayload.finalizingJob?.progress ?? null);
@@ -193,7 +194,7 @@ export function PreviewChipApp() {
       const dt = Math.max(0, now - lastTimestamp);
       lastTimestamp = now;
 
-      if (!pausedRef.current && !dismissedRef.current) {
+      if (!hoveredRef.current && !lockedRef.current && !dismissedRef.current) {
         remainingMs = Math.max(0, remainingMs - dt);
         const ratio = remainingMs / autoDismissMs;
         if (progressBarRef.current) {
@@ -231,7 +232,7 @@ export function PreviewChipApp() {
   function handleDragStart(event: DragEvent<HTMLDivElement>) {
     if (!payload) return;
     event.preventDefault();
-    pausedRef.current = true;
+    lockedRef.current = true;
     clearHoverTimer();
     setHoverPreviewActive(false);
     window.desktop?.preview.startDrag(payload.item.id);
@@ -328,10 +329,10 @@ export function PreviewChipApp() {
         <div className="fixed inset-0 flex items-center justify-center overflow-hidden p-2 select-none">
           <div
             onPointerEnter={() => {
-              pausedRef.current = true;
+              hoveredRef.current = true;
             }}
             onPointerLeave={() => {
-              pausedRef.current = false;
+              hoveredRef.current = false;
             }}
             className="flex w-[264px] max-w-full flex-col gap-1.5 rounded-xl bg-popover p-2 text-popover-foreground shadow-[var(--shadow-overlay)]"
           >

@@ -73,11 +73,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent,
   type RefObject,
 } from "react";
+import { createPortal } from "react-dom";
 import type {
   CaptureItemSummary,
   StudioMediaDragVariant,
@@ -119,6 +121,11 @@ export interface VideoStudioWorkspaceProps {
   readonly onOpenCommandPalette: () => void;
   readonly externalCommandRef?: RefObject<VideoStudioHandle | null>;
   readonly onStateMetaChange?: (meta: VideoStudioStateMeta) => void;
+  readonly headerSlots?: {
+    readonly undoSlot: HTMLDivElement | null;
+    readonly centerSlot: HTMLDivElement | null;
+    readonly rightSlot: HTMLDivElement | null;
+  };
 }
 
 type TimelineDragKind = "playhead" | "trim-start" | "trim-end";
@@ -227,6 +234,7 @@ export function VideoStudioWorkspace({
   onOpenCommandPalette,
   externalCommandRef,
   onStateMetaChange,
+  headerSlots,
 }: VideoStudioWorkspaceProps) {
   const isGif = isGifAsset(item);
   const mediaSrc = item.mediaUrl ?? item.imageUrl;
@@ -267,9 +275,18 @@ export function VideoStudioWorkspace({
     readonly pointerId: number;
     readonly surface: HTMLElement;
   } | null>(null);
+  const [saveTick, setSaveTick] = useState(0);
   const saveTimerRef = useRef<number | null>(null);
   const copyFlashTimerRef = useRef<number | null>(null);
-  const initialMountRef = useRef(true);
+  const lastSavedTickRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  const pendingSaveRef = useRef<{
+    readonly itemId: string;
+    readonly doc: VideoProjectDocument;
+    readonly tick: number;
+  } | null>(null);
   const activeExportJobIdRef = useRef<string | null>(null);
 
   const keptSegments = useMemo(() => computeKeptSegments(doc), [doc]);
@@ -360,46 +377,85 @@ export function VideoStudioWorkspace({
     }
   }, [doc.audio.mute]);
 
-  // Debounced non-destructive auto-save of VideoProjectDocument
+  const flushVideoSave = useCallback(
+    (payload: {
+      readonly itemId: string;
+      readonly doc: VideoProjectDocument;
+      readonly tick: number;
+    }) => {
+      const desktop = window.desktop;
+      if (!desktop || payload.tick <= lastSavedTickRef.current) return;
+      const seq = ++saveSeqRef.current;
+      pendingSaveRef.current = null;
+      setSaving(true);
+      void desktop.studio
+        .saveVideoDocument(payload.itemId, payload.doc)
+        .then((res) => {
+          if (res.ok) {
+            lastSavedTickRef.current = Math.max(lastSavedTickRef.current, payload.tick);
+            if (res.item) {
+              onDocumentSaved?.(res.item);
+            }
+          } else {
+            toast.error("视频工程自动保存失败");
+          }
+        })
+        .catch(() => {
+          toast.error("视频工程自动保存失败");
+        })
+        .finally(() => {
+          if (saveSeqRef.current === seq) {
+            setSaving(false);
+          }
+        });
+    },
+    [onDocumentSaved],
+  );
+
+  // Flush dirty video project edits on unmount or window close
   useEffect(() => {
-    if (initialMountRef.current) {
-      initialMountRef.current = false;
+    const flushNow = () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const pending = pendingSaveRef.current;
+      if (pending) {
+        flushVideoSave(pending);
+      }
+    };
+    window.addEventListener("beforeunload", flushNow);
+    return () => {
+      window.removeEventListener("beforeunload", flushNow);
+      flushNow();
+    };
+  }, [flushVideoSave]);
+
+  // Debounced non-destructive auto-save driven strictly by user edit tick (StrictMode-safe, AP-06)
+  useEffect(() => {
+    if (saveTick <= 0 || saveTick <= lastSavedTickRef.current || !window.desktop) {
       return;
     }
-    const desktop = window.desktop;
-    if (!desktop) return;
 
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
     }
 
-    let cancelled = false;
+    const payload = { itemId: item.id, doc, tick: saveTick };
+    pendingSaveRef.current = payload;
+
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
-      setSaving(true);
-      void desktop.studio
-        .saveVideoDocument(item.id, doc)
-        .then((res) => {
-          if (cancelled) return;
-          if (res.ok && res.item) {
-            onDocumentSaved?.(res.item);
-          }
-        })
-        .finally(() => {
-          if (!cancelled) {
-            setSaving(false);
-          }
-        });
+      flushVideoSave(payload);
     }, AUTOSAVE_DEBOUNCE_MS);
 
     return () => {
-      cancelled = true;
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
     };
-  }, [doc, item.id, onDocumentSaved]);
+  }, [doc, flushVideoSave, item.id, saveTick]);
 
   // Subscribe to export progress events from main process
   useEffect(() => {
@@ -448,11 +504,12 @@ export function VideoStudioWorkspace({
 
   const commitDoc = useCallback(
     (updater: (prev: VideoProjectDocument) => VideoProjectDocument, coalesceKey?: string) => {
-      setHistory((prev) => {
-        const next = updater(prev.present);
-        if (next === prev.present) return prev;
-        return pushHistoryState(prev, next, coalesceKey ? { coalesceKey } : undefined);
-      });
+      const next = updater(historyRef.current.present);
+      if (next === historyRef.current.present) return;
+      setHistory((prev) =>
+        pushHistoryState(prev, updater(prev.present), coalesceKey ? { coalesceKey } : undefined),
+      );
+      setSaveTick((n) => n + 1);
     },
     [],
   );
@@ -600,11 +657,15 @@ export function VideoStudioWorkspace({
   );
 
   const handleUndo = useCallback(() => {
+    if (!canUndoHistory(historyRef.current)) return;
     setHistory((prev) => undoHistory(prev));
+    setSaveTick((n) => n + 1);
   }, []);
 
   const handleRedo = useCallback(() => {
+    if (!canRedoHistory(historyRef.current)) return;
     setHistory((prev) => redoHistory(prev));
+    setSaveTick((n) => n + 1);
   }, []);
 
   const handleSetTrimStartAtPlayhead = useCallback(() => {
@@ -803,13 +864,13 @@ export function VideoStudioWorkspace({
     !edited &&
     (isGif ? doc.exportPreset === "gif-compact" : doc.exportPreset === "mp4-original");
   const needsExportSync = !exportMatchesCurrent && !isOriginalDirect;
-  const hasPendingPrivacyCuts = !exportMatchesCurrent && doc.cutSegments.length > 0;
+  const hasPendingPrivacyEdits = !exportMatchesCurrent && edited;
 
   const handleCopyVideoPath = useCallback(async () => {
     const desktop = window.desktop;
     if (!desktop) return;
-    if (hasPendingPrivacyCuts) {
-      toast.warning("存在未导出的隐私删减，已阻止复制原片路径，请先导出成品");
+    if (hasPendingPrivacyEdits) {
+      toast.warning("存在未导出的剪辑、删减或静音修改，已阻止复制原片路径，请先导出成品");
       return;
     }
     const variant: StudioMediaDragVariant = exportMatchesCurrent ? "exported" : "primary";
@@ -819,13 +880,13 @@ export function VideoStudioWorkspace({
     } else {
       toast.error(variant === "exported" ? "成品文件不存在，请重新导出" : "复制路径失败");
     }
-  }, [exportMatchesCurrent, hasPendingPrivacyCuts, item.id]);
+  }, [exportMatchesCurrent, hasPendingPrivacyEdits, item.id]);
 
   const handleRevealInFinder = useCallback(async () => {
     const desktop = window.desktop;
     if (!desktop) return;
-    if (hasPendingPrivacyCuts) {
-      toast.warning("存在未导出的隐私删减，请先导出后再在 Finder 中定位成品");
+    if (hasPendingPrivacyEdits) {
+      toast.warning("存在未导出的剪辑、删减或静音修改，请先导出后再在 Finder 中定位成品");
       return;
     }
     const variant: StudioMediaDragVariant = exportMatchesCurrent ? "exported" : "primary";
@@ -833,7 +894,7 @@ export function VideoStudioWorkspace({
     if (!res.ok) {
       toast.error(variant === "exported" ? "成品文件不存在，请重新导出" : "无法定位本地文件");
     }
-  }, [exportMatchesCurrent, hasPendingPrivacyCuts, item.id]);
+  }, [exportMatchesCurrent, hasPendingPrivacyEdits, item.id]);
 
   const handleStartOutputDrag = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
@@ -843,8 +904,8 @@ export function VideoStudioWorkspace({
         toast("请在 Electron 桌面端拖拽视频文件");
         return;
       }
-      if (hasPendingPrivacyCuts) {
-        toast.warning("存在未导出的隐私删减，已阻止拖出原片，请先点击下方导出后再拖");
+      if (hasPendingPrivacyEdits) {
+        toast.warning("存在未导出的剪辑、删减或静音修改，已阻止拖出原片，请先点击下方导出后再拖");
         return;
       }
       const variant: StudioMediaDragVariant = exportMatchesCurrent ? "exported" : "primary";
@@ -853,7 +914,7 @@ export function VideoStudioWorkspace({
         toast.warning("当前拖出的是未导出原片，如需剪辑或压缩成品请先点击导出");
       }
     },
-    [exportMatchesCurrent, hasPendingPrivacyCuts, item.id, needsExportSync],
+    [exportMatchesCurrent, hasPendingPrivacyEdits, item.id, needsExportSync],
   );
 
   const handleRetakeLast = useCallback(async () => {
@@ -875,11 +936,15 @@ export function VideoStudioWorkspace({
   const handleOpenQuickLook = useCallback(async () => {
     const desktop = window.desktop;
     if (!desktop) return;
+    if (hasPendingPrivacyEdits) {
+      toast.warning("存在未导出的剪辑、删减或静音修改，请先导出成品再使用系统快速预览");
+      return;
+    }
     const res = await desktop.studio.openQuickLook(item.id);
     if (!res.ok) {
-      toast.error(res.error ?? "无法打开 QuickLook 预览");
+      toast.error(res.error ?? "无法打开系统快速预览");
     }
-  }, [item.id]);
+  }, [hasPendingPrivacyEdits, item.id]);
 
   // Expose commands to CommandPalette
   useImperativeHandle(
@@ -1199,215 +1264,243 @@ export function VideoStudioWorkspace({
   const isDraggingTrim = activeDragKind === "trim-start" || activeDragKind === "trim-end";
   const waveformPeaks = timelinePreview?.waveformPeaks ?? [];
 
+  const undoPortalContent = (
+    <>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label="撤销"
+              disabled={!canUndoHistory(history)}
+              onClick={handleUndo}
+            >
+              <Undo2Icon className="size-3.5" />
+            </Button>
+          }
+        />
+        <TooltipContent>
+          <span>撤销</span>
+          <Kbd>⌘Z</Kbd>
+        </TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label="重做"
+              disabled={!canRedoHistory(history)}
+              onClick={handleRedo}
+            >
+              <Redo2Icon className="size-3.5" />
+            </Button>
+          }
+        />
+        <TooltipContent>
+          <span>重做</span>
+          <Kbd>⇧⌘Z</Kbd>
+        </TooltipContent>
+      </Tooltip>
+    </>
+  );
+
+  const centerContextContent = (
+    <div
+      className="flex h-7.5 max-w-full items-center gap-1.5 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
+    >
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant={cutAnchorMs !== null ? "secondary" : "outline"}
+              size="xs"
+              aria-label={
+                cutAnchorMs !== null
+                  ? "完成中段隐私删减"
+                  : doc.cutSegments.length > 0
+                    ? `中段隐私删减（已标记 ${doc.cutSegments.length} 段）`
+                    : "中段隐私删减"
+              }
+              onClick={handleToggleCutAnchor}
+              className={cn(
+                "h-7",
+                cutAnchorMs !== null &&
+                  "border-warning/60 bg-warning-soft text-warning hover:bg-warning-soft/80",
+              )}
+            >
+              <ScissorsIcon data-icon="inline-start" className="size-3" />
+              <span className="hidden tabular-nums min-[920px]:inline">
+                {cutAnchorMs !== null
+                  ? "完成中段删减"
+                  : doc.cutSegments.length > 0
+                    ? `隐私删减 (${doc.cutSegments.length})`
+                    : "中段隐私删减"}
+              </span>
+              {cutAnchorMs === null && doc.cutSegments.length > 0 ? (
+                <span className="font-mono text-[10.5px] tabular-nums min-[920px]:hidden">
+                  {doc.cutSegments.length}
+                </span>
+              ) : null}
+              <Kbd className="hidden min-[820px]:inline-flex">C</Kbd>
+            </Button>
+          }
+        />
+        <TooltipContent>
+          {cutAnchorMs !== null ? (
+            <span>点击将当前播放头设为删减终点（按 Esc 取消）</span>
+          ) : (
+            <>
+              <span>中段隐私删减：两次点击剔除敏感片段</span>
+              <Kbd>C</Kbd>
+            </>
+          )}
+        </TooltipContent>
+      </Tooltip>
+
+      <div className="inline-flex items-center">
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="outline"
+                size="xs"
+                aria-label="抽帧标注"
+                disabled={extractingFrame}
+                onClick={() => void handleExtractFrame("studio")}
+                className="h-7 rounded-r-none border-r-0"
+              >
+                {extractingFrame ? (
+                  <Spinner className="size-3" />
+                ) : (
+                  <CameraIcon data-icon="inline-start" className="size-3" />
+                )}
+                <span className="hidden min-[920px]:inline">抽帧标注</span>
+              </Button>
+            }
+          />
+          <TooltipContent>抽取当前帧为静态截图并进入标注工作台</TooltipContent>
+        </Tooltip>
+        <DropdownMenu>
+          <DropdownMenuTrigger
+            render={
+              <Button
+                variant="outline"
+                size="icon-xs"
+                disabled={extractingFrame}
+                aria-label="更多抽帧动作"
+                className="h-7 rounded-l-none"
+              >
+                <ChevronDownIcon className="size-3" />
+              </Button>
+            }
+          />
+          <DropdownMenuContent align="start">
+            <DropdownMenuGroup>
+              <DropdownMenuItem onClick={() => void handleExtractFrame("studio")}>
+                <PencilIcon className="size-3.5" />
+                <span>抽当前帧进标注工作台</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => void handleExtractFrame("pin")}>
+                <PinIcon className="size-3.5" />
+                <span>抽当前帧为置顶悬浮贴图</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => void handleExtractFrame("copy")}>
+                <CopyIcon className="size-3.5" />
+                <span>复制当前帧 PNG 到剪贴板</span>
+              </DropdownMenuItem>
+            </DropdownMenuGroup>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    </div>
+  );
+
+  const rightActionsPortalContent = (
+    <>
+      {edited ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="xs"
+                className="h-7"
+                aria-label="还原剪辑"
+                onClick={handleResetEdits}
+              >
+                <RotateCcwIcon data-icon="inline-start" className="size-3" />
+                <span className="hidden min-[960px]:inline">还原</span>
+              </Button>
+            }
+          />
+          <TooltipContent>重置首尾裁剪、中段删减与静音设置</TooltipContent>
+        </Tooltip>
+      ) : null}
+
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="outline"
+              size="xs"
+              className="h-7"
+              aria-label="同选区重录"
+              disabled={retaking}
+              onClick={() => void handleRetakeLast()}
+            >
+              <RotateCcwIcon data-icon="inline-start" className="size-3" />
+              <span className="hidden min-[900px]:inline">重录</span>
+            </Button>
+          }
+        />
+        <TooltipContent>沿用相同窗口 / 选区立即重新录制</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="h-7 w-7"
+              aria-label="QuickLook 预览"
+              onClick={() => void handleOpenQuickLook()}
+            >
+              <EyeIcon className="size-3.5" />
+            </Button>
+          }
+        />
+        <TooltipContent>系统 QuickLook 预览原文件</TooltipContent>
+      </Tooltip>
+    </>
+  );
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground">
-      {/* Left Workspace: Restrained Action Strip + Dotted Video Stage + Dual-Layer Precision Timeline */}
+      {headerSlots?.undoSlot ? createPortal(undoPortalContent, headerSlots.undoSlot) : null}
+      {headerSlots?.centerSlot ? createPortal(centerContextContent, headerSlots.centerSlot) : null}
+      {headerSlots?.rightSlot
+        ? createPortal(rightActionsPortalContent, headerSlots.rightSlot)
+        : null}
+
       <div className="@container flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {/* 42px Action Bar */}
-        <div className="flex h-[42px] shrink-0 items-center justify-between gap-2 border-b bg-card px-2.5">
-          <div className="flex min-w-0 items-center gap-1 whitespace-nowrap">
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="撤销"
-                    disabled={!canUndoHistory(history)}
-                    onClick={handleUndo}
-                  >
-                    <Undo2Icon className="size-3.5" />
-                  </Button>
-                }
-              />
-              <TooltipContent>
-                <span>撤销</span>
-                <Kbd>⌘Z</Kbd>
-              </TooltipContent>
-            </Tooltip>
-
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="重做"
-                    disabled={!canRedoHistory(history)}
-                    onClick={handleRedo}
-                  >
-                    <Redo2Icon className="size-3.5" />
-                  </Button>
-                }
-              />
-              <TooltipContent>
-                <span>重做</span>
-                <Kbd>⇧⌘Z</Kbd>
-              </TooltipContent>
-            </Tooltip>
-
-            <Separator orientation="vertical" className="mx-0.5 h-4" />
-
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    variant={cutAnchorMs !== null ? "secondary" : "outline"}
-                    size="xs"
-                    aria-label={
-                      cutAnchorMs !== null
-                        ? "完成中段隐私删减"
-                        : doc.cutSegments.length > 0
-                          ? `中段隐私删减（已标记 ${doc.cutSegments.length} 段）`
-                          : "中段隐私删减"
-                    }
-                    onClick={handleToggleCutAnchor}
-                    className={cn(
-                      cutAnchorMs !== null &&
-                        "border-warning/60 bg-warning-soft text-warning hover:bg-warning-soft/80",
-                    )}
-                  >
-                    <ScissorsIcon data-icon="inline-start" className="size-3" />
-                    <span className="hidden tabular-nums @[540px]:inline">
-                      {cutAnchorMs !== null
-                        ? "完成中段删减"
-                        : doc.cutSegments.length > 0
-                          ? `隐私删减 (${doc.cutSegments.length})`
-                          : "中段隐私删减"}
-                    </span>
-                    {cutAnchorMs === null && doc.cutSegments.length > 0 ? (
-                      <span className="font-mono text-[10.5px] tabular-nums @[540px]:hidden">
-                        {doc.cutSegments.length}
-                      </span>
-                    ) : null}
-                    <Kbd className="hidden @[380px]:inline-flex">C</Kbd>
-                  </Button>
-                }
-              />
-              <TooltipContent>
-                {cutAnchorMs !== null ? (
-                  <span>点击将当前播放头设为删减终点（按 Esc 取消）</span>
-                ) : (
-                  <>
-                    <span>中段隐私删减：两次点击剔除敏感片段</span>
-                    <Kbd>C</Kbd>
-                  </>
-                )}
-              </TooltipContent>
-            </Tooltip>
-
-            <div className="inline-flex items-center">
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      aria-label="抽帧标注"
-                      disabled={extractingFrame}
-                      onClick={() => void handleExtractFrame("studio")}
-                      className="rounded-r-none border-r-0"
-                    >
-                      {extractingFrame ? (
-                        <Spinner className="size-3" />
-                      ) : (
-                        <CameraIcon data-icon="inline-start" className="size-3" />
-                      )}
-                      <span className="hidden @[540px]:inline">抽帧标注</span>
-                    </Button>
-                  }
-                />
-                <TooltipContent>抽取当前帧为静态截图并进入标注工作台</TooltipContent>
-              </Tooltip>
-              <DropdownMenu>
-                <DropdownMenuTrigger
-                  render={
-                    <Button
-                      variant="outline"
-                      size="icon-xs"
-                      disabled={extractingFrame}
-                      aria-label="更多抽帧动作"
-                      className="rounded-l-none"
-                    >
-                      <ChevronDownIcon className="size-3" />
-                    </Button>
-                  }
-                />
-                <DropdownMenuContent align="start">
-                  <DropdownMenuGroup>
-                    <DropdownMenuItem onClick={() => void handleExtractFrame("studio")}>
-                      <PencilIcon className="size-3.5" />
-                      <span>抽当前帧进标注工作台</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => void handleExtractFrame("pin")}>
-                      <PinIcon className="size-3.5" />
-                      <span>抽当前帧为置顶悬浮贴图</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => void handleExtractFrame("copy")}>
-                      <CopyIcon className="size-3.5" />
-                      <span>复制当前帧 PNG 到剪贴板</span>
-                    </DropdownMenuItem>
-                  </DropdownMenuGroup>
-                </DropdownMenuContent>
-              </DropdownMenu>
+        {!headerSlots ? (
+          <div className="flex h-[42px] shrink-0 items-center justify-between gap-2 border-b bg-card px-2.5">
+            <div className="flex min-w-0 items-center gap-1 whitespace-nowrap">
+              {undoPortalContent}
+              <Separator orientation="vertical" className="mx-0.5 h-4" />
+              {centerContextContent}
+            </div>
+            <div className="flex shrink-0 items-center gap-1 whitespace-nowrap">
+              {rightActionsPortalContent}
             </div>
           </div>
-
-          <div className="flex shrink-0 items-center gap-1 whitespace-nowrap">
-            {edited ? (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      aria-label="还原剪辑"
-                      onClick={handleResetEdits}
-                    >
-                      <RotateCcwIcon data-icon="inline-start" className="size-3" />
-                      <span className="hidden @[540px]:inline">还原</span>
-                    </Button>
-                  }
-                />
-                <TooltipContent>重置首尾裁剪、中段删减与静音设置</TooltipContent>
-              </Tooltip>
-            ) : null}
-
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    aria-label="同选区重录"
-                    disabled={retaking}
-                    onClick={() => void handleRetakeLast()}
-                  >
-                    <RotateCcwIcon data-icon="inline-start" className="size-3" />
-                    <span className="hidden @[540px]:inline">重录</span>
-                  </Button>
-                }
-              />
-              <TooltipContent>沿用相同窗口 / 选区立即重新录制</TooltipContent>
-            </Tooltip>
-
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="QuickLook 预览"
-                    onClick={() => void handleOpenQuickLook()}
-                  >
-                    <EyeIcon className="size-3.5" />
-                  </Button>
-                }
-              />
-              <TooltipContent>系统 QuickLook 预览原文件</TooltipContent>
-            </Tooltip>
-          </div>
-        </div>
+        ) : null}
 
         {/* Dotted Precision Video Stage */}
         <main
@@ -2023,7 +2116,7 @@ export function VideoStudioWorkspace({
               </div>
               <div className="flex items-center justify-between gap-2 text-[10.5px] text-muted-foreground tabular-nums">
                 <span>
-                  {item.width}×{item.height} · BT.709
+                  {item.width}×{item.height} · H.264
                 </span>
                 <span className="rounded-xs bg-muted px-1.5 py-0.5 font-mono text-[9.5px] text-muted-foreground">
                   {originalEstimate.isOriginalDirectCopy ? "原片直出" : "重编码 · 零残留"}
@@ -2053,7 +2146,7 @@ export function VideoStudioWorkspace({
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 text-[10.5px] text-muted-foreground tabular-nums">
-                <span>MIT Delta · ≤720px · 10fps</span>
+                <span>轻量动图 · ≤720px · 12fps</span>
                 <span
                   className={cn(
                     "rounded-xs px-1.5 py-0.5 font-mono text-[9.5px] font-medium tabular-nums",
@@ -2102,7 +2195,7 @@ export function VideoStudioWorkspace({
               >
                 {exportMatchesCurrent
                   ? "已同步成品"
-                  : hasPendingPrivacyCuts
+                  : hasPendingPrivacyEdits
                     ? "待导出 · 隐私保护"
                     : isOriginalDirect
                       ? "原片直出"
@@ -2114,15 +2207,15 @@ export function VideoStudioWorkspace({
               draggable
               onDragStart={handleStartOutputDrag}
               title={
-                hasPendingPrivacyCuts
-                  ? "存在未导出的隐私删减，已禁止拖出原片，请先点击下方导出"
+                hasPendingPrivacyEdits
+                  ? "存在未导出的剪辑、删减或静音修改，已禁止拖出原片，请先点击下方导出"
                   : needsExportSync
                     ? "当前将拖出未导出原片，如需剪辑或预设成品请先点击下方导出"
                     : "按住直接拖入 GitHub PR / Linear / 飞书 / Finder"
               }
               className={cn(
                 "flex items-center gap-2.5 rounded-lg border border-dashed p-2 transition-colors",
-                hasPendingPrivacyCuts
+                hasPendingPrivacyEdits
                   ? "cursor-not-allowed border-warning/70 bg-warning-soft/70"
                   : needsExportSync
                     ? "cursor-grab border-warning/60 bg-warning-soft/50 hover:border-warning hover:bg-warning-soft active:cursor-grabbing"
@@ -2170,10 +2263,10 @@ export function VideoStudioWorkspace({
               />
             </div>
 
-            {hasPendingPrivacyCuts ? (
+            {hasPendingPrivacyEdits ? (
               <div className="flex items-start gap-1.5 rounded-md border border-warning/40 bg-warning-soft px-2 py-1.5 text-[10.5px] leading-snug text-warning">
                 <AlertTriangleIcon className="mt-0.5 size-3 shrink-0" />
-                <span>含未导出隐私删减，已锁定拖出与路径复制，请先导出</span>
+                <span>含未导出的剪辑或静音修改，已锁定拖出与路径复制，请先导出</span>
               </div>
             ) : null}
           </div>
@@ -2186,7 +2279,7 @@ export function VideoStudioWorkspace({
               <div className="flex items-center justify-between text-[11px]">
                 <span className="flex items-center gap-1.5 font-medium text-foreground">
                   <Spinner className="size-3" />
-                  <span>{exportJob.stage || "VideoToolbox 封装中…"}</span>
+                  <span>{exportJob.stage || "正在封装视频…"}</span>
                 </span>
                 <span className="font-mono font-semibold tabular-nums">
                   {Math.round(exportJob.progress * 100)}%
@@ -2198,8 +2291,8 @@ export function VideoStudioWorkspace({
                   {exportJob.preset === "mp4-pr-10mb"
                     ? "PR <10MB 预算"
                     : exportJob.preset === "gif-compact"
-                      ? "MIT Delta GIF"
-                      : "BT.709 H.264"}
+                      ? "紧凑动图 GIF"
+                      : "原画 MP4"}
                 </span>
                 <Button
                   size="xs"

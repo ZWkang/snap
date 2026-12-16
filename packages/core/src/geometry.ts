@@ -103,42 +103,66 @@ export function resizeRectByHandle(
   const minY = bounds.y;
   const maxX = bounds.x + bounds.width;
   const maxY = bounds.y + bounds.height;
+  const effMinW = Math.min(minSize, Math.max(0, bounds.width));
+  const effMinH = Math.min(minSize, Math.max(0, bounds.height));
 
   if (handle.includes("w")) {
-    left = clamp(Math.round(left + dx), minX, right - minSize);
+    const maxLeft = Math.max(minX, Math.min(maxX, right) - effMinW);
+    left = clamp(Math.round(left + dx), minX, maxLeft);
+    if (right - left < effMinW) {
+      right = Math.min(maxX, left + effMinW);
+    }
   }
   if (handle.includes("e")) {
-    right = clamp(Math.round(right + dx), left + minSize, maxX);
+    const minRight = Math.min(maxX, Math.max(minX, left) + effMinW);
+    right = clamp(Math.round(right + dx), minRight, maxX);
+    if (right - left < effMinW) {
+      left = Math.max(minX, right - effMinW);
+    }
   }
   if (handle.includes("n")) {
-    top = clamp(Math.round(top + dy), minY, bottom - minSize);
+    const maxTop = Math.max(minY, Math.min(maxY, bottom) - effMinH);
+    top = clamp(Math.round(top + dy), minY, maxTop);
+    if (bottom - top < effMinH) {
+      bottom = Math.min(maxY, top + effMinH);
+    }
   }
   if (handle.includes("s")) {
-    bottom = clamp(Math.round(bottom + dy), top + minSize, maxY);
+    const minBottom = Math.min(maxY, Math.max(minY, top) + effMinH);
+    bottom = clamp(Math.round(bottom + dy), minBottom, maxY);
+    if (bottom - top < effMinH) {
+      top = Math.max(minY, bottom - effMinH);
+    }
   }
 
-  return {
-    x: left,
-    y: top,
-    width: Math.max(minSize, right - left),
-    height: Math.max(minSize, bottom - top),
-  };
+  return clampRectToBounds(
+    {
+      x: left,
+      y: top,
+      width: Math.max(0, right - left),
+      height: Math.max(0, bottom - top),
+    },
+    bounds,
+  );
 }
 
 export function toPhysicalRect(localRect: Rect, scaleFactor: number, maxPhysical: Size): Rect {
-  const safeScale = scaleFactor > 0 ? scaleFactor : 1;
-  const x = clamp(Math.round(localRect.x * safeScale), 0, Math.max(0, maxPhysical.width - 1));
-  const y = clamp(Math.round(localRect.y * safeScale), 0, Math.max(0, maxPhysical.height - 1));
-  const width = clamp(
-    Math.round(localRect.width * safeScale),
-    1,
-    Math.max(1, maxPhysical.width - x),
-  );
-  const height = clamp(
-    Math.round(localRect.height * safeScale),
-    1,
-    Math.max(1, maxPhysical.height - y),
-  );
+  const maxW = Number.isFinite(maxPhysical.width) ? Math.max(0, Math.floor(maxPhysical.width)) : 0;
+  const maxH = Number.isFinite(maxPhysical.height)
+    ? Math.max(0, Math.floor(maxPhysical.height))
+    : 0;
+  if (maxW <= 0 || maxH <= 0) {
+    return { x: 0, y: 0, width: 0, height: 0 };
+  }
+  const safeScale = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+  const rawX = Number.isFinite(localRect.x) ? localRect.x : 0;
+  const rawY = Number.isFinite(localRect.y) ? localRect.y : 0;
+  const rawW = Number.isFinite(localRect.width) ? localRect.width : 0;
+  const rawH = Number.isFinite(localRect.height) ? localRect.height : 0;
+  const x = clamp(Math.round(rawX * safeScale), 0, maxW - 1);
+  const y = clamp(Math.round(rawY * safeScale), 0, maxH - 1);
+  const width = clamp(Math.round(rawW * safeScale), 1, Math.max(1, maxW - x));
+  const height = clamp(Math.round(rawH * safeScale), 1, Math.max(1, maxH - y));
   return { x, y, width, height };
 }
 

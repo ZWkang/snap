@@ -415,8 +415,12 @@ export function AnnotationCanvas({
     [crop.x, crop.y, layout.imageOffsetX, layout.imageOffsetY, scale],
   );
 
+  const textCommittedRef = useRef(false);
+
   const commitTextEditor = useCallback(
     (editor: TextEditorState) => {
+      if (textCommittedRef.current) return;
+      textCommittedRef.current = true;
       const trimmed = editor.value.trim();
       setTextEditor(null);
       if (!trimmed) {
@@ -501,6 +505,8 @@ export function AnnotationCanvas({
       }
 
       if (activeTool === "text") {
+        textCommittedRef.current = false;
+        textCancelledRef.current = false;
         setTextEditor({
           nodeId: null,
           position: { x: Math.round(pt.x), y: Math.round(pt.y) },
@@ -639,12 +645,23 @@ export function AnnotationCanvas({
     [doc, draftCrop, draftNode, onCommitDocument],
   );
 
+  const handlePointerCancel = useCallback((event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    pointerSessionRef.current = { kind: "idle" };
+    setDraftCrop(null);
+    setDraftNode(null);
+  }, []);
+
   const handleDoubleClick = useCallback(
     (event: ReactMouseEvent<HTMLCanvasElement>) => {
       if (activeTool !== "select") return;
       const pt = toDocPoint(event.clientX, event.clientY);
       const hit = findTopmostNodeAt(doc, pt);
       if (hit?.type === "text") {
+        textCommittedRef.current = false;
+        textCancelledRef.current = false;
         setTextEditor({
           nodeId: hit.id,
           position: hit.position,
@@ -717,7 +734,7 @@ export function AnnotationCanvas({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
         onDoubleClick={handleDoubleClick}
         className={cn("block rounded-sm shadow-[var(--shadow-overlay)] touch-none", cursorClass)}
         style={{ width: displayWidth, height: displayHeight }}

@@ -37,16 +37,18 @@ public enum TimelinePreviewCommand {
     let duration = try await asset.load(.duration)
     let rawDurationSec = CMTimeGetSeconds(duration)
     let durationSec = rawDurationSec.isFinite ? max(0.0, rawDurationSec) : 0.0
-    let durationMs = Int((durationSec * 1000.0).rounded())
+    let durationMs = durationSec.isFinite && durationSec * 1000.0 <= Double(Int.max)
+      ? Int((durationSec * 1000.0).rounded())
+      : 0
 
     async let filmstripTask = extractFilmstripThumbnails(
-      videoURL: videoURL,
+      asset: asset,
       durationSec: durationSec,
       frameCount: safeFrameCount,
       thumbWidth: safeThumbWidth
     )
     async let waveformTask = extractAudioWaveformPeaks(
-      videoURL: videoURL,
+      asset: asset,
       durationSec: durationSec,
       peakCount: safePeakCount
     )
@@ -65,12 +67,11 @@ public enum TimelinePreviewCommand {
   }
 
   private static func extractFilmstripThumbnails(
-    videoURL: URL,
+    asset: AVURLAsset,
     durationSec: Double,
     frameCount: Int,
     thumbWidth: Int
   ) async -> (Bool, [TimelineThumbnailPayload]) {
-    let asset = AVURLAsset(url: videoURL)
     let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
     guard !videoTracks.isEmpty else {
       return (false, [])
@@ -126,17 +127,25 @@ public enum TimelinePreviewCommand {
           results.append(thumb)
         }
       } catch {
-        // Retry once at frame 0 if only a single frame is available near EOF
-        if index == 0, let fallback = try? await generator.image(at: .zero) {
-          let thumb: TimelineThumbnailPayload? = autoreleasepool {
-            guard let jpegData = encodeJPEG(fallback.image, quality: 0.58) else { return nil }
-            return TimelineThumbnailPayload(
-              timeMs: 0,
-              dataUrl: "data:image/jpeg;base64,\(jpegData.base64EncodedString())"
-            )
+        // Retry once at frame 0 with wide tolerance if only a single frame is available near EOF
+        if index == 0 {
+          generator.requestedTimeToleranceBefore = .positiveInfinity
+          generator.requestedTimeToleranceAfter = .positiveInfinity
+          defer {
+            generator.requestedTimeToleranceBefore = tolerance
+            generator.requestedTimeToleranceAfter = tolerance
           }
-          if let thumb {
-            results.append(thumb)
+          if let fallback = try? await generator.image(at: .zero) {
+            let thumb: TimelineThumbnailPayload? = autoreleasepool {
+              guard let jpegData = encodeJPEG(fallback.image, quality: 0.58) else { return nil }
+              return TimelineThumbnailPayload(
+                timeMs: 0,
+                dataUrl: "data:image/jpeg;base64,\(jpegData.base64EncodedString())"
+              )
+            }
+            if let thumb {
+              results.append(thumb)
+            }
           }
         }
       }
@@ -146,11 +155,10 @@ public enum TimelinePreviewCommand {
   }
 
   private static func extractAudioWaveformPeaks(
-    videoURL: URL,
+    asset: AVURLAsset,
     durationSec: Double,
     peakCount: Int
   ) async -> (Bool, [Double]) {
-    let asset = AVURLAsset(url: videoURL)
     guard let audioTracks = try? await asset.loadTracks(withMediaType: .audio),
           let track = audioTracks.first
     else {
@@ -257,7 +265,8 @@ public enum TimelinePreviewCommand {
           : invEstimatedTotalBins
 
         for i in 0..<sampleCount {
-          let rawBin = Int(basePos + Double(i) * stepPos)
+          let pos = basePos + Double(i) * stepPos
+          let rawBin = pos.isFinite ? Int(min(Double(peakCount), max(-1.0, pos))) : 0
           let bin = rawBin < 0 ? 0 : (rawBin >= peakCount ? peakCount - 1 : rawBin)
           let raw = scratch[i]
           let mag = raw == Int16.min ? 32767.0 : Double(abs(Int32(raw)))

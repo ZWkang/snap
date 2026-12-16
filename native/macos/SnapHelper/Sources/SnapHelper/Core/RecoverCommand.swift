@@ -75,7 +75,6 @@ public enum RecoverCommand {
         reason: nil
       )
     } catch {
-      try? FileManager.default.removeItem(atPath: outputPath)
       return RecoverResponsePayload(
         ok: true,
         recovered: false,

@@ -11,5 +11,7 @@ native/macos/SnapHelper/.build/
 
 # Environment & OS
 .env
-.env.local
+.env.*
+!.env.example
+!.env.sample
 .DS_Store

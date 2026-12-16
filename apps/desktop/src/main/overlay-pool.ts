@@ -36,6 +36,7 @@ export class OverlayPool {
   private readonly slots = new Map<number, OverlaySlot>();
   private readonly pendingReady = new Map<string, (outcome: OverlayPrepareOutcome) => void>();
   private activeSessionId: string | null = null;
+  private prepareGeneration = 0;
   private savedStillState: SavedStillOverlayState | null = null;
   private lastDisplayTopologySignature = "";
   private onActiveDisplayTopologyChanged: (() => void) | null = null;
@@ -272,6 +273,16 @@ export class OverlayPool {
     win.webContents.on("render-process-gone", () => {
       slot.loaded = false;
       slot.mounted = false;
+      const waiters = slot.mountWaiters.splice(0, slot.mountWaiters.length);
+      for (const resolve of waiters) {
+        resolve();
+      }
+      if (this.slots.get(display.id) === slot) {
+        this.slots.delete(display.id);
+      }
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
     });
 
     win.on("closed", () => {
@@ -353,12 +364,22 @@ export class OverlayPool {
     await this.prepareAndShowInternal(payloads, focusedDisplayId, true);
   }
 
+  private flushPendingReady(error: string): void {
+    const resolvers = [...this.pendingReady.values()];
+    this.pendingReady.clear();
+    for (const resolve of resolvers) {
+      resolve({ ok: false, error });
+    }
+  }
+
   private async prepareAndShowInternal(
     payloads: readonly OverlayPreparePayload[],
     focusedDisplayId: number,
     updateSavedStill: boolean,
   ): Promise<void> {
     this.syncDisplays();
+    const generation = ++this.prepareGeneration;
+    this.flushPendingReady("已切换选区");
     const sessionId = payloads[0]?.sessionId ?? null;
     this.activeSessionId = sessionId;
 
@@ -374,7 +395,11 @@ export class OverlayPool {
       }
 
       const isMounted = await this.waitForSlotMounted(slot);
-      if (this.disposed || this.activeSessionId !== sessionId) {
+      if (
+        this.disposed ||
+        this.prepareGeneration !== generation ||
+        this.activeSessionId !== sessionId
+      ) {
         return;
       }
       if (!isMounted || slot.window.isDestroyed()) {
@@ -387,14 +412,18 @@ export class OverlayPool {
       const readyKey = `${payload.sessionId}:${payload.displayId}`;
       const outcome = await new Promise<OverlayPrepareOutcome>((resolve) => {
         const timer = setTimeout(() => {
-          this.pendingReady.delete(readyKey);
+          if (this.pendingReady.get(readyKey) === settle) {
+            this.pendingReady.delete(readyKey);
+          }
           resolve({ ok: false, error: "覆盖层准备超时" });
         }, readyTimeoutMs);
 
-        this.pendingReady.set(readyKey, (result) => {
+        const settle = (result: OverlayPrepareOutcome): void => {
           clearTimeout(timer);
           resolve(result);
-        });
+        };
+
+        this.pendingReady.set(readyKey, settle);
 
         slot.window.webContents.send(IPC_CHANNELS.overlayPrepare, payload);
       });
@@ -404,7 +433,11 @@ export class OverlayPool {
 
     await Promise.all(prepareTasks);
 
-    if (this.disposed || this.activeSessionId !== sessionId) {
+    if (
+      this.disposed ||
+      this.prepareGeneration !== generation ||
+      this.activeSessionId !== sessionId
+    ) {
       return;
     }
 
@@ -465,12 +498,9 @@ export class OverlayPool {
   }
 
   hideAll(): void {
+    this.prepareGeneration += 1;
     this.activeSessionId = null;
-    const resolvers = [...this.pendingReady.values()];
-    this.pendingReady.clear();
-    for (const resolve of resolvers) {
-      resolve({ ok: false, error: "已取消" });
-    }
+    this.flushPendingReady("已取消");
     for (const slot of this.slots.values()) {
       if (slot.window.isDestroyed()) continue;
       slot.window.hide();
@@ -481,7 +511,10 @@ export class OverlayPool {
 
   destroyAll(): void {
     this.disposed = true;
+    this.prepareGeneration += 1;
+    this.activeSessionId = null;
     this.savedStillState = null;
+    this.flushPendingReady("已销毁");
     screen.removeListener("display-added", this.handleDisplayChange);
     screen.removeListener("display-removed", this.handleDisplayChange);
     screen.removeListener("display-metrics-changed", this.handleDisplayChange);

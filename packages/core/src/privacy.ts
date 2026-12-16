@@ -53,8 +53,11 @@ const SLACK_TOKEN_PATTERN = /(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A
 
 const BEARER_TOKEN_PATTERN = /\bBearer[ \t]+([A-Za-z0-9._~+/=-]{12,})/gi;
 
-const ENV_SECRET_PATTERN =
-  /\b[A-Za-z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Za-z0-9_]*=(?!=)(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s"'#;,)}\]{<$][^\s"'#;,)}\]]{5,}))/gi;
+const ENV_UNQUOTED_SECRET_PATTERN =
+  /(\b[A-Za-z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Za-z0-9_]*=(?!=))([^\s"'#;,)}\]{<$][^\s"'#;,)}\]]{5,})/gi;
+
+const ENV_QUOTED_SECRET_PATTERN =
+  /((["']?)\b[A-Za-z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD)[A-Za-z0-9_]*\2[ \t]*[:=](?!=)[ \t]*)(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})')/gi;
 
 const EMAIL_PATTERN =
   /(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/g;
@@ -79,7 +82,7 @@ const DOMESTIC_GROUPED_PHONE_PATTERN =
   /(?<![A-Za-z0-9.-])(?:1([ .-]))?\d{3}([ .-])\d{3}\2\d{4}(?![A-Za-z0-9.-])/g;
 
 const CN_MOBILE_PHONE_PATTERN =
-  /(?<![A-Za-z0-9-])1[3-9]\d(?:([ -])\d{4}\1\d{4}|\d{9})(?![A-Za-z0-9-])/g;
+  /(?<![A-Za-z0-9-])1[3-9]\d(?:([ -])\d{4}\1\d{4}|\d{8})(?![A-Za-z0-9-])/g;
 
 const RETINA_ASSET_DOMAIN_PATTERN = /^\d+x\.(?:png|jpe?g|gif|svg|webp|avif|ico|bmp|tiff?)$/;
 
@@ -145,28 +148,35 @@ function collectBearerMatches(text: string, out: RawSensitiveMatch[]): void {
 }
 
 function collectEnvSecretMatches(text: string, out: RawSensitiveMatch[]): void {
-  const matcher = clonePattern(ENV_SECRET_PATTERN);
-  for (const match of text.matchAll(matcher)) {
-    const full = match[0];
+  for (const match of text.matchAll(clonePattern(ENV_QUOTED_SECRET_PATTERN))) {
+    const prefix = match[1];
+    const value = match[3] ?? match[4];
     const start = match.index;
-    if (start === undefined) continue;
+    if (start === undefined || !prefix || !value) continue;
+    if (IGNORED_ENV_LITERALS.has(value.toLowerCase())) continue;
+    if (value.startsWith("${")) continue;
 
-    const doubleQuoted = match[1];
-    const singleQuoted = match[2];
-    const unquoted = match[3];
-    const value = doubleQuoted ?? singleQuoted ?? unquoted;
-    if (!value) continue;
+    const valueStart = start + prefix.length + 1;
+    out.push({
+      category: "env-secret",
+      label: "Environment Secret",
+      value,
+      start: valueStart,
+      end: valueStart + value.length,
+      priority: 70,
+    });
+  }
 
+  for (const match of text.matchAll(clonePattern(ENV_UNQUOTED_SECRET_PATTERN))) {
+    const prefix = match[1];
+    const value = match[2];
+    const start = match.index;
+    if (start === undefined || !prefix || !value) continue;
     if (IGNORED_ENV_LITERALS.has(value.toLowerCase())) continue;
 
-    const eqPos = full.indexOf("=");
-    if (eqPos < 0) continue;
-
-    const isQuoted = doubleQuoted !== undefined || singleQuoted !== undefined;
-    const valueStart = start + eqPos + (isQuoted ? 2 : 1);
+    const valueStart = start + prefix.length;
     const valueEnd = valueStart + value.length;
-
-    if (!isQuoted && text[valueEnd] === "(") continue;
+    if (text[valueEnd] === "(") continue;
 
     out.push({
       category: "env-secret",
@@ -396,6 +406,39 @@ export function detectSensitiveInText(text: string): readonly SensitiveMatch[] {
   return deduplicateMatches(candidates);
 }
 
+function isWideCodePoint(codePoint: number): boolean {
+  return (
+    (codePoint >= 0x1100 && codePoint <= 0x115f) ||
+    (codePoint >= 0x2e80 && codePoint <= 0xa4cf) ||
+    (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+    (codePoint >= 0xfe10 && codePoint <= 0xfe6f) ||
+    (codePoint >= 0xff01 && codePoint <= 0xff60) ||
+    (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+    (codePoint >= 0x20000 && codePoint <= 0x3fffd)
+  );
+}
+
+function buildVisualWidthOffsets(text: string): Float64Array {
+  const offsets = new Float64Array(text.length + 1);
+  let cumulative = 0;
+  let i = 0;
+  while (i < text.length) {
+    const codePoint = text.codePointAt(i) ?? 0;
+    const unitLen = codePoint > 0xffff ? 2 : 1;
+    const weight = isWideCodePoint(codePoint) ? 2 : 1;
+    cumulative += weight;
+    if (unitLen === 2) {
+      offsets[i + 1] = cumulative - weight / 2;
+      offsets[i + 2] = cumulative;
+    } else {
+      offsets[i + 1] = cumulative;
+    }
+    i += unitLen;
+  }
+  return offsets;
+}
+
 export function findSensitiveRectsInOcrLines(
   lines: readonly OcrLineInput[],
   imageWidth: number,
@@ -420,14 +463,20 @@ export function findSensitiveRectsInOcrLines(
     }
 
     const matches = detectSensitiveInText(line.text);
-    const totalLength = line.text.length;
+    if (matches.length === 0) continue;
+
+    const widthOffsets = buildVisualWidthOffsets(line.text);
+    const totalWeight = widthOffsets[line.text.length] ?? line.text.length;
+    if (totalWeight <= 0) continue;
 
     for (let matchIndex = 0; matchIndex < matches.length; matchIndex += 1) {
       const match = matches[matchIndex];
       if (!match) continue;
 
-      const startRatio = match.start / totalLength;
-      const spanRatio = (match.end - match.start) / totalLength;
+      const startOffset = widthOffsets[match.start] ?? 0;
+      const endOffset = widthOffsets[match.end] ?? totalWeight;
+      const startRatio = startOffset / totalWeight;
+      const spanRatio = Math.max(0, endOffset - startOffset) / totalWeight;
 
       const rawX = (line.box.x + line.box.width * startRatio) * imageWidth;
       const rawY = line.box.y * imageHeight;

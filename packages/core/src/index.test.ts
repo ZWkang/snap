@@ -45,6 +45,17 @@ describe("@snap/core", () => {
       bounds,
     );
     expect(resized).toEqual({ x: 70, y: 120, width: 150, height: 60 });
+
+    // Edge-pinned tiny rect stays strictly inside bounds while honoring minSize
+    const edgeResized = resizeRectByHandle(
+      { x: 96, y: 0, width: 4, height: 50 },
+      "e",
+      10,
+      0,
+      { x: 0, y: 0, width: 100, height: 100 },
+      8,
+    );
+    expect(edgeResized).toEqual({ x: 92, y: 0, width: 8, height: 50 });
   });
 
   test("maps logical rect to Retina physical pixels safely", () => {
@@ -53,6 +64,18 @@ describe("@snap/core", () => {
       height: 1800,
     });
     expect(physical).toEqual({ x: 200, y: 100, width: 800, height: 600 });
+
+    const infScale = toPhysicalRect({ x: 10, y: 20, width: 100, height: 100 }, Infinity, {
+      width: 1920,
+      height: 1080,
+    });
+    expect(infScale).toEqual({ x: 10, y: 20, width: 100, height: 100 });
+
+    const zeroMax = toPhysicalRect({ x: 0, y: 0, width: 100, height: 100 }, 1, {
+      width: 0,
+      height: 0,
+    });
+    expect(zeroMax).toEqual({ x: 0, y: 0, width: 0, height: 0 });
   });
 
   test("flips Floating Capture Dock when colliding with screen bottom or full height", () => {

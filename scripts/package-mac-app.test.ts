@@ -102,5 +102,24 @@ Policy: Code Signing
     });
     expect(fallback.isAdHoc).toBe(true);
     expect(fallback.source).toBe("adhoc");
+
+    // Env override skips expired certificates when a usable local cert shares the name
+    const envWithExpiredFirst = selectCodeSigningIdentity({
+      envIdentity: PREFERRED_LOCAL_CERT_NAME,
+      validIdentities: [],
+      allIdentities: [
+        {
+          sha1: "1111111111111111111111111111111111111111",
+          name: PREFERRED_LOCAL_CERT_NAME,
+          flags: "CSSMERR_TP_CERT_EXPIRED",
+        },
+        {
+          sha1: "2222222222222222222222222222222222222222",
+          name: PREFERRED_LOCAL_CERT_NAME,
+          flags: "CSSMERR_TP_NOT_TRUSTED",
+        },
+      ],
+    });
+    expect(envWithExpiredFirst.signArg).toBe("2222222222222222222222222222222222222222");
   });
 });

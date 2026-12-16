@@ -8,6 +8,7 @@ import {
 } from "../shared/ipc";
 import { createAppDragIcon } from "./icons";
 import { getWindowCgWindowId } from "./recording/window-id";
+import { isIsoBmffVideoHeader } from "./studio-window-helpers";
 
 const CHIP_WIDTH = 280;
 const CHIP_HEIGHT = 212;
@@ -22,17 +23,6 @@ function computeChipPosition(): { readonly x: number; readonly y: number } {
   const x = Math.round(workArea.x + workArea.width - CHIP_WIDTH - CHIP_INSET);
   const y = Math.round(workArea.y + workArea.height - CHIP_HEIGHT - CHIP_INSET);
   return { x, y };
-}
-
-function isIsoBmffVideoHeader(buffer: Buffer): boolean {
-  // Reject MP4 / QuickTime containers ("ftyp" at byte offset 4) before passing to nativeImage
-  return (
-    buffer.byteLength >= 12 &&
-    buffer[4] === 0x66 &&
-    buffer[5] === 0x74 &&
-    buffer[6] === 0x79 &&
-    buffer[7] === 0x70
-  );
 }
 
 function loadPreviewRenderer(win: BrowserWindow): void {
@@ -252,6 +242,19 @@ export class PreviewChipManager {
       );
       win.webContents.send(IPC_CHANNELS.previewShow, queued);
       win.showInactive();
+    });
+
+    win.webContents.on("render-process-gone", () => {
+      if (this.window !== win) return;
+      this.clearFallbackTimer();
+      this.window = null;
+      this.loaded = false;
+      this.hydrated = false;
+      this.pendingPayload = null;
+      this.activePayload = null;
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
     });
 
     win.on("closed", () => {

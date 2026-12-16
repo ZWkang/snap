@@ -45,7 +45,7 @@ public final class ThreadSafeIO: @unchecked Sendable {
     stderrLock.lock()
     defer { stderrLock.unlock() }
     if let data = (message + "\n").data(using: .utf8) {
-      FileHandle.standardError.write(data)
+      _ = try? FileHandle.standardError.write(contentsOf: data)
     }
   }
 
@@ -53,8 +53,7 @@ public final class ThreadSafeIO: @unchecked Sendable {
     stdoutLock.lock()
     defer { stdoutLock.unlock() }
     let data = try encoder.encode(value)
-    FileHandle.standardOutput.write(data)
-    fflush(stdout)
+    _ = try? FileHandle.standardOutput.write(contentsOf: data)
   }
 
   public func emitNDJSON<T: Encodable>(_ value: T) {
@@ -63,8 +62,7 @@ public final class ThreadSafeIO: @unchecked Sendable {
     do {
       var data = try encoder.encode(value)
       data.append(0x0A)
-      FileHandle.standardOutput.write(data)
-      fflush(stdout)
+      _ = try? FileHandle.standardOutput.write(contentsOf: data)
     } catch {
       writeStderr("Failed to encode NDJSON: \(error.localizedDescription)")
     }

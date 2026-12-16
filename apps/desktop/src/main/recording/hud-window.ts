@@ -109,6 +109,14 @@ export class RecordingHudWindow {
     height: REGION_HUD_SIZE.height,
   };
   private userDragged = false;
+  private dragAnchor: {
+    readonly windowX: number;
+    readonly windowY: number;
+    readonly baseX: number;
+    readonly baseY: number;
+    readonly cursorX: number;
+    readonly cursorY: number;
+  } | null = null;
   private activeToastTimer: ReturnType<typeof setTimeout> | null = null;
   private discardBannerTimer: ReturnType<typeof setTimeout> | null = null;
   private hasActiveToast = false;
@@ -119,6 +127,7 @@ export class RecordingHudWindow {
   showForArranging(snapshot: RecordingStateSnapshot, displayWorkArea: Rect): void {
     this.mode = "arranging";
     this.userDragged = false;
+    this.dragAnchor = null;
     this.clearToastExpansion();
     const bounds = computeTopRightBounds(ARRANGING_HUD_SIZE, displayWorkArea);
     this.applyFixedBounds(bounds, true);
@@ -135,6 +144,7 @@ export class RecordingHudWindow {
     if (resetPosition) {
       this.userDragged = false;
     }
+    this.dragAnchor = null;
 
     const nextMode = this.resolveRecordingMode(snapshot, targetGlobalRect, displayWorkArea);
     const nextSize = this.sizeForMode(nextMode);
@@ -185,6 +195,7 @@ export class RecordingHudWindow {
     if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
     if (!this.window || this.window.isDestroyed() || this.mode === "hidden") return;
 
+    const workAreas = getAllDisplayWorkAreas();
     const width = this.currentBounds.width;
     const height = this.currentBounds.height;
     const clamped = clampHudRectToNearestDisplay(
@@ -194,7 +205,7 @@ export class RecordingHudWindow {
         width,
         height,
       },
-      getAllDisplayWorkAreas(),
+      workAreas,
       {
         allowHorizontalHalfBleed: true,
         minVisibleHeight: 36,
@@ -204,15 +215,103 @@ export class RecordingHudWindow {
     const nextY = clamped.y;
     const deltaX = nextX - this.currentBounds.x;
     const deltaY = nextY - this.currentBounds.y;
+    const isExpanded = width !== this.baseBounds.width || height !== this.baseBounds.height;
 
     this.userDragged = true;
-    this.baseBounds = {
-      ...this.baseBounds,
-      x: this.baseBounds.x + deltaX,
-      y: this.baseBounds.y + deltaY,
-    };
+    this.baseBounds = clampHudRectToNearestDisplay(
+      {
+        x: Math.round(this.baseBounds.x + deltaX),
+        y: Math.round(this.baseBounds.y + deltaY),
+        width: this.baseBounds.width,
+        height: this.baseBounds.height,
+      },
+      workAreas,
+      isExpanded
+        ? { margin: EDGE_MARGIN_PX }
+        : {
+            allowHorizontalHalfBleed: true,
+            minVisibleHeight: 36,
+          },
+    );
     this.currentBounds = { x: nextX, y: nextY, width, height };
     this.window.setBounds({ x: nextX, y: nextY, width, height }, false);
+  }
+
+  beginDrag(): void {
+    if (!this.window || this.window.isDestroyed() || this.mode === "hidden") return;
+    const cursor = screen.getCursorScreenPoint();
+    this.dragAnchor = {
+      windowX: this.currentBounds.x,
+      windowY: this.currentBounds.y,
+      baseX: this.baseBounds.x,
+      baseY: this.baseBounds.y,
+      cursorX: cursor.x,
+      cursorY: cursor.y,
+    };
+  }
+
+  dragMove(): void {
+    if (!this.window || this.window.isDestroyed() || this.mode === "hidden") return;
+    const cursor = screen.getCursorScreenPoint();
+    if (!this.dragAnchor) {
+      this.beginDrag();
+      return;
+    }
+
+    const rawDeltaX = Math.round(cursor.x - this.dragAnchor.cursorX);
+    const rawDeltaY = Math.round(cursor.y - this.dragAnchor.cursorY);
+    const workAreas = getAllDisplayWorkAreas();
+    const width = this.currentBounds.width;
+    const height = this.currentBounds.height;
+    const clamped = clampHudRectToNearestDisplay(
+      {
+        x: Math.round(this.dragAnchor.windowX + rawDeltaX),
+        y: Math.round(this.dragAnchor.windowY + rawDeltaY),
+        width,
+        height,
+      },
+      workAreas,
+      {
+        allowHorizontalHalfBleed: true,
+        minVisibleHeight: 36,
+      },
+    );
+    if (clamped.x === this.currentBounds.x && clamped.y === this.currentBounds.y) return;
+
+    const appliedDeltaX = clamped.x - this.dragAnchor.windowX;
+    const appliedDeltaY = clamped.y - this.dragAnchor.windowY;
+    const isExpanded = width !== this.baseBounds.width || height !== this.baseBounds.height;
+
+    this.userDragged = true;
+    this.baseBounds = clampHudRectToNearestDisplay(
+      {
+        x: Math.round(this.dragAnchor.baseX + appliedDeltaX),
+        y: Math.round(this.dragAnchor.baseY + appliedDeltaY),
+        width: this.baseBounds.width,
+        height: this.baseBounds.height,
+      },
+      workAreas,
+      isExpanded
+        ? { margin: EDGE_MARGIN_PX }
+        : {
+            allowHorizontalHalfBleed: true,
+            minVisibleHeight: 36,
+          },
+    );
+    this.currentBounds = { x: clamped.x, y: clamped.y, width, height };
+    this.window.setBounds(this.currentBounds, false);
+  }
+
+  endDrag(): void {
+    this.dragAnchor = null;
+  }
+
+  reclampToDisplays(): void {
+    if (!this.window || this.window.isDestroyed() || this.mode === "hidden") return;
+    const clampedBase = clampHudRectToNearestDisplay(this.baseBounds, getAllDisplayWorkAreas(), {
+      margin: EDGE_MARGIN_PX,
+    });
+    this.applyFixedBounds(clampedBase, true);
   }
 
   pushState(snapshot: RecordingStateSnapshot): void {
@@ -242,6 +341,7 @@ export class RecordingHudWindow {
   hide(): void {
     this.mode = "hidden";
     this.userDragged = false;
+    this.dragAnchor = null;
     this.clearToastExpansion();
     this.pendingToast = null;
     if (this.window && !this.window.isDestroyed()) {
@@ -265,6 +365,7 @@ export class RecordingHudWindow {
   destroy(): void {
     this.mode = "hidden";
     this.userDragged = false;
+    this.dragAnchor = null;
     this.clearToastExpansion();
     this.pendingState = null;
     this.pendingToast = null;
@@ -511,6 +612,17 @@ export class RecordingHudWindow {
       }
       if (this.pendingToast) {
         win.webContents.send(IPC_CHANNELS.recordingToast, this.pendingToast);
+      }
+    });
+
+    win.webContents.on("render-process-gone", () => {
+      if (this.window === win) {
+        this.window = null;
+        this.loaded = false;
+        this.mode = "hidden";
+      }
+      if (!win.isDestroyed()) {
+        win.destroy();
       }
     });
 
