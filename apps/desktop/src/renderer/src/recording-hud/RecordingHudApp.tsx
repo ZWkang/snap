@@ -80,6 +80,8 @@ export function RecordingHudApp() {
   const dragRef = useRef<DragSession | null>(null);
   const lastDragTravelRef = useRef(0);
   const toastSeqRef = useRef(0);
+  const toastQueueRef = useRef<readonly HudToastEntry[]>([]);
+  toastQueueRef.current = toastQueue;
   const discardExpiresAtRef = useRef<number | null>(null);
 
   const dismissToast = useCallback(
@@ -92,12 +94,20 @@ export function RecordingHudApp() {
         readonly seq?: number;
       },
     ) => {
+      const currentQueue = toastQueueRef.current;
+      if (options?.seq !== undefined && !currentQueue.some((entry) => entry.seq === options.seq)) {
+        return;
+      }
+      const hadMatchingEntry = currentQueue.some((entry) => entry.id === id);
       setToastQueue((prev) => {
         if (options?.seq !== undefined && !prev.some((entry) => entry.seq === options.seq)) {
           return prev;
         }
         return dismissHudToast(prev, id, Date.now());
       });
+      if (hadMatchingEntry) {
+        window.desktop?.recording.hudDismissToast(id);
+      }
       if (id === "discard-confirm") {
         const targetExpiresAt = options?.expiresAtMs;
         setLocalDiscardConfirmUntilMs((prev) =>

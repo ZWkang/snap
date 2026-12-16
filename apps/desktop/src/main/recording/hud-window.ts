@@ -644,6 +644,57 @@ export class RecordingHudWindow {
     }
   }
 
+  /**
+   * Synchronizes a manual or timer-driven toast dismissal from the HUD renderer back into the
+   * main-process queue so a subsequent reload never replays an already-dismissed notification.
+   */
+  dismissToast(id: string, sender?: Electron.WebContents): void {
+    if (!id) return;
+    if (sender && this.window && !this.window.isDestroyed() && sender !== this.window.webContents) {
+      return;
+    }
+    const now = Date.now();
+    const advanced = advanceHudToastQueue(this.activeToasts, this.activeToastHeadStartedAtMs, now);
+    const prevHeadSeq = advanced.queue[0]?.seq;
+    const nextActive = dismissHudToast(advanced.queue, id, now);
+    this.pendingToasts = dismissHudToast(this.pendingToasts, id, now);
+    this.activeToasts = nextActive;
+    this.activeToastHeadStartedAtMs =
+      nextActive.length === 0
+        ? 0
+        : prevHeadSeq !== undefined && nextActive[0]?.seq === prevHeadSeq
+          ? advanced.headStartedAtMs
+          : now;
+
+    const remainingMs = computeHudToastQueueRemainingMs(
+      this.activeToasts,
+      this.activeToastHeadStartedAtMs,
+      now,
+    );
+    if (remainingMs > 0 && this.mode !== "hidden") {
+      const nextDeadlineMs = now + remainingMs + 300;
+      if (this.mode === "toast-only") {
+        this.scheduleToastWindowTimer(nextDeadlineMs, true);
+      } else {
+        this.expandForToastUntil(nextDeadlineMs);
+      }
+    } else if (this.activeToasts.length === 0 && this.pendingToasts.length === 0) {
+      if (this.mode === "toast-only") {
+        this.forceHide();
+      } else {
+        if (this.activeToastTimer !== null) {
+          clearTimeout(this.activeToastTimer);
+          this.activeToastTimer = null;
+        }
+        this.toastDeadlineMs = 0;
+        this.hasActiveToast = false;
+        if (this.mode !== "hidden") {
+          this.applyFixedBounds(this.baseBounds, false);
+        }
+      }
+    }
+  }
+
   hide(): void {
     // Preserve an active standalone toast pill when async recording teardown calls hideHud()
     // right after emitToast() displayed a topology/failure alert.

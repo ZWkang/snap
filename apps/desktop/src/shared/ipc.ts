@@ -99,6 +99,7 @@ export const IPC_CHANNELS = {
   recordingHudDragMove: "recording:hud-drag-move",
   recordingHudDragEnd: "recording:hud-drag-end",
   recordingHudSetCollapsed: "recording:hud-set-collapsed",
+  recordingHudDismissToast: "recording:hud-dismiss-toast",
   recordingStateChanged: "recording:state-changed",
   recordingMeter: "recording:meter",
   recordingToast: "recording:toast",
@@ -453,6 +454,7 @@ export interface VideoExportResult {
   readonly clipboardError?: string;
   readonly warning?: string;
   readonly cancelled?: boolean;
+  readonly staleDocument?: boolean;
   readonly error?: string;
 }
 
@@ -618,6 +620,7 @@ export interface DesktopApi {
     hudDragMove(): void;
     hudEndDrag(): void;
     hudSetCollapsed(collapsed: boolean): Promise<void>;
+    hudDismissToast(id: string): void;
     onStateChanged(listener: (snapshot: RecordingStateSnapshot) => void): () => void;
     onMeter(listener: (meter: RecordingMeterPayload) => void): () => void;
     onToast(listener: (toast: RecordingToastPayload) => void): () => void;

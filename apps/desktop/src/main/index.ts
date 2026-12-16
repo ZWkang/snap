@@ -1666,6 +1666,11 @@ function registerIpcHandlers(): void {
     recordingManager.hudSetCollapsed(Boolean(collapsed)),
   );
 
+  ipcMain.on(IPC_CHANNELS.recordingHudDismissToast, (event, id: unknown) => {
+    if (typeof id !== "string" || id.length === 0) return;
+    recordingHudWindow.dismissToast(id, event.sender);
+  });
+
   // --- Studio & Library IPC handlers ---
   ipcMain.handle(IPC_CHANNELS.studioListRecent, (_event, query?: string) =>
     libraryStore.listItems(query),

@@ -1,9 +1,9 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { statSync, writeFileSync } from "node:fs";
+import { renameSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   FRAME_PRESETS,
@@ -704,11 +704,21 @@ function resolveEffectiveClips(
   config: TranscodeHelperConfig,
   durationMs: number,
 ): readonly VideoClip[] {
-  if (config.clips && config.clips.length > 0) {
-    return config.clips;
+  // Never fall back to legacy trim/cut or full uncut raw video when `clips` is explicitly provided
+  // (including `clips: []` for an empty timeline): fail closed in buildWindowsTranscodeArgs().
+  if (config.clips !== undefined) {
+    return config.clips.filter(
+      (clip) =>
+        Number.isFinite(clip.sourceStartMs) &&
+        Number.isFinite(clip.sourceEndMs) &&
+        clip.sourceEndMs - clip.sourceStartMs > 1,
+    );
   }
-  const trimStart = Math.max(0, config.trim?.startMs ?? 0);
-  const trimEnd = Math.max(trimStart + 100, config.trim?.endMs ?? durationMs);
+  const trimStart = Math.max(0, Math.min(durationMs, config.trim?.startMs ?? 0));
+  const trimEnd = Math.max(trimStart, Math.min(durationMs, config.trim?.endMs ?? durationMs));
+  if (trimEnd - trimStart <= 1) {
+    return [];
+  }
   const cuts = (config.cutSegments ?? [])
     .filter((seg) => seg.endMs > seg.startMs)
     .toSorted((a, b) => a.startMs - b.startMs);
@@ -719,7 +729,7 @@ function resolveEffectiveClips(
   for (const cut of cuts) {
     const cs = Math.max(trimStart, Math.min(trimEnd, cut.startMs));
     const ce = Math.max(cs, Math.min(trimEnd, cut.endMs));
-    if (cs > cursor) {
+    if (cs - cursor > 1) {
       clips.push({
         id: `seg-${idx++}`,
         sourceStartMs: cursor,
@@ -730,7 +740,7 @@ function resolveEffectiveClips(
     }
     cursor = Math.max(cursor, ce);
   }
-  if (cursor < trimEnd) {
+  if (trimEnd - cursor > 1) {
     clips.push({
       id: `seg-${idx++}`,
       sourceStartMs: cursor,
@@ -739,9 +749,7 @@ function resolveEffectiveClips(
       mute: false,
     });
   }
-  return clips.length > 0
-    ? clips
-    : [{ id: "seg-0", sourceStartMs: trimStart, sourceEndMs: trimEnd, speed: 1, mute: false }];
+  return clips;
 }
 
 export function buildWindowsTranscodeArgs(
@@ -754,6 +762,17 @@ export function buildWindowsTranscodeArgs(
   readonly prPlan?: Pr10MbEncodingPlan;
 } {
   if (config.format === "faststart-remux") {
+    if (
+      config.clips !== undefined ||
+      config.trim !== undefined ||
+      (config.cutSegments?.length ?? 0) > 0
+    ) {
+      const remuxDuration =
+        Number.isFinite(source.durationMs) && source.durationMs > 0 ? source.durationMs : 0;
+      if (resolveEffectiveClips(config, remuxDuration).length === 0) {
+        throw new Error("时间线为空，无法导出视频");
+      }
+    }
     return {
       args: [
         "-hide_banner",
@@ -786,6 +805,9 @@ export function buildWindowsTranscodeArgs(
   }
 
   const clips = resolveEffectiveClips(config, source.durationMs);
+  if (clips.length === 0) {
+    throw new Error("时间线为空，无法导出视频");
+  }
   const includeAudio = source.hasAudio && !config.muteAudio && config.format !== "gif-compact";
   const hasActiveRedactions = (config.effects ?? []).some(
     (effect) => effect.enabled && effect.kind === "redact",
@@ -2090,6 +2112,19 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
 
       nextPartIndex += 1;
       const partPath = candidatePartPath;
+      const isResumeSegment = !cleanupPartsDirOnAbort || segmentPaths.length > 0;
+      const isolatedResumePartPath = join(partsDir, `unconfirmed-resume-${basename(partPath)}`);
+      const isolateUnconfirmedResumePartSync = (): void => {
+        try {
+          renameSync(partPath, isolatedResumePartPath);
+        } catch {
+          // Keep unconfirmed resume part out of `segmentPaths` even if rename fails;
+          // final clean stop removes `partsDir` once confirmed segments are merged.
+        }
+      };
+      const isolateUnconfirmedResumePartAsync = async (): Promise<void> => {
+        await rename(partPath, isolatedResumePartPath).catch(() => undefined);
+      };
 
       return new Promise((resolveSpawn, rejectSpawn) => {
         if (startupSignal?.aborted) {
@@ -2164,8 +2199,15 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             try {
               const st = statSync(partPath);
               if (st.isFile() && st.size > 0) {
-                preservedMedia = true;
-                persistPartsMetaSync(true, "ffmpeg 启动超时但已写入非空分段，已保留供恢复");
+                if (isResumeSegment) {
+                  // A failed resume attempt before first frame must isolate its unconfirmed part
+                  // without poisoning `hadSegmentStopError` for already-healthy segments or a
+                  // subsequent successful resume.
+                  isolateUnconfirmedResumePartSync();
+                } else {
+                  preservedMedia = true;
+                  persistPartsMetaSync(true, "ffmpeg 启动超时但已写入非空分段，已保留供恢复");
+                }
               } else {
                 void rm(partPath, { force: true }).catch(() => undefined);
               }
@@ -2175,14 +2217,18 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   ? (statError as { code?: unknown }).code
                   : undefined;
               if (code !== "ENOENT") {
-                // Fail closed when statSync hits EBUSY/EPERM/EACCES: preserve the segment instead
-                // of deleting media whose non-zero size cannot be disproven.
-                preservePartOnLateClose = true;
-                preservedMedia = true;
-                persistPartsMetaSync(
-                  true,
-                  `ffmpeg 启动超时且无法探测分段状态 (${typeof code === "string" ? code : "unknown"})，已保留供恢复`,
-                );
+                if (isResumeSegment) {
+                  isolateUnconfirmedResumePartSync();
+                } else {
+                  // Fail closed when statSync hits EBUSY/EPERM/EACCES: preserve the segment instead
+                  // of deleting media whose non-zero size cannot be disproven.
+                  preservePartOnLateClose = true;
+                  preservedMedia = true;
+                  persistPartsMetaSync(
+                    true,
+                    `ffmpeg 启动超时且无法探测分段状态 (${typeof code === "string" ? code : "unknown"})，已保留供恢复`,
+                  );
+                }
               }
             }
           } else {
@@ -2412,8 +2458,14 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             try {
               const st = statSync(partPath);
               if (st.isFile() && st.size > 0) {
-                preservedMedia = true;
-                persistPartsMetaSync(true, "ffmpeg 启动异常退出但已写入非空分段，已保留供恢复");
+                if (isResumeSegment) {
+                  // Isolate unconfirmed failed-resume output without poisoning subsequent resumes
+                  // or final stop of already-confirmed earlier segments.
+                  isolateUnconfirmedResumePartSync();
+                } else {
+                  preservedMedia = true;
+                  persistPartsMetaSync(true, "ffmpeg 启动异常退出但已写入非空分段，已保留供恢复");
+                }
               } else {
                 void rm(partPath, { force: true }).catch(() => undefined);
               }
@@ -2423,8 +2475,12 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   ? (statError as { code?: unknown }).code
                   : undefined;
               if (errCode !== "ENOENT") {
-                preservedMedia = true;
-                persistPartsMetaSync(true, "ffmpeg 启动异常退出且无法探测分段状态，已保留供恢复");
+                if (isResumeSegment) {
+                  isolateUnconfirmedResumePartSync();
+                } else {
+                  preservedMedia = true;
+                  persistPartsMetaSync(true, "ffmpeg 启动异常退出且无法探测分段状态，已保留供恢复");
+                }
               }
             }
             rejectSpawn(
@@ -2444,6 +2500,9 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                   if (!st.isFile() || st.size === 0) {
                     return rm(partPath, { force: true });
                   }
+                  if (isResumeSegment) {
+                    return isolateUnconfirmedResumePartAsync();
+                  }
                   persistPartsMetaSync(true, "录屏分段迟到退出但已写入非空内容，已保留供恢复");
                   return undefined;
                 })
@@ -2453,10 +2512,14 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                       ? (statError as { code?: unknown }).code
                       : undefined;
                   if (errCode !== "ENOENT") {
-                    persistPartsMetaSync(
-                      true,
-                      `录屏分段迟到退出且无法探测分段状态 (${typeof errCode === "string" ? errCode : "unknown"})，已保留供恢复`,
-                    );
+                    if (isResumeSegment) {
+                      void isolateUnconfirmedResumePartAsync();
+                    } else {
+                      persistPartsMetaSync(
+                        true,
+                        `录屏分段迟到退出且无法探测分段状态 (${typeof errCode === "string" ? errCode : "unknown"})，已保留供恢复`,
+                      );
+                    }
                   }
                 });
             }

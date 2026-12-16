@@ -166,11 +166,11 @@ public enum TranscodeCommand {
     }
   }
 
-  private static func resolveClips(
+  internal static func resolveClips(
     config: TranscodeHelperConfig,
     totalDurationMs: Double
   ) -> [TranscodeClipSpec] {
-    if let explicit = config.clips, !explicit.isEmpty {
+    if let explicit = config.clips {
       var result: [TranscodeClipSpec] = []
       for clip in explicit {
         let start = min(max(0.0, clip.sourceStartMs), totalDurationMs)

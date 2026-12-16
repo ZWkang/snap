@@ -4343,6 +4343,232 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         );
         assert.equal(statSync(r14StatErrPartPath).size, 5000);
       }
+
+      // 28) Round-15 P1-10: Failed resume attempt writing non-empty part-001.mp4 before first frame
+      // MUST isolate the unconfirmed part without poisoning hadSegmentStopError, so a subsequent
+      // 2nd resume + stop completes cleanly with `stopped` and exit code 0.
+      const r15ResumeDir = join(workDir, "r15-p1-10-resume-recovery");
+      await mkdir(r15ResumeDir, { recursive: true });
+      const r15PartsDir = join(r15ResumeDir, WINDOWS_RECORDING_PARTS_DIR);
+      const r15FinalOut = join(r15ResumeDir, "raw.mp4");
+      const r15PosterOut = join(r15ResumeDir, "poster.jpg");
+      let r15SpawnIdx = 0;
+      const r15Backend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        startupTimeoutMs: 250,
+        gracefulStopTimeoutMs: 120,
+        searchOptions: { isExecutable: () => true },
+        spawnProcess: ((_bin: string, args: readonly string[]) => {
+          r15SpawnIdx += 1;
+          const mock = createMockChild();
+          const outArg = args.at(-1) ?? "";
+          if (r15SpawnIdx === 1) {
+            // Segment 0: normal start + clean stop on "q"
+            queueMicrotask(async () => {
+              mock.emitSpawn();
+              await writeFile(outArg, Buffer.alloc(4096, 0x11));
+              mock.emitProgress(
+                "frame=15\nout_time_us=500000\ntotal_size=4096\nprogress=continue\n",
+              );
+            });
+            mock.child.stdin?.on("data", (chunk: Buffer) => {
+              if (chunk.toString("utf8").includes("q")) {
+                queueMicrotask(() => {
+                  mock.emitProgress("out_time_us=1000000\nprogress=end\n");
+                  mock.emitClose(0);
+                });
+              }
+            });
+          } else if (r15SpawnIdx === 2) {
+            // 1st resume: writes non-empty unconfirmed part-001.mp4 then exits code 1 BEFORE first frame!
+            queueMicrotask(async () => {
+              mock.emitSpawn();
+              await writeFile(outArg, Buffer.alloc(3000, 0x22));
+              mock.child.stderr?.emit("data", "gdigrab transient open error\n");
+              mock.emitClose(1);
+            });
+          } else if (r15SpawnIdx === 3) {
+            // 2nd resume: succeeds cleanly on part-002.mp4 and stops cleanly on "q"
+            queueMicrotask(async () => {
+              mock.emitSpawn();
+              await writeFile(outArg, Buffer.alloc(4096, 0x33));
+              mock.emitProgress(
+                "frame=20\nout_time_us=600000\ntotal_size=4096\nprogress=continue\n",
+              );
+            });
+            mock.child.stdin?.on("data", (chunk: Buffer) => {
+              if (chunk.toString("utf8").includes("q")) {
+                queueMicrotask(() => {
+                  mock.emitProgress("out_time_us=1000000\nprogress=end\n");
+                  mock.emitClose(0);
+                });
+              }
+            });
+          } else {
+            // Final concat / poster commands: write valid non-empty output and exit 0
+            queueMicrotask(async () => {
+              mock.emitSpawn();
+              if (outArg) {
+                await writeFile(outArg, Buffer.alloc(8192, 0x44));
+              }
+              mock.emitClose(0);
+            });
+          }
+          return mock.child;
+        }) as unknown as typeof spawn,
+        execCommand: async (binary, args) => {
+          if (binary.includes("ffprobe")) {
+            const target = args.at(-1) ?? "";
+            const isFinal = target.includes("raw.finalizing.mp4") || target.includes("raw.mp4");
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                streams: [
+                  {
+                    codec_type: "video",
+                    codec_name: "h264",
+                    width: 320,
+                    height: 240,
+                    avg_frame_rate: "30/1",
+                    nb_frames: isFinal ? "60" : "30",
+                    nb_read_packets: isFinal ? "60" : "30",
+                  },
+                ],
+                format: {
+                  duration: isFinal ? "2.0" : "1.0",
+                  size: isFinal ? "8192" : "4096",
+                },
+              }),
+              stderr: "",
+            };
+          }
+          const outArg = args.at(-1);
+          if (outArg && !outArg.startsWith("-")) {
+            await writeFile(outArg, Buffer.alloc(8192, 0x44));
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+
+      const r15Handle = await r15Backend.startRecording({
+        sessionId: "r15-p1-10-resume-recovery",
+        outputPath: r15FinalOut,
+        posterPath: r15PosterOut,
+        telemetryPath: join(r15ResumeDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      const r15Events: RecordHelperEvent[] = [];
+      r15Handle.onEvent((ev) => r15Events.push(ev));
+
+      await r15Handle.sendCommand({ type: "pause" });
+      await assert.rejects(
+        r15Handle.sendCommand({ type: "resume" }),
+        /gdigrab transient open error|ffmpeg 启动失败/,
+      );
+      assert.equal(
+        existsSync(join(r15PartsDir, "part-001.mp4")),
+        false,
+        "P1-10: Unconfirmed failed resume part-001.mp4 MUST be isolated out of part-*.mp4",
+      );
+      assert.equal(
+        existsSync(join(r15PartsDir, "unconfirmed-resume-part-001.mp4")),
+        true,
+        "P1-10: Failed resume part MUST be isolated as unconfirmed-resume-part-001.mp4",
+      );
+      assert.equal(
+        existsSync(join(r15PartsDir, "parts-abnormal.json")),
+        false,
+        "P1-10: Failed resume before first frame MUST NOT mark session as permanently abnormal",
+      );
+
+      // 2nd resume succeeds and final stop MUST emit clean `stopped` with exit code 0!
+      await r15Handle.sendCommand({ type: "resume" });
+      await r15Handle.sendCommand({ type: "stop" });
+      const r15Exit = await r15Handle.waitForExit();
+      assert.equal(
+        r15Exit.code,
+        0,
+        "P1-10: Final stop after failed 1st resume + successful 2nd resume MUST exit with code 0",
+      );
+      assert.equal(
+        r15Events.some((ev) => ev.type === "stopped" && !ev.aborted),
+        true,
+        "P1-10: Final stop MUST emit clean stopped event (NOT segment_incomplete)",
+      );
+      assert.equal(
+        r15Events.some((ev) => ev.type === "error" && ev.code === "segment_incomplete"),
+        false,
+      );
+
+      // 29) Round-15 P1-11: buildWindowsTranscodeArgs MUST reject empty timelines (V2 clips: [],
+      // V1 fully-cut trim/cutSegments, and faststart-remux with empty clips) instead of falling
+      // back to exporting the full uncut source video.
+      const r15SourceProbe = {
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        sizeBytes: 100_000,
+        hasAudio: false,
+      };
+      assert.throws(
+        () =>
+          buildWindowsTranscodeArgs(
+            {
+              inputPath: "/in.mp4",
+              outputPath: "/out.mp4",
+              format: "mp4-original",
+              clips: [],
+            },
+            r15SourceProbe,
+          ),
+        /时间线为空/,
+        "P1-11: V2 clips: [] MUST throw instead of exporting full raw video",
+      );
+      assert.throws(
+        () =>
+          buildWindowsTranscodeArgs(
+            {
+              inputPath: "/in.mp4",
+              outputPath: "/out.mp4",
+              format: "mp4-original",
+              trim: { startMs: 0, endMs: 2_000 },
+              cutSegments: [{ startMs: 0, endMs: 2_000 }],
+            },
+            r15SourceProbe,
+          ),
+        /时间线为空/,
+        "P1-11: Fully-cut V1 trim/cutSegments MUST throw instead of exporting full raw video",
+      );
+      assert.throws(
+        () =>
+          buildWindowsTranscodeArgs(
+            {
+              inputPath: "/in.mp4",
+              outputPath: "/out.mp4",
+              format: "faststart-remux",
+              clips: [],
+            },
+            r15SourceProbe,
+          ),
+        /时间线为空/,
+        "P1-11: faststart-remux with explicit clips: [] MUST throw",
+      );
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

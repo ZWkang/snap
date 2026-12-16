@@ -1428,4 +1428,54 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
     );
     hud.destroy();
   });
+
+  it("closes Round-15 P2-3: manually dismissed normal toast syncs to main so reload only replays remaining toasts", () => {
+    FakeBrowserWindow.instances = [];
+    const hud = new RecordingHudWindow();
+    hud.pushToast({
+      id: "toast-a",
+      tone: "info",
+      title: "通知 A",
+      durationMs: 5_000,
+    });
+    hud.pushToast({
+      id: "toast-b",
+      tone: "warning",
+      title: "通知 B",
+      durationMs: 4_000,
+    });
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    const sender = win.webContents as unknown as Electron.WebContents;
+    hud.flushPendingToast(sender);
+
+    // User manually dismisses toast A in renderer -> IPC calls hud.dismissToast("toast-a", sender)
+    hud.dismissToast("toast-a", sender);
+
+    // Simulate real HUD page reload -> flushPendingToast MUST replay ONLY toast-b (NOT toast-a!)
+    win.webContents.emit("did-start-loading");
+    win.webContents.emit("did-finish-load");
+    const beforeReloadIdx = win.webContents.sent.length;
+    hud.flushPendingToast(sender);
+
+    const replayed = win.webContents.sent
+      .slice(beforeReloadIdx)
+      .filter((m) => m.channel === IPC_CHANNELS.recordingToast)
+      .map((m) => m.payload as RecordingToastPayload);
+
+    assert.deepEqual(
+      replayed.map((item) => item.id),
+      ["toast-b"],
+      "P2-3: Reload after manual dismissal of toast-a MUST replay ONLY [toast-b]",
+    );
+    assert.equal(replayed[0]?.resetQueue, true);
+
+    // Dismissing the last remaining toast in toast-only mode hides the window cleanly
+    hud.dismissToast("toast-b", sender);
+    assert.equal(
+      hud.isVisible(),
+      false,
+      "P2-3: Dismissing last toast in toast-only mode hides HUD",
+    );
+    hud.destroy();
+  });
 });

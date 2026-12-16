@@ -181,6 +181,29 @@ final class SnapHelperTests: XCTestCase {
       cutSegments: [TimeRangeMs(startMs: 0, endMs: 5_000)]
     )
     XCTAssertTrue(empty.isEmpty)
+
+    // Round-15 P1-11: Explicit empty `clips: []` MUST resolve to [] (causing TranscodeError.emptyTimeline)
+    // and NEVER fall back to full uncut source video via EncodingMath.computeKeptSegments.
+    let explicitEmptyConfig = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      clips: []
+    )
+    XCTAssertTrue(
+      TranscodeCommand.resolveClips(config: explicitEmptyConfig, totalDurationMs: 2_000).isEmpty
+    )
+
+    let fullyCutV1Config = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      trim: TimeRangeMs(startMs: 0, endMs: 2_000),
+      cutSegments: [TimeRangeMs(startMs: 0, endMs: 2_000)]
+    )
+    XCTAssertTrue(
+      TranscodeCommand.resolveClips(config: fullyCutV1Config, totalDurationMs: 2_000).isEmpty
+    )
   }
 
   // MARK: - 3. Pure Swift Differential GIF89a Encoder Tests

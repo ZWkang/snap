@@ -937,14 +937,18 @@ export function VideoStudioWorkspace({
       toast.warning("存在未导出的隐私遮罩、删减或静音修改，请先合成成片");
       return;
     }
-    const variant: StudioMediaDragVariant = activeExportMatchesDoc ? "exported" : "primary";
+    const variant: StudioMediaDragVariant | undefined = activeExportMatchesDoc
+      ? "exported"
+      : undefined;
     const res = await desktop.studio.copyPath(item.id, "path", undefined, variant);
     if (res.ok) {
       toast.success("已复制视频路径");
     } else {
-      toast.error(variant === "exported" ? "成品文件不存在，请重新导出" : "复制路径失败");
+      toast.error(
+        variant === "exported" || edited ? "成品文件不存在，请先导出成片" : "复制路径失败",
+      );
     }
-  }, [activeExportMatchesDoc, item.id]);
+  }, [activeExportMatchesDoc, edited, item.id]);
 
   const revealInFinder = useCallback(async () => {
     const desktop = window.desktop;
@@ -953,12 +957,16 @@ export function VideoStudioWorkspace({
       toast.warning("存在未导出的隐私遮罩、删减或静音修改，请先合成后再定位成片");
       return;
     }
-    const variant: StudioMediaDragVariant = activeExportMatchesDoc ? "exported" : "primary";
+    const variant: StudioMediaDragVariant | undefined = activeExportMatchesDoc
+      ? "exported"
+      : undefined;
     const res = await desktop.studio.revealItem(item.id, variant);
     if (!res.ok) {
-      toast.error(variant === "exported" ? "成品文件不存在，请重新导出" : "无法定位本地文件");
+      toast.error(
+        variant === "exported" || edited ? "成品文件不存在，请先导出成片" : "无法定位本地文件",
+      );
     }
-  }, [activeExportMatchesDoc, item.id]);
+  }, [activeExportMatchesDoc, edited, item.id]);
 
   const retakeLast = useCallback(async () => {
     if (retaking) return;
@@ -1381,7 +1389,9 @@ export function VideoStudioWorkspace({
         void runExport(undefined, "copy");
         return;
       }
-      const variant: StudioMediaDragVariant = activeExportMatchesDoc ? "exported" : "primary";
+      const variant: StudioMediaDragVariant | undefined = activeExportMatchesDoc
+        ? "exported"
+        : undefined;
       window.desktop?.studio.startDrag(item.id, variant);
     },
     [activeExportMatchesDoc, item.id, needsExportSync, runExport],

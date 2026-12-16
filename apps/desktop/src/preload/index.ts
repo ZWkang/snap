@@ -167,6 +167,9 @@ const desktopApi: DesktopApi = {
     },
     hudSetCollapsed: (collapsed: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingHudSetCollapsed, collapsed),
+    hudDismissToast: (id: string) => {
+      ipcRenderer.send(IPC_CHANNELS.recordingHudDismissToast, id);
+    },
     onStateChanged: (listener: (snapshot: RecordingStateSnapshot) => void) =>
       subscribeIpc(IPC_CHANNELS.recordingStateChanged, listener),
     onMeter: (listener: (meter: RecordingMeterPayload) => void) =>
@@ -199,7 +202,7 @@ const desktopApi: DesktopApi = {
     revealPath: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.studioRevealPath, filePath),
     revealItem: (itemId: string, variant?: StudioMediaDragVariant) =>
       ipcRenderer.invoke(IPC_CHANNELS.studioRevealItem, itemId, variant),
-    startDrag: (itemId: string, variant: StudioMediaDragVariant = "primary") => {
+    startDrag: (itemId: string, variant?: StudioMediaDragVariant) => {
       ipcRenderer.send(IPC_CHANNELS.studioStartDrag, itemId, variant);
     },
     getWindowState: () => ipcRenderer.invoke(IPC_CHANNELS.studioGetWindowState),

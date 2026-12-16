@@ -714,6 +714,32 @@ export function synthesizeInitialVideoDocument(
   };
 }
 
+function isValidCoreSourceDuration(source: unknown): number | null {
+  if (!source || typeof source !== "object") return null;
+  const durationMs = (source as { readonly durationMs?: unknown }).durationMs;
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) {
+    return null;
+  }
+  // Reject sub-millisecond positive durations (e.g. 0.49ms) that round to 0ms in migration.
+  if (durationMs > 0 && Math.round(durationMs) <= 0) {
+    return null;
+  }
+  return durationMs;
+}
+
+function isFiniteMsRange(
+  range: unknown,
+): range is { readonly startMs: number; readonly endMs: number } {
+  if (!range || typeof range !== "object") return false;
+  const r = range as { readonly startMs?: unknown; readonly endMs?: unknown };
+  return (
+    typeof r.startMs === "number" &&
+    Number.isFinite(r.startMs) &&
+    typeof r.endMs === "number" &&
+    Number.isFinite(r.endMs)
+  );
+}
+
 export function isVideoProjectDocumentV1(value: unknown): value is VideoProjectDocumentV1 {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Partial<VideoProjectDocumentV1> & Record<string, unknown>;
@@ -724,13 +750,18 @@ export function isVideoProjectDocumentV1(value: unknown): value is VideoProjectD
   ) {
     return false;
   }
-  return (
-    candidate.version === 1 &&
-    Boolean(candidate.source && typeof candidate.source === "object") &&
-    Boolean(candidate.trim && typeof candidate.trim === "object") &&
-    Array.isArray(candidate.cutSegments) &&
-    Boolean(candidate.audio && typeof candidate.audio === "object")
-  );
+  if (candidate.version !== 1) return false;
+  const durationMs = isValidCoreSourceDuration(candidate.source);
+  if (durationMs === null) return false;
+  if (!isFiniteMsRange(candidate.trim)) return false;
+  if (!Array.isArray(candidate.cutSegments) || !candidate.cutSegments.every(isFiniteMsRange)) {
+    return false;
+  }
+  if (!candidate.audio || typeof candidate.audio !== "object") return false;
+  if (durationMs > 0 && computeV1KeptSegments(candidate as VideoProjectDocumentV1).length === 0) {
+    return false;
+  }
+  return true;
 }
 
 export function isVideoProjectDocumentV2(value: unknown): value is VideoProjectDocumentV2 {
@@ -739,14 +770,38 @@ export function isVideoProjectDocumentV2(value: unknown): value is VideoProjectD
   if (candidate.trim !== undefined || candidate.cutSegments !== undefined) {
     return false;
   }
-  return (
-    candidate.version === 2 &&
-    Boolean(candidate.source && typeof candidate.source === "object") &&
-    Array.isArray(candidate.clips) &&
-    Boolean(candidate.audio && typeof candidate.audio === "object") &&
-    Boolean(candidate.globalEffects && typeof candidate.globalEffects === "object") &&
-    Array.isArray(candidate.effects)
-  );
+  if (candidate.version !== 2) return false;
+  const durationMs = isValidCoreSourceDuration(candidate.source);
+  if (durationMs === null) return false;
+  if (!Array.isArray(candidate.clips)) return false;
+  if (!candidate.audio || typeof candidate.audio !== "object") return false;
+  if (!candidate.globalEffects || typeof candidate.globalEffects !== "object") return false;
+  if (!Array.isArray(candidate.effects)) return false;
+  if (durationMs > 0) {
+    const roundedDuration = normalizeDurationMs(durationMs);
+    let hasPositiveClip = false;
+    for (const clip of candidate.clips) {
+      if (!clip || typeof clip !== "object") return false;
+      const c = clip as { readonly sourceStartMs?: unknown; readonly sourceEndMs?: unknown };
+      if (
+        typeof c.sourceStartMs !== "number" ||
+        !Number.isFinite(c.sourceStartMs) ||
+        typeof c.sourceEndMs !== "number" ||
+        !Number.isFinite(c.sourceEndMs)
+      ) {
+        return false;
+      }
+      const a = clampNumber(Math.round(c.sourceStartMs), 0, roundedDuration);
+      const b = clampNumber(Math.round(c.sourceEndMs), 0, roundedDuration);
+      if (Math.abs(b - a) > 0) {
+        hasPositiveClip = true;
+      }
+    }
+    if (!hasPositiveClip) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
