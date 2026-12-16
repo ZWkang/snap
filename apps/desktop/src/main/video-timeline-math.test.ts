@@ -1,11 +1,25 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  addVideoEffect,
+  createVideoProjectDocument,
+  setVideoClipSpeed,
+  splitVideoClip,
+  timelineMsToSourceTime,
+  trimVideoClip,
+  type CalloutEffectBlock,
+} from "@snap/core";
+import {
+  computeDraggedEffectSourceRange,
   computeEffectHandleLayout,
+  computeNudgedEffectSourceEndMs,
   computePlayheadScrollTarget,
   computeTrackWidthPx,
+  computeTrimmedClipSourceRange,
   computeZoomAnchoredScrollLeft,
   getPlayheadVisibility,
+  resolveClipTimeBasis,
+  resolveEffectTimeBasis,
 } from "../renderer/src/studio/video-timeline-math";
 
 describe("video-timeline-math", () => {
@@ -150,5 +164,169 @@ describe("video-timeline-math", () => {
     const narrow = computeEffectHandleLayout(18);
     assert.equal(narrow.hitWidthPx, 10);
     assert.ok(18 - narrow.insidePx * 2 >= 8);
+  });
+
+  it("reproduces trimmed-clip offset and resolves output 6.0-8.5s alongside explicit source 7.7-10.2s", () => {
+    let doc = createVideoProjectDocument({
+      width: 1280,
+      height: 720,
+      durationMs: 20_000,
+      fps: 30,
+      codec: "h264",
+      hasSystemAudio: false,
+      hasMicAudio: false,
+    });
+    const clipId = doc.clips[0]!.id;
+    // Trim source to 1.7s - 18.7s -> 17.0s output clip
+    doc = trimVideoClip(doc, clipId, { startMs: 1_700, endMs: 18_700 });
+
+    const mapping = timelineMsToSourceTime(doc, 6_000);
+    assert.ok(mapping);
+    assert.equal(mapping.sourceTimeMs, 7_700);
+
+    const callout: CalloutEffectBlock = {
+      id: "callout-1",
+      kind: "callout",
+      clipId,
+      sourceStartMs: 7_700,
+      sourceEndMs: 10_200,
+      enabled: true,
+      origin: "manual",
+      fadeMs: 180,
+      annotation: {
+        id: "ann-1",
+        type: "rect",
+        ink: "crimson",
+        strokeWidth: 3.5,
+        halo: true,
+        rect: { x: 100, y: 100, width: 200, height: 120 },
+        radius: 6,
+        fillOpacity: 0,
+      },
+    };
+    doc = addVideoEffect(doc, callout);
+
+    const effectBasis = resolveEffectTimeBasis(doc, callout);
+    assert.ok(effectBasis);
+    // Primary output time matches timeline & preview (6.0s - 8.5s)
+    assert.equal(effectBasis.timelineStartMs, 6_000);
+    assert.equal(effectBasis.timelineEndMs, 8_500);
+    assert.equal(effectBasis.timelineDurationMs, 2_500);
+    // Secondary explicit source time preserves exact media anchor (7.7s - 10.2s)
+    assert.equal(effectBasis.sourceStartMs, 7_700);
+    assert.equal(effectBasis.sourceEndMs, 10_200);
+    assert.equal(effectBasis.differsFromSource, true);
+
+    const clipBasis = resolveClipTimeBasis(doc, clipId);
+    assert.ok(clipBasis);
+    assert.equal(clipBasis.timelineStartMs, 0);
+    assert.equal(clipBasis.timelineEndMs, 17_000);
+    assert.equal(clipBasis.sourceStartMs, 1_700);
+    assert.equal(clipBasis.sourceEndMs, 18_700);
+    assert.equal(clipBasis.differsFromSource, true);
+
+    // Further trimming 1s off the front shifts output range to 5.0-7.5s while keeping source locked at 7.7-10.2s
+    const retrimmed = trimVideoClip(doc, clipId, { startMs: 2_700, endMs: 18_700 });
+    const afterTrimBasis = resolveEffectTimeBasis(retrimmed, retrimmed.effects[0]!);
+    assert.ok(afterTrimBasis);
+    assert.equal(afterTrimBasis.timelineStartMs, 5_000);
+    assert.equal(afterTrimBasis.timelineEndMs, 7_500);
+    assert.equal(afterTrimBasis.sourceStartMs, 7_700);
+    assert.equal(afterTrimBasis.sourceEndMs, 10_200);
+  });
+
+  it("handles speed-adjusted multi-clip output nudging and drag/trim conversions accurately", () => {
+    let doc = createVideoProjectDocument({
+      width: 1280,
+      height: 720,
+      durationMs: 20_000,
+      fps: 30,
+      codec: "h264",
+      hasSystemAudio: false,
+      hasMicAudio: false,
+    });
+    const firstClipId = doc.clips[0]!.id;
+    // Split at 10s, trim clip 1 to 0-4s, set clip 2 (10-20s) to 2x speed (output 4s - 9s)
+    doc = splitVideoClip(doc, firstClipId, 10_000);
+    const clip1 = doc.clips[0]!;
+    const clip2 = doc.clips[1]!;
+    doc = trimVideoClip(doc, clip1.id, { startMs: 0, endMs: 4_000 });
+    doc = setVideoClipSpeed(doc, clip2.id, 2);
+
+    const effect: CalloutEffectBlock = {
+      id: "callout-speed",
+      kind: "callout",
+      clipId: clip2.id,
+      sourceStartMs: 12_000, // 1s into 2x clip -> output 5.0s
+      sourceEndMs: 16_000, // 3s into 2x clip -> output 7.0s (2.0s output duration)
+      enabled: true,
+      origin: "manual",
+      fadeMs: 180,
+      annotation: {
+        id: "ann-2",
+        type: "arrow",
+        ink: "crimson",
+        strokeWidth: 3.5,
+        halo: true,
+        start: { x: 100, y: 100 },
+        end: { x: 220, y: 160 },
+      },
+    };
+    doc = addVideoEffect(doc, effect);
+
+    const basis = resolveEffectTimeBasis(doc, effect);
+    assert.ok(basis);
+    assert.equal(basis.timelineStartMs, 5_000);
+    assert.equal(basis.timelineEndMs, 7_000);
+    assert.equal(basis.timelineDurationMs, 2_000);
+
+    // +0.5s output nudge on a 2x clip adds +1000ms source -> output 7.5s
+    const nudgedEnd = computeNudgedEffectSourceEndMs({
+      effect,
+      clip: basis.clip,
+      deltaTimelineMs: 500,
+    });
+    assert.equal(nudgedEnd, 17_000);
+
+    // Dragging effect right by +500ms timeline moves source by +1000ms (with snapping support)
+    const moved = computeDraggedEffectSourceRange({
+      mode: "move",
+      origSourceStartMs: 12_000,
+      origSourceEndMs: 16_000,
+      clipSourceStartMs: 10_000,
+      clipSourceEndMs: 20_000,
+      clipTimelineStartMs: 4_000,
+      speed: 2,
+      deltaTimelineMs: 500,
+    });
+    assert.equal(moved.sourceStartMs, 13_000);
+    assert.equal(moved.sourceEndMs, 17_000);
+
+    // Right-edge trim snapping to timeline anchor 7.5s converts cleanly back to 17.0s source
+    const trimmedRight = computeDraggedEffectSourceRange({
+      mode: "right",
+      origSourceStartMs: 12_000,
+      origSourceEndMs: 16_000,
+      clipSourceStartMs: 10_000,
+      clipSourceEndMs: 20_000,
+      clipTimelineStartMs: 4_000,
+      speed: 2,
+      deltaTimelineMs: 480,
+      snapTimelineMs: () => ({ ms: 7_500, snapped: 7_500 }),
+    });
+    assert.equal(trimmedRight.sourceEndMs, 17_000);
+    assert.equal(trimmedRight.snappedTimelineMs, 7_500);
+
+    // Clip trim using stable startPxPerMs converts linearly without 1x-zoom feedback drift
+    const clipTrim = computeTrimmedClipSourceRange({
+      edge: "left",
+      origStartMs: 1_700,
+      origEndMs: 18_700,
+      sourceDurationMs: 20_000,
+      speed: 1,
+      deltaPx: 50,
+      startPxPerMs: 0.05, // 50px = 1000ms
+    });
+    assert.deepEqual(clipTrim, { startMs: 2_700, endMs: 18_700 });
   });
 });

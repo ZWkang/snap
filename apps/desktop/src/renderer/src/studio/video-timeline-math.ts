@@ -1,3 +1,11 @@
+import {
+  computeVideoTimelineLayout,
+  type VideoClip,
+  type VideoEffectBlock,
+  type VideoProjectDocument,
+  type VideoTimelineClipSegment,
+} from "@snap/core";
+
 export type TimelinePlayheadVisibility = "visible" | "left" | "right";
 
 export function clampNumber(value: number, min: number, max: number): number {
@@ -113,4 +121,272 @@ export function computeEffectHandleLayout(blockWidthPx: number): {
     insidePx,
     hitWidthPx: outsidePx + insidePx,
   };
+}
+
+export interface ResolvedClipTimeBasis {
+  readonly clip: VideoClip;
+  readonly timelineStartMs: number;
+  readonly timelineEndMs: number;
+  readonly timelineDurationMs: number;
+  readonly sourceStartMs: number;
+  readonly sourceEndMs: number;
+  readonly sourceDurationMs: number;
+  readonly speed: number;
+  readonly differsFromSource: boolean;
+}
+
+export interface ResolvedEffectTimeBasis {
+  readonly clip: VideoClip;
+  readonly clipTimelineStartMs: number;
+  readonly clipTimelineEndMs: number;
+  readonly timelineStartMs: number;
+  readonly timelineEndMs: number;
+  readonly timelineDurationMs: number;
+  readonly sourceStartMs: number;
+  readonly sourceEndMs: number;
+  readonly sourceDurationMs: number;
+  readonly speed: number;
+  readonly differsFromSource: boolean;
+}
+
+function resolveSegmentByClipId(
+  doc: VideoProjectDocument,
+  clipId: string,
+  layout?: readonly VideoTimelineClipSegment[],
+): VideoTimelineClipSegment | null {
+  const segments = layout ?? computeVideoTimelineLayout(doc);
+  return segments.find((seg) => seg.clip.id === clipId) ?? null;
+}
+
+/**
+ * Resolves both output (成片) and source (源视频) time ranges for a clip.
+ */
+export function resolveClipTimeBasis(
+  doc: VideoProjectDocument,
+  clipId: string,
+  layout?: readonly VideoTimelineClipSegment[],
+): ResolvedClipTimeBasis | null {
+  const seg = resolveSegmentByClipId(doc, clipId, layout);
+  if (!seg) return null;
+  const speed = seg.clip.speed > 0 ? seg.clip.speed : 1;
+  const sourceDurationMs = Math.max(0, seg.clip.sourceEndMs - seg.clip.sourceStartMs);
+  const differsFromSource =
+    Math.abs(seg.timelineStartMs - seg.clip.sourceStartMs) >= 50 ||
+    Math.abs(seg.timelineEndMs - seg.clip.sourceEndMs) >= 50;
+  return {
+    clip: seg.clip,
+    timelineStartMs: seg.timelineStartMs,
+    timelineEndMs: seg.timelineEndMs,
+    timelineDurationMs: seg.timelineDurationMs,
+    sourceStartMs: seg.clip.sourceStartMs,
+    sourceEndMs: seg.clip.sourceEndMs,
+    sourceDurationMs,
+    speed,
+    differsFromSource,
+  };
+}
+
+/**
+ * Resolves an effect's output (成片) timeline range from its source-anchored coordinates
+ * using the exact owning clip (`effect.clipId`) and clip speed.
+ */
+export function resolveEffectTimeBasis(
+  doc: VideoProjectDocument,
+  effect: VideoEffectBlock,
+  layout?: readonly VideoTimelineClipSegment[],
+): ResolvedEffectTimeBasis | null {
+  const seg = resolveSegmentByClipId(doc, effect.clipId, layout);
+  if (!seg) return null;
+  const speed = seg.clip.speed > 0 ? seg.clip.speed : 1;
+  const timelineStartMs =
+    seg.timelineStartMs + Math.round((effect.sourceStartMs - seg.clip.sourceStartMs) / speed);
+  const timelineEndMs =
+    seg.timelineStartMs + Math.round((effect.sourceEndMs - seg.clip.sourceStartMs) / speed);
+  const timelineDurationMs = Math.max(0, timelineEndMs - timelineStartMs);
+  const sourceDurationMs = Math.max(0, effect.sourceEndMs - effect.sourceStartMs);
+  const differsFromSource =
+    Math.abs(timelineStartMs - effect.sourceStartMs) >= 50 ||
+    Math.abs(timelineEndMs - effect.sourceEndMs) >= 50;
+
+  return {
+    clip: seg.clip,
+    clipTimelineStartMs: seg.timelineStartMs,
+    clipTimelineEndMs: seg.timelineEndMs,
+    timelineStartMs,
+    timelineEndMs,
+    timelineDurationMs,
+    sourceStartMs: effect.sourceStartMs,
+    sourceEndMs: effect.sourceEndMs,
+    sourceDurationMs,
+    speed,
+    differsFromSource,
+  };
+}
+
+/**
+ * Nudges an effect's duration by `deltaTimelineMs` in output (成片) time,
+ * converting cleanly to source ms using the owning clip's speed and bounds.
+ */
+export function computeNudgedEffectSourceEndMs(params: {
+  readonly effect: VideoEffectBlock;
+  readonly clip: VideoClip;
+  readonly deltaTimelineMs: number;
+  readonly minTimelineSpanMs?: number;
+}): number {
+  const { effect, clip, deltaTimelineMs, minTimelineSpanMs = 200 } = params;
+  const speed = clip.speed > 0 ? clip.speed : 1;
+  const minSourceSpan = Math.max(50, Math.round(minTimelineSpanMs * speed));
+  const deltaSourceMs = Math.round(deltaTimelineMs * speed);
+  const minEnd = Math.min(clip.sourceEndMs, effect.sourceStartMs + minSourceSpan);
+  return Math.round(clampNumber(effect.sourceEndMs + deltaSourceMs, minEnd, clip.sourceEndMs));
+}
+
+/**
+ * Converts a timeline drag delta (in output ms) and optional snapped timeline anchor
+ * into clamped source-space `{ sourceStartMs, sourceEndMs }` for move / left-edge / right-edge drags.
+ */
+export function computeDraggedEffectSourceRange(params: {
+  readonly mode: "move" | "left" | "right";
+  readonly origSourceStartMs: number;
+  readonly origSourceEndMs: number;
+  readonly clipSourceStartMs: number;
+  readonly clipSourceEndMs: number;
+  readonly clipTimelineStartMs: number;
+  readonly speed: number;
+  readonly deltaTimelineMs: number;
+  readonly minTimelineSpanMs?: number;
+  readonly snapTimelineMs?: (candidateTimelineMs: number) => {
+    readonly ms: number;
+    readonly snapped: number | null;
+  };
+}): {
+  readonly sourceStartMs: number;
+  readonly sourceEndMs: number;
+  readonly snappedTimelineMs: number | null;
+} {
+  const {
+    mode,
+    origSourceStartMs,
+    origSourceEndMs,
+    clipSourceStartMs,
+    clipSourceEndMs,
+    clipTimelineStartMs,
+    deltaTimelineMs,
+    minTimelineSpanMs = 200,
+    snapTimelineMs,
+  } = params;
+  const speed = params.speed > 0 ? params.speed : 1;
+  const deltaSrcMs = Math.round(deltaTimelineMs * speed);
+  const spanSrc = Math.max(0, origSourceEndMs - origSourceStartMs);
+  const minSourceSpan = Math.max(50, Math.round(minTimelineSpanMs * speed));
+
+  const timelineToSource = (tlMs: number) =>
+    Math.round(clipSourceStartMs + (tlMs - clipTimelineStartMs) * speed);
+  const sourceToTimeline = (srcMs: number) =>
+    clipTimelineStartMs + (srcMs - clipSourceStartMs) / speed;
+
+  if (mode === "move") {
+    const maxStart = Math.max(clipSourceStartMs, clipSourceEndMs - spanSrc);
+    let nextStart = Math.round(
+      clampNumber(origSourceStartMs + deltaSrcMs, clipSourceStartMs, maxStart),
+    );
+    let snappedTimelineMs: number | null = null;
+    if (snapTimelineMs) {
+      const candTl = sourceToTimeline(nextStart);
+      const snapped = snapTimelineMs(candTl);
+      snappedTimelineMs = snapped.snapped;
+      if (snapped.snapped !== null) {
+        nextStart = Math.round(
+          clampNumber(timelineToSource(snapped.ms), clipSourceStartMs, maxStart),
+        );
+      }
+    }
+    return {
+      sourceStartMs: nextStart,
+      sourceEndMs: Math.min(clipSourceEndMs, nextStart + spanSrc),
+      snappedTimelineMs,
+    };
+  }
+
+  if (mode === "left") {
+    const maxStart = Math.max(clipSourceStartMs, origSourceEndMs - minSourceSpan);
+    let nextStart = Math.round(
+      clampNumber(origSourceStartMs + deltaSrcMs, clipSourceStartMs, maxStart),
+    );
+    let snappedTimelineMs: number | null = null;
+    if (snapTimelineMs) {
+      const snapped = snapTimelineMs(sourceToTimeline(nextStart));
+      snappedTimelineMs = snapped.snapped;
+      if (snapped.snapped !== null) {
+        nextStart = Math.round(
+          clampNumber(timelineToSource(snapped.ms), clipSourceStartMs, maxStart),
+        );
+      }
+    }
+    return {
+      sourceStartMs: nextStart,
+      sourceEndMs: origSourceEndMs,
+      snappedTimelineMs,
+    };
+  }
+
+  const minEnd = Math.min(clipSourceEndMs, origSourceStartMs + minSourceSpan);
+  let nextEnd = Math.round(clampNumber(origSourceEndMs + deltaSrcMs, minEnd, clipSourceEndMs));
+  let snappedTimelineMs: number | null = null;
+  if (snapTimelineMs) {
+    const snapped = snapTimelineMs(sourceToTimeline(nextEnd));
+    snappedTimelineMs = snapped.snapped;
+    if (snapped.snapped !== null) {
+      nextEnd = Math.round(clampNumber(timelineToSource(snapped.ms), minEnd, clipSourceEndMs));
+    }
+  }
+  return {
+    sourceStartMs: origSourceStartMs,
+    sourceEndMs: nextEnd,
+    snappedTimelineMs,
+  };
+}
+
+/**
+ * Converts a clip-trim drag delta (measured using the stable pointerdown pxPerMs scale)
+ * into clamped source-space `{ startMs, endMs }` without 1x-zoom feedback drift.
+ */
+export function computeTrimmedClipSourceRange(params: {
+  readonly edge: "left" | "right";
+  readonly origStartMs: number;
+  readonly origEndMs: number;
+  readonly sourceDurationMs: number;
+  readonly speed: number;
+  readonly deltaPx: number;
+  readonly startPxPerMs: number;
+  readonly minClipSourceMs?: number;
+}): { readonly startMs: number; readonly endMs: number } {
+  const {
+    edge,
+    origStartMs,
+    origEndMs,
+    sourceDurationMs,
+    deltaPx,
+    startPxPerMs,
+    minClipSourceMs = 100,
+  } = params;
+  const speed = params.speed > 0 ? params.speed : 1;
+  const deltaTimelineMs = deltaPx / Math.max(1e-6, startPxPerMs);
+  const deltaSrcMs = Math.round(deltaTimelineMs * speed);
+
+  if (edge === "left") {
+    const nextStart = Math.round(
+      clampNumber(origStartMs + deltaSrcMs, 0, Math.max(0, origEndMs - minClipSourceMs)),
+    );
+    return { startMs: nextStart, endMs: origEndMs };
+  }
+
+  const nextEnd = Math.round(
+    clampNumber(
+      origEndMs + deltaSrcMs,
+      Math.min(sourceDurationMs, origStartMs + minClipSourceMs),
+      sourceDurationMs,
+    ),
+  );
+  return { startMs: origStartMs, endMs: nextEnd };
 }

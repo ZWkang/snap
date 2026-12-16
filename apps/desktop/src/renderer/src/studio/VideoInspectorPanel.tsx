@@ -82,6 +82,12 @@ import { useEffect, useState, type CSSProperties, type DragEvent } from "react";
 import type { CaptureItemSummary } from "../../../shared/ipc";
 import { formatByteSizeCompact, formatDurationPrecise } from "../lib/format-media";
 import type { VideoTimelineSelection } from "./VideoTimelineV2";
+import {
+  computeNudgedEffectSourceEndMs,
+  resolveClipTimeBasis,
+  resolveEffectTimeBasis,
+  type ResolvedClipTimeBasis,
+} from "./video-timeline-math";
 
 export type CalloutQuickKind = "arrow" | "rect" | "text" | "step";
 
@@ -1119,7 +1125,14 @@ export function VideoInspectorPanel({
   }
 
   const clipIndex = selectedClip ? doc.clips.findIndex((c) => c.id === selectedClip.id) : -1;
-  const sortedEffects = doc.effects.toSorted((a, b) => a.sourceStartMs - b.sourceStartMs);
+  const effectBasisById = new Map(
+    doc.effects.map((eff) => [eff.id, resolveEffectTimeBasis(doc, eff)] as const),
+  );
+  const sortedEffects = doc.effects.toSorted((a, b) => {
+    const aStart = effectBasisById.get(a.id)?.timelineStartMs ?? a.sourceStartMs;
+    const bStart = effectBasisById.get(b.id)?.timelineStartMs ?? b.sourceStartMs;
+    return aStart !== bStart ? aStart - bStart : a.sourceStartMs - b.sourceStartMs;
+  });
   const effectCountByKind: Record<EffectKind, number> = {
     zoom: 0,
     redact: 0,
@@ -1130,22 +1143,22 @@ export function VideoInspectorPanel({
     effectCountByKind[eff.kind] += 1;
   }
 
-  const selectedEffectClip = selectedEffect
-    ? (doc.clips.find(
-        (c) =>
-          selectedEffect.sourceStartMs >= c.sourceStartMs &&
-          selectedEffect.sourceStartMs <= c.sourceEndMs,
-      ) ??
-      doc.clips[0] ??
-      null)
+  const selectedEffectBasis = selectedEffect
+    ? (effectBasisById.get(selectedEffect.id) ?? null)
     : null;
+  const selectedEffectClip =
+    selectedEffectBasis?.clip ??
+    (selectedEffect ? (doc.clips.find((c) => c.id === selectedEffect.clipId) ?? null) : null);
+  const selectedClipBasis = selectedClip ? resolveClipTimeBasis(doc, selectedClip.id) : null;
 
-  const nudgeEffectDuration = (effect: VideoEffectBlock, deltaMs: number) => {
-    const maxEnd = selectedEffectClip ? selectedEffectClip.sourceEndMs : doc.source.durationMs;
-    const nextEnd = Math.max(
-      effect.sourceStartMs + MIN_EFFECT_SPAN_MS,
-      Math.min(maxEnd, effect.sourceEndMs + deltaMs),
-    );
+  const nudgeEffectDuration = (effect: VideoEffectBlock, deltaTimelineMs: number) => {
+    if (!selectedEffectClip) return;
+    const nextEnd = computeNudgedEffectSourceEndMs({
+      effect,
+      clip: selectedEffectClip,
+      deltaTimelineMs,
+      minTimelineSpanMs: MIN_EFFECT_SPAN_MS,
+    });
     if (nextEnd === effect.sourceEndMs) return;
     onUpdateEffect(effect.id, (prev) => ({
       ...prev,
@@ -1259,6 +1272,15 @@ export function VideoInspectorPanel({
                 const Icon = meta.icon;
                 const isSelected = selectedEffect?.id === effect.id;
                 const isRedact = effect.kind === "redact";
+                const basis = effectBasisById.get(effect.id) ?? null;
+                const displayDurationMs =
+                  basis?.timelineDurationMs ??
+                  Math.max(0, effect.sourceEndMs - effect.sourceStartMs);
+                const rowTitle = basis
+                  ? basis.differsFromSource
+                    ? `成片 ${formatDurationPrecise(basis.timelineStartMs)} – ${formatDurationPrecise(basis.timelineEndMs)} · 源 ${formatDurationPrecise(basis.sourceStartMs)} – ${formatDurationPrecise(basis.sourceEndMs)}`
+                    : `成片 ${formatDurationPrecise(basis.timelineStartMs)} – ${formatDurationPrecise(basis.timelineEndMs)}`
+                  : undefined;
                 return (
                   <div
                     key={effect.id}
@@ -1273,6 +1295,7 @@ export function VideoInspectorPanel({
                   >
                     <button
                       type="button"
+                      title={rowTitle}
                       onClick={() => onSelectEffectLayer?.(effect)}
                       className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                     >
@@ -1295,7 +1318,7 @@ export function VideoInspectorPanel({
                         {meta.summary}
                       </span>
                       <span className="shrink-0 font-mono text-[9.5px] text-muted-foreground tabular-nums">
-                        {formatCompactSeconds(effect.sourceEndMs - effect.sourceStartMs)}
+                        {formatCompactSeconds(displayDurationMs)}
                       </span>
                     </button>
 
@@ -1407,62 +1430,88 @@ export function VideoInspectorPanel({
                 );
               })()}
 
-              {/* Group A · Interactive Time Range */}
-              <div className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-card/70 p-2">
-                <div className="flex items-center justify-between gap-1 text-[10.5px]">
-                  <span className="text-muted-foreground">作用区间</span>
-                  <span className="font-mono text-foreground tabular-nums">
-                    {formatDurationPrecise(selectedEffect.sourceStartMs)} –{" "}
-                    {formatDurationPrecise(selectedEffect.sourceEndMs)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-1">
-                  <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                    持续{" "}
-                    {formatCompactSeconds(
-                      selectedEffect.sourceEndMs - selectedEffect.sourceStartMs,
-                    )}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {onJumpToEffectStart ? (
-                      <button
-                        type="button"
-                        onClick={() => onJumpToEffectStart(selectedEffect)}
-                        className="h-5 rounded border border-border/75 bg-background px-1.5 text-[10px] text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
-                        title="将播放头定位到此效果起点"
-                      >
-                        跳至起点
-                      </button>
+              {/* Group A · Interactive Time Range (Unified on Output / 成片 Time, with explicit source reference when trimmed or sped up) */}
+              {(() => {
+                const tlStartMs =
+                  selectedEffectBasis?.timelineStartMs ?? selectedEffect.sourceStartMs;
+                const tlEndMs = selectedEffectBasis?.timelineEndMs ?? selectedEffect.sourceEndMs;
+                const tlDurMs =
+                  selectedEffectBasis?.timelineDurationMs ??
+                  Math.max(0, selectedEffect.sourceEndMs - selectedEffect.sourceStartMs);
+                const shrinkTargetEnd = selectedEffectClip
+                  ? computeNudgedEffectSourceEndMs({
+                      effect: selectedEffect,
+                      clip: selectedEffectClip,
+                      deltaTimelineMs: -RANGE_NUDGE_MS,
+                      minTimelineSpanMs: MIN_EFFECT_SPAN_MS,
+                    })
+                  : selectedEffect.sourceEndMs;
+                const extendTargetEnd = selectedEffectClip
+                  ? computeNudgedEffectSourceEndMs({
+                      effect: selectedEffect,
+                      clip: selectedEffectClip,
+                      deltaTimelineMs: RANGE_NUDGE_MS,
+                      minTimelineSpanMs: MIN_EFFECT_SPAN_MS,
+                    })
+                  : selectedEffect.sourceEndMs;
+
+                return (
+                  <div className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-card/70 p-2">
+                    <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                      <span className="text-muted-foreground">成片区间</span>
+                      <span className="font-mono text-foreground tabular-nums">
+                        {formatDurationPrecise(tlStartMs)} – {formatDurationPrecise(tlEndMs)}
+                      </span>
+                    </div>
+                    {selectedEffectBasis?.differsFromSource ? (
+                      <div className="flex items-center justify-between gap-1 text-[10px]">
+                        <span className="text-muted-foreground/85">源视频时间</span>
+                        <span className="font-mono text-muted-foreground tabular-nums">
+                          {formatDurationPrecise(selectedEffectBasis.sourceStartMs)} –{" "}
+                          {formatDurationPrecise(selectedEffectBasis.sourceEndMs)}
+                        </span>
+                      </div>
                     ) : null}
-                    <button
-                      type="button"
-                      onClick={() => nudgeEffectDuration(selectedEffect, -RANGE_NUDGE_MS)}
-                      disabled={
-                        selectedEffect.sourceEndMs - selectedEffect.sourceStartMs <=
-                        MIN_EFFECT_SPAN_MS
-                      }
-                      title="缩短时长 0.5 秒"
-                      aria-label="缩短时长 0.5 秒"
-                      className="inline-flex size-5 items-center justify-center rounded border border-border/75 bg-background text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground disabled:opacity-40"
-                    >
-                      <MinusIcon className="size-2.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => nudgeEffectDuration(selectedEffect, RANGE_NUDGE_MS)}
-                      disabled={
-                        selectedEffectClip !== null &&
-                        selectedEffect.sourceEndMs >= selectedEffectClip.sourceEndMs
-                      }
-                      title="延长时长 0.5 秒"
-                      aria-label="延长时长 0.5 秒"
-                      className="inline-flex size-5 items-center justify-center rounded border border-border/75 bg-background text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground disabled:opacity-40"
-                    >
-                      <PlusIcon className="size-2.5" />
-                    </button>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                        持续 {formatCompactSeconds(tlDurMs)}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {onJumpToEffectStart ? (
+                          <button
+                            type="button"
+                            onClick={() => onJumpToEffectStart(selectedEffect)}
+                            className="h-5 rounded border border-border/75 bg-background px-1.5 text-[10px] text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+                            title="将播放头定位到此效果起点"
+                          >
+                            跳至起点
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => nudgeEffectDuration(selectedEffect, -RANGE_NUDGE_MS)}
+                          disabled={shrinkTargetEnd === selectedEffect.sourceEndMs}
+                          title="缩短成片时长 0.5 秒"
+                          aria-label="缩短成片时长 0.5 秒"
+                          className="inline-flex size-5 items-center justify-center rounded border border-border/75 bg-background text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground disabled:opacity-40"
+                        >
+                          <MinusIcon className="size-2.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => nudgeEffectDuration(selectedEffect, RANGE_NUDGE_MS)}
+                          disabled={extendTargetEnd === selectedEffect.sourceEndMs}
+                          title="延长成片时长 0.5 秒"
+                          aria-label="延长成片时长 0.5 秒"
+                          className="inline-flex size-5 items-center justify-center rounded border border-border/75 bg-background text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground disabled:opacity-40"
+                        >
+                          <PlusIcon className="size-2.5" />
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
+                );
+              })()}
 
               {/* Group B · Effect-Specific Parameter Controls */}
               {selectedEffect.kind === "zoom" ? (
@@ -1514,6 +1563,7 @@ export function VideoInspectorPanel({
 
               <ClipBlockInspector
                 clip={selectedClip}
+                timeBasis={selectedClipBasis}
                 hasAudio={hasAudio}
                 onSplit={onSplitAtPlayhead}
                 onUpdate={(patch) => onUpdateClip(selectedClip.id, patch)}
@@ -1583,11 +1633,13 @@ function RegionSummaryGroup({
 
 function ClipBlockInspector({
   clip,
+  timeBasis,
   hasAudio,
   onSplit,
   onUpdate,
 }: {
   readonly clip: VideoClip;
+  readonly timeBasis: ResolvedClipTimeBasis | null;
   readonly hasAudio: boolean;
   readonly onSplit: () => void;
   readonly onUpdate: (patch: {
@@ -1597,15 +1649,32 @@ function ClipBlockInspector({
   }) => void;
 }) {
   const srcDur = Math.max(0, clip.sourceEndMs - clip.sourceStartMs);
-  const effectiveDur = Math.round(srcDur / clip.speed);
+  const effectiveDur = timeBasis?.timelineDurationMs ?? Math.round(srcDur / clip.speed);
+  const tlStart = timeBasis?.timelineStartMs ?? 0;
+  const tlEnd = timeBasis?.timelineEndMs ?? effectiveDur;
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between rounded-md border border-border/70 bg-card/70 px-2 py-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
-        <span>
-          {formatDurationPrecise(clip.sourceStartMs)} – {formatDurationPrecise(clip.sourceEndMs)}
-        </span>
-        <span className="text-foreground">成片 {formatDurationPrecise(effectiveDur)}</span>
+      <div className="flex flex-col gap-1 rounded-md border border-border/70 bg-card/70 px-2 py-1.5 text-[10.5px]">
+        <div className="flex items-center justify-between gap-1">
+          <span className="text-muted-foreground">成片区间</span>
+          <span className="font-mono text-foreground tabular-nums">
+            {formatDurationPrecise(tlStart)} – {formatDurationPrecise(tlEnd)}
+          </span>
+        </div>
+        {timeBasis?.differsFromSource ? (
+          <div className="flex items-center justify-between gap-1 text-[10px]">
+            <span className="text-muted-foreground/85">源视频时间</span>
+            <span className="font-mono text-muted-foreground tabular-nums">
+              {formatDurationPrecise(clip.sourceStartMs)} –{" "}
+              {formatDurationPrecise(clip.sourceEndMs)}
+            </span>
+          </div>
+        ) : null}
+        <div className="flex items-center justify-between gap-1 font-mono text-[10px] text-muted-foreground tabular-nums">
+          <span>成片时长</span>
+          <span className="text-foreground">{formatDurationPrecise(effectiveDur)}</span>
+        </div>
       </div>
 
       <div className="flex flex-col gap-1.5">

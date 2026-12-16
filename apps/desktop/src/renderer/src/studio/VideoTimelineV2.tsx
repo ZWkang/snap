@@ -41,9 +41,11 @@ import {
 import type { VideoTimelinePreview } from "../../../shared/ipc";
 import { formatDurationPrecise } from "../lib/format-media";
 import {
+  computeDraggedEffectSourceRange,
   computeEffectHandleLayout,
   computePlayheadScrollTarget,
   computeTrackWidthPx,
+  computeTrimmedClipSourceRange,
   computeZoomAnchoredScrollLeft,
   getPlayheadVisibility,
 } from "./video-timeline-math";
@@ -105,18 +107,22 @@ type DragSession =
       readonly origEndMs: number;
       readonly speed: number;
       readonly startClientX: number;
+      readonly startPxPerMs: number;
       readonly coalesceKey: string;
     }
   | {
       readonly kind: "effect-move" | "effect-left" | "effect-right";
       readonly pointerId: number;
       readonly effectId: string;
+      readonly clipId: string;
       readonly clipStartMs: number;
       readonly clipEndMs: number;
+      readonly clipTimelineStartMs: number;
       readonly speed: number;
       readonly origStartMs: number;
       readonly origEndMs: number;
       readonly startClientX: number;
+      readonly startPxPerMs: number;
       readonly coalesceKey: string;
     };
 
@@ -535,69 +541,52 @@ export function VideoTimelineV2({
       }
 
       const deltaPx = e.clientX - session.startClientX;
-      const deltaTimelineMs = deltaPx / Math.max(1e-6, pxPerMs);
 
       if (session.kind === "clip-trim-left" || session.kind === "clip-trim-right") {
-        const deltaSrcMs = Math.round(deltaTimelineMs * session.speed);
-        if (session.kind === "clip-trim-left") {
-          const nextStart = Math.max(
-            0,
-            Math.min(session.origEndMs - 100, session.origStartMs + deltaSrcMs),
-          );
-          onTrimClip(session.clipId, nextStart, session.origEndMs, session.coalesceKey);
-        } else {
-          const nextEnd = Math.max(
-            session.origStartMs + 100,
-            Math.min(doc.source.durationMs, session.origEndMs + deltaSrcMs),
-          );
-          onTrimClip(session.clipId, session.origStartMs, nextEnd, session.coalesceKey);
-        }
+        const nextRange = computeTrimmedClipSourceRange({
+          edge: session.kind === "clip-trim-left" ? "left" : "right",
+          origStartMs: session.origStartMs,
+          origEndMs: session.origEndMs,
+          sourceDurationMs: doc.source.durationMs,
+          speed: session.speed,
+          deltaPx,
+          startPxPerMs: session.startPxPerMs,
+        });
+        onTrimClip(session.clipId, nextRange.startMs, nextRange.endMs, session.coalesceKey);
         return;
       }
 
-      // Effect block drag / edge trim
-      const deltaSrcMs = Math.round(deltaTimelineMs * session.speed);
-      const span = session.origEndMs - session.origStartMs;
-      if (session.kind === "effect-move") {
-        let nextStart = Math.max(
-          session.clipStartMs,
-          Math.min(session.clipEndMs - span, session.origStartMs + deltaSrcMs),
-        );
-        const seg = clipSegments.find(
-          (s) =>
-            s.clip.sourceStartMs === session.clipStartMs &&
-            s.clip.sourceEndMs === session.clipEndMs,
-        );
-        if (seg && snapEnabled) {
-          const candTl = seg.timelineStartMs + (nextStart - seg.clip.sourceStartMs) / session.speed;
-          const { ms: snappedTl, snapped } = snapTimelineMs(candTl);
-          setSnapGuideMs(snapped);
-          if (snapped !== null) {
-            nextStart = Math.round(
-              Math.max(
-                session.clipStartMs,
-                Math.min(
-                  session.clipEndMs - span,
-                  seg.clip.sourceStartMs + (snappedTl - seg.timelineStartMs) * session.speed,
-                ),
-              ),
-            );
-          }
-        }
-        onUpdateEffectRange(session.effectId, nextStart, nextStart + span, session.coalesceKey);
-      } else if (session.kind === "effect-left") {
-        const nextStart = Math.max(
-          session.clipStartMs,
-          Math.min(session.origEndMs - MIN_EFFECT_SPAN_MS, session.origStartMs + deltaSrcMs),
-        );
-        onUpdateEffectRange(session.effectId, nextStart, session.origEndMs, session.coalesceKey);
-      } else if (session.kind === "effect-right") {
-        const nextEnd = Math.max(
-          session.origStartMs + MIN_EFFECT_SPAN_MS,
-          Math.min(session.clipEndMs, session.origEndMs + deltaSrcMs),
-        );
-        onUpdateEffectRange(session.effectId, session.origStartMs, nextEnd, session.coalesceKey);
+      // Effect block drag / edge trim (unified output-time delta & snap -> exact owning-clip source ms)
+      if (
+        session.kind !== "effect-move" &&
+        session.kind !== "effect-left" &&
+        session.kind !== "effect-right"
+      ) {
+        return;
       }
+      const deltaTimelineMs = deltaPx / Math.max(1e-6, session.startPxPerMs);
+      const owningSeg = clipSegments.find((s) => s.clip.id === session.clipId);
+      const mode =
+        session.kind === "effect-move" ? "move" : session.kind === "effect-left" ? "left" : "right";
+      const result = computeDraggedEffectSourceRange({
+        mode,
+        origSourceStartMs: session.origStartMs,
+        origSourceEndMs: session.origEndMs,
+        clipSourceStartMs: owningSeg?.clip.sourceStartMs ?? session.clipStartMs,
+        clipSourceEndMs: owningSeg?.clip.sourceEndMs ?? session.clipEndMs,
+        clipTimelineStartMs: owningSeg?.timelineStartMs ?? session.clipTimelineStartMs,
+        speed: owningSeg?.clip.speed ?? session.speed,
+        deltaTimelineMs,
+        minTimelineSpanMs: MIN_EFFECT_SPAN_MS,
+        snapTimelineMs: snapEnabled ? (cand) => snapTimelineMs(cand) : undefined,
+      });
+      setSnapGuideMs(result.snappedTimelineMs);
+      onUpdateEffectRange(
+        session.effectId,
+        result.sourceStartMs,
+        result.sourceEndMs,
+        session.coalesceKey,
+      );
     };
 
     const onPointerUp = (e: PointerEvent) => {
@@ -623,7 +612,6 @@ export function VideoTimelineV2({
     onTrimClip,
     onUpdateEffectRange,
     playheadMs,
-    pxPerMs,
     snapEnabled,
     snapTimelineMs,
   ]);
@@ -1101,6 +1089,7 @@ export function VideoTimelineV2({
                           origEndMs: seg.clip.sourceEndMs,
                           speed: seg.clip.speed,
                           startClientX: e.clientX,
+                          startPxPerMs: pxPerMs,
                           coalesceKey: `trim-${seg.clip.id}-l-${Date.now()}`,
                         };
                       }}
@@ -1130,6 +1119,7 @@ export function VideoTimelineV2({
                           origEndMs: seg.clip.sourceEndMs,
                           speed: seg.clip.speed,
                           startClientX: e.clientX,
+                          startPxPerMs: pxPerMs,
                           coalesceKey: `trim-${seg.clip.id}-r-${Date.now()}`,
                         };
                       }}
@@ -1172,9 +1162,11 @@ export function VideoTimelineV2({
                   const isSelected =
                     selection.kind === "effect" && selection.effectId === item.effect.id;
                   const handleLayout = computeEffectHandleLayout(width);
+                  const blockTitle = `成片 ${formatDurationPrecise(item.timelineStartMs)} – ${formatDurationPrecise(item.timelineEndMs)}`;
                   return (
                     <div
                       key={item.effect.id}
+                      title={blockTitle}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         onSelect({ kind: "effect", effectId: item.effect.id });
@@ -1182,12 +1174,15 @@ export function VideoTimelineV2({
                           kind: "effect-move",
                           pointerId: e.pointerId,
                           effectId: item.effect.id,
+                          clipId: item.clipSeg.clip.id,
                           clipStartMs: item.clipSeg.clip.sourceStartMs,
                           clipEndMs: item.clipSeg.clip.sourceEndMs,
+                          clipTimelineStartMs: item.clipSeg.timelineStartMs,
                           speed: item.clipSeg.clip.speed,
                           origStartMs: item.effect.sourceStartMs,
                           origEndMs: item.effect.sourceEndMs,
                           startClientX: e.clientX,
+                          startPxPerMs: pxPerMs,
                           coalesceKey: `eff-move-${item.effect.id}-${Date.now()}`,
                         };
                       }}
@@ -1212,12 +1207,15 @@ export function VideoTimelineV2({
                             kind: "effect-left",
                             pointerId: e.pointerId,
                             effectId: item.effect.id,
+                            clipId: item.clipSeg.clip.id,
                             clipStartMs: item.clipSeg.clip.sourceStartMs,
                             clipEndMs: item.clipSeg.clip.sourceEndMs,
+                            clipTimelineStartMs: item.clipSeg.timelineStartMs,
                             speed: item.clipSeg.clip.speed,
                             origStartMs: item.effect.sourceStartMs,
                             origEndMs: item.effect.sourceEndMs,
                             startClientX: e.clientX,
+                            startPxPerMs: pxPerMs,
                             coalesceKey: `eff-l-${item.effect.id}-${Date.now()}`,
                           };
                         }}
@@ -1246,12 +1244,15 @@ export function VideoTimelineV2({
                             kind: "effect-right",
                             pointerId: e.pointerId,
                             effectId: item.effect.id,
+                            clipId: item.clipSeg.clip.id,
                             clipStartMs: item.clipSeg.clip.sourceStartMs,
                             clipEndMs: item.clipSeg.clip.sourceEndMs,
+                            clipTimelineStartMs: item.clipSeg.timelineStartMs,
                             speed: item.clipSeg.clip.speed,
                             origStartMs: item.effect.sourceStartMs,
                             origEndMs: item.effect.sourceEndMs,
                             startClientX: e.clientX,
+                            startPxPerMs: pxPerMs,
                             coalesceKey: `eff-r-${item.effect.id}-${Date.now()}`,
                           };
                         }}
@@ -1307,10 +1308,12 @@ export function VideoTimelineV2({
                       ? getInkSpec(item.effect.annotation.ink).hex
                       : null;
                   const handleLayout = computeEffectHandleLayout(width);
+                  const blockTitle = `成片 ${formatDurationPrecise(item.timelineStartMs)} – ${formatDurationPrecise(item.timelineEndMs)}`;
 
                   return (
                     <div
                       key={item.effect.id}
+                      title={blockTitle}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         onSelect({ kind: "effect", effectId: item.effect.id });
@@ -1318,12 +1321,15 @@ export function VideoTimelineV2({
                           kind: "effect-move",
                           pointerId: e.pointerId,
                           effectId: item.effect.id,
+                          clipId: item.clipSeg.clip.id,
                           clipStartMs: item.clipSeg.clip.sourceStartMs,
                           clipEndMs: item.clipSeg.clip.sourceEndMs,
+                          clipTimelineStartMs: item.clipSeg.timelineStartMs,
                           speed: item.clipSeg.clip.speed,
                           origStartMs: item.effect.sourceStartMs,
                           origEndMs: item.effect.sourceEndMs,
                           startClientX: e.clientX,
+                          startPxPerMs: pxPerMs,
                           coalesceKey: `eff-move-${item.effect.id}-${Date.now()}`,
                         };
                       }}
@@ -1359,12 +1365,15 @@ export function VideoTimelineV2({
                             kind: "effect-left",
                             pointerId: e.pointerId,
                             effectId: item.effect.id,
+                            clipId: item.clipSeg.clip.id,
                             clipStartMs: item.clipSeg.clip.sourceStartMs,
                             clipEndMs: item.clipSeg.clip.sourceEndMs,
+                            clipTimelineStartMs: item.clipSeg.timelineStartMs,
                             speed: item.clipSeg.clip.speed,
                             origStartMs: item.effect.sourceStartMs,
                             origEndMs: item.effect.sourceEndMs,
                             startClientX: e.clientX,
+                            startPxPerMs: pxPerMs,
                             coalesceKey: `eff-l-${item.effect.id}-${Date.now()}`,
                           };
                         }}
@@ -1394,12 +1403,15 @@ export function VideoTimelineV2({
                             kind: "effect-right",
                             pointerId: e.pointerId,
                             effectId: item.effect.id,
+                            clipId: item.clipSeg.clip.id,
                             clipStartMs: item.clipSeg.clip.sourceStartMs,
                             clipEndMs: item.clipSeg.clip.sourceEndMs,
+                            clipTimelineStartMs: item.clipSeg.timelineStartMs,
                             speed: item.clipSeg.clip.speed,
                             origStartMs: item.effect.sourceStartMs,
                             origEndMs: item.effect.sourceEndMs,
                             startClientX: e.clientX,
+                            startPxPerMs: pxPerMs,
                             coalesceKey: `eff-r-${item.effect.id}-${Date.now()}`,
                           };
                         }}

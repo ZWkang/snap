@@ -629,7 +629,8 @@ export function VideoStudioWorkspace({
       const defaultSpanSrc = Math.round(2500 * clip.speed);
       let startMs = Math.round(sourceTimeMs);
       let endMs = Math.min(clip.sourceEndMs, startMs + defaultSpanSrc);
-      if (endMs - startMs < 400) {
+      const minSpanSrc = Math.round(400 * clip.speed);
+      if (endMs - startMs < minSpanSrc) {
         startMs = Math.max(
           clip.sourceStartMs,
           clip.sourceEndMs - Math.min(defaultSpanSrc, clip.sourceEndMs - clip.sourceStartMs),
@@ -1530,8 +1531,8 @@ export function VideoStudioWorkspace({
           onAddEffect={(kind) => addEffectAtPlayhead(kind)}
           onSelectEffectLayer={(effect) => {
             setSelection({ kind: "effect", effectId: effect.id });
-            const tlStart = sourceTimeToTimelineMs(doc, effect.sourceStartMs);
-            const tlEnd = sourceTimeToTimelineMs(doc, effect.sourceEndMs);
+            const tlStart = sourceTimeToTimelineMs(doc, effect.sourceStartMs, effect.clipId);
+            const tlEnd = sourceTimeToTimelineMs(doc, effect.sourceEndMs, effect.clipId);
             if (
               tlStart !== null &&
               tlEnd !== null &&
@@ -1542,7 +1543,7 @@ export function VideoStudioWorkspace({
             }
           }}
           onJumpToEffectStart={(effect) => {
-            const tlStart = sourceTimeToTimelineMs(doc, effect.sourceStartMs);
+            const tlStart = sourceTimeToTimelineMs(doc, effect.sourceStartMs, effect.clipId);
             if (tlStart !== null) {
               setIsPlaying(false);
               seekToTimelineMs(tlStart);
