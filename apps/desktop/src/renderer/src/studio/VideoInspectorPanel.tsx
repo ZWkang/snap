@@ -26,6 +26,12 @@ import {
 } from "@snap/core";
 import {
   Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
   Kbd,
   Popover,
   PopoverContent,
@@ -39,11 +45,13 @@ import {
 } from "@snap/design";
 import {
   AlertTriangleIcon,
+  AlignCenterIcon,
   ArrowUpRightIcon,
   CameraIcon,
   CheckIcon,
   ChevronDownIcon,
   CopyIcon,
+  CrosshairIcon,
   DownloadIcon,
   EyeIcon,
   EyeOffIcon,
@@ -52,11 +60,15 @@ import {
   FolderOpenIcon,
   GripVerticalIcon,
   ListOrderedIcon,
+  MinusIcon,
   MousePointer2Icon,
   PencilIcon,
+  PinIcon,
+  PlusIcon,
   RotateCcwIcon,
   ScissorsIcon,
   ShieldCheckIcon,
+  SlidersHorizontalIcon,
   SparklesIcon,
   SquareIcon,
   Trash2Icon,
@@ -201,6 +213,8 @@ export interface VideoHeaderCenterControlsProps {
   ) => void;
   readonly onRegenerateAutoZoom: () => void;
   readonly onToggleGlobalMute: () => void;
+  readonly extractingFrame?: boolean;
+  readonly onExtractFrameAction?: (action: "studio" | "pin" | "copy") => void;
 }
 
 export function VideoHeaderCenterControls({
@@ -214,6 +228,8 @@ export function VideoHeaderCenterControls({
   onUpdateCursor,
   onRegenerateAutoZoom,
   onToggleGlobalMute,
+  extractingFrame = false,
+  onExtractFrameAction,
 }: VideoHeaderCenterControlsProps) {
   if (isGif) {
     return null;
@@ -419,7 +435,53 @@ export function VideoHeaderCenterControls({
         </PopoverContent>
       </Popover>
 
-      {/* 3. Global Mute Toggle (Only when audio exists) */}
+      {/* 3. Frame Extraction Menu (Single-line aligned Chinese actions, safe small-window bounds) */}
+      {onExtractFrameAction ? (
+        <>
+          <Separator orientation="vertical" className="mx-0.5 h-3.5" />
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <button
+                  type="button"
+                  disabled={extractingFrame}
+                  aria-label="当前帧抽帧菜单"
+                  title="抽取当前播放帧：进标注 / 贴图 / 复制 PNG"
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-50 data-[popup-open]:bg-secondary"
+                >
+                  {extractingFrame ? (
+                    <Spinner className="size-3 shrink-0" />
+                  ) : (
+                    <CameraIcon className="size-3 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="hidden min-[940px]:inline">抽帧</span>
+                  <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
+                </button>
+              }
+            />
+            <DropdownMenuContent align="center" sideOffset={8} className="min-w-[13.5rem]">
+              <DropdownMenuGroup>
+                <DropdownMenuLabel>当前播放帧</DropdownMenuLabel>
+                <DropdownMenuItem onClick={() => onExtractFrameAction("studio")}>
+                  <PencilIcon className="text-muted-foreground" />
+                  <span className="flex-1">抽当前帧进标注工作台</span>
+                  <Kbd className="ml-3 shrink-0">F</Kbd>
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => onExtractFrameAction("pin")}>
+                  <PinIcon className="text-muted-foreground" />
+                  <span className="flex-1">抽当前帧为置顶贴图</span>
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => onExtractFrameAction("copy")}>
+                  <CopyIcon className="text-muted-foreground" />
+                  <span className="flex-1">复制当前帧 PNG 到剪贴板</span>
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </>
+      ) : null}
+
+      {/* 4. Global Mute Toggle (Only when audio exists) */}
       {hasAudio ? (
         <>
           <Separator orientation="vertical" className="mx-0.5 h-3.5" />
@@ -826,15 +888,189 @@ export function VideoHeaderRightControls({
 }
 
 /* -------------------------------------------------------------------------- */
-/*  On-Demand Contextual Right Drawer (248px · Hidden when nothing selected)  */
+/*  Structured Right Effects Panel (264px · Effects Entry + Active Inspector) */
 /* -------------------------------------------------------------------------- */
+
+type EffectKind = VideoEffectBlock["kind"];
+
+const MIN_EFFECT_SPAN_MS = 200;
+const RANGE_NUDGE_MS = 500;
+
+const EFFECT_CATALOG: readonly {
+  readonly kind: EffectKind;
+  readonly label: string;
+  readonly hint: string;
+  readonly keycap: string;
+  readonly icon: typeof ZoomInIcon;
+  readonly privacyTone?: boolean;
+}[] = [
+  {
+    kind: "zoom",
+    label: "镜头缩放",
+    hint: "局部推拉聚焦",
+    keycap: "Z",
+    icon: ZoomInIcon,
+  },
+  {
+    kind: "redact",
+    label: "隐私遮罩",
+    hint: "模糊 / 马赛克",
+    keycap: "R",
+    icon: EyeOffIcon,
+    privacyTone: true,
+  },
+  {
+    kind: "spotlight",
+    label: "聚光聚焦",
+    hint: "压暗周遭主体",
+    keycap: "S",
+    icon: FocusIcon,
+  },
+  {
+    kind: "callout",
+    label: "矢量标注",
+    hint: "箭头 / 框 / 文字",
+    keycap: "A",
+    icon: PencilIcon,
+  },
+];
+
+function PrecisionRangeSlider({
+  label,
+  valueText,
+  min,
+  max,
+  step,
+  value,
+  onChange,
+  presets,
+}: {
+  readonly label: string;
+  readonly valueText: string;
+  readonly min: number;
+  readonly max: number;
+  readonly step: number;
+  readonly value: number;
+  readonly onChange: (next: number) => void;
+  readonly presets?: readonly { readonly label: string; readonly value: number }[];
+}) {
+  const ratio = max > min ? Math.max(0, Math.min(1, (value - min) / (max - min))) : 0;
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="text-muted-foreground">{label}</span>
+        <span className="font-mono font-medium text-foreground tabular-nums">{valueText}</span>
+      </div>
+
+      <div className="relative flex h-4 items-center">
+        <div className="pointer-events-none h-1 w-full overflow-hidden rounded-full bg-muted">
+          <div
+            className="h-full rounded-full bg-foreground/80"
+            style={{ width: `${ratio * 100}%` }}
+          />
+        </div>
+        <input
+          type="range"
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          aria-label={label}
+          onChange={(e) => onChange(Number(e.target.value))}
+          className="absolute inset-0 h-full w-full cursor-pointer appearance-none bg-transparent [&::-webkit-slider-runnable-track]:bg-transparent [&::-webkit-slider-thumb]:size-3 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:border [&::-webkit-slider-thumb]:border-foreground/30 [&::-webkit-slider-thumb]:bg-card [&::-webkit-slider-thumb]:shadow-sm [&::-webkit-slider-thumb]:transition-transform hover:[&::-webkit-slider-thumb]:scale-110"
+        />
+      </div>
+
+      {presets && presets.length > 0 ? (
+        <div className="grid grid-cols-3 gap-1">
+          {presets.map((preset) => {
+            const active = Math.abs(value - preset.value) < step * 0.51;
+            return (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() => onChange(preset.value)}
+                className={cn(
+                  "h-5.5 rounded-md border px-1.5 text-[10.5px] font-medium whitespace-nowrap transition-colors tabular-nums",
+                  active
+                    ? "border-foreground/35 bg-secondary text-foreground"
+                    : "border-border/75 bg-card/60 text-muted-foreground hover:border-foreground/25 hover:text-foreground",
+                )}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function getEffectMeta(effect: VideoEffectBlock): {
+  readonly title: string;
+  readonly summary: string;
+  readonly icon: typeof ZoomInIcon;
+} {
+  switch (effect.kind) {
+    case "zoom":
+      return {
+        title: "镜头缩放",
+        summary: `缩放 ${effect.scale.toFixed(1)}×`,
+        icon: ZoomInIcon,
+      };
+    case "redact":
+      return {
+        title: "隐私遮罩",
+        summary:
+          effect.mode === "blur"
+            ? `模糊 ${effect.intensity}px`
+            : effect.mode === "mosaic"
+              ? `马赛克 ${effect.intensity}px`
+              : "实心遮挡",
+        icon: EyeOffIcon,
+      };
+    case "spotlight":
+      return {
+        title: "聚光聚焦",
+        summary: `聚光 ${Math.round(effect.dimOpacity * 100)}%`,
+        icon: FocusIcon,
+      };
+    case "callout":
+      return {
+        title: "矢量标注",
+        summary:
+          effect.annotation.type === "arrow"
+            ? "箭头标注"
+            : effect.annotation.type === "rect"
+              ? "方框标注"
+              : effect.annotation.type === "step"
+                ? `步骤 #${effect.annotation.stepNumber}`
+                : effect.annotation.type === "text"
+                  ? effect.annotation.text || "文字标注"
+                  : "矢量标注",
+        icon: PencilIcon,
+      };
+  }
+}
+
+function formatCompactSeconds(ms: number): string {
+  const sec = Math.max(0, ms) / 1000;
+  return `${sec.toFixed(sec >= 10 ? 1 : 2)}s`;
+}
 
 export interface VideoInspectorPanelProps {
   readonly doc: VideoProjectDocument;
   readonly selection: VideoTimelineSelection;
+  readonly isOpen?: boolean;
+  readonly playheadMs?: number;
   readonly hasAudio: boolean;
   readonly calloutToolKind: CalloutQuickKind;
   readonly onClose: () => void;
+  readonly onAddEffect?: (kind: EffectKind) => void;
+  readonly onSelectEffectLayer?: (effect: VideoEffectBlock) => void;
+  readonly onJumpToEffectStart?: (effect: VideoEffectBlock) => void;
   readonly onSplitAtPlayhead: () => void;
   readonly onAddCalloutKind: (kind: CalloutQuickKind) => void;
   readonly onUpdateClip: (
@@ -856,9 +1092,14 @@ export interface VideoInspectorPanelProps {
 export function VideoInspectorPanel({
   doc,
   selection,
+  isOpen = false,
+  playheadMs = 0,
   hasAudio,
   calloutToolKind,
   onClose,
+  onAddEffect,
+  onSelectEffectLayer,
+  onJumpToEffectStart,
   onSplitAtPlayhead,
   onAddCalloutKind,
   onUpdateClip,
@@ -873,141 +1114,470 @@ export function VideoInspectorPanel({
       ? (doc.effects.find((e) => e.id === selection.effectId) ?? null)
       : null;
 
-  // Option A: Zero right sidebar when viewing the whole video; drawer opens ONLY on Clip/Effect selection.
-  if (!selectedClip && !selectedEffect) {
+  if (!isOpen && !selectedClip && !selectedEffect) {
     return null;
   }
 
   const clipIndex = selectedClip ? doc.clips.findIndex((c) => c.id === selectedClip.id) : -1;
-  const canDelete = selectedEffect ? true : doc.clips.length > 1;
+  const sortedEffects = doc.effects.toSorted((a, b) => a.sourceStartMs - b.sourceStartMs);
+  const effectCountByKind: Record<EffectKind, number> = {
+    zoom: 0,
+    redact: 0,
+    spotlight: 0,
+    callout: 0,
+  };
+  for (const eff of doc.effects) {
+    effectCountByKind[eff.kind] += 1;
+  }
 
-  const headerTitle = selectedEffect
-    ? selectedEffect.kind === "zoom"
-      ? "镜头缩放"
-      : selectedEffect.kind === "redact"
-        ? "隐私遮罩"
-        : selectedEffect.kind === "spotlight"
-          ? "聚光聚焦"
-          : "矢量标注"
-    : `视频片段 ${clipIndex >= 0 ? clipIndex + 1 : ""}`.trim();
+  const selectedEffectClip = selectedEffect
+    ? (doc.clips.find(
+        (c) =>
+          selectedEffect.sourceStartMs >= c.sourceStartMs &&
+          selectedEffect.sourceStartMs <= c.sourceEndMs,
+      ) ??
+      doc.clips[0] ??
+      null)
+    : null;
 
-  const HeaderIcon = selectedEffect
-    ? selectedEffect.kind === "zoom"
-      ? ZoomInIcon
-      : selectedEffect.kind === "redact"
-        ? EyeOffIcon
-        : selectedEffect.kind === "spotlight"
-          ? FocusIcon
-          : PencilIcon
-    : FilmIcon;
+  const nudgeEffectDuration = (effect: VideoEffectBlock, deltaMs: number) => {
+    const maxEnd = selectedEffectClip ? selectedEffectClip.sourceEndMs : doc.source.durationMs;
+    const nextEnd = Math.max(
+      effect.sourceStartMs + MIN_EFFECT_SPAN_MS,
+      Math.min(maxEnd, effect.sourceEndMs + deltaMs),
+    );
+    if (nextEnd === effect.sourceEndMs) return;
+    onUpdateEffect(effect.id, (prev) => ({
+      ...prev,
+      sourceEndMs: nextEnd,
+    }));
+  };
 
   return (
     <aside
-      aria-label="选中项属性抽屉"
-      className="flex w-[248px] shrink-0 flex-col overflow-hidden border-l bg-card"
+      aria-label="特效与属性面板"
+      className="flex w-[264px] shrink-0 flex-col overflow-hidden border-l bg-card"
     >
-      {/* Crisp Contextual Drawer Header */}
+      {/* Unified Drawer Header */}
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b px-3">
         <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-foreground">
-          <HeaderIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="truncate">{headerTitle}</span>
-        </div>
-        <div className="flex shrink-0 items-center gap-0.5">
-          {selectedEffect ? (
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              className="size-6"
-              title={selectedEffect.enabled ? "暂时停用此特效" : "启用此特效"}
-              aria-label={selectedEffect.enabled ? "暂时停用此特效" : "启用此特效"}
-              onClick={() =>
-                onUpdateEffect(selectedEffect.id, (prev) => ({ ...prev, enabled: !prev.enabled }))
-              }
-            >
-              {selectedEffect.enabled ? (
-                <EyeIcon className="size-3.5" />
-              ) : (
-                <EyeOffIcon className="size-3.5 text-muted-foreground" />
-              )}
-            </Button>
+          <SlidersHorizontalIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="truncate">特效与属性</span>
+          {doc.effects.length > 0 ? (
+            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
+              {doc.effects.length}
+            </span>
           ) : null}
-          {canDelete ? (
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              className="size-6 text-muted-foreground hover:text-destructive"
-              title="删除选中项 (Delete)"
-              aria-label="删除选中项"
-              onClick={() => {
-                if (selectedEffect) {
-                  onDeleteEffect(selectedEffect.id);
-                } else if (selectedClip) {
-                  onDeleteClip(selectedClip.id);
-                }
-              }}
-            >
-              <Trash2Icon className="size-3.5" />
-            </Button>
-          ) : null}
-          <Button
-            size="icon-xs"
-            variant="ghost"
-            className="size-6 text-muted-foreground hover:text-foreground"
-            title="收起面板 (Esc)"
-            aria-label="收起面板"
-            onClick={onClose}
-          >
-            <XIcon className="size-3.5" />
-          </Button>
         </div>
+        <Button
+          size="icon-xs"
+          variant="ghost"
+          className="size-6 text-muted-foreground hover:text-foreground"
+          title="收起面板 (Esc)"
+          aria-label="收起面板"
+          onClick={onClose}
+        >
+          <XIcon className="size-3.5" />
+        </Button>
       </div>
 
-      {/* Focused Drawer Body */}
+      {/* Two-Zone Structured Body: 1) Effects Entry & Layer Stack  2) Selected Parameters */}
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto p-3 text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {selectedEffect ? (
-          <>
-            <div className="flex items-center justify-between rounded-md border border-border bg-background/50 px-2.5 py-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
-              <span>作用区间</span>
-              <span className="text-foreground">
-                {formatDurationPrecise(selectedEffect.sourceStartMs)} –{" "}
-                {formatDurationPrecise(selectedEffect.sourceEndMs)}
+        {/* Zone 1 · Effects Entry Library */}
+        {onAddEffect ? (
+          <section aria-label="效果入口" className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold tracking-tight text-foreground">
+                效果入口
+              </span>
+              <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                插至 {formatDurationPrecise(playheadMs)}
               </span>
             </div>
 
-            {selectedEffect.kind === "zoom" ? (
-              <ZoomInspectorBody
-                effect={selectedEffect}
-                onUpdate={(updater) => onUpdateEffect(selectedEffect.id, updater)}
-              />
-            ) : selectedEffect.kind === "redact" ? (
-              <RedactInspectorBody
-                effect={selectedEffect}
-                onUpdate={(updater) => onUpdateEffect(selectedEffect.id, updater)}
-              />
-            ) : selectedEffect.kind === "spotlight" ? (
-              <SpotlightInspectorBody
-                effect={selectedEffect}
-                onUpdate={(updater) => onUpdateEffect(selectedEffect.id, updater)}
-              />
-            ) : (
-              <CalloutInspectorBody
-                effect={selectedEffect}
-                calloutToolKind={calloutToolKind}
-                onAddCalloutKind={onAddCalloutKind}
-                onUpdate={(updater) => onUpdateEffect(selectedEffect.id, updater)}
-              />
-            )}
-          </>
-        ) : selectedClip ? (
-          <ClipBlockInspector
-            clip={selectedClip}
-            hasAudio={hasAudio}
-            onSplit={onSplitAtPlayhead}
-            onUpdate={(patch) => onUpdateClip(selectedClip.id, patch)}
-          />
+            <div className="grid grid-cols-2 gap-1.5">
+              {EFFECT_CATALOG.map((entry) => {
+                const Icon = entry.icon;
+                const count = effectCountByKind[entry.kind];
+                const isSelectedKind = selectedEffect?.kind === entry.kind;
+                return (
+                  <button
+                    key={entry.kind}
+                    type="button"
+                    onClick={() => onAddEffect(entry.kind)}
+                    title={`在当前播放头添加${entry.label} (${entry.keycap})`}
+                    className={cn(
+                      "group flex flex-col gap-1 rounded-lg border px-2 py-1.5 text-left transition-colors",
+                      isSelectedKind
+                        ? entry.privacyTone
+                          ? "border-warning/60 bg-warning/10"
+                          : "border-foreground/35 bg-secondary/75"
+                        : "border-border/80 bg-background/55 hover:border-foreground/30 hover:bg-muted/60",
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="inline-flex min-w-0 items-center gap-1.5">
+                        <Icon
+                          className={cn(
+                            "size-3.5 shrink-0",
+                            entry.privacyTone ? "text-warning" : "text-foreground/80",
+                          )}
+                        />
+                        <span className="truncate text-[11.5px] font-medium text-foreground">
+                          {entry.label}
+                        </span>
+                      </span>
+                      {count > 0 ? (
+                        <span className="shrink-0 rounded bg-muted px-1 font-mono text-[9.5px] text-muted-foreground tabular-nums">
+                          {count}
+                        </span>
+                      ) : (
+                        <Kbd className="h-4 px-1 text-[9px]">{entry.keycap}</Kbd>
+                      )}
+                    </div>
+                    <span className="truncate text-[10px] text-muted-foreground">{entry.hint}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
         ) : null}
+
+        {/* Zone 1B · Active Stacked Effects Layer Switcher */}
+        {sortedEffects.length > 0 ? (
+          <section aria-label="当前效果层" className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-muted-foreground">当前效果层</span>
+              <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                {sortedEffects.filter((e) => e.enabled).length}/{sortedEffects.length} 启用
+              </span>
+            </div>
+
+            <div className="flex max-h-[120px] flex-col gap-0.5 overflow-y-auto rounded-lg border border-border/80 bg-background/45 p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+              {sortedEffects.map((effect) => {
+                const meta = getEffectMeta(effect);
+                const Icon = meta.icon;
+                const isSelected = selectedEffect?.id === effect.id;
+                const isRedact = effect.kind === "redact";
+                return (
+                  <div
+                    key={effect.id}
+                    className={cn(
+                      "group flex h-7 items-center gap-1 rounded-md px-1.5 transition-colors",
+                      isSelected
+                        ? isRedact
+                          ? "bg-warning/15 text-foreground"
+                          : "bg-secondary text-foreground"
+                        : "text-foreground/85 hover:bg-muted/70",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectEffectLayer?.(effect)}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                    >
+                      <Icon
+                        className={cn(
+                          "size-3 shrink-0",
+                          !effect.enabled
+                            ? "text-muted-foreground/60"
+                            : isRedact
+                              ? "text-warning"
+                              : "text-muted-foreground",
+                        )}
+                      />
+                      <span
+                        className={cn(
+                          "min-w-0 flex-1 truncate text-[11px] font-medium",
+                          !effect.enabled && "text-muted-foreground line-through",
+                        )}
+                      >
+                        {meta.summary}
+                      </span>
+                      <span className="shrink-0 font-mono text-[9.5px] text-muted-foreground tabular-nums">
+                        {formatCompactSeconds(effect.sourceEndMs - effect.sourceStartMs)}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      title={effect.enabled ? "暂时停用" : "重新启用"}
+                      aria-label={effect.enabled ? "暂时停用此效果" : "重新启用此效果"}
+                      onClick={() =>
+                        onUpdateEffect(effect.id, (prev) => ({ ...prev, enabled: !prev.enabled }))
+                      }
+                      className={cn(
+                        "inline-flex size-5 shrink-0 items-center justify-center rounded transition-colors hover:bg-background/80",
+                        effect.enabled
+                          ? "text-muted-foreground hover:text-foreground"
+                          : "text-muted-foreground/50 hover:text-foreground",
+                      )}
+                    >
+                      {effect.enabled ? (
+                        <EyeIcon className="size-3" />
+                      ) : (
+                        <EyeOffIcon className="size-3" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      title="删除此效果"
+                      aria-label="删除此效果"
+                      onClick={() => onDeleteEffect(effect.id)}
+                      className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground/70 opacity-0 transition-opacity hover:bg-background/80 hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100"
+                    >
+                      <Trash2Icon className="size-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ) : null}
+
+        <div className="h-px shrink-0 bg-border/80" />
+
+        {/* Zone 2 · Selected Item Parameter Inspector */}
+        <section aria-label="选中项参数" className="flex flex-col gap-2">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold tracking-tight text-foreground">
+              {selectedEffect ? "选中效果参数" : selectedClip ? "选中片段参数" : "当前参数"}
+            </span>
+            {selectedEffect && !selectedEffect.enabled ? (
+              <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                已停用
+              </span>
+            ) : null}
+          </div>
+
+          {selectedEffect ? (
+            <div className="flex flex-col gap-3 rounded-lg border border-border/85 bg-background/55 p-2.5">
+              {/* Selected Effect Header */}
+              {(() => {
+                const meta = getEffectMeta(selectedEffect);
+                const Icon = meta.icon;
+                return (
+                  <div className="flex items-center justify-between gap-2 border-b border-border/70 pb-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <Icon
+                        className={cn(
+                          "size-3.5 shrink-0",
+                          selectedEffect.kind === "redact"
+                            ? "text-warning"
+                            : "text-muted-foreground",
+                        )}
+                      />
+                      <span className="truncate text-xs font-semibold text-foreground">
+                        {meta.title}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        className="size-6"
+                        title={selectedEffect.enabled ? "暂时停用此特效" : "启用此特效"}
+                        aria-label={selectedEffect.enabled ? "暂时停用此特效" : "启用此特效"}
+                        onClick={() =>
+                          onUpdateEffect(selectedEffect.id, (prev) => ({
+                            ...prev,
+                            enabled: !prev.enabled,
+                          }))
+                        }
+                      >
+                        {selectedEffect.enabled ? (
+                          <EyeIcon className="size-3.5" />
+                        ) : (
+                          <EyeOffIcon className="size-3.5 text-muted-foreground" />
+                        )}
+                      </Button>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        className="size-6 text-muted-foreground hover:text-destructive"
+                        title="删除选中特效 (Delete)"
+                        aria-label="删除选中特效"
+                        onClick={() => onDeleteEffect(selectedEffect.id)}
+                      >
+                        <Trash2Icon className="size-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Group A · Interactive Time Range */}
+              <div className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-card/70 p-2">
+                <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                  <span className="text-muted-foreground">作用区间</span>
+                  <span className="font-mono text-foreground tabular-nums">
+                    {formatDurationPrecise(selectedEffect.sourceStartMs)} –{" "}
+                    {formatDurationPrecise(selectedEffect.sourceEndMs)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                    持续{" "}
+                    {formatCompactSeconds(
+                      selectedEffect.sourceEndMs - selectedEffect.sourceStartMs,
+                    )}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {onJumpToEffectStart ? (
+                      <button
+                        type="button"
+                        onClick={() => onJumpToEffectStart(selectedEffect)}
+                        className="h-5 rounded border border-border/75 bg-background px-1.5 text-[10px] text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+                        title="将播放头定位到此效果起点"
+                      >
+                        跳至起点
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => nudgeEffectDuration(selectedEffect, -RANGE_NUDGE_MS)}
+                      disabled={
+                        selectedEffect.sourceEndMs - selectedEffect.sourceStartMs <=
+                        MIN_EFFECT_SPAN_MS
+                      }
+                      title="缩短时长 0.5 秒"
+                      aria-label="缩短时长 0.5 秒"
+                      className="inline-flex size-5 items-center justify-center rounded border border-border/75 bg-background text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground disabled:opacity-40"
+                    >
+                      <MinusIcon className="size-2.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => nudgeEffectDuration(selectedEffect, RANGE_NUDGE_MS)}
+                      disabled={
+                        selectedEffectClip !== null &&
+                        selectedEffect.sourceEndMs >= selectedEffectClip.sourceEndMs
+                      }
+                      title="延长时长 0.5 秒"
+                      aria-label="延长时长 0.5 秒"
+                      className="inline-flex size-5 items-center justify-center rounded border border-border/75 bg-background text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground disabled:opacity-40"
+                    >
+                      <PlusIcon className="size-2.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Group B · Effect-Specific Parameter Controls */}
+              {selectedEffect.kind === "zoom" ? (
+                <ZoomInspectorBody
+                  effect={selectedEffect}
+                  onUpdate={(updater) => onUpdateEffect(selectedEffect.id, updater)}
+                />
+              ) : selectedEffect.kind === "redact" ? (
+                <RedactInspectorBody
+                  effect={selectedEffect}
+                  onUpdate={(updater) => onUpdateEffect(selectedEffect.id, updater)}
+                />
+              ) : selectedEffect.kind === "spotlight" ? (
+                <SpotlightInspectorBody
+                  effect={selectedEffect}
+                  onUpdate={(updater) => onUpdateEffect(selectedEffect.id, updater)}
+                />
+              ) : (
+                <CalloutInspectorBody
+                  effect={selectedEffect}
+                  calloutToolKind={calloutToolKind}
+                  onAddCalloutKind={onAddCalloutKind}
+                  onUpdate={(updater) => onUpdateEffect(selectedEffect.id, updater)}
+                />
+              )}
+            </div>
+          ) : selectedClip ? (
+            <div className="flex flex-col gap-3 rounded-lg border border-border/85 bg-background/55 p-2.5">
+              <div className="flex items-center justify-between gap-2 border-b border-border/70 pb-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <FilmIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate text-xs font-semibold text-foreground">
+                    {`视频片段 ${clipIndex >= 0 ? clipIndex + 1 : ""}`.trim()}
+                  </span>
+                </div>
+                {doc.clips.length > 1 ? (
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    className="size-6 text-muted-foreground hover:text-destructive"
+                    title="删除此片段 (Delete)"
+                    aria-label="删除此片段"
+                    onClick={() => onDeleteClip(selectedClip.id)}
+                  >
+                    <Trash2Icon className="size-3.5" />
+                  </Button>
+                ) : null}
+              </div>
+
+              <ClipBlockInspector
+                clip={selectedClip}
+                hasAudio={hasAudio}
+                onSplit={onSplitAtPlayhead}
+                onUpdate={(patch) => onUpdateClip(selectedClip.id, patch)}
+              />
+            </div>
+          ) : (
+            <div className="rounded-lg border border-dashed border-border bg-background/40 px-3 py-4 text-center">
+              <p className="text-[11.5px] font-medium text-foreground">尚未选中效果或片段</p>
+              <p className="mt-1 text-[10.5px] leading-relaxed text-muted-foreground">
+                点击上方「效果入口」即可在播放头插入特效，或点选效果层与时间轴片段调整参数。
+              </p>
+            </div>
+          )}
+        </section>
       </div>
     </aside>
+  );
+}
+
+function RegionSummaryGroup({
+  title,
+  rect,
+  hint,
+  onCenter,
+}: {
+  readonly title: string;
+  readonly rect: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly hint: string;
+  readonly onCenter: () => void;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5 border-t border-border/70 pt-2.5">
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-medium text-muted-foreground">{title}</span>
+        <button
+          type="button"
+          onClick={onCenter}
+          className="inline-flex h-5 items-center gap-1 rounded border border-border/75 bg-card px-1.5 text-[10px] font-medium text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+        >
+          <AlignCenterIcon className="size-2.5" />
+          <span>居中</span>
+        </button>
+      </div>
+      <div className="grid grid-cols-2 gap-1.5 font-mono text-[10.5px] tabular-nums">
+        <div className="flex items-center justify-between rounded border border-border/65 bg-card/70 px-2 py-1">
+          <span className="text-muted-foreground">起点</span>
+          <span className="text-foreground">
+            {Math.round(rect.x * 100)}%, {Math.round(rect.y * 100)}%
+          </span>
+        </div>
+        <div className="flex items-center justify-between rounded border border-border/65 bg-card/70 px-2 py-1">
+          <span className="text-muted-foreground">尺寸</span>
+          <span className="text-foreground">
+            {Math.round(rect.width * 100)}% × {Math.round(rect.height * 100)}%
+          </span>
+        </div>
+      </div>
+      <p className="text-[10px] leading-relaxed text-muted-foreground">{hint}</p>
+    </div>
   );
 }
 
@@ -1031,7 +1601,7 @@ function ClipBlockInspector({
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between rounded-md border border-border bg-background/50 px-2.5 py-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+      <div className="flex items-center justify-between rounded-md border border-border/70 bg-card/70 px-2 py-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
         <span>
           {formatDurationPrecise(clip.sourceStartMs)} – {formatDurationPrecise(clip.sourceEndMs)}
         </span>
@@ -1039,7 +1609,7 @@ function ClipBlockInspector({
       </div>
 
       <div className="flex flex-col gap-1.5">
-        <span className="font-medium text-foreground">片段倍速</span>
+        <span className="text-[11px] text-muted-foreground">片段倍速</span>
         <SegmentedRow
           ariaLabel="视频片段倍速"
           options={VIDEO_CLIP_SPEEDS.map((s) => ({ id: s, label: `${s}×` }))}
@@ -1054,7 +1624,7 @@ function ClipBlockInspector({
           role="switch"
           aria-checked={clip.mute}
           onClick={() => onUpdate({ mute: !clip.mute })}
-          className="flex items-center justify-between rounded-md border border-border bg-background/40 px-2.5 py-1.5 text-[11px] hover:bg-muted"
+          className="flex items-center justify-between rounded-md border border-border/75 bg-card/70 px-2.5 py-1.5 text-[11px] transition-colors hover:bg-muted"
         >
           <span className="text-foreground">此片段静音</span>
           <span className="font-mono text-[10px] text-muted-foreground">
@@ -1068,15 +1638,13 @@ function ClipBlockInspector({
         role="switch"
         aria-checked={clip.transitionIn === "fade"}
         onClick={() => onUpdate({ transitionIn: clip.transitionIn === "fade" ? "none" : "fade" })}
-        className="flex items-center justify-between rounded-md border border-border bg-background/40 px-2.5 py-1.5 text-[11px] hover:bg-muted"
+        className="flex items-center justify-between rounded-md border border-border/75 bg-card/70 px-2.5 py-1.5 text-[11px] transition-colors hover:bg-muted"
       >
         <span className="text-foreground">片段开头轻柔淡入</span>
         <span className="font-mono text-[10px] text-muted-foreground">
           {clip.transitionIn === "fade" ? "开启" : "关闭"}
         </span>
       </button>
-
-      <Separator />
 
       <Button
         size="xs"
@@ -1101,24 +1669,20 @@ function ZoomInspectorBody({
 }) {
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-col gap-1">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="text-muted-foreground">放大倍率</span>
-          <span className="font-mono text-foreground tabular-nums">{effect.scale.toFixed(2)}×</span>
-        </div>
-        <input
-          type="range"
-          min={1.2}
-          max={3.0}
-          step={0.05}
-          value={effect.scale}
-          onChange={(e) => {
-            const scale = Number(e.target.value);
-            onUpdate((prev) => (prev.kind === "zoom" ? { ...prev, scale } : prev));
-          }}
-          className="h-1 w-full cursor-pointer accent-foreground"
-        />
-      </div>
+      <PrecisionRangeSlider
+        label="放大倍率"
+        valueText={`${effect.scale.toFixed(2)}×`}
+        min={1.2}
+        max={3.0}
+        step={0.05}
+        value={effect.scale}
+        onChange={(scale) => onUpdate((prev) => (prev.kind === "zoom" ? { ...prev, scale } : prev))}
+        presets={[
+          { label: "1.5×", value: 1.5 },
+          { label: "2.0×", value: 2.0 },
+          { label: "2.5×", value: 2.5 },
+        ]}
+      />
 
       <div className="flex flex-col gap-1">
         <span className="text-[11px] text-muted-foreground">追踪焦点</span>
@@ -1150,7 +1714,33 @@ function ZoomInspectorBody({
         />
       </div>
 
-      <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+      {effect.focusMode === "fixed-point" ? (
+        <div className="flex flex-col gap-1.5 border-t border-border/70 pt-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] text-muted-foreground">焦点位置</span>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdate((prev) =>
+                  prev.kind === "zoom" ? { ...prev, anchor: { x: 0.5, y: 0.5 } } : prev,
+                )
+              }
+              className="inline-flex h-5 items-center gap-1 rounded border border-border/75 bg-card px-1.5 text-[10px] font-medium text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+            >
+              <CrosshairIcon className="size-2.5" />
+              <span>回正中心</span>
+            </button>
+          </div>
+          <div className="flex items-center justify-between rounded border border-border/65 bg-card/70 px-2 py-1 font-mono text-[10.5px] tabular-nums">
+            <span className="text-muted-foreground">坐标</span>
+            <span className="text-foreground">
+              X {Math.round(effect.anchor.x * 100)}% · Y {Math.round(effect.anchor.y * 100)}%
+            </span>
+          </div>
+        </div>
+      ) : null}
+
+      <p className="text-[10px] leading-relaxed text-muted-foreground">
         在视频画面直接点击或拖拽白色准星即可重设焦点；边缘自动防黑边夹紧。
       </p>
     </div>
@@ -1183,31 +1773,43 @@ function RedactInspectorBody({
       </div>
 
       {effect.mode !== "solid" ? (
-        <div className="flex flex-col gap-1">
-          <div className="flex items-center justify-between text-[11px]">
-            <span className="text-muted-foreground">
-              {effect.mode === "mosaic" ? "像素块粒度" : "模糊强度"}
-            </span>
-            <span className="font-mono text-foreground tabular-nums">{effect.intensity}px</span>
-          </div>
-          <input
-            type="range"
-            min={6}
-            max={36}
-            step={1}
-            value={effect.intensity}
-            onChange={(e) => {
-              const intensity = Number(e.target.value);
-              onUpdate((prev) => (prev.kind === "redact" ? { ...prev, intensity } : prev));
-            }}
-            className="h-1 w-full cursor-pointer accent-foreground"
-          />
-        </div>
+        <PrecisionRangeSlider
+          label={effect.mode === "mosaic" ? "像素块粒度" : "模糊强度"}
+          valueText={`${effect.intensity}px`}
+          min={6}
+          max={36}
+          step={1}
+          value={effect.intensity}
+          onChange={(intensity) =>
+            onUpdate((prev) => (prev.kind === "redact" ? { ...prev, intensity } : prev))
+          }
+          presets={[
+            { label: "轻 10px", value: 10 },
+            { label: "中 18px", value: 18 },
+            { label: "强 28px", value: 28 },
+          ]}
+        />
       ) : null}
 
-      <p className="text-[10.5px] leading-relaxed text-muted-foreground">
-        遮罩锚定源视频坐标，随镜头缩放严密跟随；在画面拖拽虚线框或四角可实时调整。
-      </p>
+      <RegionSummaryGroup
+        title="遮罩区域"
+        rect={effect.rect}
+        hint="遮罩锚定源视频坐标，随镜头缩放严密跟随；在画面拖拽虚线框或四角调整。"
+        onCenter={() =>
+          onUpdate((prev) =>
+            prev.kind === "redact"
+              ? {
+                  ...prev,
+                  rect: {
+                    ...prev.rect,
+                    x: Math.max(0, (1 - prev.rect.width) / 2),
+                    y: Math.max(0, (1 - prev.rect.height) / 2),
+                  },
+                }
+              : prev,
+          )
+        }
+      />
     </div>
   );
 }
@@ -1221,45 +1823,59 @@ function SpotlightInspectorBody({
 }) {
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-col gap-1">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="text-muted-foreground">暗角压暗</span>
-          <span className="font-mono text-foreground tabular-nums">
-            {Math.round(effect.dimOpacity * 100)}%
-          </span>
-        </div>
-        <input
-          type="range"
-          min={0.2}
-          max={0.85}
-          step={0.05}
-          value={effect.dimOpacity}
-          onChange={(e) => {
-            const dimOpacity = Number(e.target.value);
-            onUpdate((prev) => (prev.kind === "spotlight" ? { ...prev, dimOpacity } : prev));
-          }}
-          className="h-1 w-full cursor-pointer accent-foreground"
-        />
-      </div>
+      <PrecisionRangeSlider
+        label="暗角压暗"
+        valueText={`${Math.round(effect.dimOpacity * 100)}%`}
+        min={0.2}
+        max={0.85}
+        step={0.05}
+        value={effect.dimOpacity}
+        onChange={(dimOpacity) =>
+          onUpdate((prev) => (prev.kind === "spotlight" ? { ...prev, dimOpacity } : prev))
+        }
+        presets={[
+          { label: "柔和 40%", value: 0.4 },
+          { label: "标准 60%", value: 0.6 },
+          { label: "深暗 80%", value: 0.8 },
+        ]}
+      />
 
-      <div className="flex flex-col gap-1">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="text-muted-foreground">镂空圆角</span>
-          <span className="font-mono text-foreground tabular-nums">{effect.radius}px</span>
-        </div>
-        <input
-          type="range"
-          min={0}
-          max={28}
-          step={2}
-          value={effect.radius}
-          onChange={(e) => {
-            const radius = Number(e.target.value);
-            onUpdate((prev) => (prev.kind === "spotlight" ? { ...prev, radius } : prev));
-          }}
-          className="h-1 w-full cursor-pointer accent-foreground"
-        />
-      </div>
+      <PrecisionRangeSlider
+        label="镂空圆角"
+        valueText={`${effect.radius}px`}
+        min={0}
+        max={28}
+        step={2}
+        value={effect.radius}
+        onChange={(radius) =>
+          onUpdate((prev) => (prev.kind === "spotlight" ? { ...prev, radius } : prev))
+        }
+        presets={[
+          { label: "直角 0", value: 0 },
+          { label: "微圆 12", value: 12 },
+          { label: "卡片 22", value: 22 },
+        ]}
+      />
+
+      <RegionSummaryGroup
+        title="聚光区域"
+        rect={effect.rect}
+        hint="在画布直接拖拽聚光框或四角手柄即可调整位置与范围。"
+        onCenter={() =>
+          onUpdate((prev) =>
+            prev.kind === "spotlight"
+              ? {
+                  ...prev,
+                  rect: {
+                    ...prev.rect,
+                    x: Math.max(0, (1 - prev.rect.width) / 2),
+                    y: Math.max(0, (1 - prev.rect.height) / 2),
+                  },
+                }
+              : prev,
+          )
+        }
+      />
     </div>
   );
 }

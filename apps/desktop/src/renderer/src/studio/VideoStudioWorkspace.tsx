@@ -25,6 +25,7 @@ import {
   setVideoExportPreset,
   setVideoGlobalEffects,
   setVideoMuted,
+  sourceTimeToTimelineMs,
   splitVideoClip,
   stageToSourceNorm,
   timelineMsToSourceTime,
@@ -235,6 +236,7 @@ export function VideoStudioWorkspace({
   isPlayingRef.current = isPlaying;
 
   const [selection, setSelection] = useState<VideoTimelineSelection>({ kind: "global" });
+  const [effectsPanelOpen, setEffectsPanelOpen] = useState(false);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [calloutToolKind, setCalloutToolKind] = useState<CalloutKindOption>("arrow");
 
@@ -1223,9 +1225,10 @@ export function VideoStudioWorkspace({
           e.preventDefault();
           deleteSelection();
         }
-      } else if (e.key === "Escape" && selection.kind !== "global") {
+      } else if (e.key === "Escape" && (selection.kind !== "global" || effectsPanelOpen)) {
         e.preventDefault();
         setSelection({ kind: "global" });
+        setEffectsPanelOpen(false);
       }
     };
 
@@ -1235,6 +1238,7 @@ export function VideoStudioWorkspace({
     addEffectAtPlayhead,
     commitDoc,
     deleteSelection,
+    effectsPanelOpen,
     extractFrame,
     runExport,
     selection.kind,
@@ -1333,6 +1337,8 @@ export function VideoStudioWorkspace({
       onToggleGlobalMute={() => {
         commitDoc((prev) => setVideoMuted(prev, !prev.audio.mute));
       }}
+      extractingFrame={extractingFrame}
+      onExtractFrameAction={(action) => void extractFrame(action)}
     />
   );
 
@@ -1464,6 +1470,24 @@ export function VideoStudioWorkspace({
             isPlaying={isPlaying}
             selection={selection}
             snapEnabled={snapEnabled}
+            effectsPanelOpen={
+              !isGif &&
+              (effectsPanelOpen || selection.kind === "clip" || selection.kind === "effect")
+            }
+            onToggleEffectsPanel={
+              !isGif
+                ? () => {
+                    const currentlyOpen =
+                      effectsPanelOpen || selection.kind === "clip" || selection.kind === "effect";
+                    if (currentlyOpen) {
+                      setEffectsPanelOpen(false);
+                      setSelection({ kind: "global" });
+                    } else {
+                      setEffectsPanelOpen(true);
+                    }
+                  }
+                : undefined
+            }
             onSelect={setSelection}
             onSeek={(ms) => {
               setIsPlaying(false);
@@ -1491,13 +1515,39 @@ export function VideoStudioWorkspace({
           />
         </div>
 
-        {/* On-Demand Contextual Drawer (Hidden by default; slides open only on Clip/Effect selection) */}
+        {/* Structured Right Effects Panel (Effects Entry Library + Layer Stack + Selected Parameters) */}
         <VideoInspectorPanel
           doc={doc}
           selection={selection}
+          isOpen={!isGif && effectsPanelOpen}
+          playheadMs={playheadMs}
           hasAudio={hasAudio}
           calloutToolKind={calloutToolKind}
-          onClose={() => setSelection({ kind: "global" })}
+          onClose={() => {
+            setSelection({ kind: "global" });
+            setEffectsPanelOpen(false);
+          }}
+          onAddEffect={(kind) => addEffectAtPlayhead(kind)}
+          onSelectEffectLayer={(effect) => {
+            setSelection({ kind: "effect", effectId: effect.id });
+            const tlStart = sourceTimeToTimelineMs(doc, effect.sourceStartMs);
+            const tlEnd = sourceTimeToTimelineMs(doc, effect.sourceEndMs);
+            if (
+              tlStart !== null &&
+              tlEnd !== null &&
+              (playheadMs < tlStart || playheadMs > tlEnd)
+            ) {
+              setIsPlaying(false);
+              seekToTimelineMs(tlStart);
+            }
+          }}
+          onJumpToEffectStart={(effect) => {
+            const tlStart = sourceTimeToTimelineMs(doc, effect.sourceStartMs);
+            if (tlStart !== null) {
+              setIsPlaying(false);
+              seekToTimelineMs(tlStart);
+            }
+          }}
           onSplitAtPlayhead={splitAtPlayhead}
           onAddCalloutKind={(kind) => {
             setCalloutToolKind(kind);

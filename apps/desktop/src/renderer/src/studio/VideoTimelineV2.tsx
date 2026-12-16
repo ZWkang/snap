@@ -10,6 +10,8 @@ import {
 } from "@snap/core";
 import { Button, Kbd, Separator, Tooltip, TooltipContent, TooltipTrigger, cn } from "@snap/design";
 import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
   EyeOffIcon,
   FilmIcon,
   FocusIcon,
@@ -20,6 +22,7 @@ import {
   PencilIcon,
   PlayIcon,
   ScissorsIcon,
+  SlidersHorizontalIcon,
   Trash2Icon,
   VolumeXIcon,
   ZoomInIcon,
@@ -33,9 +36,17 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type WheelEvent as ReactWheelEvent,
 } from "react";
 import type { VideoTimelinePreview } from "../../../shared/ipc";
 import { formatDurationPrecise } from "../lib/format-media";
+import {
+  computeEffectHandleLayout,
+  computePlayheadScrollTarget,
+  computeTrackWidthPx,
+  computeZoomAnchoredScrollLeft,
+  getPlayheadVisibility,
+} from "./video-timeline-math";
 
 export type VideoTimelineSelection =
   | { readonly kind: "global" }
@@ -50,6 +61,8 @@ export interface VideoTimelineV2Props {
   readonly isPlaying: boolean;
   readonly selection: VideoTimelineSelection;
   readonly snapEnabled: boolean;
+  readonly effectsPanelOpen?: boolean;
+  readonly onToggleEffectsPanel?: () => void;
   readonly onSelect: (selection: VideoTimelineSelection) => void;
   readonly onSeek: (timelineMs: number) => void;
   readonly onTogglePlay: () => void;
@@ -189,6 +202,8 @@ export function VideoTimelineV2({
   isPlaying,
   selection,
   snapEnabled,
+  effectsPanelOpen = false,
+  onToggleEffectsPanel,
   onSelect,
   onSeek,
   onTogglePlay,
@@ -205,7 +220,14 @@ export function VideoTimelineV2({
 
   const [zoom, setZoom] = useState(1);
   const [viewportWidth, setViewportWidth] = useState(720);
+  const [scrollLeft, setScrollLeft] = useState(0);
   const [snapGuideMs, setSnapGuideMs] = useState<number | null>(null);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const scrollLeftRef = useRef(scrollLeft);
+  scrollLeftRef.current = scrollLeft;
+  const pendingScrollLeftRef = useRef<number | null>(null);
+  const prevPlayheadRef = useRef(playheadMs);
 
   const clipSegments = useMemo(() => computeVideoTimelineLayout(doc), [doc]);
   const totalDurationMs = useMemo(() => computeEffectiveDurationMs(doc), [doc]);
@@ -218,6 +240,8 @@ export function VideoTimelineV2({
     selection.kind === "effect" || (selection.kind === "clip" && doc.clips.length > 1);
 
   const isZoomed = zoom > 1.001;
+  const trackWidthPx = computeTrackWidthPx(viewportWidth, zoom);
+  const pxPerMs = trackWidthPx / safeDurationMs;
 
   useLayoutEffect(() => {
     const el = scrollContainerRef.current;
@@ -232,16 +256,137 @@ export function VideoTimelineV2({
     return () => obs.disconnect();
   }, []);
 
-  useEffect(() => {
-    if (!isZoomed && scrollContainerRef.current && scrollContainerRef.current.scrollLeft !== 0) {
-      scrollContainerRef.current.scrollLeft = 0;
-    }
-  }, [isZoomed]);
+  const applyZoom = useCallback(
+    (nextRaw: number) => {
+      const nextZoom = Math.max(1, Math.min(8, Number(nextRaw.toFixed(2))));
+      const prevZoom = zoomRef.current;
+      if (Math.abs(nextZoom - prevZoom) < 0.001) return;
+      const prevScroll = scrollContainerRef.current?.scrollLeft ?? scrollLeftRef.current;
+      const anchored = computeZoomAnchoredScrollLeft({
+        prevZoom,
+        nextZoom,
+        prevScrollLeft: prevScroll,
+        viewportWidth,
+        playheadMs,
+        totalDurationMs,
+      });
+      zoomRef.current = nextZoom;
+      pendingScrollLeftRef.current = anchored;
+      setZoom(nextZoom);
+    },
+    [playheadMs, totalDurationMs, viewportWidth],
+  );
 
-  const trackWidthPx = isZoomed
-    ? Math.max(viewportWidth, Math.round(viewportWidth * zoom))
-    : viewportWidth;
-  const pxPerMs = trackWidthPx / safeDurationMs;
+  // Apply playhead-anchored scrollLeft synchronously after zoomed track width commits
+  useLayoutEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (!isZoomed) {
+      pendingScrollLeftRef.current = null;
+      if (el.scrollLeft !== 0) {
+        el.scrollLeft = 0;
+      }
+      if (scrollLeftRef.current !== 0) {
+        scrollLeftRef.current = 0;
+        setScrollLeft(0);
+      }
+      return;
+    }
+
+    if (pendingScrollLeftRef.current !== null) {
+      const maxScroll = Math.max(0, trackWidthPx - viewportWidth);
+      const target = Math.max(0, Math.min(maxScroll, pendingScrollLeftRef.current));
+      pendingScrollLeftRef.current = null;
+      el.scrollLeft = target;
+      scrollLeftRef.current = target;
+      setScrollLeft(target);
+      return;
+    }
+
+    const maxScroll = Math.max(0, trackWidthPx - viewportWidth);
+    if (el.scrollLeft > maxScroll) {
+      el.scrollLeft = maxScroll;
+      scrollLeftRef.current = maxScroll;
+      setScrollLeft(maxScroll);
+    }
+  }, [isZoomed, trackWidthPx, viewportWidth]);
+
+  // Keep playhead visible during playback or external seeks (layer jumps / frame steps) while zoomed
+  useEffect(() => {
+    const prevPlayhead = prevPlayheadRef.current;
+    prevPlayheadRef.current = playheadMs;
+    if (!isZoomed || dragRef.current || Math.abs(playheadMs - prevPlayhead) < 0.5) {
+      return;
+    }
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const currentPlayheadPx = (playheadMs / safeDurationMs) * trackWidthPx;
+    const visibility = getPlayheadVisibility(currentPlayheadPx, el.scrollLeft, viewportWidth);
+    if (!isPlaying && visibility === "visible") {
+      return;
+    }
+    const target = computePlayheadScrollTarget({
+      playheadPx: currentPlayheadPx,
+      scrollLeft: el.scrollLeft,
+      viewportWidth,
+      trackWidthPx,
+      mode: isPlaying ? "follow" : "center",
+    });
+    if (Math.abs(target - el.scrollLeft) > 1) {
+      el.scrollLeft = target;
+      scrollLeftRef.current = target;
+      setScrollLeft(target);
+    }
+  }, [isPlaying, isZoomed, playheadMs, safeDurationMs, trackWidthPx, viewportWidth]);
+
+  // Fit full timeline shortcut (Shift+Z)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT")
+      ) {
+        return;
+      }
+      if (e.shiftKey && e.key.toLowerCase() === "z" && zoomRef.current > 1.01) {
+        e.preventDefault();
+        applyZoom(1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [applyZoom]);
+
+  const scrollToPlayhead = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el || !isZoomed) return;
+    const currentPlayheadPx = (playheadMs / safeDurationMs) * trackWidthPx;
+    const target = computePlayheadScrollTarget({
+      playheadPx: currentPlayheadPx,
+      scrollLeft: el.scrollLeft,
+      viewportWidth,
+      trackWidthPx,
+      mode: "center",
+    });
+    el.scrollLeft = target;
+    scrollLeftRef.current = target;
+    setScrollLeft(target);
+  }, [isZoomed, playheadMs, safeDurationMs, trackWidthPx, viewportWidth]);
+
+  const handleTrackWheel = useCallback(
+    (e: ReactWheelEvent<HTMLDivElement>) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+      applyZoom(zoomRef.current * factor);
+    },
+    [applyZoom],
+  );
 
   const msToPx = useCallback(
     (ms: number) => (ms / safeDurationMs) * trackWidthPx,
@@ -506,6 +651,9 @@ export function VideoTimelineV2({
   const playheadPx = msToPx(playheadMs);
   const playheadLinePx = Math.max(0.75, Math.min(Math.max(0.75, trackWidthPx - 0.75), playheadPx));
   const playheadHeadPx = Math.max(5, Math.min(Math.max(5, trackWidthPx - 5), playheadPx));
+  const playheadVisibility = isZoomed
+    ? getPlayheadVisibility(playheadPx, scrollLeft, viewportWidth)
+    : "visible";
 
   return (
     <section
@@ -542,6 +690,19 @@ export function VideoTimelineV2({
             <span className="mx-1 text-muted-foreground">/</span>
             <span className="text-muted-foreground">{formatDurationPrecise(totalDurationMs)}</span>
           </span>
+
+          {playheadVisibility !== "visible" ? (
+            <button
+              type="button"
+              onClick={scrollToPlayhead}
+              title="将时间轴滚动到当前播放头位置"
+              className="inline-flex h-5 shrink-0 items-center gap-1 rounded-md border border-border bg-secondary/85 px-1.5 text-[10px] font-medium text-foreground transition-colors hover:bg-secondary"
+            >
+              {playheadVisibility === "left" ? <ArrowLeftIcon className="size-2.5" /> : null}
+              <span>定位播放头</span>
+              {playheadVisibility === "right" ? <ArrowRightIcon className="size-2.5" /> : null}
+            </button>
+          ) : null}
         </div>
 
         {/* Center: Clip Split & Overlay Effect Triggers */}
@@ -621,8 +782,28 @@ export function VideoTimelineV2({
           ) : null}
         </div>
 
-        {/* Right: Magnetic Snap & Timeline Zoom */}
-        <div className="flex items-center gap-1">
+        {/* Right: Effects Drawer Toggle, Magnetic Snap & Playhead-Anchored Timeline Zoom */}
+        <div className="flex shrink-0 items-center gap-1">
+          {onToggleEffectsPanel ? (
+            <Button
+              size="xs"
+              variant={effectsPanelOpen ? "secondary" : "ghost"}
+              className="h-6 gap-1 px-1.5 text-[11px]"
+              title={effectsPanelOpen ? "收起右侧特效面板" : "打开右侧特效面板"}
+              aria-label="切换右侧特效面板"
+              aria-pressed={effectsPanelOpen}
+              onClick={onToggleEffectsPanel}
+            >
+              <SlidersHorizontalIcon className="size-3" />
+              <span className="hidden min-[960px]:inline">特效</span>
+              {doc.effects.length > 0 ? (
+                <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {doc.effects.length}
+                </span>
+              ) : null}
+            </Button>
+          ) : null}
+
           <Button
             size="icon-xs"
             variant={snapEnabled ? "secondary" : "ghost"}
@@ -641,9 +822,9 @@ export function VideoTimelineV2({
             size="icon-xs"
             variant="ghost"
             className="size-5 text-muted-foreground"
-            title="缩小时间轴"
+            title="缩小时间轴（锚定播放头）"
             aria-label="缩小时间轴"
-            onClick={() => setZoom((z) => Math.max(1, Number((z / 1.35).toFixed(2))))}
+            onClick={() => applyZoom(zoomRef.current / 1.35)}
           >
             <ZoomOutIcon className="size-3" />
           </Button>
@@ -654,30 +835,35 @@ export function VideoTimelineV2({
             step={0.1}
             value={zoom}
             aria-label="时间轴缩放比例"
-            onChange={(e) => setZoom(Number(e.target.value))}
+            onChange={(e) => applyZoom(Number(e.target.value))}
             className="h-1 w-14 cursor-pointer accent-foreground"
           />
           <Button
             size="icon-xs"
             variant="ghost"
             className="size-5 text-muted-foreground"
-            title="放大时间轴"
+            title="放大时间轴（锚定播放头）"
             aria-label="放大时间轴"
-            onClick={() => setZoom((z) => Math.min(8, Number((z * 1.35).toFixed(2))))}
+            onClick={() => applyZoom(zoomRef.current * 1.35)}
           >
             <ZoomInIcon className="size-3" />
           </Button>
           {zoom > 1.02 ? (
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              className="size-5 text-muted-foreground"
-              title="适配全长 (⇧Z)"
-              aria-label="适配全长"
-              onClick={() => setZoom(1)}
-            >
-              <Maximize2Icon className="size-2.5" />
-            </Button>
+            <>
+              <span className="hidden font-mono text-[10px] text-muted-foreground tabular-nums min-[920px]:inline">
+                {zoom.toFixed(1)}×
+              </span>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                className="size-5 text-muted-foreground"
+                title="适配全长 (⇧Z)"
+                aria-label="适配全长"
+                onClick={() => applyZoom(1)}
+              >
+                <Maximize2Icon className="size-2.5" />
+              </Button>
+            </>
           ) : null}
         </div>
       </div>
@@ -724,6 +910,12 @@ export function VideoTimelineV2({
         {/* Scrollable Tracks Viewport (strictly overflow-x-hidden at 1x zoom, hidden scrollbar chrome) */}
         <div
           ref={scrollContainerRef}
+          onScroll={(e) => {
+            const next = e.currentTarget.scrollLeft;
+            scrollLeftRef.current = next;
+            setScrollLeft(next);
+          }}
+          onWheel={handleTrackWheel}
           className={cn(
             "relative min-w-0 flex-1 overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
             isZoomed ? "overflow-x-auto" : "overflow-x-hidden",
@@ -895,7 +1087,7 @@ export function VideoTimelineV2({
                       </div>
                     ) : null}
 
-                    {/* Left trim handle */}
+                    {/* Left trim handle (expanded 12px hit area with tactile grip indicator) */}
                     <div
                       title="拖拽修剪视频块起点"
                       onPointerDown={(e) => {
@@ -912,10 +1104,19 @@ export function VideoTimelineV2({
                           coalesceKey: `trim-${seg.clip.id}-l-${Date.now()}`,
                         };
                       }}
-                      className="absolute top-0 bottom-0 left-0 w-2 cursor-ew-resize bg-transparent transition-colors hover:bg-foreground/35"
-                    />
+                      className="group/handle absolute top-0 bottom-0 left-0 z-10 flex w-3 cursor-ew-resize items-center justify-start bg-transparent pl-[3px] transition-colors hover:bg-foreground/20"
+                    >
+                      <span
+                        className={cn(
+                          "h-4 w-[2px] rounded-full bg-foreground/65 transition-opacity",
+                          isSelected
+                            ? "opacity-75 group-hover/handle:opacity-100"
+                            : "opacity-0 group-hover:opacity-60 group-hover/handle:opacity-100",
+                        )}
+                      />
+                    </div>
 
-                    {/* Right trim handle */}
+                    {/* Right trim handle (expanded 12px hit area with tactile grip indicator) */}
                     <div
                       title="拖拽修剪视频块终点"
                       onPointerDown={(e) => {
@@ -932,8 +1133,17 @@ export function VideoTimelineV2({
                           coalesceKey: `trim-${seg.clip.id}-r-${Date.now()}`,
                         };
                       }}
-                      className="absolute top-0 right-0 bottom-0 w-2 cursor-ew-resize bg-transparent transition-colors hover:bg-foreground/35"
-                    />
+                      className="group/handle absolute top-0 right-0 bottom-0 z-10 flex w-3 cursor-ew-resize items-center justify-end bg-transparent pr-[3px] transition-colors hover:bg-foreground/20"
+                    >
+                      <span
+                        className={cn(
+                          "h-4 w-[2px] rounded-full bg-foreground/65 transition-opacity",
+                          isSelected
+                            ? "opacity-75 group-hover/handle:opacity-100"
+                            : "opacity-0 group-hover:opacity-60 group-hover/handle:opacity-100",
+                        )}
+                      />
+                    </div>
                   </div>
                 );
               })}
@@ -961,6 +1171,7 @@ export function VideoTimelineV2({
                   );
                   const isSelected =
                     selection.kind === "effect" && selection.effectId === item.effect.id;
+                  const handleLayout = computeEffectHandleLayout(width);
                   return (
                     <div
                       key={item.effect.id}
@@ -981,16 +1192,19 @@ export function VideoTimelineV2({
                         };
                       }}
                       className={cn(
-                        "absolute top-[3px] bottom-[3px] flex cursor-grab items-center overflow-hidden rounded border px-1.5 font-mono text-[10px] font-medium transition-colors active:cursor-grabbing",
+                        "group/block absolute top-[3px] bottom-[3px] flex cursor-grab items-center rounded border px-2 font-mono text-[10px] font-medium transition-colors active:cursor-grabbing",
                         !item.effect.enabled && "opacity-40",
                         isSelected
-                          ? "z-10 border-foreground bg-foreground text-background"
-                          : "border-foreground/30 bg-secondary text-foreground hover:border-foreground/60",
+                          ? "z-20 border-foreground bg-foreground text-background"
+                          : "z-10 border-foreground/30 bg-secondary text-foreground hover:border-foreground/60",
                       )}
                       style={{ left: `${left}px`, width: `${width}px` }}
                     >
-                      <span className="truncate">{effectLabel(item.effect)}</span>
+                      <div className="pointer-events-none flex min-w-0 flex-1 items-center overflow-hidden">
+                        <span className="truncate">{effectLabel(item.effect)}</span>
+                      </div>
                       <div
+                        title="拖拽调整缩放起点"
                         onPointerDown={(e) => {
                           e.stopPropagation();
                           onSelect({ kind: "effect", effectId: item.effect.id });
@@ -1007,9 +1221,24 @@ export function VideoTimelineV2({
                             coalesceKey: `eff-l-${item.effect.id}-${Date.now()}`,
                           };
                         }}
-                        className="absolute top-0 bottom-0 left-0 w-1.5 cursor-ew-resize hover:bg-foreground/30"
-                      />
+                        className="group/handle absolute top-0 bottom-0 z-10 flex cursor-ew-resize items-center"
+                        style={{
+                          left: `-${handleLayout.outsidePx}px`,
+                          width: `${handleLayout.hitWidthPx}px`,
+                          paddingLeft: `${handleLayout.outsidePx + 2}px`,
+                        }}
+                      >
+                        <span
+                          className={cn(
+                            "h-2.5 w-[2px] rounded-full transition-opacity",
+                            isSelected
+                              ? "bg-background/75 opacity-80 group-hover/handle:opacity-100"
+                              : "bg-foreground/60 opacity-0 group-hover/block:opacity-65 group-hover/handle:opacity-100",
+                          )}
+                        />
+                      </div>
                       <div
+                        title="拖拽调整缩放终点"
                         onPointerDown={(e) => {
                           e.stopPropagation();
                           onSelect({ kind: "effect", effectId: item.effect.id });
@@ -1026,8 +1255,22 @@ export function VideoTimelineV2({
                             coalesceKey: `eff-r-${item.effect.id}-${Date.now()}`,
                           };
                         }}
-                        className="absolute top-0 right-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-foreground/30"
-                      />
+                        className="group/handle absolute top-0 bottom-0 z-10 flex cursor-ew-resize items-center justify-end"
+                        style={{
+                          right: `-${handleLayout.outsidePx}px`,
+                          width: `${handleLayout.hitWidthPx}px`,
+                          paddingRight: `${handleLayout.outsidePx + 2}px`,
+                        }}
+                      >
+                        <span
+                          className={cn(
+                            "h-2.5 w-[2px] rounded-full transition-opacity",
+                            isSelected
+                              ? "bg-background/75 opacity-80 group-hover/handle:opacity-100"
+                              : "bg-foreground/60 opacity-0 group-hover/block:opacity-65 group-hover/handle:opacity-100",
+                          )}
+                        />
+                      </div>
                     </div>
                   );
                 })}
@@ -1063,6 +1306,7 @@ export function VideoTimelineV2({
                     item.effect.kind === "callout"
                       ? getInkSpec(item.effect.annotation.ink).hex
                       : null;
+                  const handleLayout = computeEffectHandleLayout(width);
 
                   return (
                     <div
@@ -1084,27 +1328,30 @@ export function VideoTimelineV2({
                         };
                       }}
                       className={cn(
-                        "absolute flex h-[20px] cursor-grab items-center gap-1 overflow-hidden rounded border px-1.5 text-[10px] font-medium transition-colors active:cursor-grabbing",
+                        "group/block absolute flex h-[20px] cursor-grab items-center rounded border px-2 text-[10px] font-medium transition-colors active:cursor-grabbing",
                         !item.effect.enabled && "opacity-40",
                         isRedact
                           ? isSelected
-                            ? "z-10 border-warning bg-warning/25 text-foreground ring-1 ring-warning"
-                            : "border-warning/60 bg-warning/15 text-foreground hover:border-warning"
+                            ? "z-20 border-warning bg-warning/25 text-foreground ring-1 ring-warning"
+                            : "z-10 border-warning/60 bg-warning/15 text-foreground hover:border-warning"
                           : isSelected
-                            ? "z-10 border-foreground bg-secondary text-foreground ring-1 ring-foreground/40"
-                            : "border-border bg-card text-foreground hover:border-foreground/50",
+                            ? "z-20 border-foreground bg-secondary text-foreground ring-1 ring-foreground/40"
+                            : "z-10 border-border bg-card text-foreground hover:border-foreground/50",
                       )}
                       style={{ left: `${left}px`, top: `${top}px`, width: `${width}px` }}
                     >
-                      {calloutInkHex ? (
-                        <span
-                          className="size-1.5 shrink-0 rounded-full"
-                          style={{ backgroundColor: calloutInkHex }}
-                        />
-                      ) : null}
-                      <span className="truncate">{effectLabel(item.effect)}</span>
+                      <div className="pointer-events-none flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+                        {calloutInkHex ? (
+                          <span
+                            className="size-1.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: calloutInkHex }}
+                          />
+                        ) : null}
+                        <span className="truncate">{effectLabel(item.effect)}</span>
+                      </div>
 
                       <div
+                        title="拖拽调整效果起点"
                         onPointerDown={(e) => {
                           e.stopPropagation();
                           onSelect({ kind: "effect", effectId: item.effect.id });
@@ -1121,9 +1368,25 @@ export function VideoTimelineV2({
                             coalesceKey: `eff-l-${item.effect.id}-${Date.now()}`,
                           };
                         }}
-                        className="absolute top-0 bottom-0 left-0 w-1.5 cursor-ew-resize hover:bg-foreground/30"
-                      />
+                        className="group/handle absolute top-0 bottom-0 z-10 flex cursor-ew-resize items-center"
+                        style={{
+                          left: `-${handleLayout.outsidePx}px`,
+                          width: `${handleLayout.hitWidthPx}px`,
+                          paddingLeft: `${handleLayout.outsidePx + 2}px`,
+                        }}
+                      >
+                        <span
+                          className={cn(
+                            "h-2.5 w-[2px] rounded-full transition-opacity",
+                            isRedact ? "bg-warning" : "bg-foreground/65",
+                            isSelected
+                              ? "opacity-75 group-hover/handle:opacity-100"
+                              : "opacity-0 group-hover/block:opacity-65 group-hover/handle:opacity-100",
+                          )}
+                        />
+                      </div>
                       <div
+                        title="拖拽调整效果终点"
                         onPointerDown={(e) => {
                           e.stopPropagation();
                           onSelect({ kind: "effect", effectId: item.effect.id });
@@ -1140,8 +1403,23 @@ export function VideoTimelineV2({
                             coalesceKey: `eff-r-${item.effect.id}-${Date.now()}`,
                           };
                         }}
-                        className="absolute top-0 right-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-foreground/30"
-                      />
+                        className="group/handle absolute top-0 bottom-0 z-10 flex cursor-ew-resize items-center justify-end"
+                        style={{
+                          right: `-${handleLayout.outsidePx}px`,
+                          width: `${handleLayout.hitWidthPx}px`,
+                          paddingRight: `${handleLayout.outsidePx + 2}px`,
+                        }}
+                      >
+                        <span
+                          className={cn(
+                            "h-2.5 w-[2px] rounded-full transition-opacity",
+                            isRedact ? "bg-warning" : "bg-foreground/65",
+                            isSelected
+                              ? "opacity-75 group-hover/handle:opacity-100"
+                              : "opacity-0 group-hover/block:opacity-65 group-hover/handle:opacity-100",
+                          )}
+                        />
+                      </div>
                     </div>
                   );
                 })}
