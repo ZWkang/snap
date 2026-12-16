@@ -58,6 +58,7 @@ function subscribeIpcVoid(channel: string, listener: () => void): () => void {
 }
 
 const desktopApi: DesktopApi = {
+  platform: process.platform,
   versions: {
     electron: process.versions.electron,
     chrome: process.versions.chrome,

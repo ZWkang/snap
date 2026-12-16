@@ -17,6 +17,7 @@ import {
   type ScreenPermissionState,
   type VideoExportProgressPayload,
 } from "../../shared/ipc";
+import { formatShortcutLabel } from "../../shared/platform";
 import { CaptureLibraryStore } from "../storage";
 import type {
   ClipboardFileHelperResult,
@@ -599,7 +600,10 @@ describe("RecordingManager full lifecycle & guards", () => {
       assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.markHighlight), false);
       assert.equal(hostCtx.createdItems.length, 1);
       assert.equal(backend.copiedFiles.length, 0);
-      assert.equal(hostCtx.previewPayloads.at(-1)?.badgeText, "已存 · 打开编辑或 ⌘C 导出");
+      assert.equal(
+        hostCtx.previewPayloads.at(-1)?.badgeText,
+        `已存 · 打开编辑或 ${formatShortcutLabel("CommandOrControl+C", process.platform)} 导出`,
+      );
 
       const createdId = hostCtx.createdItems[0]!.id;
       const loadedDoc = await manager.getVideoDocument(createdId);
@@ -1092,7 +1096,13 @@ describe("RecordingManager full lifecycle & guards", () => {
       const snap = manager.getStateSnapshot();
       assert.equal(snap.registeredHotkeys?.pauseResume, false);
       assert.equal(snap.registeredHotkeys?.discard, true);
-      assert.ok(hostCtx.toasts.some((t) => t.title.includes("⌃⇧K")));
+      assert.ok(
+        hostCtx.toasts.some((t) =>
+          t.title.includes(
+            formatShortcutLabel(RECORDING_DYNAMIC_HOTKEYS.pauseResume, process.platform),
+          ),
+        ),
+      );
 
       // Async quit flush saves the active recording cleanly before exit
       await manager.flushForQuit(3_000);

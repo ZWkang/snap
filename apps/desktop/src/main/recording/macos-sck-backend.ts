@@ -404,6 +404,13 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
     return this.resolveBinaryPath() !== null;
   }
 
+  getUnavailableReason(): string {
+    if (process.platform !== "darwin") {
+      return "macOS ScreenCaptureKit 录屏组件仅支持 macOS";
+    }
+    return "原生录屏组件 snap-helper 不可用，请先执行 bun run helper:build";
+  }
+
   private async runJsonCommand(args: readonly string[], timeoutMs: number): Promise<unknown> {
     const binaryPath = this.requireBinaryPath();
     try {

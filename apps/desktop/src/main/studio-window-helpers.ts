@@ -1,6 +1,7 @@
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { StudioMediaDragVariant, StudioWindowMode } from "../shared/ipc";
+import { normalizeComparablePath } from "../shared/platform";
 
 export interface WindowRect {
   readonly x: number;
@@ -251,7 +252,10 @@ export async function resolveVideoMediaVariantPath(
       }
       if (realPrimary) {
         const realCandidate = await resolveRealOrAbsolutePath(candidate);
-        if (realCandidate === realPrimary) {
+        if (
+          normalizeComparablePath(realCandidate, process.platform) ===
+          normalizeComparablePath(realPrimary, process.platform)
+        ) {
           continue;
         }
       }
@@ -326,8 +330,14 @@ export function clampHudRectToNearestDisplay(
   return { x, y, width: rect.width, height: rect.height };
 }
 
-function isPathStrictlyInsideDir(candidatePath: string, baseDir: string): boolean {
-  const rel = relative(baseDir, candidatePath);
+function isPathStrictlyInsideDir(
+  candidatePath: string,
+  baseDir: string,
+  platform: string = process.platform,
+): boolean {
+  const normalizedCandidate = normalizeComparablePath(candidatePath, platform);
+  const normalizedBase = normalizeComparablePath(baseDir, platform);
+  const rel = relative(normalizedBase, normalizedCandidate);
   return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
@@ -383,7 +393,10 @@ export async function isSafeRevealCandidatePath(
         continue;
       }
       const realAllowed = await resolveRealOrAbsolutePath(allowed);
-      if (realCandidate === realAllowed) {
+      if (
+        normalizeComparablePath(realCandidate, process.platform) ===
+        normalizeComparablePath(realAllowed, process.platform)
+      ) {
         return true;
       }
     }

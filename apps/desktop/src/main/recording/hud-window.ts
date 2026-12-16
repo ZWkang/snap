@@ -46,6 +46,8 @@ function applyHudWindowBehavior(win: BrowserWindow): void {
       visibleOnFullScreen: true,
       skipTransformProcessType: true,
     });
+  } else if (process.platform === "win32") {
+    win.setContentProtection(true);
   }
 }
 
@@ -589,7 +591,7 @@ export class RecordingHudWindow {
       maximizable: false,
       fullscreenable: false,
       skipTaskbar: true,
-      hiddenInMissionControl: true,
+      ...(process.platform === "darwin" ? { hiddenInMissionControl: true } : {}),
       show: false,
       webPreferences: {
         preload: fileURLToPath(new URL("../preload/index.cjs", import.meta.url)),

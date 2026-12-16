@@ -84,6 +84,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { CaptureItemSummary } from "../../../shared/ipc";
+import { formatKey } from "../lib/platform";
 import { AnnotationCanvas, type PrivacyCandidate, type StudioTool } from "./AnnotationCanvas";
 import {
   computeFitZoomPercent,
@@ -2270,7 +2271,7 @@ function ImageStudioEditor({
           <Button size="xs" variant="outline" onClick={() => void handleSavePng()}>
             <DownloadIcon data-icon="inline-start" className="size-3" />
             保存 PNG
-            <Kbd>⌘S</Kbd>
+            <Kbd>{formatKey("CommandOrControl+S")}</Kbd>
           </Button>
 
           <Button
@@ -2284,7 +2285,9 @@ function ImageStudioEditor({
               <CopyIcon data-icon="inline-start" className="size-3" />
             )}
             {copiedFlash ? "已复制" : "复制图片"}
-            <Kbd className="border-current/25 bg-current/15 text-current">⌘C</Kbd>
+            <Kbd className="border-current/25 bg-current/15 text-current">
+              {formatKey("CommandOrControl+C")}
+            </Kbd>
           </Button>
         </div>
       </footer>

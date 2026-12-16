@@ -68,6 +68,7 @@ import type {
   VideoTimelinePreview,
 } from "../../../shared/ipc";
 import type { StudioHeaderSlots } from "./StudioEditor";
+import { formatKey } from "../lib/platform";
 import {
   VideoHeaderCenterControls,
   VideoHeaderRightControls,
@@ -1385,7 +1386,7 @@ export function VideoStudioWorkspace({
             </Button>
           }
         />
-        <TooltipContent>撤销 (⌘Z)</TooltipContent>
+        <TooltipContent>撤销 ({formatKey("CommandOrControl+Z")})</TooltipContent>
       </Tooltip>
       <Tooltip>
         <TooltipTrigger
@@ -1402,7 +1403,7 @@ export function VideoStudioWorkspace({
             </Button>
           }
         />
-        <TooltipContent>重做 (⇧⌘Z)</TooltipContent>
+        <TooltipContent>重做 ({formatKey("Shift+CommandOrControl+Z")})</TooltipContent>
       </Tooltip>
     </div>
   );

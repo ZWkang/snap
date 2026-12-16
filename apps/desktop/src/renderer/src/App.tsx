@@ -66,6 +66,7 @@ import type {
   StudioWindowMode,
 } from "../../shared/ipc";
 import { formatByteSizeCompact } from "./lib/format-media";
+import { IS_MAC, formatKey } from "./lib/platform";
 import { CommandPalette, type StudioCommandAction } from "./studio/CommandPalette";
 import { LibrarySidebar } from "./studio/LibrarySidebar";
 import { StudioEditor, type StudioEditorHandle } from "./studio/StudioEditor";
@@ -115,12 +116,12 @@ function hasOpenMenuOrDialog(): boolean {
 }
 
 const WELCOME_SHORTCUTS: readonly { readonly label: string; readonly key: string }[] = [
-  { label: "区域 / 智能窗口截屏", key: "⌃⇧A" },
-  { label: "区域 / 窗口录屏", key: "⌃⇧V" },
-  { label: "框选离线 OCR 识字", key: "⌃⇧O" },
-  { label: "全屏直复剪贴板", key: "⌃⇧F" },
-  { label: "显隐所有置顶贴图", key: "⌃⇧H" },
-  { label: "全局命令面板", key: "⌘K" },
+  { label: "区域 / 智能窗口截屏", key: formatKey("Control+Shift+A") },
+  { label: "区域 / 窗口录屏", key: formatKey("Control+Shift+V") },
+  { label: "框选离线 OCR 识字", key: formatKey("Control+Shift+O") },
+  { label: "全屏直复剪贴板", key: formatKey("Control+Shift+F") },
+  { label: "显隐所有置顶贴图", key: formatKey("Control+Shift+H") },
+  { label: "全局命令面板", key: formatKey("CommandOrControl+K") },
 ] as const;
 
 export function App() {
@@ -889,7 +890,7 @@ export function App() {
         <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
           {/* Unified 44px Single Top Bar (Scheme B: Left Capture/Undo · Center Contextual · Right Actions/⌘K/Theme) */}
           <header
-            className="grid h-11 shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 border-b bg-card px-3 pl-20"
+            className={`grid h-11 shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 border-b bg-card px-3 ${IS_MAC ? "pl-20" : "pl-3"}`}
             style={{ WebkitAppRegion: "drag" } as CSSProperties}
           >
             {/* Left Zone: Sidebar + Split New Capture (or Review Title) + Permission Warning + Undo/Redo Portal */}
@@ -1007,7 +1008,7 @@ export function App() {
                       />
                       <TooltipContent>
                         <span>区域 / 窗口截屏</span>
-                        <Kbd>⌃⇧A</Kbd>
+                        <Kbd>{formatKey("Control+Shift+A")}</Kbd>
                       </TooltipContent>
                     </Tooltip>
 
@@ -1031,22 +1032,22 @@ export function App() {
                           <DropdownMenuItem onClick={() => void handleStartCapture("area")}>
                             <CrosshairIcon className="size-3.5" />
                             <span>区域 / 窗口截屏</span>
-                            <Kbd className="ml-auto">⌃⇧A</Kbd>
+                            <Kbd className="ml-auto">{formatKey("Control+Shift+A")}</Kbd>
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => void handleStartRecording("mp4")}>
                             <VideoIcon className="size-3.5 text-destructive" />
                             <span>区域 / 窗口录屏</span>
-                            <Kbd className="ml-auto">⌃⇧V</Kbd>
+                            <Kbd className="ml-auto">{formatKey("Control+Shift+V")}</Kbd>
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => void handleStartCapture("ocr")}>
                             <ScanTextIcon className="size-3.5" />
                             <span>框选屏幕 OCR 识字</span>
-                            <Kbd className="ml-auto">⌃⇧O</Kbd>
+                            <Kbd className="ml-auto">{formatKey("Control+Shift+O")}</Kbd>
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => void handleStartCapture("fullscreen")}>
                             <Maximize2Icon className="size-3.5" />
                             <span>全屏直复剪贴板</span>
-                            <Kbd className="ml-auto">⌃⇧F</Kbd>
+                            <Kbd className="ml-auto">{formatKey("Control+Shift+F")}</Kbd>
                           </DropdownMenuItem>
                         </DropdownMenuGroup>
                       </DropdownMenuContent>
@@ -1144,14 +1145,14 @@ export function App() {
                       aria-label="打开命令面板"
                     >
                       <Kbd className="h-5 border border-border/70 bg-muted/75 px-1.5 font-mono text-[11px] text-current">
-                        ⌘K
+                        {formatKey("CommandOrControl+K")}
                       </Kbd>
                     </Button>
                   }
                 />
                 <TooltipContent side="bottom" sideOffset={6}>
                   <span>命令面板</span>
-                  <Kbd>⌘K</Kbd>
+                  <Kbd>{formatKey("CommandOrControl+K")}</Kbd>
                 </TooltipContent>
               </Tooltip>
 
@@ -1278,7 +1279,7 @@ export function App() {
                             <EmptyTitle className="text-sm">尚无捕获画面</EmptyTitle>
                             <EmptyDescription>
                               {isElectron
-                                ? "按 ⌃⇧A 冻屏截屏（Tab 切窗口 · R 标尺 · C 取色 · P 贴图 · O OCR），或按 ⌃⇧V 启动区域/窗口录屏。"
+                                ? `按 ${formatKey("Control+Shift+A")} 冻屏截屏（Tab 切窗口 · R 标尺 · C 取色 · P 贴图 · O OCR），或按 ${formatKey("Control+Shift+V")} 启动区域/窗口录屏。`
                                 : "当前处于浏览器预览模式，请通过 bun run desktop:dev 启动 Electron 桌面端。"}
                             </EmptyDescription>
                           </EmptyHeader>

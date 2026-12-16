@@ -34,13 +34,13 @@ import {
 } from "react";
 import type { PreviewChipAction, PreviewChipPayload } from "../../../shared/ipc";
 import { formatByteSizeCompact, formatDurationClock } from "../lib/format-media";
+import { PLATFORM_LABELS } from "../lib/platform";
 
 const IMAGE_AUTO_DISMISS_MS = 4000;
 const VIDEO_AUTO_DISMISS_MS = RECORDING_LIMITS.previewChipDurationMs;
 const HOVER_VIDEO_DELAY_MS = RECORDING_LIMITS.previewChipHoverVideoDelayMs;
 
-const HONEST_VIDEO_DELIVERY_TOOLTIP =
-  "IM / Finder 可直接 ⌘V 粘贴文件；网页（GitHub / Linear 等）请直接按住缩略图拖出";
+const HONEST_VIDEO_DELIVERY_TOOLTIP = PLATFORM_LABELS.previewPasteHint;
 
 function resolveVideoBadgeText(rawBadgeText: string): string {
   const trimmed = rawBadgeText.trim();
@@ -521,8 +521,8 @@ export function PreviewChipApp() {
                       type="button"
                       variant="ghost"
                       size="icon-xs"
-                      title="在 Finder 中显示"
-                      aria-label="在 Finder 中显示"
+                      title={PLATFORM_LABELS.revealInFileManager}
+                      aria-label={PLATFORM_LABELS.revealInFileManager}
                       onClick={() => performAction("reveal")}
                     >
                       <FolderOpenIcon className="size-3" />

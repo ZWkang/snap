@@ -234,9 +234,13 @@ export class OverlayPool {
       maximizable: false,
       fullscreenable: false,
       hasShadow: false,
-      enableLargerThanScreen: true,
       skipTaskbar: true,
-      hiddenInMissionControl: true,
+      ...(process.platform === "darwin"
+        ? {
+            enableLargerThanScreen: true,
+            hiddenInMissionControl: true,
+          }
+        : {}),
       show: false,
       webPreferences: {
         preload: fileURLToPath(new URL("../preload/index.cjs", import.meta.url)),
@@ -247,10 +251,15 @@ export class OverlayPool {
       },
     });
 
-    win.setVisibleOnAllWorkspaces(true, {
-      visibleOnFullScreen: true,
-      skipTransformProcessType: true,
-    });
+    if (process.platform === "win32") {
+      win.setBounds(display.bounds, false);
+    }
+    if (process.platform === "darwin") {
+      win.setVisibleOnAllWorkspaces(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true,
+      });
+    }
     win.setAlwaysOnTop(true, "screen-saver", 1);
 
     const slot: OverlaySlot = {
@@ -476,10 +485,12 @@ export class OverlayPool {
       if (display) {
         slot.window.setBounds(display.bounds, false);
       }
-      slot.window.setVisibleOnAllWorkspaces(true, {
-        visibleOnFullScreen: true,
-        skipTransformProcessType: true,
-      });
+      if (process.platform === "darwin") {
+        slot.window.setVisibleOnAllWorkspaces(true, {
+          visibleOnFullScreen: true,
+          skipTransformProcessType: true,
+        });
+      }
       slot.window.setAlwaysOnTop(true, "screen-saver", 1);
 
       if (payload.displayId === focusedDisplayId) {

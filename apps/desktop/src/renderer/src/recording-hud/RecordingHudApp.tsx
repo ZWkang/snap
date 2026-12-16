@@ -35,6 +35,7 @@ import type {
   RecordingToastPayload,
 } from "../../../shared/ipc";
 import { formatDurationClock } from "../lib/format-media";
+import { formatKey } from "../lib/platform";
 
 const DRAG_MOVE_THRESHOLD_PX = 3;
 const DEFAULT_TOAST_DURATION_MS = 3500;
@@ -358,7 +359,9 @@ export function RecordingHudApp() {
               className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground shadow-[var(--shadow-btn-primary)] hover:opacity-90"
             >
               <span>继续选区</span>
-              <Kbd className="bg-primary-foreground/15 text-primary-foreground">⌃⇧V</Kbd>
+              <Kbd className="bg-primary-foreground/15 text-primary-foreground">
+                {formatKey("Control+Shift+V")}
+              </Kbd>
             </button>
 
             <button
@@ -524,7 +527,9 @@ export function RecordingHudApp() {
                     type="button"
                     role="menuitem"
                     title={
-                      discardConfirmActive ? "再次点击立即放弃录屏（不保存）" : "放弃录屏 (⌃⇧X)"
+                      discardConfirmActive
+                        ? "再次点击立即放弃录屏（不保存）"
+                        : `放弃录屏 (${formatKey("Control+Shift+X")})`
                     }
                     onClick={() => void handleDiscardClick()}
                     className={cn(
@@ -537,7 +542,9 @@ export function RecordingHudApp() {
                     <Trash2Icon className="size-3 shrink-0" />
                     <span>{discardConfirmActive ? "确认放弃" : "放弃"}</span>
                     {!isFullscreenCompact && !discardConfirmActive ? (
-                      <Kbd className="bg-current/10 text-current">⌃⇧X</Kbd>
+                      <Kbd className="bg-current/10 text-current">
+                        {formatKey("Control+Shift+X")}
+                      </Kbd>
                     ) : null}
                   </button>
 
@@ -556,7 +563,7 @@ export function RecordingHudApp() {
                   {!isFullscreenCompact && !isPaused ? (
                     <button
                       type="button"
-                      title="标记重点镜头 (⌃⇧M)"
+                      title={`标记重点镜头 (${formatKey("Control+Shift+M")})`}
                       aria-label="标记重点镜头"
                       onClick={() => {
                         setMarkPulse(true);
@@ -576,7 +583,11 @@ export function RecordingHudApp() {
 
                   <button
                     type="button"
-                    title={isPaused ? "继续录制 (⌃⇧K)" : "暂停录制 (⌃⇧K)"}
+                    title={
+                      isPaused
+                        ? `继续录制 (${formatKey("Control+Shift+K")})`
+                        : `暂停录制 (${formatKey("Control+Shift+K")})`
+                    }
                     aria-label={isPaused ? "继续录制" : "暂停录制"}
                     onClick={() =>
                       void (isPaused
@@ -597,7 +608,7 @@ export function RecordingHudApp() {
 
                   <button
                     type="button"
-                    title="停止录制并保存 (⌃⇧V)"
+                    title={`停止录制并保存 (${formatKey("Control+Shift+V")})`}
                     aria-label="停止录制"
                     onClick={() => void window.desktop?.recording.stop()}
                     className={cn(

@@ -298,7 +298,7 @@ export interface OcrTextLine {
 
 export interface OcrResult {
   readonly ok: boolean;
-  readonly engine: "macos-vision" | "unavailable";
+  readonly engine: "macos-vision" | "windows-ocr" | "unavailable";
   readonly fullText: string;
   readonly lines: readonly OcrTextLine[];
   readonly error?: string;
@@ -512,7 +512,10 @@ export interface PermissionGuideState {
   readonly permissions: CapturePermissions;
 }
 
+export type DesktopPlatform = "darwin" | "win32" | "linux" | (string & {});
+
 export interface DesktopApi {
+  readonly platform: DesktopPlatform;
   readonly versions: AppVersions;
   readonly hotkeys: typeof DEFAULT_HOTKEYS;
   readonly recordingHotkeys: typeof RECORDING_DYNAMIC_HOTKEYS;

@@ -208,13 +208,18 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
 
   const handleThemeUpdated = (): void => {
     if (tray.isDestroyed()) return;
-    if (lastIconVariant !== "idle") {
+    if (lastIconVariant !== "idle" || process.platform !== "darwin") {
       applyIcon(currentPhase, true);
     }
   };
 
   nativeTheme.on("updated", handleThemeUpdated);
   tray.setContextMenu(buildIdleMenu());
+  if (process.platform !== "darwin") {
+    tray.on("click", () => {
+      callbacks.onOpenStudio();
+    });
+  }
 
   return {
     tray,

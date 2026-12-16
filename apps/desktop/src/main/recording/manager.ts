@@ -29,6 +29,7 @@ import {
   type VideoTelemetryData,
 } from "@snap/core";
 import {
+  DEFAULT_HOTKEYS,
   RECORDING_DYNAMIC_HOTKEYS,
   type AudioDevicesSnapshot,
   type BeginRecordingRequest,
@@ -49,6 +50,7 @@ import {
   type VideoTimelinePreview,
   type WindowSnapTarget,
 } from "../../shared/ipc";
+import { formatShortcutLabel, getPlatformLabels } from "../../shared/platform";
 import type { CaptureLibraryStore, StagingSessionPaths } from "../storage";
 import type {
   RecordHelperConfig,
@@ -408,11 +410,20 @@ export class RecordingManager {
     return this.state.phase !== "idle" && this.state.phase !== "failed";
   }
 
+  private getBackendUnavailableMessage(fallback?: string): string {
+    const reason = this.backend.getUnavailableReason?.();
+    if (reason && reason.trim().length > 0) {
+      return reason;
+    }
+    return fallback ?? "录屏后端组件不可用";
+  }
+
   notifyScreenshotBlockedDuringRecording(): void {
+    const stopKey = formatShortcutLabel(DEFAULT_HOTKEYS.record, process.platform);
     this.emitToast({
       tone: "info",
       title: "录屏进行中，已暂停截屏快捷键",
-      detail: "请先按 ⌃⇧V 停止录屏，或在 Studio 中使用抽帧截图",
+      detail: `请先按 ${stopKey} 停止录屏，或在 Studio 中使用抽帧截图`,
       durationMs: 3_000,
     });
   }
@@ -514,7 +525,7 @@ export class RecordingManager {
         detail: "请在「系统设置 → 隐私与安全性 → 麦克风」允许 snap 访问",
         action: { id: "open-settings", label: "前往设置" },
       });
-      return { ok: false, error: "需要 macOS 麦克风权限才能测试麦克风" };
+      return { ok: false, error: "需要麦克风权限才能测试麦克风" };
     }
 
     const resolvedDeviceId = deviceId ?? this.preferencesStore.get().microphoneDeviceId ?? null;
@@ -634,7 +645,9 @@ export class RecordingManager {
     }
 
     if (!this.backend.isAvailable()) {
-      const error = "原生录屏组件 snap-helper 不可用，请先执行 bun run helper:build";
+      const error = this.getBackendUnavailableMessage(
+        "原生录屏组件 snap-helper 不可用，请先执行 bun run helper:build",
+      );
       this.emitToast({ tone: "error", title: "录屏组件未就绪", detail: error });
       return { ok: false, error };
     }
@@ -714,7 +727,7 @@ export class RecordingManager {
     }
 
     if (!this.backend.isAvailable()) {
-      const error = "原生录屏组件 snap-helper 不可用";
+      const error = this.getBackendUnavailableMessage("录屏组件不可用");
       this.emitToast({ tone: "error", title: "无法切换录屏", detail: error });
       return { ok: false, error };
     }
@@ -925,7 +938,7 @@ export class RecordingManager {
       }
 
       if (!this.backend.isAvailable()) {
-        const error = "原生录屏组件 snap-helper 不可用";
+        const error = this.getBackendUnavailableMessage("录屏组件不可用");
         this.emitToast({ tone: "error", title: "无法开始录屏", detail: error });
         return { ok: false, error };
       }
@@ -958,7 +971,7 @@ export class RecordingManager {
           return {
             ok: false,
             needsPermission: true,
-            error: "需要 macOS 麦克风权限才能采集人声",
+            error: "需要麦克风权限才能采集人声",
           };
         }
       }
@@ -1252,7 +1265,7 @@ export class RecordingManager {
         id: "discard-confirm",
         tone: "warning",
         title: "确认放弃本次录屏？",
-        detail: "不会保存本次内容 · 点击确认或再按 ⌃⇧X",
+        detail: `不会保存本次内容 · 点击确认或再按 ${formatShortcutLabel(RECORDING_DYNAMIC_HOTKEYS.discard, process.platform)}`,
         action: { id: "confirm-discard", label: "确认放弃" },
         durationMs: RECORDING_LIMITS.discardConfirmWindowMs,
       });
@@ -1360,7 +1373,7 @@ export class RecordingManager {
       }
 
       if (!this.backend.isAvailable()) {
-        const error = "原生录屏组件 snap-helper 不可用";
+        const error = this.getBackendUnavailableMessage("录屏组件不可用");
         this.emitToast({ tone: "error", title: "无法开始录屏", detail: error });
         return { ok: false, error };
       }
@@ -1489,7 +1502,7 @@ export class RecordingManager {
             return {
               ok: false,
               needsPermission: true,
-              error: "需要 macOS 麦克风权限才能采集人声",
+              error: "需要麦克风权限才能采集人声",
             };
           }
         }
@@ -1631,7 +1644,7 @@ export class RecordingManager {
       return { ok: false, error: "找不到可导出的视频资产" };
     }
     if (!this.backend.isAvailable()) {
-      return { ok: false, error: "原生转码组件 snap-helper 不可用" };
+      return { ok: false, error: this.getBackendUnavailableMessage("视频转码组件不可用") };
     }
 
     const videoPath = this.libraryStore.getVideoFilePath(request.itemId);
@@ -1788,7 +1801,7 @@ export class RecordingManager {
           this.emitToast({
             tone: "warning",
             title: "文件已导出，但写入剪贴板失败",
-            detail: clip.error ?? "可在 Finder 中手动拖出文件",
+            detail: clip.error ?? getPlatformLabels(process.platform).fallbackRevealHint,
           });
         }
       }
@@ -1930,7 +1943,7 @@ export class RecordingManager {
       return { ok: false, error: "找不到待抽帧的视频资产" };
     }
     if (!this.backend.isAvailable()) {
-      return { ok: false, error: "原生抽帧组件 snap-helper 不可用" };
+      return { ok: false, error: this.getBackendUnavailableMessage("视频抽帧组件不可用") };
     }
     const videoPath = this.libraryStore.getVideoFilePath(itemId);
     if (!videoPath) {
@@ -2141,7 +2154,7 @@ export class RecordingManager {
       return { ok: false, error: "该录屏会话仍在运行中" };
     }
     if (!this.backend.isAvailable()) {
-      return { ok: false, error: "原生恢复组件 snap-helper 不可用" };
+      return { ok: false, error: this.getBackendUnavailableMessage("录屏恢复组件不可用") };
     }
 
     const stagingDir = this.libraryStore.getStagingDir(recoverableId);
@@ -3221,7 +3234,10 @@ export class RecordingManager {
       } else {
         this.host.showPreviewChip({
           item,
-          badgeText: mediaKind === "gif" ? "已存 · 可粘贴/拖出" : "已存 · 打开编辑或 ⌘C 导出",
+          badgeText:
+            mediaKind === "gif"
+              ? "已存 · 可粘贴/拖出"
+              : `已存 · 打开编辑或 ${formatShortcutLabel("CommandOrControl+C", process.platform)} 导出`,
           mediaKind: item.mediaKind ?? mediaKind,
           posterUrl: item.posterUrl,
           mediaUrl: item.mediaUrl,
@@ -3327,8 +3343,12 @@ export class RecordingManager {
     );
 
     const failedKeys: string[] = [];
-    if (!this.dynamicPauseRegistered) failedKeys.push("⌃⇧K");
-    if (!this.dynamicDiscardRegistered) failedKeys.push("⌃⇧X");
+    if (!this.dynamicPauseRegistered) {
+      failedKeys.push(formatShortcutLabel(RECORDING_DYNAMIC_HOTKEYS.pauseResume, process.platform));
+    }
+    if (!this.dynamicDiscardRegistered) {
+      failedKeys.push(formatShortcutLabel(RECORDING_DYNAMIC_HOTKEYS.discard, process.platform));
+    }
     if (failedKeys.length > 0) {
       this.emitToast({
         tone: "warning",

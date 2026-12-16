@@ -57,6 +57,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { StudioWindowMode } from "../../../shared/ipc";
+import { IS_MAC, PLATFORM_LABELS, formatKey } from "../lib/platform";
 
 export type StudioCommandAction =
   | { readonly type: "capture"; readonly mode: "area" | "fullscreen" | "ocr" }
@@ -190,7 +191,7 @@ export function CommandPalette({
             <CrosshairIcon />
             <CommandLabel title="区域冻屏捕获" />
             <CommandShortcut>
-              <Kbd>⌃⇧A</Kbd>
+              <Kbd>{formatKey("Control+Shift+A")}</Kbd>
             </CommandShortcut>
           </CommandItem>
           <CommandItem
@@ -198,9 +199,9 @@ export function CommandPalette({
             onSelect={() => runAction({ type: "record", format: "mp4" })}
           >
             <VideoIcon />
-            <CommandLabel title="区域 / 窗口录屏" />
+            <CommandLabel title={IS_MAC ? "区域 / 窗口录屏" : "区域 / 全屏录屏"} />
             <CommandShortcut>
-              <Kbd>⌃⇧V</Kbd>
+              <Kbd>{formatKey("Control+Shift+V")}</Kbd>
             </CommandShortcut>
           </CommandItem>
           <CommandItem
@@ -224,7 +225,7 @@ export function CommandPalette({
             <Maximize2Icon />
             <CommandLabel title="全屏捕获并复制" />
             <CommandShortcut>
-              <Kbd>⌃⇧F</Kbd>
+              <Kbd>{formatKey("Control+Shift+F")}</Kbd>
             </CommandShortcut>
           </CommandItem>
           <CommandItem
@@ -234,7 +235,7 @@ export function CommandPalette({
             <ScanTextIcon />
             <CommandLabel title="框选屏幕识字" hint="OCR" />
             <CommandShortcut>
-              <Kbd>⌃⇧O</Kbd>
+              <Kbd>{formatKey("Control+Shift+O")}</Kbd>
             </CommandShortcut>
           </CommandItem>
         </CommandGroup>
@@ -353,7 +354,10 @@ export function CommandPalette({
                 onSelect={() => runAction({ type: "video-quick-look" })}
               >
                 <EyeIcon />
-                <CommandLabel title="QuickLook 预览" hint="macOS" />
+                <CommandLabel
+                  title={IS_MAC ? "QuickLook 预览" : PLATFORM_LABELS.quickPreview}
+                  hint={IS_MAC ? "macOS" : undefined}
+                />
               </CommandItem>
             </CommandGroup>
 
@@ -369,7 +373,7 @@ export function CommandPalette({
                 <DownloadIcon />
                 <CommandLabel title="导出 MP4 原画" hint="保存至磁盘" />
                 <CommandShortcut>
-                  <Kbd>⌘S</Kbd>
+                  <Kbd>{formatKey("CommandOrControl+S")}</Kbd>
                 </CommandShortcut>
               </CommandItem>
               <CommandItem
@@ -403,7 +407,7 @@ export function CommandPalette({
                 <CopyIcon />
                 <CommandLabel title="导出并复制文件" />
                 <CommandShortcut>
-                  <Kbd>⌘C</Kbd>
+                  <Kbd>{formatKey("CommandOrControl+C")}</Kbd>
                 </CommandShortcut>
               </CommandItem>
               <CommandItem
@@ -414,11 +418,11 @@ export function CommandPalette({
                 <CommandLabel title="复制本地文件路径" />
               </CommandItem>
               <CommandItem
-                value="video-reveal-finder 在 Finder 中显示 reveal in finder local file"
+                value="video-reveal-finder 在 Finder 中显示 reveal in finder explorer local file"
                 onSelect={() => runAction({ type: "video-reveal-in-finder" })}
               >
                 <FolderOpenIcon />
-                <CommandLabel title="在 Finder 中显示" />
+                <CommandLabel title={PLATFORM_LABELS.revealInFileManager} />
               </CommandItem>
             </CommandGroup>
           </>
@@ -433,7 +437,7 @@ export function CommandPalette({
                 <ShieldAlertIcon className="text-warning" />
                 <CommandLabel title="自动脱敏扫描" hint="密钥 / Token / 邮箱" />
                 <CommandShortcut>
-                  <Kbd>⌘⇧X</Kbd>
+                  <Kbd>{formatKey("CommandOrControl+Shift+X")}</Kbd>
                 </CommandShortcut>
               </CommandItem>
               <CommandItem
@@ -519,7 +523,7 @@ export function CommandPalette({
                 <CopyIcon />
                 <CommandLabel title="复制合成图像" />
                 <CommandShortcut>
-                  <Kbd>⌘C</Kbd>
+                  <Kbd>{formatKey("CommandOrControl+C")}</Kbd>
                 </CommandShortcut>
               </CommandItem>
               <CommandItem
@@ -530,7 +534,7 @@ export function CommandPalette({
                 <BotIcon />
                 <CommandLabel title="复制给 AI" hint="≤1568px 视觉优化" />
                 <CommandShortcut>
-                  <Kbd>⌘⇧C</Kbd>
+                  <Kbd>{formatKey("CommandOrControl+Shift+C")}</Kbd>
                 </CommandShortcut>
               </CommandItem>
               <CommandItem
@@ -541,7 +545,7 @@ export function CommandPalette({
                 <FileCode2Icon />
                 <CommandLabel title="复制路径 / Markdown 引用" />
                 <CommandShortcut>
-                  <Kbd>⌘⌥C</Kbd>
+                  <Kbd>{formatKey("CommandOrControl+Alt+C")}</Kbd>
                 </CommandShortcut>
               </CommandItem>
               <CommandItem
@@ -552,7 +556,7 @@ export function CommandPalette({
                 <PinIcon />
                 <CommandLabel title="钉为悬浮贴图" />
                 <CommandShortcut>
-                  <Kbd>⌘P</Kbd>
+                  <Kbd>{formatKey("CommandOrControl+P")}</Kbd>
                 </CommandShortcut>
               </CommandItem>
               <CommandItem
@@ -563,7 +567,7 @@ export function CommandPalette({
                 <DownloadIcon />
                 <CommandLabel title="保存 PNG 至磁盘" />
                 <CommandShortcut>
-                  <Kbd>⌘S</Kbd>
+                  <Kbd>{formatKey("CommandOrControl+S")}</Kbd>
                 </CommandShortcut>
               </CommandItem>
             </CommandGroup>
@@ -608,16 +612,18 @@ export function CommandPalette({
             <PinIcon />
             <CommandLabel title="切换全部贴图显隐" />
             <CommandShortcut>
-              <Kbd>⌃⇧H</Kbd>
+              <Kbd>{formatKey("Control+Shift+H")}</Kbd>
             </CommandShortcut>
           </CommandItem>
-          <CommandItem
-            value="workspace-permission 权限引导 录屏权限 permission guide onboarding macos screen recording"
-            onSelect={() => runAction({ type: "open-permission-guide" })}
-          >
-            <ShieldCheckIcon />
-            <CommandLabel title="屏幕录制权限引导" hint="macOS" />
-          </CommandItem>
+          {IS_MAC ? (
+            <CommandItem
+              value="workspace-permission 权限引导 录屏权限 permission guide onboarding macos screen recording"
+              onSelect={() => runAction({ type: "open-permission-guide" })}
+            >
+              <ShieldCheckIcon />
+              <CommandLabel title="屏幕录制权限引导" hint="macOS" />
+            </CommandItem>
+          ) : null}
           <CommandItem
             value="workspace-toggle-theme 切换深浅外观 switch theme dark light"
             onSelect={() => runAction({ type: "toggle-theme" })}

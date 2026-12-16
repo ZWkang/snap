@@ -59,13 +59,13 @@ import {
   type VideoExportRequest,
   type WindowSnapTarget,
 } from "../shared/ipc";
+import { normalizeComparablePath } from "../shared/platform";
 import {
   createCaptureBackend,
   probeScreenRecordingRegistration,
   resolveMacAppBundlePath,
 } from "./capture/backend";
 import { createAppDragIcon } from "./icons";
-import { MacOsNativeBridge } from "./macos-native";
 import { OverlayPool } from "./overlay-pool";
 import {
   consumeOnboardingPending,
@@ -74,11 +74,12 @@ import {
 } from "./permission-guide";
 import { PinManager } from "./pin-manager";
 import { resolvePinLogicalDimensions } from "./pin-bounds";
+import { createPlatformNativeBridge } from "./platform/native-bridge";
 import { PreviewChipManager } from "./preview-chip";
 import { installMediaProtocol, registerMediaSchemePrivileges, SessionFrameStore } from "./protocol";
 import { RecordingBorderWindow } from "./recording/border-window";
+import { createRecordingBackend } from "./recording/create-backend";
 import { RecordingHudWindow } from "./recording/hud-window";
-import { MacOsSckRecordingBackend } from "./recording/macos-sck-backend";
 import {
   RecordingManager,
   type RecordingDisplayInfo,
@@ -111,7 +112,7 @@ const libraryStore = new CaptureLibraryStore({
   baseDir: () => join(app.getPath("userData"), "library"),
 });
 const captureBackend = createCaptureBackend();
-const recordingBackend = new MacOsSckRecordingBackend();
+const recordingBackend = createRecordingBackend();
 const recordingPreferencesStore = new FileRecordingPreferencesStore(() =>
   join(app.getPath("userData"), "recording-preferences.json"),
 );
@@ -120,7 +121,7 @@ const pinManager = new PinManager();
 const previewChipManager = new PreviewChipManager();
 const recordingBorderWindow = new RecordingBorderWindow();
 const recordingHudWindow = new RecordingHudWindow();
-const nativeBridge = new MacOsNativeBridge();
+const nativeBridge = createPlatformNativeBridge();
 
 let studioWindow: BrowserWindow | null = null;
 let studioWindowBoundsState: StudioWindowBoundsState = INITIAL_STUDIO_WINDOW_BOUNDS_STATE;
@@ -172,10 +173,12 @@ function isAllowedRendererNavigation(targetUrl: string): boolean {
   try {
     const parsed = new URL(targetUrl);
     if (parsed.protocol === "file:") {
-      const targetPath = resolvePath(fileURLToPath(parsed));
-      return (
-        targetPath === RENDERER_ROOT_DIR || targetPath.startsWith(`${RENDERER_ROOT_DIR}${sep}`)
+      const targetPath = normalizeComparablePath(
+        resolvePath(fileURLToPath(parsed)),
+        process.platform,
       );
+      const rootPath = normalizeComparablePath(RENDERER_ROOT_DIR, process.platform);
+      return targetPath === rootPath || targetPath.startsWith(`${rootPath}${sep}`);
     }
     const devRendererUrl = process.env.ELECTRON_RENDERER_URL;
     if (!app.isPackaged && devRendererUrl) {
@@ -323,6 +326,7 @@ const recordingHost: RecordingHost = {
     recordingHudWindow.hide();
   },
   collectExclusionWindowIds: (excludePins) => {
+    pinManager.setCaptureExcluded(excludePins);
     const ids = new Set<number>();
     for (const id of overlayPool.getWindowIds()) {
       ids.add(id);
@@ -361,6 +365,9 @@ const recordingHost: RecordingHost = {
     }
   },
   broadcastState: (snapshot: RecordingStateSnapshot) => {
+    if (snapshot.phase === "idle" || snapshot.phase === "failed") {
+      pinManager.setCaptureExcluded(false);
+    }
     recordingBorderWindow.pushState(snapshot);
     recordingHudWindow.pushState(snapshot);
     broadcastToRecordingConsumers(IPC_CHANNELS.recordingStateChanged, snapshot);
@@ -556,6 +563,7 @@ function getOrCreateStudioWindow(): BrowserWindow {
     minHeight: 540,
     title: WORKSPACE_NAME,
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
+    autoHideMenuBar: process.platform !== "darwin",
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#000000" : "#fafafa",
     show: false,
     webPreferences: {
@@ -565,6 +573,10 @@ function getOrCreateStudioWindow(): BrowserWindow {
       sandbox: true,
     },
   });
+
+  if (process.platform !== "darwin") {
+    win.setMenuBarVisibility(false);
+  }
 
   studioWindowReady = false;
   studioRendererHydrated = false;
@@ -596,7 +608,7 @@ function getOrCreateStudioWindow(): BrowserWindow {
     if (process.platform === "darwin") {
       win.setVisibleOnAllWorkspaces(false);
     }
-    if (!isQuitting && process.platform === "darwin") {
+    if (!isQuitting) {
       event.preventDefault();
       notifyStudioWindowMode(win, "standard");
       void hideStudioWindowSafely(win);
@@ -1300,6 +1312,8 @@ function registerIpcHandlers(): void {
       await shell.openExternal(
         "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
       );
+    } else if (process.platform === "win32") {
+      await shell.openExternal("ms-settings:privacy-microphone").catch(() => undefined);
     }
   });
 
@@ -2442,7 +2456,7 @@ app.on("before-quit", (event) => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
+  if (process.platform !== "darwin" && !appTray) {
     app.quit();
   }
 });

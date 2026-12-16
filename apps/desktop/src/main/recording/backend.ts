@@ -218,6 +218,7 @@ export interface TranscodeJobHandle {
 
 export interface RecordingBackend {
   isAvailable(): boolean;
+  getUnavailableReason?(): string;
   getPermissions(): Promise<NativeRecordingPermissions>;
   listAudioDevices(): Promise<AudioDevicesSnapshot>;
   startRecording(config: RecordHelperConfig): Promise<RecordingSessionHandle>;

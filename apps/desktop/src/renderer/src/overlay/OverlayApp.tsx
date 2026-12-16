@@ -50,6 +50,7 @@ import type {
   WindowSnapTarget,
 } from "../../../shared/ipc";
 import { PreRecordDock, type PreRecordPopoverKind } from "./PreRecordDock";
+import { formatKey } from "../lib/platform";
 
 const LOUPE_COLS = 15;
 const LOUPE_ROWS = 11;
@@ -2514,7 +2515,7 @@ export function OverlayApp() {
               >
                 <CountdownReadout value={Math.max(1, recordingState.countdownRemaining)} />
                 <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground whitespace-nowrap">
-                  <Kbd>⌃⇧V</Kbd>
+                  <Kbd>{formatKey("Control+Shift+V")}</Kbd>
                   <span>跳过</span>
                   <span>·</span>
                   <Kbd>Esc</Kbd>

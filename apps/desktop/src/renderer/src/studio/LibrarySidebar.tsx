@@ -35,6 +35,7 @@ import type {
   StorageQuotaStats,
 } from "../../../shared/ipc";
 import { formatByteSizeCompact, formatDurationClock } from "../lib/format-media";
+import { formatKey } from "../lib/platform";
 
 type FilterMode = "all" | "image" | "video" | "starred";
 
@@ -308,7 +309,7 @@ export function LibrarySidebar({
               <EmptyDescription className="text-[11px]">
                 {searchQuery.trim()
                   ? "尝试更短的关键词、应用名或格式（mp4/gif/png）。"
-                  : "按 ⌃⇧A 截屏或 ⌃⇧V 录屏后将自动归档。"}
+                  : `按 ${formatKey("Control+Shift+A")} 截屏或 ${formatKey("Control+Shift+V")} 录屏后将自动归档。`}
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
