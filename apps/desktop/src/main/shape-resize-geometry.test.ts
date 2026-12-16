@@ -8,6 +8,8 @@ import type {
 } from "@snap/core";
 import {
   computeCornerResizedNode,
+  computeHandleResizedNode,
+  computeResizeHandlePoint,
   isResizableBoxNode,
 } from "../renderer/src/studio/shape-resize-geometry";
 
@@ -124,5 +126,69 @@ describe("shape-resize-geometry", () => {
     const clampedMin = computeCornerResizedNode(rect, "se", { x: 102, y: 102 });
     assert.equal(clampedMin.rect.width, 12);
     assert.equal(clampedMin.rect.height, 12);
+  });
+
+  it("resizes rectangles from all 4 corners and 4 edges with zero grab-offset jump", () => {
+    const rect: RectAnnotationNode = {
+      id: "r-edge",
+      type: "rect",
+      ink: "crimson",
+      strokeWidth: 3.5,
+      halo: true,
+      rect: { x: 100, y: 80, width: 120, height: 60 },
+      radius: 6,
+      fillOpacity: 0,
+    };
+
+    // NW corner drag expands up-left while SE anchor (220, 140) stays pinned
+    const nwResized = computeHandleResizedNode(rect, "nw", { x: 70, y: 60 });
+    assert.deepEqual(nwResized.rect, { x: 70, y: 60, width: 150, height: 80 });
+
+    // Edge handles adjust only one axis while keeping the orthogonal axis intact
+    assert.deepEqual(computeHandleResizedNode(rect, "e", { x: 260, y: 999 }).rect, {
+      x: 100,
+      y: 80,
+      width: 160,
+      height: 60,
+    });
+    assert.deepEqual(computeHandleResizedNode(rect, "w", { x: 80, y: 0 }).rect, {
+      x: 80,
+      y: 80,
+      width: 140,
+      height: 60,
+    });
+    assert.deepEqual(computeHandleResizedNode(rect, "s", { x: 999, y: 180 }).rect, {
+      x: 100,
+      y: 80,
+      width: 120,
+      height: 100,
+    });
+    assert.deepEqual(computeHandleResizedNode(rect, "n", { x: 0, y: 50 }).rect, {
+      x: 100,
+      y: 50,
+      width: 120,
+      height: 90,
+    });
+
+    // Edge drag with Shift scales proportionally and centers the perpendicular axis
+    const aspectEast = computeHandleResizedNode(
+      rect,
+      "e",
+      { x: 340, y: 110 },
+      { preserveAspect: true },
+    );
+    assert.deepEqual(aspectEast.rect, { x: 100, y: 50, width: 240, height: 120 });
+
+    // Grab offset inside enlarged hit target produces exact delta with zero jump
+    const seAnchor = computeResizeHandlePoint(rect.rect, "se");
+    assert.deepEqual(seAnchor, { x: 220, y: 140 });
+    const grabbedInside = { x: 213, y: 134 }; // 7px left, 6px above exact corner
+    const grabOffset = { x: seAnchor.x - grabbedInside.x, y: seAnchor.y - grabbedInside.y };
+    const movedBy10 = { x: grabbedInside.x + 10, y: grabbedInside.y + 5 };
+    const smooth = computeHandleResizedNode(rect, "se", {
+      x: movedBy10.x + grabOffset.x,
+      y: movedBy10.y + grabOffset.y,
+    });
+    assert.deepEqual(smooth.rect, { x: 100, y: 80, width: 130, height: 65 });
   });
 });

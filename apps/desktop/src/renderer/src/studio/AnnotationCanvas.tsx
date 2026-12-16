@@ -53,10 +53,12 @@ import {
   translateAnnotationNode,
 } from "./render-scene";
 import {
-  computeCornerResizedNode,
+  computeHandleResizedNode,
+  computeResizeHandlePoint,
   isResizableBoxNode,
   type ResizableBoxNode,
-  type ResizeCorner,
+  type ResizeEdge,
+  type ResizeHandle,
 } from "./shape-resize-geometry";
 import {
   TEXT_EDITOR_PLACEHOLDER,
@@ -131,23 +133,56 @@ interface VectorHandleSession {
 }
 
 interface BoxResizeSession {
-  readonly corner: ResizeCorner;
+  readonly handle: ResizeHandle;
   readonly nodeId: string;
   readonly pointerId: number;
   readonly originNode: ResizableBoxNode;
+  readonly grabOffset: Point;
   changed: boolean;
   latestNode: ResizableBoxNode;
 }
 
 const BOX_RESIZE_CORNERS: readonly {
-  readonly corner: ResizeCorner;
+  readonly handle: ResizeHandle;
   readonly label: string;
   readonly cursor: string;
 }[] = [
-  { corner: "nw", label: "拖动左上角缩放（按住 Shift 等比）", cursor: "cursor-nwse-resize" },
-  { corner: "ne", label: "拖动右上角缩放（按住 Shift 等比）", cursor: "cursor-nesw-resize" },
-  { corner: "sw", label: "拖动左下角缩放（按住 Shift 等比）", cursor: "cursor-nesw-resize" },
-  { corner: "se", label: "拖动右下角缩放（按住 Shift 等比）", cursor: "cursor-nwse-resize" },
+  { handle: "nw", label: "拖动左上角缩放（按住 Shift 等比）", cursor: "cursor-nwse-resize" },
+  { handle: "ne", label: "拖动右上角缩放（按住 Shift 等比）", cursor: "cursor-nesw-resize" },
+  { handle: "sw", label: "拖动左下角缩放（按住 Shift 等比）", cursor: "cursor-nesw-resize" },
+  { handle: "se", label: "拖动右下角缩放（按住 Shift 等比）", cursor: "cursor-nwse-resize" },
+];
+
+const BOX_RESIZE_EDGES: readonly {
+  readonly handle: ResizeEdge;
+  readonly label: string;
+  readonly cursor: string;
+  readonly axis: "horizontal" | "vertical";
+}[] = [
+  {
+    handle: "n",
+    label: "拖动上边缘调整高度（按住 Shift 等比）",
+    cursor: "cursor-ns-resize",
+    axis: "horizontal",
+  },
+  {
+    handle: "s",
+    label: "拖动下边缘调整高度（按住 Shift 等比）",
+    cursor: "cursor-ns-resize",
+    axis: "horizontal",
+  },
+  {
+    handle: "w",
+    label: "拖动左边缘调整宽度（按住 Shift 等比）",
+    cursor: "cursor-ew-resize",
+    axis: "vertical",
+  },
+  {
+    handle: "e",
+    label: "拖动右边缘调整宽度（按住 Shift 等比）",
+    cursor: "cursor-ew-resize",
+    axis: "vertical",
+  },
 ];
 
 type PointerSession =
@@ -392,7 +427,7 @@ export function AnnotationCanvas({
   const [draftNode, setDraftNode] = useState<AnnotationNode | null>(null);
   const [draftEditNode, setDraftEditNode] = useState<AnnotationNode | null>(null);
   const [activeVectorHandle, setActiveVectorHandle] = useState<VectorHandleKind | null>(null);
-  const [activeResizeCorner, setActiveResizeCorner] = useState<ResizeCorner | null>(null);
+  const [activeResizeCorner, setActiveResizeCorner] = useState<ResizeHandle | null>(null);
   const [handleReadout, setHandleReadout] = useState<{
     readonly label: string;
     readonly left: number;
@@ -1002,27 +1037,35 @@ export function AnnotationCanvas({
   );
 
   const handleBoxResizePointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLButtonElement>, node: ResizableBoxNode, corner: ResizeCorner) => {
+    (event: ReactPointerEvent<HTMLButtonElement>, node: ResizableBoxNode, handle: ResizeHandle) => {
       if (event.button !== 0 || !image) return;
       event.preventDefault();
       event.stopPropagation();
 
+      const startDocPt = toDocPoint(event.clientX, event.clientY);
+      const originBounds = getAnnotationNodeBounds(node);
+      const handlePt = computeResizeHandlePoint(originBounds, handle);
+
       boxResizeSessionRef.current = {
-        corner,
+        handle,
         nodeId: node.id,
         pointerId: event.pointerId,
         originNode: node,
+        grabOffset: {
+          x: handlePt.x - startDocPt.x,
+          y: handlePt.y - startDocPt.y,
+        },
         changed: false,
         latestNode: node,
       };
-      setActiveResizeCorner(corner);
+      setActiveResizeCorner(handle);
       try {
         event.currentTarget.setPointerCapture(event.pointerId);
       } catch {
         // Ignore synthetic pointer events without active pointer capture
       }
     },
-    [image],
+    [image, toDocPoint],
   );
 
   const handleBoxResizePointerMove = useCallback(
@@ -1032,8 +1075,12 @@ export function AnnotationCanvas({
       event.preventDefault();
       event.stopPropagation();
 
-      const pt = toDocPoint(event.clientX, event.clientY);
-      const nextNode = computeCornerResizedNode(session.originNode, session.corner, pt, {
+      const rawPt = toDocPoint(event.clientX, event.clientY);
+      const adjustedPt: Point = {
+        x: rawPt.x + session.grabOffset.x,
+        y: rawPt.y + session.grabOffset.y,
+      };
+      const nextNode = computeHandleResizedNode(session.originNode, session.handle, adjustedPt, {
         preserveAspect: event.shiftKey,
       });
 
@@ -1051,13 +1098,17 @@ export function AnnotationCanvas({
 
       const overlayRect = toOverlayRect(nextBounds);
       const anchorX =
-        session.corner === "nw" || session.corner === "sw"
+        session.handle === "nw" || session.handle === "sw" || session.handle === "w"
           ? overlayRect.left
-          : overlayRect.left + overlayRect.width;
+          : session.handle === "n" || session.handle === "s"
+            ? overlayRect.left + overlayRect.width / 2
+            : overlayRect.left + overlayRect.width;
       const anchorY =
-        session.corner === "nw" || session.corner === "ne"
+        session.handle === "nw" || session.handle === "ne" || session.handle === "n"
           ? overlayRect.top
-          : overlayRect.top + overlayRect.height;
+          : session.handle === "w" || session.handle === "e"
+            ? overlayRect.top + overlayRect.height / 2
+            : overlayRect.top + overlayRect.height;
       setHandleReadout({
         label: `${Math.round(nextBounds.width)} × ${Math.round(nextBounds.height)}`,
         left: anchorX,
@@ -1414,23 +1465,23 @@ export function AnnotationCanvas({
           {selectedResizableNode
             ? BOX_RESIZE_CORNERS.map((item) => {
                 const cornerLeft =
-                  item.corner === "nw" || item.corner === "sw"
+                  item.handle === "nw" || item.handle === "sw"
                     ? selectedBox.left - 2
                     : selectedBox.left + selectedBox.width + 2;
                 const cornerTop =
-                  item.corner === "nw" || item.corner === "ne"
+                  item.handle === "nw" || item.handle === "ne"
                     ? selectedBox.top - 2
                     : selectedBox.top + selectedBox.height + 2;
-                const isActive = activeResizeCorner === item.corner;
+                const isActive = activeResizeCorner === item.handle;
 
                 return (
                   <button
-                    key={item.corner}
+                    key={item.handle}
                     type="button"
                     aria-label={item.label}
                     title={item.label}
                     onPointerDown={(e) =>
-                      handleBoxResizePointerDown(e, selectedResizableNode, item.corner)
+                      handleBoxResizePointerDown(e, selectedResizableNode, item.handle)
                     }
                     onPointerMove={handleBoxResizePointerMove}
                     onPointerUp={handleBoxResizePointerUp}
@@ -1448,6 +1499,57 @@ export function AnnotationCanvas({
                     <span
                       className={cn(
                         "block size-2.5 rounded-xs border-[1.5px] border-foreground bg-background shadow-xs transition-transform group-hover:scale-125",
+                        isActive && "scale-125 ring-2 ring-ring/40",
+                      )}
+                    />
+                  </button>
+                );
+              })
+            : null}
+          {selectedResizableNode && selectedResizableNode.type !== "freehand"
+            ? BOX_RESIZE_EDGES.map((item) => {
+                if (item.axis === "horizontal" && selectedBox.width < 36) return null;
+                if (item.axis === "vertical" && selectedBox.height < 36) return null;
+                const edgeLeft =
+                  item.handle === "w"
+                    ? selectedBox.left - 2
+                    : item.handle === "e"
+                      ? selectedBox.left + selectedBox.width + 2
+                      : selectedBox.left + selectedBox.width / 2;
+                const edgeTop =
+                  item.handle === "n"
+                    ? selectedBox.top - 2
+                    : item.handle === "s"
+                      ? selectedBox.top + selectedBox.height + 2
+                      : selectedBox.top + selectedBox.height / 2;
+                const isActive = activeResizeCorner === item.handle;
+
+                return (
+                  <button
+                    key={item.handle}
+                    type="button"
+                    aria-label={item.label}
+                    title={item.label}
+                    onPointerDown={(e) =>
+                      handleBoxResizePointerDown(e, selectedResizableNode, item.handle)
+                    }
+                    onPointerMove={handleBoxResizePointerMove}
+                    onPointerUp={handleBoxResizePointerUp}
+                    onPointerCancel={handleBoxResizePointerCancel}
+                    onLostPointerCapture={() => finishBoxResizeSession(true)}
+                    className={cn(
+                      "group absolute z-20 flex size-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full touch-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      item.cursor,
+                    )}
+                    style={{
+                      left: edgeLeft,
+                      top: edgeTop,
+                    }}
+                  >
+                    <span
+                      className={cn(
+                        "block rounded-full border-[1.5px] border-foreground bg-background shadow-xs transition-transform group-hover:scale-125",
+                        item.axis === "horizontal" ? "h-1.5 w-3.5" : "h-3.5 w-1.5",
                         isActive && "scale-125 ring-2 ring-ring/40",
                       )}
                     />

@@ -10,6 +10,8 @@ import type {
 } from "@snap/core";
 
 export type ResizeCorner = "nw" | "ne" | "sw" | "se";
+export type ResizeEdge = "n" | "s" | "e" | "w";
+export type ResizeHandle = ResizeCorner | ResizeEdge;
 
 export type ResizableBoxNode =
   | RectAnnotationNode
@@ -34,12 +36,39 @@ export function computeFreehandVisualPad(node: FreehandAnnotationNode): number {
 }
 
 /**
- * Resizes an axis-aligned rectangle from one of its four corners anchored at the opposite corner,
- * enforcing minimum dimensions and optional Shift aspect-ratio preservation.
+ * Returns the exact anchor coordinates of a corner or edge-midpoint handle on `rect`
+ * so pointerdown can record a grab offset and avoid any jump inside enlarged hit areas.
+ */
+export function computeResizeHandlePoint(rect: Rect, handle: ResizeHandle): Point {
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  switch (handle) {
+    case "nw":
+      return { x: rect.x, y: rect.y };
+    case "ne":
+      return { x: rect.x + rect.width, y: rect.y };
+    case "sw":
+      return { x: rect.x, y: rect.y + rect.height };
+    case "se":
+      return { x: rect.x + rect.width, y: rect.y + rect.height };
+    case "n":
+      return { x: cx, y: rect.y };
+    case "s":
+      return { x: cx, y: rect.y + rect.height };
+    case "w":
+      return { x: rect.x, y: cy };
+    case "e":
+      return { x: rect.x + rect.width, y: cy };
+  }
+}
+
+/**
+ * Resizes an axis-aligned rectangle from any of its 4 corners or 4 edge midpoints anchored at the
+ * opposite corner/edge, enforcing minimum dimensions and optional Shift aspect-ratio preservation.
  */
 export function computeResizedRect(
   origin: Rect,
-  corner: ResizeCorner,
+  handle: ResizeHandle,
   cursor: Point,
   options?: {
     readonly minWidth?: number;
@@ -50,8 +79,56 @@ export function computeResizedRect(
   const minW = Math.max(8, options?.minWidth ?? 12);
   const minH = Math.max(8, options?.minHeight ?? 12);
 
-  const isWest = corner === "nw" || corner === "sw";
-  const isNorth = corner === "nw" || corner === "ne";
+  if (handle === "n" || handle === "s") {
+    const isNorth = handle === "n";
+    const anchorY = isNorth ? origin.y + origin.height : origin.y;
+    const dirY = isNorth ? -1 : 1;
+    let height = Math.max(minH, (cursor.y - anchorY) * dirY);
+    let width = origin.width;
+    let x = origin.x;
+
+    if (options?.preserveAspect && origin.width > 0 && origin.height > 0) {
+      const scale = Math.max(height / origin.height, minW / origin.width);
+      width = origin.width * scale;
+      height = origin.height * scale;
+      x = origin.x + (origin.width - width) / 2;
+    }
+
+    const y = isNorth ? anchorY - height : anchorY;
+    return {
+      x: Math.round(x),
+      y: Math.round(y),
+      width: Math.round(width),
+      height: Math.round(height),
+    };
+  }
+
+  if (handle === "w" || handle === "e") {
+    const isWest = handle === "w";
+    const anchorX = isWest ? origin.x + origin.width : origin.x;
+    const dirX = isWest ? -1 : 1;
+    let width = Math.max(minW, (cursor.x - anchorX) * dirX);
+    let height = origin.height;
+    let y = origin.y;
+
+    if (options?.preserveAspect && origin.width > 0 && origin.height > 0) {
+      const scale = Math.max(width / origin.width, minH / origin.height);
+      width = origin.width * scale;
+      height = origin.height * scale;
+      y = origin.y + (origin.height - height) / 2;
+    }
+
+    const x = isWest ? anchorX - width : anchorX;
+    return {
+      x: Math.round(x),
+      y: Math.round(y),
+      width: Math.round(width),
+      height: Math.round(height),
+    };
+  }
+
+  const isWest = handle === "nw" || handle === "sw";
+  const isNorth = handle === "nw" || handle === "ne";
   const anchorX = isWest ? origin.x + origin.width : origin.x;
   const anchorY = isNorth ? origin.y + origin.height : origin.y;
   const dirX = isWest ? -1 : 1;
@@ -84,16 +161,16 @@ export function computeResizedRect(
 
 /**
  * Resizes a box-based shape (`rect`, `ellipse`, `redact`, `spotlight`) or scales a `freehand`
- * (pen / highlighter) stroke from any of its 4 bounding corners while preserving all style tokens.
+ * (pen / highlighter) stroke from any corner or edge handle while preserving all style tokens.
  */
-export function computeCornerResizedNode<T extends ResizableBoxNode>(
+export function computeHandleResizedNode<T extends ResizableBoxNode>(
   originNode: T,
-  corner: ResizeCorner,
+  handle: ResizeHandle,
   cursor: Point,
   options?: { readonly preserveAspect?: boolean },
 ): T {
   if (originNode.type !== "freehand") {
-    const nextRect = computeResizedRect(originNode.rect, corner, cursor, {
+    const nextRect = computeResizedRect(originNode.rect, handle, cursor, {
       minWidth: 12,
       minHeight: 12,
       preserveAspect: options?.preserveAspect,
@@ -129,7 +206,7 @@ export function computeCornerResizedNode<T extends ResizableBoxNode>(
     height: Math.max(12, rawH + pad * 2),
   };
 
-  const nextVisual = computeResizedRect(originVisual, corner, cursor, {
+  const nextVisual = computeResizedRect(originVisual, handle, cursor, {
     minWidth: Math.max(16, pad * 2 + 4),
     minHeight: Math.max(16, pad * 2 + 4),
     preserveAspect: options?.preserveAspect,
@@ -159,4 +236,13 @@ export function computeCornerResizedNode<T extends ResizableBoxNode>(
     ...originNode,
     points: nextPoints,
   };
+}
+
+export function computeCornerResizedNode<T extends ResizableBoxNode>(
+  originNode: T,
+  corner: ResizeCorner,
+  cursor: Point,
+  options?: { readonly preserveAspect?: boolean },
+): T {
+  return computeHandleResizedNode(originNode, corner, cursor, options);
 }
