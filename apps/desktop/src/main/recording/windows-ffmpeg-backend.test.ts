@@ -3910,6 +3910,230 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         { code: 1, signal: null },
         "Real exit code 1 MUST be recorded before emitting error so synchronous handle.kill() cannot overwrite it with SIGKILL",
       );
+
+      // 23) Round-12 P1-7: Unconfirmed stdout drain timeout after `exit` MUST fail closed
+      // (preserve win-parts/ and never emit `stopped` with exit code 0)
+      const drainTimeoutDir = join(workDir, "r12-p1-7-drain-timeout");
+      await mkdir(drainTimeoutDir, { recursive: true });
+      const drainTimeoutPartsDir = join(drainTimeoutDir, WINDOWS_RECORDING_PARTS_DIR);
+      const drainTimeoutBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        gracefulStopTimeoutMs: 120,
+        searchOptions: { isExecutable: () => true },
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          const rawChild = mock.child as ChildProcess & {
+            exitCode: number | null;
+            signalCode: NodeJS.Signals | null;
+          };
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=60\nout_time_us=2000000\nprogress=continue\n");
+          });
+          mock.child.stdin?.on("data", (chunk: Buffer) => {
+            if (chunk.toString("utf8").includes("q")) {
+              // Emit `exit` while stdout stays open beyond drainWaitMs (250ms) and only arrives at 350ms
+              setTimeout(() => {
+                rawChild.exitCode = 0;
+                rawChild.emit("exit", 0, null);
+                setTimeout(() => {
+                  mock.emitProgress("out_time_us=2533000\nprogress=end\n");
+                  mock.emitClose(0);
+                }, 350);
+              }, 5);
+            }
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+        execCommand: async (binary) => {
+          if (binary.includes("ffprobe")) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                format: { duration: "2.000", size: "65536" },
+                streams: [
+                  {
+                    codec_type: "video",
+                    codec_name: "h264",
+                    width: 320,
+                    height: 240,
+                    avg_frame_rate: "30/1",
+                    nb_frames: "60",
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      const drainTimeoutHandle = await drainTimeoutBackend.startRecording({
+        sessionId: "r12-p1-7-drain-timeout",
+        outputPath: join(drainTimeoutDir, "raw.mp4"),
+        posterPath: join(drainTimeoutDir, "poster.jpg"),
+        telemetryPath: join(drainTimeoutDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      await writeFile(join(drainTimeoutPartsDir, "part-0001.mp4"), Buffer.from("truncated-seg"));
+      const drainTimeoutEvents: RecordHelperEvent[] = [];
+      drainTimeoutHandle.onEvent((ev) => drainTimeoutEvents.push(ev));
+      await drainTimeoutHandle.sendCommand({ type: "stop" }).catch(() => undefined);
+      const drainTimeoutExit = await drainTimeoutHandle.waitForExit();
+      assert.equal(
+        drainTimeoutEvents.some((e) => e.type === "stopped"),
+        false,
+        "Drain timeout before stdout end MUST NOT emit clean stopped",
+      );
+      assert.equal(drainTimeoutExit.code, 1, "Drain timeout MUST exit non-zero");
+      assert.equal(
+        existsSync(drainTimeoutPartsDir),
+        true,
+        "Drain timeout MUST preserve win-parts/ for recovery",
+      );
+
+      // 24) Round-12 P2-3: Unwritable stdin triggering SIGINT fallback MUST fail closed
+      // (preserve win-parts/ and never emit `stopped` with exit code 0)
+      const sigintDir = join(workDir, "r12-p2-3-stdin-sigint");
+      await mkdir(sigintDir, { recursive: true });
+      const sigintPartsDir = join(sigintDir, WINDOWS_RECORDING_PARTS_DIR);
+      let sigintChildRef: ReturnType<typeof createMockChild> | null = null;
+      const sigintBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        gracefulStopTimeoutMs: 200,
+        searchOptions: { isExecutable: () => true },
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          sigintChildRef = mock;
+          const rawChild = mock.child as ChildProcess & {
+            kill: (signal?: NodeJS.Signals | number) => boolean;
+          };
+          rawChild.kill = (signal?: NodeJS.Signals | number) => {
+            if (signal === "SIGINT") {
+              // Simulate FFmpeg catching SIGINT and exiting code 0 after abrupt interrupt
+              queueMicrotask(() => mock.emitClose(0));
+              return true;
+            }
+            return true;
+          };
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=30\nout_time_us=1000000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const sigintHandle = await sigintBackend.startRecording({
+        sessionId: "r12-p2-3-sigint",
+        outputPath: join(sigintDir, "raw.mp4"),
+        posterPath: join(sigintDir, "poster.jpg"),
+        telemetryPath: join(sigintDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      await writeFile(join(sigintPartsDir, "part-0001.mp4"), Buffer.from("seg-bytes"));
+      // Close stdin so stopActiveSegment falls back to SIGINT
+      sigintChildRef!.child.stdin?.end();
+      const sigintEvents: RecordHelperEvent[] = [];
+      sigintHandle.onEvent((ev) => sigintEvents.push(ev));
+      await sigintHandle.sendCommand({ type: "stop" }).catch(() => undefined);
+      const sigintExit = await sigintHandle.waitForExit();
+      assert.equal(
+        sigintEvents.some((e) => e.type === "stopped"),
+        false,
+        "SIGINT fallback when stdin is closed MUST NOT emit clean stopped",
+      );
+      assert.equal(sigintExit.code, 1);
+      assert.equal(
+        existsSync(sigintPartsDir),
+        true,
+        "SIGINT fallback MUST preserve win-parts/ instead of deleting raw segments",
+      );
+
+      // 25) Round-12 P2-4: Late `close` after startup timeout + kill failure MUST NOT delete
+      // a non-empty playable segment written before the child exited.
+      const r12LateCloseDir = join(workDir, "r12-p2-4-late-close");
+      await mkdir(r12LateCloseDir, { recursive: true });
+      const r12LateClosePartsDir = join(r12LateCloseDir, WINDOWS_RECORDING_PARTS_DIR);
+      let r12LateCloseMock: ReturnType<typeof createMockChild> | null = null;
+      const r12LateCloseBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        startupTimeoutMs: 40,
+        gracefulStopTimeoutMs: 60,
+        searchOptions: { isExecutable: () => true },
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          r12LateCloseMock = mock;
+          const rawChild = mock.child as ChildProcess & {
+            kill: (signal?: NodeJS.Signals | number) => boolean;
+          };
+          rawChild.kill = () => false; // Refuse kill on startup timeout
+          queueMicrotask(() => {
+            mock.emitSpawn();
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      await assert.rejects(
+        r12LateCloseBackend.startRecording({
+          sessionId: "r12-p2-4-late-close",
+          outputPath: join(r12LateCloseDir, "raw.mp4"),
+          posterPath: join(r12LateCloseDir, "poster.jpg"),
+          telemetryPath: join(r12LateCloseDir, "telemetry.jsonl"),
+          target: {
+            kind: "region",
+            displayId: 1,
+            localRect: { x: 0, y: 0, width: 320, height: 240 },
+            scaleFactor: 1,
+          },
+          excludeWindowIds: [],
+          fps: 30,
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+          maxWidth: 1920,
+          maxHeight: 1080,
+        }),
+        /启动超时/,
+      );
+      const latePartPath = join(r12LateClosePartsDir, "part-0001.mp4");
+      await writeFile(latePartPath, Buffer.from("playable-2s-segment-bytes"));
+      r12LateCloseMock!.emitClose(0);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(
+        existsSync(latePartPath),
+        true,
+        "Late close after startup timeout + kill failure MUST preserve non-empty segment",
+      );
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

@@ -419,6 +419,15 @@ export interface RecordingToastPayload {
   readonly detail?: string;
   readonly durationMs?: number;
   readonly action?: RecordingToastAction;
+  /** Optional recording session binding for time-sensitive destructive actions (e.g. discard-confirm) */
+  readonly sessionId?: string;
+  /** Optional absolute expiration epoch ms; expired toasts are pruned before display */
+  readonly expiresAtMs?: number;
+}
+
+export interface RecordingDiscardConfirmContext {
+  readonly sessionId?: string;
+  readonly expiresAtMs?: number;
 }
 
 export interface VideoExportRequest {
@@ -582,10 +591,14 @@ export interface DesktopApi {
     retakeLast(
       itemId?: string,
     ): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }>;
-    discard(force?: boolean): Promise<{
+    discard(
+      force?: boolean,
+      confirmContext?: RecordingDiscardConfirmContext,
+    ): Promise<{
       ok: boolean;
       needsConfirm?: boolean;
       confirmExpiresAtMs?: number;
+      error?: string;
     }>;
     toggleMicMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
     toggleSysAudioMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;

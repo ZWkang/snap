@@ -7,6 +7,16 @@ import {
   type RecordingStateSnapshot,
   type RecordingToastPayload,
 } from "../../shared/ipc";
+import {
+  DEFAULT_HUD_TOAST_DURATION_MS,
+  MAX_HUD_TOAST_QUEUE,
+  advanceHudToastQueue,
+  computeHudToastQueueRemainingMs,
+  dismissHudToast,
+  enqueueHudToast,
+  pruneExpiredHudToasts,
+  type HudToastEntry,
+} from "../../shared/hud-toast-queue";
 import { clampHudRectToNearestDisplay } from "../studio-window-helpers";
 import { getWindowCgWindowId } from "./window-id";
 
@@ -100,11 +110,8 @@ function needsPersistentBanner(snapshot: RecordingStateSnapshot | null, nowMs: n
   return snapshot.discardConfirmExpiresAtMs !== null && snapshot.discardConfirmExpiresAtMs > nowMs;
 }
 
-const MAX_PENDING_TOASTS = 8;
-const MAX_TOAST_QUEUE_HORIZON_MS = 30_000;
-
 function clampToastDurationMs(durationMs: number | undefined): number {
-  return Math.max(1_000, Math.min(10_000, Math.round(durationMs ?? 3_200)));
+  return Math.max(1_000, Math.min(10_000, Math.round(durationMs ?? DEFAULT_HUD_TOAST_DURATION_MS)));
 }
 
 export class RecordingHudWindow {
@@ -135,16 +142,14 @@ export class RecordingHudWindow {
   } | null = null;
   private activeToastTimer: ReturnType<typeof setTimeout> | null = null;
   private toastDeadlineMs = 0;
-  private readonly liveToastIds = new Set<string>();
+  private activeToasts: readonly HudToastEntry[] = [];
+  private activeToastHeadStartedAtMs = 0;
+  private toastSeq = 0;
   private discardBannerTimer: ReturnType<typeof setTimeout> | null = null;
   private hasActiveToast = false;
   private hasPersistentBanner = false;
   private pendingState: RecordingStateSnapshot | null = null;
-  private readonly pendingToasts: Array<{
-    readonly toast: RecordingToastPayload;
-    readonly durationMs: number;
-    readonly expiresAtMs: number;
-  }> = [];
+  private pendingToasts: readonly HudToastEntry[] = [];
 
   showForArranging(snapshot: RecordingStateSnapshot, displayWorkArea: Rect): void {
     this.mode = "arranging";
@@ -339,6 +344,49 @@ export class RecordingHudWindow {
   pushState(snapshot: RecordingStateSnapshot): void {
     this.pendingState = snapshot;
     this.syncPersistentBanner(snapshot);
+    const now = Date.now();
+    const pruneQueue = (queue: readonly HudToastEntry[]): readonly HudToastEntry[] => {
+      const pruned = pruneExpiredHudToasts(queue, now, snapshot.sessionId);
+      return snapshot.discardConfirmExpiresAtMs === null
+        ? dismissHudToast(pruned, "discard-confirm", now)
+        : pruned;
+    };
+    this.pendingToasts = pruneQueue(this.pendingToasts);
+    if (this.activeToasts.length > 0) {
+      const advanced = advanceHudToastQueue(
+        this.activeToasts,
+        this.activeToastHeadStartedAtMs,
+        now,
+      );
+      const prevHeadSeq = advanced.queue[0]?.seq;
+      const prunedActive = pruneQueue(advanced.queue);
+      this.activeToasts = prunedActive;
+      this.activeToastHeadStartedAtMs =
+        prunedActive.length === 0
+          ? 0
+          : prunedActive[0]?.seq === prevHeadSeq
+            ? advanced.headStartedAtMs
+            : now;
+      if (this.activeToastTimer !== null) {
+        const remainingMs = computeHudToastQueueRemainingMs(
+          this.activeToasts,
+          this.activeToastHeadStartedAtMs,
+          now,
+        );
+        if (remainingMs <= 0) {
+          if (this.mode === "toast-only") {
+            this.forceHide();
+          } else {
+            this.clearToastExpansion();
+            if (this.mode !== "hidden") {
+              this.applyFixedBounds(this.baseBounds, false);
+            }
+          }
+        } else {
+          this.scheduleToastWindowTimer(now + remainingMs + 300, this.mode === "toast-only");
+        }
+      }
+    }
     if (this.loaded && this.window && !this.window.isDestroyed()) {
       this.window.webContents.send(IPC_CHANNELS.recordingStateChanged, snapshot);
     }
@@ -352,54 +400,61 @@ export class RecordingHudWindow {
 
   pushToast(toast: RecordingToastPayload): void {
     const now = Date.now();
+    if (toast.expiresAtMs !== undefined && now > toast.expiresAtMs) {
+      return;
+    }
     const toastDurationMs = clampToastDurationMs(toast.durationMs);
-    const hasToastId = typeof toast.id === "string" && toast.id.length > 0;
-    let nextDeadlineMs: number;
+    const normalizedToast: RecordingToastPayload = {
+      ...toast,
+      durationMs: toastDurationMs,
+    };
+    let remainingMs = 0;
 
     if (this.rendererSubscribed && this.window && !this.window.isDestroyed()) {
-      this.pendingToasts.length = 0;
-      if (hasToastId && this.liveToastIds.has(toast.id)) {
-        nextDeadlineMs = Math.max(this.toastDeadlineMs, now + toastDurationMs + 300);
-      } else {
-        if (hasToastId) {
-          this.liveToastIds.add(toast.id);
-        }
-        const queueTailMs = Math.max(now, this.toastDeadlineMs);
-        nextDeadlineMs = Math.min(
-          now + MAX_TOAST_QUEUE_HORIZON_MS,
-          queueTailMs + toastDurationMs + 300,
-        );
-      }
-      this.window.webContents.send(IPC_CHANNELS.recordingToast, toast);
+      this.pendingToasts = [];
+      const advanced = advanceHudToastQueue(
+        this.activeToasts,
+        this.activeToastHeadStartedAtMs,
+        now,
+      );
+      const prevHead = advanced.queue[0] ?? null;
+      const nextQueue = enqueueHudToast(
+        advanced.queue,
+        normalizedToast,
+        ++this.toastSeq,
+        toastDurationMs,
+        MAX_HUD_TOAST_QUEUE,
+        now,
+      );
+      this.activeToasts = nextQueue;
+      this.activeToastHeadStartedAtMs =
+        nextQueue.length === 0
+          ? 0
+          : prevHead && nextQueue[0]?.seq === prevHead.seq
+            ? advanced.headStartedAtMs
+            : now;
+      this.window.webContents.send(IPC_CHANNELS.recordingToast, normalizedToast);
+      remainingMs = computeHudToastQueueRemainingMs(
+        this.activeToasts,
+        this.activeToastHeadStartedAtMs,
+        now,
+      );
     } else {
-      for (let i = this.pendingToasts.length - 1; i >= 0; i -= 1) {
-        const entry = this.pendingToasts[i];
-        if (!entry || now > entry.expiresAtMs || (hasToastId && entry.toast.id === toast.id)) {
-          this.pendingToasts.splice(i, 1);
-        }
-      }
-      const existingPendingDurationMs = this.pendingToasts.reduce(
-        (sum, entry) => sum + entry.durationMs,
-        0,
+      this.pendingToasts = enqueueHudToast(
+        this.pendingToasts,
+        normalizedToast,
+        ++this.toastSeq,
+        toastDurationMs,
+        MAX_HUD_TOAST_QUEUE,
+        now,
       );
-      const totalPendingDurationMs = Math.min(
-        MAX_TOAST_QUEUE_HORIZON_MS,
-        existingPendingDurationMs + toastDurationMs,
-      );
-      this.pendingToasts.push({
-        toast,
-        durationMs: toastDurationMs,
-        expiresAtMs: now + totalPendingDurationMs + 300,
-      });
-      if (this.pendingToasts.length > MAX_PENDING_TOASTS) {
-        this.pendingToasts.splice(0, this.pendingToasts.length - MAX_PENDING_TOASTS);
-      }
-      const boundedTotalMs = Math.min(
-        MAX_TOAST_QUEUE_HORIZON_MS,
-        this.pendingToasts.reduce((sum, entry) => sum + entry.durationMs, 0),
-      );
-      nextDeadlineMs = Math.max(this.toastDeadlineMs, now + boundedTotalMs + 300);
+      remainingMs = computeHudToastQueueRemainingMs(this.pendingToasts, now, now);
     }
+
+    if (remainingMs <= 0) {
+      return;
+    }
+    const nextDeadlineMs = now + remainingMs + 300;
 
     if (this.mode === "hidden" || this.mode === "toast-only") {
       const workAreas = getAllDisplayWorkAreas();
@@ -425,23 +480,46 @@ export class RecordingHudWindow {
     if (!this.window || this.window.isDestroyed()) return;
     if (sender && sender !== this.window.webContents) return;
     this.rendererSubscribed = true;
-    const queued = this.pendingToasts.splice(0, this.pendingToasts.length);
     const now = Date.now();
-    let replayedDurationMs = 0;
-    for (const entry of queued) {
-      if (now <= entry.expiresAtMs) {
-        replayedDurationMs += entry.durationMs;
-        if (typeof entry.toast.id === "string" && entry.toast.id.length > 0) {
-          this.liveToastIds.add(entry.toast.id);
-        }
-        this.window.webContents.send(IPC_CHANNELS.recordingToast, entry.toast);
-      }
+    let queued = pruneExpiredHudToasts(this.pendingToasts, now, this.pendingState?.sessionId);
+    if (this.pendingState?.discardConfirmExpiresAtMs === null) {
+      queued = dismissHudToast(queued, "discard-confirm", now);
     }
-    if (replayedDurationMs > 0 && this.mode !== "hidden") {
-      const nextDeadlineMs = Math.max(
-        this.toastDeadlineMs,
-        now + Math.min(MAX_TOAST_QUEUE_HORIZON_MS, replayedDurationMs + 300),
+    this.pendingToasts = [];
+    let replayedQueue: readonly HudToastEntry[] = [];
+    for (const entry of queued) {
+      if (entry.expiresAtMs !== undefined && now > entry.expiresAtMs) {
+        continue;
+      }
+      const payload: RecordingToastPayload = {
+        id: entry.id,
+        tone: entry.tone,
+        title: entry.title,
+        ...(entry.detail !== undefined ? { detail: entry.detail } : {}),
+        durationMs: entry.durationMs,
+        ...(entry.action !== undefined ? { action: entry.action } : {}),
+        ...(entry.sessionId !== undefined ? { sessionId: entry.sessionId } : {}),
+        ...(entry.expiresAtMs !== undefined ? { expiresAtMs: entry.expiresAtMs } : {}),
+      };
+      replayedQueue = enqueueHudToast(
+        replayedQueue,
+        payload,
+        ++this.toastSeq,
+        entry.durationMs,
+        MAX_HUD_TOAST_QUEUE,
+        now,
       );
+      this.window.webContents.send(IPC_CHANNELS.recordingToast, payload);
+    }
+    this.activeToasts = replayedQueue;
+    this.activeToastHeadStartedAtMs = replayedQueue.length > 0 ? now : 0;
+    const remainingMs = computeHudToastQueueRemainingMs(
+      this.activeToasts,
+      this.activeToastHeadStartedAtMs,
+      now,
+    );
+    if (remainingMs > 0 && this.mode !== "hidden") {
+      const nextDeadlineMs = now + remainingMs + 300;
       if (this.mode === "toast-only") {
         this.scheduleToastWindowTimer(nextDeadlineMs, true);
       } else {
@@ -464,7 +542,7 @@ export class RecordingHudWindow {
     this.userDragged = false;
     this.dragAnchor = null;
     this.clearToastExpansion();
-    this.pendingToasts.length = 0;
+    this.pendingToasts = [];
     if (this.window && !this.window.isDestroyed()) {
       this.window.hide();
     }
@@ -483,13 +561,17 @@ export class RecordingHudWindow {
     );
   }
 
+  getToastDeadlineMs(): number {
+    return this.toastDeadlineMs;
+  }
+
   destroy(): void {
     this.mode = "hidden";
     this.userDragged = false;
     this.dragAnchor = null;
     this.clearToastExpansion();
     this.pendingState = null;
-    this.pendingToasts.length = 0;
+    this.pendingToasts = [];
     this.loaded = false;
     this.rendererSubscribed = false;
     if (this.window && !this.window.isDestroyed()) {
@@ -576,17 +658,17 @@ export class RecordingHudWindow {
   }
 
   private scheduleToastWindowTimer(nextDeadlineMs: number, isToastOnly: boolean): void {
-    const deadlineMs = Math.max(this.toastDeadlineMs, nextDeadlineMs);
-    this.toastDeadlineMs = deadlineMs;
+    this.toastDeadlineMs = nextDeadlineMs;
     if (this.activeToastTimer !== null) {
       clearTimeout(this.activeToastTimer);
       this.activeToastTimer = null;
     }
-    const delayMs = Math.max(50, deadlineMs - Date.now());
+    const delayMs = Math.max(50, nextDeadlineMs - Date.now());
     this.activeToastTimer = setTimeout(() => {
       this.activeToastTimer = null;
       this.toastDeadlineMs = 0;
-      this.liveToastIds.clear();
+      this.activeToasts = [];
+      this.activeToastHeadStartedAtMs = 0;
       if (isToastOnly) {
         if (this.mode === "toast-only") {
           this.forceHide();
@@ -616,7 +698,8 @@ export class RecordingHudWindow {
       this.discardBannerTimer = null;
     }
     this.toastDeadlineMs = 0;
-    this.liveToastIds.clear();
+    this.activeToasts = [];
+    this.activeToastHeadStartedAtMs = 0;
     this.hasActiveToast = false;
     this.hasPersistentBanner = false;
   }
@@ -763,7 +846,8 @@ export class RecordingHudWindow {
         this.window = null;
         this.loaded = false;
         this.rendererSubscribed = false;
-        this.pendingToasts.length = 0;
+        this.pendingToasts = [];
+        this.clearToastExpansion();
         this.mode = "hidden";
       }
       if (!win.isDestroyed()) {
@@ -776,7 +860,8 @@ export class RecordingHudWindow {
         this.window = null;
         this.loaded = false;
         this.rendererSubscribed = false;
-        this.pendingToasts.length = 0;
+        this.pendingToasts = [];
+        this.clearToastExpansion();
         this.mode = "hidden";
       }
     });

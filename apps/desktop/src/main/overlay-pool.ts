@@ -215,7 +215,7 @@ export class OverlayPool {
     // Keep savedStillState intact so revertToStill() can restore frozen frames losslessly
     try {
       await this.prepareAndShowInternal(motionPayloads, request.displayId, false);
-      return true;
+      return this.activeSessionId === request.sessionId && this.activeIntent === "motion";
     } catch {
       return false;
     }

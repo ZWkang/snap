@@ -46,6 +46,8 @@ const FORCE_KILL_DELAY_MS = 1_500;
 
 export interface MacOsSckRecordingBackendOptions {
   readonly helperPath?: string | null;
+  readonly spawnProcess?: typeof spawn;
+  readonly forceKillDelayMs?: number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -339,25 +341,59 @@ export function parseTranscodeHelperEvent(
   }
 }
 
-function killChildWithEscalation(child: ChildProcess): void {
-  if (child.killed || child.exitCode !== null || child.signalCode !== null) {
+const sigtermSentChildren = new WeakSet<ChildProcess>();
+const pendingEscalationTimers = new WeakMap<ChildProcess, ReturnType<typeof setTimeout>>();
+
+function hasChildExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+function clearPendingEscalationTimer(child: ChildProcess): void {
+  const existing = pendingEscalationTimers.get(child);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    pendingEscalationTimers.delete(child);
+  }
+}
+
+function killChildWithEscalation(
+  child: ChildProcess,
+  options?: { readonly immediateSigkill?: boolean; readonly delayMs?: number },
+): void {
+  if (hasChildExited(child)) {
+    clearPendingEscalationTimer(child);
     return;
   }
+  const escalateImmediately = Boolean(options?.immediateSigkill) || sigtermSentChildren.has(child);
+  if (escalateImmediately) {
+    clearPendingEscalationTimer(child);
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Process already exited before SIGKILL escalation
+    }
+    return;
+  }
+  sigtermSentChildren.add(child);
   try {
     child.kill("SIGTERM");
   } catch {
     return;
   }
+  const delayMs = Math.max(20, options?.delayMs ?? FORCE_KILL_DELAY_MS);
+  clearPendingEscalationTimer(child);
   const timer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) {
+    pendingEscalationTimers.delete(child);
+    if (!hasChildExited(child)) {
       try {
         child.kill("SIGKILL");
       } catch {
         // Process already exited before SIGKILL escalation
       }
     }
-  }, FORCE_KILL_DELAY_MS);
+  }, delayMs);
   timer.unref();
+  pendingEscalationTimers.set(child, timer);
 }
 
 function formatChildError(error: unknown, fallback: string): string {
@@ -375,9 +411,65 @@ function formatChildError(error: unknown, fallback: string): string {
 
 export class MacOsSckRecordingBackend implements RecordingBackend {
   private readonly explicitHelperPath: string | null;
+  private readonly spawnProcess: typeof spawn;
+  private readonly forceKillDelayMs: number;
+  private readonly lingeringChildren = new Set<ChildProcess>();
 
   constructor(options: MacOsSckRecordingBackendOptions = {}) {
     this.explicitHelperPath = options.helperPath ?? null;
+    this.spawnProcess = options.spawnProcess ?? spawn;
+    this.forceKillDelayMs = Math.max(20, options.forceKillDelayMs ?? FORCE_KILL_DELAY_MS);
+  }
+
+  async reapLingeringProcesses(timeoutMs = 200): Promise<boolean> {
+    const prune = (): void => {
+      for (const child of Array.from(this.lingeringChildren)) {
+        if (hasChildExited(child)) {
+          clearPendingEscalationTimer(child);
+          this.lingeringChildren.delete(child);
+        }
+      }
+    };
+    prune();
+    if (this.lingeringChildren.size === 0) {
+      return true;
+    }
+    for (const child of Array.from(this.lingeringChildren)) {
+      killChildWithEscalation(child, { immediateSigkill: true });
+    }
+    prune();
+    if (this.lingeringChildren.size === 0 || timeoutMs <= 0) {
+      return this.lingeringChildren.size === 0;
+    }
+    await new Promise<void>((resolveWait) => {
+      let done = false;
+      const watched = Array.from(this.lingeringChildren);
+      const cleanup = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        for (const child of watched) {
+          child.removeListener("exit", onExitOrClose);
+          child.removeListener("close", onExitOrClose);
+        }
+        resolveWait();
+      };
+      const onExitOrClose = (): void => {
+        prune();
+        if (this.lingeringChildren.size === 0) {
+          cleanup();
+        }
+      };
+      const timer = setTimeout(cleanup, timeoutMs);
+      timer.unref();
+      for (const child of watched) {
+        child.once("exit", onExitOrClose);
+        child.once("close", onExitOrClose);
+      }
+      onExitOrClose();
+    });
+    prune();
+    return this.lingeringChildren.size === 0;
   }
 
   resolveBinaryPath(): string | null {
@@ -476,7 +568,7 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
 
     const spawnRecordingChild = () => {
       try {
-        return spawn(binaryPath, ["record", "--config-file", configPath], {
+        return this.spawnProcess(binaryPath, ["record", "--config-file", configPath], {
           stdio: ["pipe", "pipe", "pipe"],
         });
       } catch (error) {
@@ -485,6 +577,10 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       }
     };
     const child = spawnRecordingChild();
+    child.once("exit", () => {
+      clearPendingEscalationTimer(child);
+      this.lingeringChildren.delete(child);
+    });
 
     const listeners = new Set<(event: RecordHelperEvent) => void>();
     const bufferedEvents: RecordHelperEvent[] = [];
@@ -551,6 +647,8 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       const finalizeExit = (code: number | null, signal: NodeJS.Signals | null): void => {
         if (exited) return;
         exited = true;
+        clearPendingEscalationTimer(child);
+        this.lingeringChildren.delete(child);
         stdoutReader.close();
         void rm(configPath, { force: true }).catch(() => undefined);
         if (!sawTerminalEvent) {
@@ -616,8 +714,14 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       }> {
         return exitPromise;
       },
-      kill(): void {
-        killChildWithEscalation(child);
+      kill: (): void => {
+        if (!exited && !hasChildExited(child)) {
+          this.lingeringChildren.add(child);
+        }
+        killChildWithEscalation(child, { delayMs: this.forceKillDelayMs });
+        if (hasChildExited(child)) {
+          this.lingeringChildren.delete(child);
+        }
       },
     };
   }

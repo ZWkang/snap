@@ -38,8 +38,10 @@ import { formatDurationClock } from "../lib/format-media";
 import { IS_MAC, formatKey } from "../lib/platform";
 import {
   DEFAULT_HUD_TOAST_DURATION_MS,
+  computeHudToastDisplayMs,
   dismissHudToast,
   enqueueHudToast,
+  pruneExpiredHudToasts,
   type HudToastEntry,
 } from "./toast-queue";
 
@@ -81,7 +83,7 @@ export function RecordingHudApp() {
   const discardExpiresAtRef = useRef<number | null>(null);
 
   const dismissToast = useCallback((id: string) => {
-    setToastQueue((prev) => dismissHudToast(prev, id));
+    setToastQueue((prev) => dismissHudToast(prev, id, Date.now()));
     if (id === "discard-confirm") {
       setLocalDiscardConfirmUntilMs(null);
       setDismissedDiscardUntilMs(discardExpiresAtRef.current ?? Date.now());
@@ -92,7 +94,9 @@ export function RecordingHudApp() {
     // Fixed 84px HUD toast expansion displays 1 notification at a time without clipping (AP-09),
     // while preserving consecutive cold-start / burst notifications in a FIFO queue.
     const seq = ++toastSeqRef.current;
-    setToastQueue((prev) => enqueueHudToast(prev, payload, seq, DEFAULT_HUD_TOAST_DURATION_MS));
+    setToastQueue((prev) =>
+      enqueueHudToast(prev, payload, seq, DEFAULT_HUD_TOAST_DURATION_MS, undefined, Date.now()),
+    );
   }, []);
 
   const activeToast = toastQueue[0] ?? null;
@@ -100,22 +104,45 @@ export function RecordingHudApp() {
   useEffect(() => {
     if (!activeToast || activeToast.durationMs <= 0) return;
     const activeId = activeToast.id;
+    const remainingMs = computeHudToastDisplayMs(activeToast, Date.now());
+    if (remainingMs <= 0) {
+      dismissToast(activeId);
+      return;
+    }
     const timerId = window.setTimeout(() => {
       dismissToast(activeId);
-    }, activeToast.durationMs);
+    }, remainingMs);
     return () => {
       window.clearTimeout(timerId);
     };
-  }, [activeToast?.id, activeToast?.seq, activeToast?.durationMs, dismissToast]);
+  }, [
+    activeToast?.id,
+    activeToast?.seq,
+    activeToast?.durationMs,
+    activeToast?.expiresAtMs,
+    dismissToast,
+  ]);
 
   useEffect(() => {
     const desktop = window.desktop;
     if (!desktop) return;
 
     let cancelled = false;
+    const syncToastsWithSnapshot = (next: RecordingStateSnapshot): void => {
+      const now = Date.now();
+      setToastQueue((prev) => {
+        const pruned = pruneExpiredHudToasts(prev, now, next.sessionId);
+        if (next.discardConfirmExpiresAtMs === null) {
+          return dismissHudToast(pruned, "discard-confirm", now);
+        }
+        return pruned;
+      });
+    };
+
     const unsubState = desktop.recording.onStateChanged((next) => {
       setSnapshot(next);
       setClockAnchor({ elapsedMs: next.elapsedMs, atMs: Date.now() });
+      syncToastsWithSnapshot(next);
       if (next.phase !== "recording" && next.phase !== "paused") {
         setOverflowOpen(false);
         setLocalDiscardConfirmUntilMs(null);
@@ -146,6 +173,7 @@ export function RecordingHudApp() {
         if (cancelled) return;
         setSnapshot(initial);
         setClockAnchor({ elapsedMs: initial.elapsedMs, atMs: Date.now() });
+        syncToastsWithSnapshot(initial);
       })
       .catch(() => {
         // Ignore if recording service is not initialized yet
@@ -245,11 +273,20 @@ export function RecordingHudApp() {
   const handleDiscardClick = useCallback(async () => {
     const desktop = window.desktop;
     if (!desktop) return;
+    const now = Date.now();
     const confirmActive =
       discardExpiresAt !== null &&
       discardExpiresAt !== dismissedDiscardUntilMs &&
-      Date.now() <= discardExpiresAt;
-    const result = await desktop.recording.discard(confirmActive);
+      now <= discardExpiresAt;
+    const result = await desktop.recording.discard(
+      false,
+      confirmActive
+        ? {
+            ...(snapshot?.sessionId ? { sessionId: snapshot.sessionId } : {}),
+            expiresAtMs: discardExpiresAt,
+          }
+        : undefined,
+    );
     if (result.needsConfirm) {
       const expiresAt = result.confirmExpiresAtMs ?? Date.now() + 3000;
       setDismissedDiscardUntilMs(null);
@@ -259,7 +296,7 @@ export function RecordingHudApp() {
       setLocalDiscardConfirmUntilMs(null);
       setDismissedDiscardUntilMs(null);
     }
-  }, [discardExpiresAt, dismissedDiscardUntilMs]);
+  }, [discardExpiresAt, dismissedDiscardUntilMs, snapshot?.sessionId]);
 
   const handleToastAction = useCallback(
     (toastItem: HudToastEntry, action: RecordingToastAction) => {
@@ -270,12 +307,23 @@ export function RecordingHudApp() {
         case "resume":
           void desktop.recording.resume();
           break;
-        case "confirm-discard":
+        case "confirm-discard": {
           setOverflowOpen(false);
           setLocalDiscardConfirmUntilMs(null);
           setDismissedDiscardUntilMs(null);
-          void desktop.recording.discard(true);
+          const now = Date.now();
+          if (toastItem.expiresAtMs !== undefined && now > toastItem.expiresAtMs) {
+            break;
+          }
+          if (toastItem.sessionId !== undefined && snapshot?.sessionId !== toastItem.sessionId) {
+            break;
+          }
+          void desktop.recording.discard(false, {
+            ...(toastItem.sessionId ? { sessionId: toastItem.sessionId } : {}),
+            ...(toastItem.expiresAtMs !== undefined ? { expiresAtMs: toastItem.expiresAtMs } : {}),
+          });
           break;
+        }
         case "open-settings":
           void desktop.capture.openPermissionSettings();
           break;
@@ -286,7 +334,7 @@ export function RecordingHudApp() {
           break;
       }
     },
-    [dismissToast],
+    [dismissToast, snapshot?.sessionId],
   );
 
   if (!snapshot && activeToast === null) {

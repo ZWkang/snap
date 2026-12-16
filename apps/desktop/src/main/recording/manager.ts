@@ -10,6 +10,7 @@ import {
   hasVideoEdits,
   isDiscardConfirmationActive,
   isVideoAsset,
+  migrateVideoDocumentToV2,
   needsVideoCompositeExport,
   parseVideoTelemetryJsonl,
   requiresDiscardConfirmation,
@@ -39,6 +40,7 @@ import {
   type ExtractVideoFrameOptions,
   type OverlayPreparePayload,
   type PreviewChipPayload,
+  type RecordingDiscardConfirmContext,
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
   type RecordingToastPayload,
@@ -52,7 +54,13 @@ import {
   type WindowSnapTarget,
 } from "../../shared/ipc";
 import { formatShortcutLabel, getPlatformLabels } from "../../shared/platform";
-import type { CaptureLibraryStore, StagingSessionPaths } from "../storage";
+import {
+  computeVideoDocumentDigest,
+  isValidVideoProjectDocument,
+  type CaptureLibraryStore,
+  type StagingSessionPaths,
+} from "../storage";
+import { resolveVideoMediaVariantPath } from "../studio-window-helpers";
 import type {
   RecordHelperConfig,
   RecordHelperEvent,
@@ -166,6 +174,19 @@ export interface RecordingManagerDeps {
 }
 
 type StoppedRecordEvent = Extract<RecordHelperEvent, { readonly type: "stopped" }>;
+
+async function isRecordingHandleExited(handle: RecordingSessionHandle): Promise<boolean> {
+  let resolved = false;
+  await Promise.race([
+    handle.waitForExit().then(() => {
+      resolved = true;
+    }),
+    new Promise<void>((resolve) => {
+      queueMicrotask(resolve);
+    }),
+  ]);
+  return resolved;
+}
 
 function isChildKillFailedError(error: unknown): boolean {
   if (typeof error === "object" && error !== null && "code" in error) {
@@ -392,6 +413,7 @@ export class RecordingManager {
   private readonly timelinePreviewCache = new Map<string, VideoTimelinePreview>();
   private readonly timelinePreviewInFlight = new Map<string, Promise<VideoTimelinePreview>>();
   private readonly latestExportedPaths = new Map<string, string>();
+  private readonly latestExportedDigests = new Map<string, string>();
   private pendingDowngradedWindow: WindowSnapTarget | null = null;
   private beginInFlight = false;
   private selectionInFlight = false;
@@ -1651,7 +1673,10 @@ export class RecordingManager {
     }
   }
 
-  async discard(force = false): Promise<{
+  async discard(
+    force = false,
+    confirmContext?: RecordingDiscardConfirmContext,
+  ): Promise<{
     ok: boolean;
     needsConfirm?: boolean;
     confirmExpiresAtMs?: number;
@@ -1674,8 +1699,29 @@ export class RecordingManager {
     }
 
     const currentNow = this.now();
+    let confirmedByContext = false;
+    if (confirmContext !== undefined) {
+      const expectedSessionId = confirmContext.sessionId;
+      const expectedExpiresAtMs = confirmContext.expiresAtMs;
+      const activeExpiresAtMs = this.state.discardConfirmExpiresAtMs;
+      const sessionMatches =
+        typeof expectedSessionId === "string" &&
+        expectedSessionId.length > 0 &&
+        this.state.sessionId === expectedSessionId;
+      const windowStillValid =
+        activeExpiresAtMs !== null &&
+        isDiscardConfirmationActive(activeExpiresAtMs, currentNow) &&
+        (expectedExpiresAtMs === undefined ||
+          (currentNow <= expectedExpiresAtMs && expectedExpiresAtMs === activeExpiresAtMs));
+      if (!sessionMatches || !windowStillValid) {
+        return { ok: false, error: "放弃录屏确认已过期或会话已切换" };
+      }
+      confirmedByContext = true;
+    }
+
     if (
       !force &&
+      !confirmedByContext &&
       requiresDiscardConfirmation(this.state.elapsedMs) &&
       !isDiscardConfirmationActive(this.state.discardConfirmExpiresAtMs, currentNow)
     ) {
@@ -1689,6 +1735,8 @@ export class RecordingManager {
         detail: `不会保存本次内容 · 点击确认或再按 ${formatShortcutLabel(RECORDING_DYNAMIC_HOTKEYS.discard, process.platform)}`,
         action: { id: "confirm-discard", label: "确认放弃" },
         durationMs: RECORDING_LIMITS.discardConfirmWindowMs,
+        ...(this.state.sessionId ? { sessionId: this.state.sessionId } : {}),
+        expiresAtMs: confirmExpiresAtMs,
       });
       return { ok: false, needsConfirm: true, confirmExpiresAtMs };
     }
@@ -2264,20 +2312,28 @@ export class RecordingManager {
             },
           });
           if (!result.ok) {
-            const currentState = this.getStateSnapshot();
-            const hasLingering =
-              this.lingeringSessions.size > 0 ||
-              (this.backend.reapLingeringProcesses
-                ? !(await this.backend.reapLingeringProcesses(0).catch(() => false))
-                : false);
-            if (currentState.sessionId === sessionId || currentState.phase === "failed") {
-              this.host.hideOverlay(sessionId);
+            const supersededByActiveTransition = this.restartInFlight || this.teardownInFlight;
+            if (!supersededByActiveTransition) {
+              const hasLingering =
+                this.lingeringSessions.size > 0 ||
+                (this.backend.reapLingeringProcesses
+                  ? !(await this.backend.reapLingeringProcesses(0).catch(() => false))
+                  : false);
+              const latestState = this.getStateSnapshot();
               if (
-                currentState.phase !== "idle" &&
-                !(currentState.phase === "failed" && hasLingering)
+                !this.restartInFlight &&
+                !this.teardownInFlight &&
+                (latestState.sessionId === sessionId ||
+                  (latestState.phase === "failed" && latestState.sessionId === null))
               ) {
-                this.dispatch({ type: "RESET" });
-                this.broadcastState();
+                this.host.hideOverlay(sessionId);
+                if (
+                  latestState.phase !== "idle" &&
+                  !(latestState.phase === "failed" && hasLingering)
+                ) {
+                  this.dispatch({ type: "RESET" });
+                  this.broadcastState();
+                }
               }
             }
           }
@@ -2285,7 +2341,12 @@ export class RecordingManager {
         }
       }
     } catch (error) {
-      if (sessionId !== null && this.getStateSnapshot().sessionId === sessionId) {
+      if (
+        !this.restartInFlight &&
+        !this.teardownInFlight &&
+        sessionId !== null &&
+        this.getStateSnapshot().sessionId === sessionId
+      ) {
         this.host.hideOverlay(sessionId);
         const curPhase = this.getStateSnapshot().phase;
         if (curPhase !== "idle" && !(curPhase === "failed" && this.lingeringSessions.size > 0)) {
@@ -2405,19 +2466,31 @@ export class RecordingManager {
     let cancelled = false;
 
     try {
-      let document = request.document;
-      if (document) {
-        await this.libraryStore.saveVideoDocument(request.itemId, document);
-      } else {
-        const loaded = await this.libraryStore.getVideoDocument(request.itemId, { strict: true });
-        if (!loaded) {
+      const onDiskDoc = await this.libraryStore.getVideoDocument(request.itemId, { strict: true });
+      if (!onDiskDoc) {
+        return {
+          ok: false,
+          error: "无法读取视频编辑工程文件，已中止导出以避免泄露未脱敏内容",
+        };
+      }
+      let document = onDiskDoc.document;
+      if (request.document !== undefined) {
+        if (!isValidVideoProjectDocument(request.document)) {
           return {
             ok: false,
-            error: "无法读取视频编辑工程文件，已中止导出以避免泄露未脱敏内容",
+            error: "视频编辑工程数据无效，已中止导出以避免泄露未脱敏内容",
           };
         }
-        document = loaded.document;
+        const saved = await this.libraryStore.saveVideoDocument(request.itemId, request.document);
+        if (!saved) {
+          return {
+            ok: false,
+            error: "保存视频编辑工程失败，已中止导出",
+          };
+        }
+        document = migrateVideoDocumentToV2(request.document);
       }
+      const docDigest = computeVideoDocumentDigest(document);
 
       if (request.preset === "gif-compact" && document) {
         const effectiveMs = computeEffectiveDurationMs(document);
@@ -2548,68 +2621,115 @@ export class RecordingManager {
         // Once atomic commit begins (renaming to userSavePath or moving into the library),
         // unregister the job so concurrent cancelExport() honestly returns { ok: false }.
         this.activeExportJobs.delete(jobId);
-        let exportedSourcePath = doneEvent.outputPath;
-        let renamedToUserSavePath = false;
-        if (userSavePath !== null) {
-          await rename(doneEvent.outputPath, userSavePath);
-          exportedSourcePath = userSavePath;
-          renamedToUserSavePath = true;
-        }
-
-        if (isSuperseded()) {
-          if (!renamedToUserSavePath && tempOutputPath) {
-            await rm(tempOutputPath, { force: true }).catch(() => undefined);
-          }
-          cancelled = true;
-          throw new Error("导出已被更新的导出任务替代");
-        }
-
-        let recorded: Awaited<ReturnType<typeof this.libraryStore.recordExportedVariant>> = null;
-        let refreshedItem: CaptureItemSummary | undefined;
-        let exportWarning: string | undefined;
-        if (renamedToUserSavePath) {
-          try {
-            recorded = await this.libraryStore.recordExportedVariant(
-              request.itemId,
-              exportedSourcePath,
-              {
-                mediaKind: extension === "gif" ? "gif" : "video",
-                savedPath: userSavePath ?? undefined,
-                moveSource: false,
-              },
-            );
-          } catch (recordError) {
-            const newerAlreadyCommitted =
-              (this.itemCommittedExportSeq.get(request.itemId) ?? 0) > exportSeq;
-            let invalidateDetail = "";
-            if (!newerAlreadyCommitted) {
-              try {
-                await this.libraryStore.invalidateExportedVariant(request.itemId, {
-                  preservePaths: userSavePath ? [userSavePath] : [],
-                });
-              } catch (invalidateError) {
-                invalidateDetail =
-                  invalidateError instanceof Error
-                    ? `（清理旧成片缓存也失败：${invalidateError.message}）`
-                    : "（清理旧成片缓存也失败）";
-              }
-              refreshedItem = this.libraryStore.getItem(request.itemId) ?? undefined;
+        const diskCommit = await this.libraryStore.withItemLock(
+          request.itemId,
+          async (lockToken) => {
+            let exportedSourcePath = doneEvent.outputPath;
+            let renamedToUserSavePath = false;
+            if (userSavePath !== null) {
+              await this.libraryStore.prepareExportTargetForOverwrite(
+                request.itemId,
+                userSavePath,
+                lockToken,
+              );
+              await rename(doneEvent.outputPath, userSavePath);
+              exportedSourcePath = userSavePath;
+              renamedToUserSavePath = true;
             }
-            const detail =
-              recordError instanceof Error ? recordError.message : "请前往目标目录查看导出文件";
-            exportWarning = `文件已保存，但更新历史库记录失败：${detail}${invalidateDetail}`;
-          }
-        } else {
-          recorded = await this.libraryStore.recordExportedVariant(
-            request.itemId,
-            exportedSourcePath,
-            {
-              mediaKind: extension === "gif" ? "gif" : "video",
-              savedPath: null,
-              moveSource: true,
-            },
-          );
-        }
+
+            if (isSuperseded()) {
+              if (!renamedToUserSavePath && tempOutputPath) {
+                await rm(tempOutputPath, { force: true }).catch(() => undefined);
+              }
+              if (renamedToUserSavePath && userSavePath !== null) {
+                if ((this.itemCommittedExportSeq.get(request.itemId) ?? 0) < exportSeq) {
+                  this.latestExportedPaths.set(request.itemId, userSavePath);
+                  this.latestExportedDigests.set(request.itemId, docDigest);
+                  this.itemCommittedExportSeq.set(request.itemId, exportSeq);
+                }
+              }
+              cancelled = true;
+              throw new Error("导出已被更新的导出任务替代");
+            }
+
+            let recorded: Awaited<ReturnType<typeof this.libraryStore.recordExportedVariant>> =
+              null;
+            let refreshedItem: CaptureItemSummary | undefined;
+            let exportWarning: string | undefined;
+            if (renamedToUserSavePath) {
+              try {
+                recorded = await this.libraryStore.recordExportedVariant(
+                  request.itemId,
+                  exportedSourcePath,
+                  {
+                    mediaKind: extension === "gif" ? "gif" : "video",
+                    savedPath: userSavePath ?? undefined,
+                    moveSource: false,
+                    documentDigest: docDigest,
+                    lockToken,
+                  },
+                );
+              } catch (recordError) {
+                const newerAlreadyCommitted =
+                  (this.itemCommittedExportSeq.get(request.itemId) ?? 0) > exportSeq;
+                let invalidateDetail = "";
+                if (!newerAlreadyCommitted) {
+                  try {
+                    await this.libraryStore.invalidateExportedVariant(request.itemId, {
+                      preservePaths: userSavePath ? [userSavePath] : [],
+                      documentDigest: docDigest,
+                      lockToken,
+                    });
+                  } catch (invalidateError) {
+                    invalidateDetail =
+                      invalidateError instanceof Error
+                        ? `（清理旧成片缓存也失败：${invalidateError.message}）`
+                        : "（清理旧成片缓存也失败）";
+                  }
+                  refreshedItem = this.libraryStore.getItem(request.itemId) ?? undefined;
+                }
+                const detail =
+                  recordError instanceof Error ? recordError.message : "请前往目标目录查看导出文件";
+                exportWarning = `文件已保存，但更新历史库记录失败：${detail}${invalidateDetail}`;
+              }
+            } else {
+              recorded = await this.libraryStore.recordExportedVariant(
+                request.itemId,
+                exportedSourcePath,
+                {
+                  mediaKind: extension === "gif" ? "gif" : "video",
+                  savedPath: null,
+                  moveSource: true,
+                  documentDigest: docDigest,
+                  lockToken,
+                },
+              );
+            }
+
+            // Immediately sync latestExportedPaths / latestExportedDigests once disk commit succeeds
+            // (BEFORE async clipboard writes or post-commit supersede checks) so a later failed export
+            // can never fall back to an older unredacted external Save-As file.
+            const committedOutputPath = userSavePath ?? recorded?.exportedPath ?? null;
+            if (
+              committedOutputPath &&
+              (recorded || renamedToUserSavePath) &&
+              (this.itemCommittedExportSeq.get(request.itemId) ?? 0) < exportSeq
+            ) {
+              this.latestExportedPaths.set(request.itemId, committedOutputPath);
+              this.latestExportedDigests.set(request.itemId, docDigest);
+              this.itemCommittedExportSeq.set(request.itemId, exportSeq);
+            }
+
+            return {
+              recorded,
+              refreshedItem,
+              exportWarning,
+              renamedToUserSavePath,
+            };
+          },
+        );
+
+        const { recorded, refreshedItem, exportWarning } = diskCommit;
 
         if (!recorded && userSavePath === null) {
           await rm(tempOutputPath, { force: true }).catch(() => undefined);
@@ -2660,11 +2780,6 @@ export class RecordingManager {
         if (isSuperseded()) {
           cancelled = true;
           throw new Error("导出已被更新的导出任务替代");
-        }
-
-        if (finalOutputPath && (recorded || renamedToUserSavePath)) {
-          this.latestExportedPaths.set(request.itemId, finalOutputPath);
-          this.itemCommittedExportSeq.set(request.itemId, exportSeq);
         }
 
         this.host.broadcastExportProgress({
@@ -2833,13 +2948,16 @@ export class RecordingManager {
     const tempPngPath = join(tmpdir(), `snap-frame-${itemId}-${randomUUID()}.png`);
     this.libraryStore.acquireItemRef(itemId);
     try {
-      let activeDoc = options.document ?? null;
-      if (!activeDoc) {
-        const loadedDoc = await this.libraryStore.getVideoDocument(itemId, { strict: true });
-        if (!loadedDoc) {
-          return { ok: false, error: "无法读取视频编辑工程文件，已中止抽帧以避免泄露未脱敏画面" };
+      const loadedDoc = await this.libraryStore.getVideoDocument(itemId, { strict: true });
+      if (!loadedDoc) {
+        return { ok: false, error: "无法读取视频编辑工程文件，已中止抽帧以避免泄露未脱敏画面" };
+      }
+      let activeDoc = loadedDoc.document;
+      if (options.document !== undefined) {
+        if (!isValidVideoProjectDocument(options.document)) {
+          return { ok: false, error: "视频编辑工程数据无效，已中止抽帧以避免泄露未脱敏画面" };
         }
-        activeDoc = loadedDoc.document;
+        activeDoc = migrateVideoDocumentToV2(options.document);
       }
 
       const fps = activeDoc && activeDoc.source.fps > 0 ? activeDoc.source.fps : 30;
@@ -2972,9 +3090,88 @@ export class RecordingManager {
   getLatestExportedPath(itemId: string): string | null {
     if (this.libraryStore.getItem(itemId) === null) {
       this.latestExportedPaths.delete(itemId);
+      this.latestExportedDigests.delete(itemId);
       return null;
     }
     return this.latestExportedPaths.get(itemId) ?? null;
+  }
+
+  getLatestExportedDigest(itemId: string): string | undefined {
+    if (this.libraryStore.getItem(itemId) === null) {
+      this.latestExportedPaths.delete(itemId);
+      this.latestExportedDigests.delete(itemId);
+      return undefined;
+    }
+    return this.latestExportedDigests.get(itemId);
+  }
+
+  async copyVideoItem(itemId: string): Promise<{ ok: boolean }> {
+    const item = this.libraryStore.getItem(itemId);
+    if (!item || !isVideoAsset(item)) {
+      return { ok: false };
+    }
+    // Always load and validate video.json strictly FIRST so an unreadable/corrupt project file
+    // or a stale older exported file can NEVER bypass redactions and copy unredacted content.
+    const loadedDoc = await this.libraryStore.getVideoDocument(itemId, { strict: true });
+    if (!loadedDoc) {
+      return { ok: false };
+    }
+    const currentDigest = computeVideoDocumentDigest(loadedDoc.document);
+    const docHasEdits = hasVideoEdits(loadedDoc.document);
+    const [exportedLibraryPath, trustedSavedPath, primaryPath, rawVideoPath] = await Promise.all([
+      this.libraryStore.resolveMediaFilePath(itemId, "exported"),
+      this.libraryStore.getTrustedSavedPath(itemId),
+      this.libraryStore.getPrimaryMediaFilePath(itemId),
+      this.libraryStore.resolveMediaFilePath(itemId, "raw"),
+    ]);
+    const latestExportedPath = this.getLatestExportedPath(itemId);
+    const exportedPath = await resolveVideoMediaVariantPath({
+      variant: "exported",
+      latestExportedPath,
+      exportedLibraryPath,
+      savedPath: trustedSavedPath,
+      primaryPath,
+      rawVideoPath,
+    });
+    const recordedDigest = latestExportedPath
+      ? this.getLatestExportedDigest(itemId)
+      : this.libraryStore.getExportedDocumentDigest(itemId);
+    const exportedMatchesCurrentDoc =
+      Boolean(exportedPath) &&
+      (recordedDigest === currentDigest ||
+        (recordedDigest === undefined && !item.hasVideoEdits && !docHasEdits));
+
+    if (exportedPath && exportedMatchesCurrentDoc) {
+      try {
+        const res = await this.backend.copyFileToClipboard(exportedPath);
+        return { ok: res.ok };
+      } catch {
+        return { ok: false };
+      }
+    }
+
+    if (item.hasVideoEdits || docHasEdits || Boolean(exportedPath) || Boolean(latestExportedPath)) {
+      const preset =
+        loadedDoc.document.exportPreset ??
+        (item.mediaKind === "gif" ? "gif-compact" : "mp4-original");
+      const exported = await this.exportVideo({
+        itemId,
+        preset,
+        mode: "copy",
+        document: loadedDoc.document,
+      });
+      return { ok: exported.ok && exported.copiedToClipboard !== false };
+    }
+
+    if (!primaryPath) {
+      return { ok: false };
+    }
+    try {
+      const res = await this.backend.copyFileToClipboard(primaryPath);
+      return { ok: res.ok };
+    } catch {
+      return { ok: false };
+    }
   }
 
   getTrackedExportPaths(): readonly string[] {
@@ -3001,6 +3198,12 @@ export class RecordingManager {
     for (const key of Array.from(this.latestExportedPaths.keys())) {
       if (this.libraryStore.getItem(key) === null) {
         this.latestExportedPaths.delete(key);
+        this.latestExportedDigests.delete(key);
+      }
+    }
+    for (const key of Array.from(this.latestExportedDigests.keys())) {
+      if (this.libraryStore.getItem(key) === null) {
+        this.latestExportedDigests.delete(key);
       }
     }
   }
@@ -3121,12 +3324,8 @@ export class RecordingManager {
     quarantinedPath?: string;
     error?: string;
   }> {
-    const noLingering = await this.reapLingeringSessions();
-    if (!noLingering) {
-      return { ok: false, error: "上一次录屏子进程尚未退出，暂无法恢复暂存录屏" };
-    }
     if (this.hasCaseInsensitiveId(this.activeStagingIds, recoverableId)) {
-      return { ok: false, error: "该录屏会话仍在运行中" };
+      return { ok: false, error: "该录屏会话仍在运行或处理中" };
     }
     if (this.hasCaseInsensitiveId(this.quarantinedStagingIds, recoverableId)) {
       return { ok: false, error: "该受损录屏已完成部分恢复，原始素材已隔离保留" };
@@ -3140,12 +3339,22 @@ export class RecordingManager {
       return { ok: false, error: "无效的待恢复会话 ID" };
     }
 
-    const damagedPath = join(stagingDir, "raw.mp4");
-    const recoveredMp4Path = join(stagingDir, "recovered.mp4");
-    const recoveredPosterPath = join(stagingDir, "recovered-poster.jpg");
-
+    // Claim the staging directory synchronously BEFORE any async check so a concurrent
+    // discardRecoverableRecording() / recoverRecording() can never interleave.
     this.activeStagingIds.add(recoverableId);
     try {
+      const noLingering = await this.reapLingeringSessions();
+      if (!noLingering) {
+        return { ok: false, error: "上一次录屏子进程尚未退出，暂无法恢复暂存录屏" };
+      }
+      if (this.libraryStore.isStagingQuarantined(recoverableId)) {
+        this.quarantinedStagingIds.add(recoverableId);
+        return { ok: false, error: "该受损录屏已完成部分恢复，原始素材已隔离保留" };
+      }
+
+      const damagedPath = join(stagingDir, "raw.mp4");
+      const recoveredMp4Path = join(stagingDir, "recovered.mp4");
+      const recoveredPosterPath = join(stagingDir, "recovered-poster.jpg");
       const res = await this.backend.recoverRecording(
         damagedPath,
         recoveredMp4Path,
@@ -3245,18 +3454,34 @@ export class RecordingManager {
   }
 
   async discardRecoverableRecording(recoverableId: string): Promise<{ ok: boolean }> {
-    const noLingering = await this.reapLingeringSessions();
-    if (!noLingering) {
-      return { ok: false };
-    }
     if (this.hasCaseInsensitiveId(this.activeStagingIds, recoverableId)) {
       return { ok: false };
     }
-    const ok = await this.libraryStore.discardStagingSession(recoverableId);
-    return { ok };
+    if (this.hasCaseInsensitiveId(this.quarantinedStagingIds, recoverableId)) {
+      return { ok: false };
+    }
+    // Claim the staging directory synchronously BEFORE any async check so a concurrent
+    // recoverRecording() cannot start reading files while discard is waiting on checks.
+    this.activeStagingIds.add(recoverableId);
+    try {
+      const noLingering = await this.reapLingeringSessions();
+      if (!noLingering) {
+        return { ok: false };
+      }
+      if (this.libraryStore.isStagingQuarantined(recoverableId)) {
+        this.quarantinedStagingIds.add(recoverableId);
+        return { ok: false };
+      }
+      const ok = await this.libraryStore.discardStagingSession(recoverableId);
+      return { ok };
+    } finally {
+      this.activeStagingIds.delete(recoverableId);
+    }
   }
 
-  async flushForQuit(timeoutMs = 3_000): Promise<void> {
+  async flushForQuit(
+    timeoutMs = 3_000,
+  ): Promise<{ readonly ok: boolean; readonly remainingProcesses: boolean }> {
     this.quitting = true;
     this.clearCountdownTimer();
     this.unregisterCountdownEscape();
@@ -3272,7 +3497,20 @@ export class RecordingManager {
       this.activeFinalizingJob = null;
     }
 
-    const gracefulBudgetMs = Math.max(100, Math.min(timeoutMs - 300, Math.floor(timeoutMs * 0.6)));
+    const trackedHandles = new Map<RecordingSessionHandle, string>();
+    const trackSession = (session: ActiveHelperSession | null): void => {
+      if (session) {
+        trackedHandles.set(session.handle, session.staging.stagingId);
+      }
+    };
+    trackSession(this.activeSession);
+    trackSession(this.pendingAbortSession);
+
+    const gracefulBudgetMs = Math.max(80, Math.min(timeoutMs - 200, Math.floor(timeoutMs * 0.5)));
+    const killBudgetMs = Math.max(150, timeoutMs - gracefulBudgetMs);
+    const firstKillWaitMs = Math.min(300, Math.max(60, Math.floor(killBudgetMs * 0.35)));
+    const secondKillWaitMs = Math.min(600, Math.max(80, Math.floor(killBudgetMs * 0.65)));
+    const reapWaitMs = Math.min(400, Math.max(100, Math.floor(killBudgetMs * 0.5)));
     let awaitedPendingAbort: Promise<{ readonly ok: boolean; readonly error?: string }> | null =
       null;
 
@@ -3284,13 +3522,9 @@ export class RecordingManager {
     } else if (this.state.phase === "recording" || this.state.phase === "paused") {
       if (this.pendingAbortPromise) {
         const abortPromise = this.pendingAbortPromise;
-        const abortSession = this.pendingAbortSession;
+        trackSession(this.pendingAbortSession);
         awaitedPendingAbort = abortPromise;
-        const abortRes = await this.raceWithTimeout(abortPromise, gracefulBudgetMs);
-        if (abortRes === null && abortSession) {
-          abortSession.handle.kill();
-          await this.raceWithTimeout(abortSession.handle.waitForExit(), Math.min(600, timeoutMs));
-        }
+        await this.raceWithTimeout(abortPromise, gracefulBudgetMs);
       } else if (this.activeSession) {
         const stopPromise = this.stop().catch(() => ({ ok: false }));
         await this.raceWithTimeout(stopPromise, gracefulBudgetMs);
@@ -3303,40 +3537,88 @@ export class RecordingManager {
       await this.raceWithTimeout(this.finalizingPromise, gracefulBudgetMs);
     }
 
+    trackSession(this.activeSession);
+    trackSession(this.pendingAbortSession);
+
     if (this.pendingAbortPromise && this.pendingAbortPromise !== awaitedPendingAbort) {
       const abortPromise = this.pendingAbortPromise;
-      const abortSession = this.pendingAbortSession;
-      const abortRes = await this.raceWithTimeout(abortPromise, gracefulBudgetMs);
-      if (abortRes === null && abortSession) {
-        abortSession.handle.kill();
-        await this.raceWithTimeout(abortSession.handle.waitForExit(), Math.min(600, timeoutMs));
-      }
+      await this.raceWithTimeout(abortPromise, firstKillWaitMs);
+      trackSession(this.pendingAbortSession);
     }
+    let launchStillRunning = false;
     if (this.pendingLaunchWork) {
       this.launchGeneration += 1;
       this.abortPendingLaunch();
-      await this.raceWithTimeout(this.pendingLaunchWork, Math.min(600, timeoutMs));
+      const launchRes = await this.raceWithTimeout(this.pendingLaunchWork, firstKillWaitMs);
+      if (launchRes === null || launchRes.killFailed) {
+        launchStillRunning = true;
+      }
     }
 
-    const remainingActive = this.activeSession;
-    const remainingAbortSession = this.pendingAbortSession;
-    this.dispose();
-    if (remainingAbortSession) {
-      remainingAbortSession.handle.kill();
-      await this.raceWithTimeout(
-        remainingAbortSession.handle.waitForExit(),
-        Math.min(500, timeoutMs),
-      );
+    let allHandlesExited = true;
+    for (const [handle, stagingId] of trackedHandles.entries()) {
+      if (await isRecordingHandleExited(handle)) {
+        continue;
+      }
+      // Step 1: initial kill (SIGTERM on macOS / SIGKILL on Windows)
+      handle.kill();
+      let exited = await this.raceWithTimeout(handle.waitForExit(), firstKillWaitMs);
+      if (!exited) {
+        // Step 2: immediate escalation (SIGKILL on macOS / retry kill on Windows) inside quit budget
+        handle.kill();
+        if (this.backend.reapLingeringProcesses) {
+          await this.raceWithTimeout(
+            this.backend.reapLingeringProcesses(secondKillWaitMs),
+            secondKillWaitMs + 50,
+          );
+        }
+        exited = await this.raceWithTimeout(handle.waitForExit(), secondKillWaitMs);
+      }
+      if (!exited) {
+        allHandlesExited = false;
+        this.registerLingeringSession(stagingId, handle);
+      }
     }
-    if (remainingActive) {
-      await this.raceWithTimeout(remainingActive.handle.waitForExit(), Math.min(500, timeoutMs));
-    }
-    const reapWaitMs = Math.min(500, timeoutMs);
+
+    let allLingeringReaped = true;
     if (this.lingeringSessions.size > 0) {
-      await this.raceWithTimeout(this.reapLingeringSessions(), reapWaitMs);
+      const reaped = await this.raceWithTimeout(
+        this.reapLingeringSessions(reapWaitMs),
+        reapWaitMs + 100,
+      );
+      allLingeringReaped = reaped === true && this.lingeringSessions.size === 0;
     } else if (this.backend.reapLingeringProcesses) {
-      await this.raceWithTimeout(this.backend.reapLingeringProcesses(reapWaitMs), reapWaitMs + 50);
+      const reaped = await this.raceWithTimeout(
+        this.backend.reapLingeringProcesses(reapWaitMs),
+        reapWaitMs + 50,
+      );
+      allLingeringReaped = reaped === true;
     }
+
+    const allClean = allHandlesExited && allLingeringReaped && !launchStillRunning;
+    if (allClean) {
+      this.dispose();
+      return { ok: true, remainingProcesses: false };
+    }
+
+    // Processes are still alive: keep lingering tracking active so isBusy() stays true,
+    // allow the app to cancel quit safely instead of stranding orphan recording processes.
+    this.quitting = false;
+    if (this.lingeringSessions.size === 0 && this.backend.reapLingeringProcesses) {
+      const backend = this.backend;
+      this.lingeringSessions.add({
+        stagingId: "backend-lingering",
+        checkExited: () => backend.reapLingeringProcesses?.(200) ?? Promise.resolve(true),
+      });
+    }
+    this.emitToast({
+      id: "quit-blocked-lingering",
+      tone: "error",
+      title: "仍有录屏子进程未能退出",
+      detail: "为避免后台进程残留，已取消本次退出，请稍后重试",
+      durationMs: 5_000,
+    });
+    return { ok: false, remainingProcesses: true };
   }
 
   dispose(): void {
@@ -3388,6 +3670,8 @@ export class RecordingManager {
       ...(toast.detail ? { detail: toast.detail } : {}),
       ...(toast.durationMs !== undefined ? { durationMs: toast.durationMs } : {}),
       ...(toast.action ? { action: toast.action } : {}),
+      ...(toast.sessionId !== undefined ? { sessionId: toast.sessionId } : {}),
+      ...(toast.expiresAtMs !== undefined ? { expiresAtMs: toast.expiresAtMs } : {}),
     });
   }
 
@@ -3795,8 +4079,8 @@ export class RecordingManager {
             await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
           }
         }
-        this.hideActiveRecordingUiIfUnowned();
         if (isLaunchCancelled()) {
+          this.hideActiveRecordingUiIfUnowned();
           return {
             ok: false,
             ...(killFailed ? { killFailed: true } : {}),
@@ -3804,6 +4088,7 @@ export class RecordingManager {
           };
         }
         this.dispatch({ type: "FAIL", message });
+        this.hideActiveRecordingUiIfUnowned();
         this.broadcastState();
         this.emitToast({
           tone: "error",
@@ -4500,10 +4785,14 @@ export class RecordingManager {
     title: string,
     error: unknown,
   ): Promise<void> {
-    const backendHasLingering = this.backend.reapLingeringProcesses
-      ? !(await this.backend.reapLingeringProcesses(0).catch(() => false))
-      : false;
-    if (!isChildKillFailedError(error) && !backendHasLingering) {
+    if (session.aborting) {
+      return;
+    }
+    let shouldHandle = isChildKillFailedError(error);
+    if (!shouldHandle && this.backend.reapLingeringProcesses) {
+      shouldHandle = !(await this.backend.reapLingeringProcesses(0).catch(() => false));
+    }
+    if (session.aborting || !shouldHandle) {
       return;
     }
     session.aborting = true;
@@ -4605,7 +4894,7 @@ export class RecordingManager {
     this.lingeringSessions.add({ stagingId, checkExited });
   }
 
-  private async reapLingeringSessions(): Promise<boolean> {
+  private async reapLingeringSessions(timeoutMs = 200): Promise<boolean> {
     if (this.lingeringSessions.size > 0) {
       for (const entry of Array.from(this.lingeringSessions)) {
         const exited = await entry.checkExited().catch(() => false);
@@ -4621,7 +4910,7 @@ export class RecordingManager {
       return false;
     }
     if (this.backend.reapLingeringProcesses) {
-      return this.backend.reapLingeringProcesses(200);
+      return this.backend.reapLingeringProcesses(timeoutMs);
     }
     return true;
   }
@@ -4686,7 +4975,7 @@ export class RecordingManager {
       };
     }
     this.activeStagingIds.delete(session.staging.stagingId);
-    await this.libraryStore.discardStagingSession(session.staging.stagingId);
+    await this.libraryStore.discardStagingSession(session.staging.stagingId).catch(() => false);
     return { ok: true };
   }
 

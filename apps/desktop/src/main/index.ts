@@ -5,7 +5,6 @@ import { basename, join, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   INITIAL_CAPTURE_SESSION,
-  hasVideoEdits,
   isVideoAsset,
   transitionCaptureSession,
   WORKSPACE_NAME,
@@ -357,7 +356,7 @@ const recordingHost: RecordingHost = {
       lastSelection,
       downgradedFromWindow,
     );
-    if (ok) {
+    if (ok && sessionState.sessionId === request.sessionId) {
       unregisterCaptureEscapeShortcut();
     }
     return ok;
@@ -1632,8 +1631,13 @@ function registerIpcHandlers(): void {
     recordingManager.retakeLastTarget(itemId),
   );
 
-  ipcMain.handle(IPC_CHANNELS.recordingDiscard, (_event, force?: boolean) =>
-    recordingManager.discard(Boolean(force)),
+  ipcMain.handle(
+    IPC_CHANNELS.recordingDiscard,
+    (
+      _event,
+      force?: boolean,
+      confirmContext?: { readonly sessionId?: string; readonly expiresAtMs?: number },
+    ) => recordingManager.discard(Boolean(force), confirmContext),
   );
 
   ipcMain.handle(IPC_CHANNELS.recordingToggleMicMute, (_event, muted?: boolean) =>
@@ -1762,7 +1766,7 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(IPC_CHANNELS.studioGetVideoDocument, (_event, itemId: string) =>
-    recordingManager.getVideoDocument(itemId),
+    recordingManager.getVideoDocument(itemId, { strict: true }),
   );
 
   ipcMain.handle(
@@ -1918,40 +1922,7 @@ function registerIpcHandlers(): void {
     const item = libraryStore.getItem(itemId);
     if (!item) return { ok: false };
     if (isVideoAsset(item)) {
-      const exportedPath = await resolveVideoItemMediaPath(itemId, item, "exported");
-      if (exportedPath) {
-        try {
-          const res = await recordingBackend.copyFileToClipboard(exportedPath);
-          return { ok: res.ok };
-        } catch {
-          return { ok: false };
-        }
-      }
-      const loadedDoc = await recordingManager.getVideoDocument(itemId, { strict: true });
-      if (!loadedDoc) {
-        return { ok: false };
-      }
-      const docHasEdits = hasVideoEdits(loadedDoc.document);
-      if (item.hasVideoEdits || docHasEdits || recordingManager.getLatestExportedPath(itemId)) {
-        const preset =
-          loadedDoc.document.exportPreset ??
-          (item.mediaKind === "gif" ? "gif-compact" : "mp4-original");
-        const exported = await recordingManager.exportVideo({
-          itemId,
-          preset,
-          mode: "copy",
-          document: loadedDoc.document,
-        });
-        return { ok: exported.ok };
-      }
-      const primaryPath = await libraryStore.getPrimaryMediaFilePath(itemId);
-      if (!primaryPath) return { ok: false };
-      try {
-        const res = await recordingBackend.copyFileToClipboard(primaryPath);
-        return { ok: res.ok };
-      } catch {
-        return { ok: false };
-      }
+      return recordingManager.copyVideoItem(itemId);
     }
     const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
     if (!buffer) return { ok: false };
@@ -2305,37 +2276,7 @@ function registerIpcHandlers(): void {
       }
       if (action === "copy") {
         if (item && isVideoAsset(item)) {
-          const exportedPath = await resolveVideoItemMediaPath(itemId, item, "exported");
-          if (exportedPath) {
-            await recordingBackend.copyFileToClipboard(exportedPath).catch(() => undefined);
-            return;
-          }
-          const loadedDoc = await recordingManager.getVideoDocument(itemId, { strict: true });
-          if (!loadedDoc) {
-            return;
-          }
-          if (
-            item.hasVideoEdits ||
-            hasVideoEdits(loadedDoc.document) ||
-            recordingManager.getLatestExportedPath(itemId)
-          ) {
-            const preset =
-              loadedDoc.document.exportPreset ??
-              (item.mediaKind === "gif" ? "gif-compact" : "mp4-original");
-            await recordingManager
-              .exportVideo({
-                itemId,
-                preset,
-                mode: "copy",
-                document: loadedDoc.document,
-              })
-              .catch(() => undefined);
-            return;
-          }
-          const primaryPath = await libraryStore.getPrimaryMediaFilePath(itemId);
-          if (primaryPath) {
-            await recordingBackend.copyFileToClipboard(primaryPath).catch(() => undefined);
-          }
+          await recordingManager.copyVideoItem(itemId).catch(() => undefined);
           return;
         }
         const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
@@ -2615,11 +2556,24 @@ app.on("before-quit", (event) => {
     event.preventDefault();
     if (!quitFlushInProgress) {
       quitFlushInProgress = true;
-      void recordingManager.flushForQuit(3_000).finally(() => {
-        quitFlushCompleted = true;
-        cleanupAllResources();
-        app.exit(0);
-      });
+      void recordingManager
+        .flushForQuit(3_000)
+        .then((result) => {
+          quitFlushInProgress = false;
+          if (result.ok && !result.remainingProcesses && !recordingManager.isBusy()) {
+            quitFlushCompleted = true;
+            cleanupAllResources();
+            app.exit(0);
+            return;
+          }
+          isQuitting = false;
+          quitFlushCompleted = false;
+        })
+        .catch(() => {
+          quitFlushInProgress = false;
+          isQuitting = false;
+          quitFlushCompleted = false;
+        });
     }
     return;
   }

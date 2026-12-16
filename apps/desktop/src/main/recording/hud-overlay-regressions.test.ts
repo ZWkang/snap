@@ -11,8 +11,10 @@ import {
   type RecordingToastPayload,
 } from "../../shared/ipc";
 import {
+  computeHudToastDisplayMs,
   dismissHudToast,
   enqueueHudToast,
+  pruneExpiredHudToasts,
   type HudToastEntry,
 } from "../../renderer/src/recording-hud/toast-queue";
 import { CaptureLibraryStore } from "../storage";
@@ -1031,5 +1033,161 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
+  });
+
+  it("closes Round-12 HUD & Overlay regressions: expired discard-confirm pruning (P1-10), head-refresh & 8-item FIFO timer sync (P2-1), and stale bridge ownership check (P2-7)", async () => {
+    // 1) Round-12 P1-10: Two 3000ms toasts queued ahead of a 3000ms discard-confirm MUST prune
+    // the expired confirmation before it can ever be shown, and session switch MUST clear old session toasts.
+    const t0 = 10_000;
+    let queue: readonly HudToastEntry[] = [];
+    queue = enqueueHudToast(
+      queue,
+      { id: "t1", tone: "info", title: "T1", durationMs: 3_000 },
+      1,
+      3_500,
+      8,
+      t0,
+    );
+    queue = enqueueHudToast(
+      queue,
+      { id: "t2", tone: "info", title: "T2", durationMs: 3_000 },
+      2,
+      3_500,
+      8,
+      t0,
+    );
+    queue = enqueueHudToast(
+      queue,
+      {
+        id: "discard-confirm",
+        tone: "warning",
+        title: "确认放弃本次录屏？",
+        durationMs: 3_000,
+        sessionId: "sess-1",
+        expiresAtMs: t0 + 3_000,
+        action: { id: "confirm-discard", label: "确认放弃" },
+      },
+      3,
+      3_500,
+      8,
+      t0,
+    );
+    // T1 ends at t0+3000 -> T2 becomes head (discard-confirm is at boundary, still not expired at 3000)
+    queue = dismissHudToast(queue, "t1", t0 + 3_000);
+    assert.equal(queue[0]?.id, "t2");
+    // T2 ends at t0+6000 -> discard-confirm (expiresAtMs = t0+3000) MUST be pruned and NEVER displayed
+    queue = dismissHudToast(queue, "t2", t0 + 6_000);
+    assert.equal(
+      queue.length,
+      0,
+      "Expired discard-confirm behind two 3000ms toasts MUST be pruned before display",
+    );
+    // Session change MUST drop discard-confirm belonging to old session immediately
+    const qSession = enqueueHudToast(
+      [],
+      {
+        id: "discard-confirm",
+        tone: "warning",
+        title: "确认放弃本次录屏？",
+        durationMs: 3_000,
+        sessionId: "sess-old",
+        expiresAtMs: t0 + 3_000,
+      },
+      4,
+      3_500,
+      8,
+      t0,
+    );
+    assert.equal(computeHudToastDisplayMs(qSession[0]!, t0 + 1_000), 2_000);
+    assert.equal(computeHudToastDisplayMs(qSession[0]!, t0 + 3_500), 0);
+    assert.equal(
+      pruneExpiredHudToasts(qSession, t0 + 1_000, "sess-new").length,
+      0,
+      "Switching recording session MUST purge previous session's discard-confirm toast",
+    );
+
+    // 2) Round-12 P2-1: Same-ID head refresh MUST preserve tail duration, and 8 x 4500ms valid
+    // toasts MUST NOT be truncated by a 30s cap.
+    FakeBrowserWindow.instances = [];
+    const syncHud = new RecordingHudWindow();
+    syncHud.pushToast({ id: "head-a", tone: "warning", title: "A1", durationMs: 5_000 });
+    const syncWin = FakeBrowserWindow.instances.at(-1)!;
+    syncHud.flushPendingToast(syncWin.webContents as unknown as Electron.WebContents);
+    syncHud.pushToast({ id: "tail-b", tone: "info", title: "B", durationMs: 2_500 });
+    await new Promise((r) => setTimeout(r, 40));
+    const beforeRefresh = Date.now();
+    // Refresh head-a (5000ms) while tail-b (2500ms) waits behind it -> remaining >= 7500ms
+    syncHud.pushToast({ id: "head-a", tone: "warning", title: "A2", durationMs: 5_000 });
+    assert.ok(
+      syncHud.getToastDeadlineMs() >= beforeRefresh + 7_500,
+      `Refreshed head (5000ms) + queued tail (2500ms) MUST yield >=7500ms remaining, got ${syncHud.getToastDeadlineMs() - beforeRefresh}ms`,
+    );
+    syncHud.destroy();
+
+    FakeBrowserWindow.instances = [];
+    const burstHud = new RecordingHudWindow();
+    const burstStart = Date.now();
+    for (let i = 1; i <= 8; i += 1) {
+      burstHud.pushToast({ id: `burst-${i}`, tone: "info", title: `T${i}`, durationMs: 4_500 });
+    }
+    const burstWin = FakeBrowserWindow.instances.at(-1)!;
+    burstHud.flushPendingToast(burstWin.webContents as unknown as Electron.WebContents);
+    assert.ok(
+      burstHud.getToastDeadlineMs() >= burstStart + 36_000,
+      `8 x 4500ms valid toasts MUST NOT truncate at 30s, got ${burstHud.getToastDeadlineMs() - burstStart}ms`,
+    );
+    burstHud.destroy();
+
+    // 3) Round-12 P2-7: Stale screenshot bridge A superseded by new screenshot B MUST return false
+    // so main never unregisters screenshot B's Escape shortcut.
+    FakeBrowserWindow.instances = [];
+    const pool = new OverlayPool();
+    pool.init();
+    const slotWin = FakeBrowserWindow.instances.at(-1)!;
+    const origSend = slotWin.webContents.send.bind(slotWin.webContents);
+    let holdMotionPrepare = false;
+    let releaseMotionA: (() => void) | null = null;
+    slotWin.webContents.send = (channel: string, payload?: unknown) => {
+      origSend(channel, payload);
+      if (channel === IPC_CHANNELS.overlayPrepare && payload && typeof payload === "object") {
+        const prep = payload as OverlayPreparePayload;
+        if (prep.sessionId === "still-A" && prep.intent === "motion" && holdMotionPrepare) {
+          releaseMotionA = () => {
+            pool.notifyFrameReady(prep.sessionId, prep.displayId);
+          };
+          return;
+        }
+        queueMicrotask(() => {
+          pool.notifyFrameReady(prep.sessionId, prep.displayId);
+        });
+      }
+    };
+    pool.notifyMounted(slotWin.webContents as unknown as Electron.WebContents);
+
+    await pool.prepareAndShow([makeStillPayload("still-A")], 1);
+    holdMotionPrepare = true;
+    const bridgePromise = pool.bridgeToMotion(
+      {
+        sessionId: "still-A",
+        displayId: 1,
+        selection: { x: 100, y: 100, width: 300, height: 200 },
+        scaleFactor: 2,
+      },
+      DEFAULT_RECORDING_PREFERENCES,
+      null,
+    );
+    await new Promise((r) => setTimeout(r, 5));
+
+    // New screenshot B supersedes still-A bridge while still-A motion prepare is in flight
+    await pool.prepareAndShow([makeStillPayload("still-B")], 1);
+    (releaseMotionA as (() => void) | null)?.();
+    const staleBridgeOk = await bridgePromise;
+    assert.equal(
+      staleBridgeOk,
+      false,
+      "Superseded bridgeToMotion(still-A) MUST return false so screenshot B's Escape shortcut is never unregistered",
+    );
+    assert.equal(pool.getActiveSessionId(), "still-B");
+    pool.destroyAll();
   });
 });
