@@ -2,8 +2,10 @@ import {
   CLIP_FADE_IN_DURATION_MS,
   computeVideoTimelineLayout,
   type VideoClip,
+  type VideoCursorMode,
   type VideoEffectBlock,
   type VideoProjectDocument,
+  type VideoTelemetryData,
   type VideoTimelineClipSegment,
 } from "@snap/core";
 
@@ -392,4 +394,104 @@ export function computeTrimmedClipSourceRange(params: {
     ),
   );
   return { startMs: origStartMs, endMs: nextEnd };
+}
+
+export interface VideoCursorCapability {
+  /** True only when raw.mp4 was recorded with showsCursor = false, so "hidden" truly removes the cursor */
+  readonly canHideSystemCursor: boolean;
+  /** True when telemetry contains cursor samples that can render enhanced / native-position vector overlays */
+  readonly hasCursorTrack: boolean;
+  /** True when none of the cursor modes can visibly take effect (baked-in cursor + no cursor telemetry) */
+  readonly controlsUnavailable: boolean;
+  /** Modes that cannot take effect on this recording */
+  readonly disabledModes: ReadonlySet<VideoCursorMode>;
+  /** Truthful compact pill label for the studio header */
+  readonly pillLabel: string;
+  /** Tooltip text for the studio header cursor button */
+  readonly pillTitle: string;
+  /** Optional inline notice shown inside the cursor popover explaining the exact limitation */
+  readonly notice: {
+    readonly tone: "warning" | "info";
+    readonly title: string;
+    readonly detail: string;
+  } | null;
+}
+
+const STANDARD_CURSOR_PILL_LABELS: Record<VideoCursorMode, string> = {
+  enhanced: "光标增强",
+  "native-position": "原样光标",
+  hidden: "隐藏光标",
+};
+
+/**
+ * Classifies whether a video recording actually supports hiding or re-rendering the cursor.
+ * Recordings captured with macOS system cursor baked into raw.mp4 (`cursorHiddenInRaw !== true`)
+ * cannot erase the recorded cursor via the vector overlay "hidden" mode.
+ */
+export function resolveVideoCursorCapability(
+  doc: VideoProjectDocument,
+  telemetry: VideoTelemetryData,
+): VideoCursorCapability {
+  const canHideSystemCursor = doc.source.cursorHiddenInRaw === true;
+  const hasCursorTrack = telemetry.cursorSamples.length > 0;
+  const mode = doc.globalEffects.cursor.mode;
+
+  if (canHideSystemCursor && hasCursorTrack) {
+    return {
+      canHideSystemCursor: true,
+      hasCursorTrack: true,
+      controlsUnavailable: false,
+      disabledModes: new Set<VideoCursorMode>(),
+      pillLabel: STANDARD_CURSOR_PILL_LABELS[mode],
+      pillTitle: "矢量光标与点击反馈",
+      notice: null,
+    };
+  }
+
+  if (!canHideSystemCursor && !hasCursorTrack) {
+    return {
+      canHideSystemCursor: false,
+      hasCursorTrack: false,
+      controlsUnavailable: true,
+      disabledModes: new Set<VideoCursorMode>(["enhanced", "native-position", "hidden"]),
+      pillLabel: "内置光标",
+      pillTitle: "此录屏光标已录入画面，无法后期隐藏或重绘",
+      notice: {
+        tone: "warning",
+        title: "无法隐藏或重绘光标",
+        detail:
+          "该录屏的系统光标已直接录入原始视频画面，且缺少独立光标轨迹；「隐藏 / 原样坐标 / 平滑增强」仅控制矢量叠加层，无法抹除已录入的系统光标。",
+      },
+    };
+  }
+
+  if (!canHideSystemCursor) {
+    return {
+      canHideSystemCursor: false,
+      hasCursorTrack: true,
+      controlsUnavailable: false,
+      disabledModes: new Set<VideoCursorMode>(),
+      pillLabel: mode === "hidden" ? "内置光标" : STANDARD_CURSOR_PILL_LABELS[mode],
+      pillTitle: "原始画面已包含系统光标，「隐藏」仅关闭叠加矢量光标",
+      notice: {
+        tone: "warning",
+        title: "原始画面已包含系统光标",
+        detail: "「隐藏」仅关闭矢量叠加层，无法抹除原始视频中已录入的系统光标。",
+      },
+    };
+  }
+
+  return {
+    canHideSystemCursor: true,
+    hasCursorTrack: false,
+    controlsUnavailable: false,
+    disabledModes: new Set<VideoCursorMode>(["enhanced", "native-position"]),
+    pillLabel: mode === "hidden" ? "隐藏光标" : "无轨迹光标",
+    pillTitle: "原始视频已隐藏系统光标，但未采集到独立光标轨迹",
+    notice: {
+      tone: "info",
+      title: "无独立光标轨迹",
+      detail: "原始视频已隐藏系统光标，但当前缺少光标轨迹，暂无法开启「平滑增强」或「原样坐标」。",
+    },
+  };
 }

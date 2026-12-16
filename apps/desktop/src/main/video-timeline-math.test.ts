@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  EMPTY_VIDEO_TELEMETRY,
   addVideoEffect,
   createVideoProjectDocument,
+  evaluateVideoFrame,
   setVideoClipSpeed,
+  setVideoGlobalEffects,
   splitVideoClip,
   timelineMsToSourceTime,
   trimVideoClip,
   type CalloutEffectBlock,
+  type VideoTelemetryData,
 } from "@snap/core";
 import {
   computeDraggedEffectSourceRange,
@@ -20,6 +24,7 @@ import {
   getPlayheadVisibility,
   resolveClipTimeBasis,
   resolveEffectTimeBasis,
+  resolveVideoCursorCapability,
 } from "../renderer/src/studio/video-timeline-math";
 
 describe("video-timeline-math", () => {
@@ -328,5 +333,91 @@ describe("video-timeline-math", () => {
       startPxPerMs: 0.05, // 50px = 1000ms
     });
     assert.deepEqual(clipTrim, { startMs: 2_700, endMs: 18_700 });
+  });
+
+  it("classifies baked-in cursor recordings honestly across all 4 cursor capability states", () => {
+    const trackTelemetry: VideoTelemetryData = {
+      ...EMPTY_VIDEO_TELEMETRY,
+      cursorSamples: [
+        { tMs: 1_000, x: 0.4, y: 0.5, shape: "ibeam", inside: true },
+        { tMs: 2_400, x: 0.6, y: 0.5, shape: "arrow", inside: true },
+      ],
+    };
+
+    // Case 2 (exact 3.8s legacy recording repro): cursor baked into raw.mp4 + no telemetry
+    const legacyBakedDoc = createVideoProjectDocument({
+      width: 1440,
+      height: 900,
+      durationMs: 3_858,
+      fps: 30,
+      codec: "h264",
+      hasSystemAudio: false,
+      hasMicAudio: false,
+    });
+    assert.equal(legacyBakedDoc.globalEffects.cursor.mode, "hidden");
+    const legacyNativeDoc = setVideoGlobalEffects(legacyBakedDoc, {
+      cursor: { mode: "native-position" },
+    });
+    // Vector cursor overlay is invisible in BOTH "hidden" and "native-position" when telemetry is absent
+    assert.equal(
+      evaluateVideoFrame(legacyBakedDoc, EMPTY_VIDEO_TELEMETRY, 1_000).cursor.visible,
+      false,
+    );
+    assert.equal(
+      evaluateVideoFrame(legacyNativeDoc, EMPTY_VIDEO_TELEMETRY, 1_000).cursor.visible,
+      false,
+    );
+    assert.equal(
+      evaluateVideoFrame(legacyBakedDoc, EMPTY_VIDEO_TELEMETRY, 2_400).cursor.visible,
+      false,
+    );
+
+    const bakedCap = resolveVideoCursorCapability(legacyBakedDoc, EMPTY_VIDEO_TELEMETRY);
+    assert.equal(bakedCap.canHideSystemCursor, false);
+    assert.equal(bakedCap.hasCursorTrack, false);
+    assert.equal(bakedCap.controlsUnavailable, true);
+    assert.equal(bakedCap.pillLabel, "内置光标");
+    assert.equal(bakedCap.notice?.tone, "warning");
+
+    // Case 1: v2 recording with cursorHiddenInRaw=true + cursor telemetry -> full controls, no notice
+    const v2Doc = createVideoProjectDocument(
+      {
+        width: 1440,
+        height: 900,
+        durationMs: 3_858,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+        cursorHiddenInRaw: true,
+      },
+      { telemetryRef: "telemetry.jsonl", cursorMode: "hidden" },
+    );
+    const fullCap = resolveVideoCursorCapability(v2Doc, trackTelemetry);
+    assert.equal(fullCap.canHideSystemCursor, true);
+    assert.equal(fullCap.hasCursorTrack, true);
+    assert.equal(fullCap.controlsUnavailable, false);
+    assert.equal(fullCap.disabledModes.size, 0);
+    assert.equal(fullCap.pillLabel, "隐藏光标");
+    assert.equal(fullCap.notice, null);
+
+    // Case 3: raw video has baked-in cursor, yet telemetry track also exists -> warns that hidden only hides overlay
+    const hybridCap = resolveVideoCursorCapability(legacyBakedDoc, trackTelemetry);
+    assert.equal(hybridCap.canHideSystemCursor, false);
+    assert.equal(hybridCap.hasCursorTrack, true);
+    assert.equal(hybridCap.controlsUnavailable, false);
+    assert.equal(hybridCap.pillLabel, "内置光标");
+    assert.equal(hybridCap.notice?.tone, "warning");
+
+    // Case 4: raw video hid cursor, but telemetry track is empty -> disables enhanced / native-position
+    const noTrackCap = resolveVideoCursorCapability(v2Doc, EMPTY_VIDEO_TELEMETRY);
+    assert.equal(noTrackCap.canHideSystemCursor, true);
+    assert.equal(noTrackCap.hasCursorTrack, false);
+    assert.equal(noTrackCap.controlsUnavailable, false);
+    assert.equal(noTrackCap.disabledModes.has("enhanced"), true);
+    assert.equal(noTrackCap.disabledModes.has("native-position"), true);
+    assert.equal(noTrackCap.disabledModes.has("hidden"), false);
+    assert.equal(noTrackCap.pillLabel, "隐藏光标");
+    assert.equal(noTrackCap.notice?.tone, "info");
   });
 });

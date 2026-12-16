@@ -87,6 +87,7 @@ import {
   computeNudgedEffectSourceEndMs,
   resolveClipTimeBasis,
   resolveEffectTimeBasis,
+  resolveVideoCursorCapability,
   type ResolvedClipTimeBasis,
 } from "./video-timeline-math";
 
@@ -244,8 +245,7 @@ export function VideoHeaderCenterControls({
 
   const presetLabel =
     PRESET_OPTIONS.find((p) => p.id === doc.globalEffects.preset)?.label ?? "演示增强";
-  const cursorLabel =
-    CURSOR_MODES.find((c) => c.id === doc.globalEffects.cursor.mode)?.pillLabel ?? "光标增强";
+  const cursorCapability = resolveVideoCursorCapability(doc, telemetry);
   const hasTelemetryEvents = telemetry.clicks.length > 0 || telemetry.marks.length > 0;
 
   return (
@@ -347,26 +347,72 @@ export function VideoHeaderCenterControls({
             <button
               type="button"
               className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted data-[popup-open]:bg-secondary"
-              title="矢量光标与点击反馈"
+              title={cursorCapability.pillTitle}
             >
               <MousePointer2Icon className="size-3 shrink-0 text-muted-foreground" />
-              <span>{cursorLabel}</span>
+              <span>{cursorCapability.pillLabel}</span>
               <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" />
             </button>
           }
         />
         <PopoverContent align="center" sideOffset={8} className="w-64 gap-2.5 p-3 text-xs">
           <div className="flex flex-col gap-1.5">
-            <span className="font-medium text-foreground">光标模式</span>
-            <SegmentedRow
-              ariaLabel="光标模式"
-              options={CURSOR_MODES}
-              value={doc.globalEffects.cursor.mode}
-              onChange={(mode) => onUpdateCursor({ mode })}
-            />
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-foreground">光标模式</span>
+              {!cursorCapability.canHideSystemCursor ? (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  已录入画面
+                </span>
+              ) : null}
+            </div>
+            {!cursorCapability.controlsUnavailable ? (
+              <SegmentedRow
+                ariaLabel="光标模式"
+                options={CURSOR_MODES}
+                value={doc.globalEffects.cursor.mode}
+                disabledIds={cursorCapability.disabledModes}
+                onChange={(mode) => onUpdateCursor({ mode })}
+              />
+            ) : null}
           </div>
 
-          {doc.globalEffects.cursor.mode === "enhanced" ? (
+          {cursorCapability.notice ? (
+            <div
+              className={cn(
+                "flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[10.5px] leading-relaxed",
+                cursorCapability.notice.tone === "warning"
+                  ? "border-warning/35 bg-warning/10 text-foreground"
+                  : "border-border/80 bg-muted/60 text-muted-foreground",
+              )}
+            >
+              <AlertTriangleIcon
+                className={cn(
+                  "mt-0.5 size-3.5 shrink-0",
+                  cursorCapability.notice.tone === "warning"
+                    ? "text-warning"
+                    : "text-muted-foreground",
+                )}
+              />
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <span className="font-medium text-foreground">{cursorCapability.notice.title}</span>
+                <span className="text-[10px] text-muted-foreground">
+                  {cursorCapability.notice.detail}
+                </span>
+              </div>
+            </div>
+          ) : null}
+
+          {cursorCapability.controlsUnavailable && doc.globalEffects.cursor.mode !== "hidden" ? (
+            <button
+              type="button"
+              onClick={() => onUpdateCursor({ mode: "hidden" })}
+              className="h-6.5 rounded-md border border-border/80 bg-background/60 px-2 text-[10.5px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              清除无效光标设置
+            </button>
+          ) : null}
+
+          {doc.globalEffects.cursor.mode === "enhanced" && cursorCapability.hasCursorTrack ? (
             <>
               <div className="flex flex-col gap-1">
                 <div className="flex items-center justify-between text-[11px]">
