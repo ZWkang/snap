@@ -80,10 +80,6 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         click: () => callbacks.onTogglePins(),
       },
       {
-        label: "解除所有贴图鼠标穿透",
-        click: () => callbacks.onUnlockAllPinClickThrough(),
-      },
-      {
         label: "关闭所有悬浮贴图",
         click: () => callbacks.onCloseAllPins(),
       },

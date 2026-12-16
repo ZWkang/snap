@@ -147,9 +147,7 @@ function findWindowAtPoint(
       point.y <= clamped.y + clamped.height
     ) {
       return {
-        windowId: win.windowId,
-        appName: win.appName,
-        title: win.title,
+        ...win,
         bounds: clamped,
       };
     }
@@ -308,6 +306,8 @@ export function OverlayApp() {
   const [isDragging, setIsDragging] = useState(false);
   const [copiedHexFlash, setCopiedHexFlash] = useState(false);
   const [snapMode, setSnapMode] = useState<"window" | "free">("window");
+  const snapModeRef = useRef<"window" | "free">("window");
+  snapModeRef.current = snapMode;
   const [hoveredWindow, setHoveredWindow] = useState<WindowSnapTarget | null>(null);
   const [snappedWindow, setSnappedWindow] = useState<WindowSnapTarget | null>(null);
   const [showRuler, setShowRuler] = useState(false);
@@ -1311,15 +1311,14 @@ export function OverlayApp() {
 
         if (event.key === "Tab") {
           event.preventDefault();
-          setSnapMode((prev) => {
-            const next = prev === "window" ? "free" : "window";
-            if (next === "free") {
-              updateHoveredWindow(null);
-            } else if (session.windows.length > 0 && !selectionRef.current) {
-              updateHoveredWindow(findWindowAtPoint(session.windows, cursorRef.current, bounds));
-            }
-            return next;
-          });
+          const next = snapModeRef.current === "window" ? "free" : "window";
+          snapModeRef.current = next;
+          setSnapMode(next);
+          if (next === "free") {
+            updateHoveredWindow(null);
+          } else if (session.windows.length > 0 && !selectionRef.current) {
+            updateHoveredWindow(findWindowAtPoint(session.windows, cursorRef.current, bounds));
+          }
           return;
         }
 
@@ -1342,6 +1341,7 @@ export function OverlayApp() {
             return;
           }
           if (lower === "a") {
+            if (recordingPrefsRef.current.format === "gif") return;
             event.preventDefault();
             updateRecordingPrefs({
               captureSystemAudio: !recordingPrefsRef.current.captureSystemAudio,
@@ -1349,6 +1349,7 @@ export function OverlayApp() {
             return;
           }
           if (lower === "m") {
+            if (recordingPrefsRef.current.format === "gif") return;
             event.preventDefault();
             updateRecordingPrefs({
               captureMicrophone: !recordingPrefsRef.current.captureMicrophone,
@@ -1395,15 +1396,14 @@ export function OverlayApp() {
 
       if (event.key === "Tab") {
         event.preventDefault();
-        setSnapMode((prev) => {
-          const next = prev === "window" ? "free" : "window";
-          if (next === "free") {
-            updateHoveredWindow(null);
-          } else if (session.windows.length > 0 && !selectionRef.current) {
-            updateHoveredWindow(findWindowAtPoint(session.windows, cursorRef.current, bounds));
-          }
-          return next;
-        });
+        const next = snapModeRef.current === "window" ? "free" : "window";
+        snapModeRef.current = next;
+        setSnapMode(next);
+        if (next === "free") {
+          updateHoveredWindow(null);
+        } else if (session.windows.length > 0 && !selectionRef.current) {
+          updateHoveredWindow(findWindowAtPoint(session.windows, cursorRef.current, bounds));
+        }
         return;
       }
 
@@ -1415,7 +1415,7 @@ export function OverlayApp() {
 
       if (event.key.toLowerCase() === "c" && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
-        void window.desktop?.clipboard.writeText(sampledHex);
+        void window.desktop?.clipboard.writeText(sampledHexRef.current);
         setCopiedHexFlash(true);
         if (copiedHexTimerRef.current !== null) {
           window.clearTimeout(copiedHexTimerRef.current);
@@ -1492,7 +1492,6 @@ export function OverlayApp() {
     handleOpenPopoverChange,
     handleRevertToScreenshot,
     handleSelectFullscreenRecording,
-    sampledHex,
     session,
     updateHoveredWindow,
     updateRecordingPrefs,
@@ -1838,15 +1837,14 @@ export function OverlayApp() {
   function toggleSnapMode() {
     if (!session) return;
     const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
-    setSnapMode((prev) => {
-      const next = prev === "window" ? "free" : "window";
-      if (next === "free") {
-        updateHoveredWindow(null);
-      } else if (session.windows.length > 0 && !selectionRef.current) {
-        updateHoveredWindow(findWindowAtPoint(session.windows, cursorRef.current, bounds));
-      }
-      return next;
-    });
+    const next = snapModeRef.current === "window" ? "free" : "window";
+    snapModeRef.current = next;
+    setSnapMode(next);
+    if (next === "free") {
+      updateHoveredWindow(null);
+    } else if (session.windows.length > 0 && !selectionRef.current) {
+      updateHoveredWindow(findWindowAtPoint(session.windows, cursorRef.current, bounds));
+    }
   }
 
   const viewport: Size = session

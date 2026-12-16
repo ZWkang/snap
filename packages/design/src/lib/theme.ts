@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 
 export type ThemePreference = "light" | "dark" | "system";
 
 const THEME_STORAGE_KEY = "snap.theme.preference";
+const preferenceListeners = new Set<(next: ThemePreference) => void>();
 
 function isThemePreference(value: string | null): value is ThemePreference {
   return value === "light" || value === "dark" || value === "system";
@@ -35,11 +36,14 @@ export function useTheme(initial: ThemePreference = "system") {
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, next);
     } catch {
-      // Ignore storage failures in restricted contexts
+      // Restricted storage contexts still update in-memory theme state.
+    }
+    for (const listener of preferenceListeners) {
+      listener(next);
     }
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
       const next = resolveTheme(preference);
@@ -52,14 +56,22 @@ export function useTheme(initial: ThemePreference = "system") {
   }, [preference]);
 
   useEffect(() => {
+    preferenceListeners.add(setPreferenceState);
     const onStorage = (event: StorageEvent) => {
-      if (event.key === THEME_STORAGE_KEY && isThemePreference(event.newValue)) {
-        setPreferenceState(event.newValue);
+      if (event.key === null) {
+        setPreferenceState(initial);
+        return;
+      }
+      if (event.key === THEME_STORAGE_KEY) {
+        setPreferenceState(isThemePreference(event.newValue) ? event.newValue : initial);
       }
     };
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
+    return () => {
+      preferenceListeners.delete(setPreferenceState);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [initial]);
 
   return { preference, resolved, setPreference };
 }

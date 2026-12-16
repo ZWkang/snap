@@ -2218,4 +2218,176 @@ describe("RecordingManager full lifecycle & guards", () => {
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  it("handles synchronously replayed startup error, stream-stopped during stop, unsafe IDs, clipboard errors, and concurrent recovery", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-rec-regressions-"));
+    try {
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const hostCtx = createMockHost();
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore({ countdownSeconds: 0 }),
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      await manager.init();
+
+      // 1. Rejects path-traversal sessionId on bridgeFromScreenshot
+      const badBridge = await manager.bridgeFromScreenshot({
+        sessionId: "../escape",
+        displayId: 1,
+        selection: { x: 10, y: 10, width: 300, height: 200 },
+        scaleFactor: 2,
+      });
+      assert.equal(badBridge.ok, false);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+
+      // 2. Synchronously replayed buffered startup error during handle.onEvent must fail cleanly & kill helper
+      const originalStartRecording = backend.startRecording.bind(backend);
+      let startupUnsubscribed = false;
+      backend.startRecording = async (config) => {
+        const handle = (await originalStartRecording(config)) as MockRecordingSessionHandle;
+        const origOnEvent = handle.onEvent.bind(handle);
+        handle.onEvent = (listener) => {
+          const unsub = origOnEvent(listener);
+          listener({ type: "error", code: "spawn-failed", message: "instant helper crash" });
+          return () => {
+            startupUnsubscribed = true;
+            unsub();
+          };
+        };
+        return handle;
+      };
+
+      await manager.startSelection();
+      const crashBegin = await manager.begin({
+        target: SAMPLE_REGION,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(crashBegin.ok, false);
+      assert.equal(manager.getStateSnapshot().phase, "failed");
+      assert.equal(backend.lastSession?.killed, true);
+      assert.equal(startupUnsubscribed, true);
+      assert.equal(hostCtx.registeredShortcuts.has(RECORDING_DYNAMIC_HOTKEYS.pauseResume), false);
+
+      // 3. stream-stopped arriving during active stop() finalization must NOT kill helper before stopped arrives
+      backend.startRecording = originalStartRecording;
+      backend.autoEmitStoppedOnStop = false;
+      await manager.startSelection();
+      assert.equal(
+        (
+          await manager.begin({
+            target: SAMPLE_REGION,
+            format: "mp4",
+            fps: 30,
+            countdownSeconds: 0,
+            audio: {
+              captureSystemAudio: false,
+              captureMicrophone: false,
+              microphoneDeviceId: null,
+            },
+          })
+        ).ok,
+        true,
+      );
+      const activeHandle = backend.lastSession!;
+      const stopPromise = manager.stop();
+      await flushMicrotasks();
+      assert.equal(manager.getStateSnapshot().phase, "finalizing");
+
+      activeHandle.emit({
+        type: "error",
+        code: "stream-stopped",
+        message: "late SCStream stop during finalize",
+      });
+      assert.equal(activeHandle.killed, false);
+      assert.equal(manager.getStateSnapshot().phase, "finalizing");
+
+      await writeFile(activeHandle.config.outputPath, Buffer.alloc(1024, 0x44));
+      await writeFile(activeHandle.config.posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      activeHandle.emit({
+        type: "stopped",
+        sessionId: activeHandle.sessionId,
+        outputPath: activeHandle.config.outputPath,
+        posterPath: activeHandle.config.posterPath,
+        durationMs: 3_000,
+        width: 800,
+        height: 600,
+        fps: 30,
+        codec: "h264",
+        sizeBytes: 1024,
+        hasSystemAudio: false,
+        hasMicAudio: false,
+        aborted: false,
+      });
+      activeHandle.finishProcess(0);
+
+      const stopRes = await stopPromise;
+      assert.equal(stopRes.ok, true);
+      assert.ok(stopRes.item);
+
+      // 4. Rejects path-traversal jobId in exportVideo & survives copyFileToClipboard rejection
+      const badExport = await manager.exportVideo({
+        itemId: stopRes.item.id,
+        preset: "mp4-original",
+        mode: "copy",
+        jobId: "../../bad-job",
+      });
+      assert.equal(badExport.ok, false);
+
+      backend.copyFileToClipboard = async () => {
+        throw new Error("pasteboard busy");
+      };
+      const copyExport = await manager.exportVideo({
+        itemId: stopRes.item.id,
+        preset: "mp4-original",
+        mode: "copy",
+        jobId: "safe-job-1",
+      });
+      assert.equal(copyExport.ok, true);
+      assert.ok(hostCtx.toasts.some((t) => t.title.includes("写入剪贴板失败")));
+
+      // 5. recoverRecording guards stagingId against concurrent discardRecoverableRecording
+      const staging = await store.createStagingSession("recover-race-1");
+      await writeFile(staging.rawVideoPath, Buffer.alloc(1024, 0x22));
+      let releaseRecover!: () => void;
+      backend.recoverRecording = async (_damaged, outputPath, posterPath) => {
+        await new Promise<void>((resolve) => {
+          releaseRecover = resolve;
+        });
+        await writeFile(outputPath, Buffer.alloc(1024, 0x22));
+        await writeFile(posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        return {
+          ok: true,
+          recovered: true,
+          durationMs: 1_500,
+          width: 640,
+          height: 480,
+          sizeBytes: 1024,
+        };
+      };
+      const recoverPromise = manager.recoverRecording(staging.stagingId);
+      await flushMicrotasks();
+      const concurrentDiscard = await manager.discardRecoverableRecording(staging.stagingId);
+      assert.equal(concurrentDiscard.ok, false);
+      releaseRecover();
+      const recoverRes = await recoverPromise;
+      assert.equal(recoverRes.ok, true);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1543,7 +1543,8 @@ export function sourceTimeToTimelineMs(
 
 export function hasClipEdits(doc: VideoProjectDocument): boolean {
   const durationMs = normalizeDurationMs(doc.source.durationMs);
-  if (doc.audio.mute) return true;
+  const hasAudioTrack = Boolean(doc.source.hasSystemAudio || doc.source.hasMicAudio);
+  if (hasAudioTrack && doc.audio.mute) return true;
   if (durationMs <= 0) return doc.clips.length > 0;
   if (doc.clips.length !== 1) return true;
   const only = doc.clips[0]!;
@@ -1551,7 +1552,7 @@ export function hasClipEdits(doc: VideoProjectDocument): boolean {
     only.sourceStartMs > 0 ||
     only.sourceEndMs < durationMs ||
     only.speed !== 1 ||
-    only.mute ||
+    (hasAudioTrack && only.mute) ||
     (only.transitionIn ?? "none") !== "none"
   );
 }
@@ -1586,7 +1587,9 @@ export function hasUnexportedPrivacyProtections(doc: VideoProjectDocument): bool
       doc.clips[0]!.sourceStartMs > 0 ||
       doc.clips[0]!.sourceEndMs < durationMs);
   const hasActiveRedact = doc.effects.some((effect) => effect.enabled && effect.kind === "redact");
-  return hasRemovedFootage || hasActiveRedact;
+  const hasAudioTrack = Boolean(doc.source.hasSystemAudio || doc.source.hasMicAudio);
+  const hasMutedAudio = hasAudioTrack && (doc.audio.mute || doc.clips.some((clip) => clip.mute));
+  return hasRemovedFootage || hasActiveRedact || hasMutedAudio;
 }
 
 /**

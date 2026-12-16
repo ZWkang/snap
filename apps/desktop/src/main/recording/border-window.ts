@@ -140,6 +140,16 @@ export class RecordingBorderWindow {
       }
     });
 
+    win.webContents.on("render-process-gone", () => {
+      if (this.window === win) {
+        this.window = null;
+        this.loaded = false;
+      }
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
+    });
+
     win.on("closed", () => {
       if (this.window === win) {
         this.window = null;

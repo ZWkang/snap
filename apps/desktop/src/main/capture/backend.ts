@@ -86,20 +86,22 @@ function readBmpDimensions(buffer: Buffer): { width: number; height: number } | 
   return { width, height };
 }
 
+const SCREENCAPTURE_TIMEOUT_MS = 10_000;
+
 async function captureMacDisplayBmp(
   display: Display,
   displayIndex1Based: number,
+  useRectBounds: boolean,
 ): Promise<CapturedDisplayFrame> {
   const tmpFile = join(tmpdir(), `snap-cap-${randomUUID()}-d${displayIndex1Based}.bmp`);
+  const rectArg = `${Math.round(display.bounds.x)},${Math.round(display.bounds.y)},${Math.max(1, Math.round(display.bounds.width))},${Math.max(1, Math.round(display.bounds.height))}`;
+  const args = useRectBounds
+    ? ["-x", "-t", "bmp", `-R${rectArg}`, tmpFile]
+    : ["-x", "-t", "bmp", "-D", String(displayIndex1Based), tmpFile];
   try {
-    await execFileAsync("/usr/sbin/screencapture", [
-      "-x",
-      "-t",
-      "bmp",
-      "-D",
-      String(displayIndex1Based),
-      tmpFile,
-    ]);
+    await execFileAsync("/usr/sbin/screencapture", args, {
+      timeout: SCREENCAPTURE_TIMEOUT_MS,
+    });
     const buffer = await readFile(tmpFile);
     const parsed = readBmpDimensions(buffer);
     return {
@@ -135,8 +137,7 @@ async function captureViaDesktopCapturer(
   for (let i = 0; i < displays.length; i++) {
     const display = displays[i];
     if (!display) continue;
-    const match =
-      sources.find((s) => s.display_id === String(display.id)) ?? sources[i] ?? sources[0];
+    const match = sources.find((s) => s.display_id === String(display.id)) ?? sources[i];
     if (!match) continue;
     const png = match.thumbnail.toPNG();
     const size = match.thumbnail.getSize();
@@ -167,8 +168,9 @@ export function createCaptureBackend(): CaptureBackend {
       const displays = getOrderedDisplays();
       if (process.platform === "darwin") {
         try {
+          const useRectBounds = displays.length > 1;
           return await Promise.all(
-            displays.map((display, idx) => captureMacDisplayBmp(display, idx + 1)),
+            displays.map((display, idx) => captureMacDisplayBmp(display, idx + 1, useRectBounds)),
           );
         } catch {
           return captureViaDesktopCapturer(displays);

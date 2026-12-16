@@ -202,10 +202,13 @@ public final class FragmentedMp4FileSink: NSObject, AVAssetWriterDelegate, @unch
   private let lock = NSLock()
   private var fileHandle: FileHandle?
   private var totalBytesWritten: Int64 = 0
+  private var firstWriteError: Error?
+  private let onWriteError: (@Sendable (Error) -> Void)?
   public let outputURL: URL
 
-  public init(outputURL: URL) throws {
+  public init(outputURL: URL, onWriteError: (@Sendable (Error) -> Void)? = nil) throws {
     self.outputURL = outputURL
+    self.onWriteError = onWriteError
     try ExtractFrameCommand.ensureParentDirectory(for: outputURL)
     let fm = FileManager.default
     if fm.fileExists(atPath: outputURL.path) {
@@ -222,20 +225,33 @@ public final class FragmentedMp4FileSink: NSObject, AVAssetWriterDelegate, @unch
     lock.withLock { totalBytesWritten }
   }
 
+  public var writeError: Error? {
+    lock.withLock { firstWriteError }
+  }
+
   public func assetWriter(
     _ writer: AVAssetWriter,
     didOutputSegmentData segmentData: Data,
     segmentType: AVAssetSegmentType,
     segmentReport: AVAssetSegmentReport?
   ) {
-    lock.withLock {
-      guard let fh = fileHandle else { return }
+    let newlyFailedError: Error? = lock.withLock {
+      guard let fh = fileHandle else { return nil }
       do {
         try fh.write(contentsOf: segmentData)
         totalBytesWritten += Int64(segmentData.count)
+        return nil
       } catch {
         ThreadSafeIO.shared.writeStderr("Failed writing fMP4 segment: \(error.localizedDescription)")
+        if firstWriteError == nil {
+          firstWriteError = error
+          return error
+        }
+        return nil
       }
+    }
+    if let err = newlyFailedError {
+      onWriteError?(err)
     }
   }
 
@@ -254,11 +270,35 @@ public final class FragmentedMp4FileSink: NSObject, AVAssetWriterDelegate, @unch
   }
 }
 
-/// Serializes async `SCStream.updateConfiguration` and `SCStream.updateContentFilter` calls
-/// so rapid `mute -> pause -> resume -> unmute` and `update-exclusions` commands apply in strict order.
-private actor StreamControlSerializer {
-  func run(_ operation: @Sendable () async -> Void) async {
-    await operation()
+/// Strict single-consumer FIFO serializer for async `SCStream.updateConfiguration` and
+/// `SCStream.updateContentFilter` calls so rapid `mute -> pause -> resume -> unmute`
+/// and `update-exclusions` commands apply in exact arrival order without actor reentrancy.
+public final class StreamControlSerializer: @unchecked Sendable {
+  private let continuation: AsyncStream<@Sendable () async -> Void>.Continuation
+  private let consumerTask: Task<Void, Never>
+
+  public init() {
+    var cont: AsyncStream<@Sendable () async -> Void>.Continuation!
+    let stream = AsyncStream<@Sendable () async -> Void> { cont = $0 }
+    self.continuation = cont
+    self.consumerTask = Task {
+      for await op in stream {
+        await op()
+      }
+    }
+  }
+
+  public func enqueue(_ operation: @escaping @Sendable () async -> Void) {
+    continuation.yield(operation)
+  }
+
+  public func finish() {
+    continuation.finish()
+  }
+
+  deinit {
+    continuation.finish()
+    consumerTask.cancel()
   }
 }
 
@@ -372,6 +412,15 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   private var deviceDisconnectObserver: NSObjectProtocol?
   private var orphanGuard: OrphanGuard?
   private var completionHandler: (() -> Void)?
+  private var _finalExitCode: Int32 = 0
+
+  public var finalExitCode: Int32 {
+    stateLock.withLock { _finalExitCode }
+  }
+
+  private static func monotonicHostSeconds() -> Double {
+    CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+  }
 
   public init(config: RecordHelperConfig) {
     self.config = config
@@ -380,12 +429,16 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   }
 
   public func start(onComplete: @escaping () -> Void) {
-    self.completionHandler = onComplete
+    stateLock.withLock {
+      self.completionHandler = onComplete
+    }
 
     let guardInstance = OrphanGuard { [weak self] reason in
       self?.handleOrphanExit(reason: reason)
     }
-    self.orphanGuard = guardInstance
+    stateLock.withLock {
+      self.orphanGuard = guardInstance
+    }
     guardInstance.start()
 
     startStdinCommandLoop()
@@ -395,6 +448,9 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       do {
         try await self.configureAndStartCapture()
       } catch let err as RecordCommandError {
+        if self.stateLock.withLock({ self.isFinishing }) {
+          return
+        }
         if case let .permissionDenied(detail) = err {
           ThreadSafeIO.shared.emitNDJSON(RecordEventPayload.permissionRevoked(message: detail))
         } else {
@@ -404,6 +460,9 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
         }
         self.cleanupAndExit(exitCode: 1)
       } catch {
+        if self.stateLock.withLock({ self.isFinishing }) {
+          return
+        }
         let nsErr = error as NSError
         if nsErr.code == SCStreamError.userDeclined.rawValue || nsErr.code == -3801 {
           ThreadSafeIO.shared.emitNDJSON(
@@ -432,6 +491,8 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       }
       throw error
     }
+
+    guard stateLock.withLock({ !isFinishing }) else { return }
 
     // Snapshot exclusions under stateLock to prevent startup data race with stdin loop
     let initialExclusions = stateLock.withLock { timeline.snapshotExclusions() }
@@ -536,6 +597,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     scConfig.sampleRate = Int(AudioMixer.sampleRate)
     scConfig.channelCount = AudioMixer.channelCount
 
+    var preparedLegacyMic: AVCaptureSession?
     if wantMicAudio {
       if #available(macOS 15.0, *) {
         scConfig.captureMicrophone = true
@@ -544,8 +606,9 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
         }
         useNativeSckMic = true
       } else {
-        // macOS 13-14 fallback via AVCaptureSession
-        if !setupLegacyMicrophoneCapture(deviceId: config.microphoneDeviceId) {
+        if let session = buildLegacyMicrophoneCapture(deviceId: config.microphoneDeviceId) {
+          preparedLegacyMic = session
+        } else {
           wantMicAudio = false
           ThreadSafeIO.shared.emitNDJSON(
             RecordEventPayload.audioWarning(
@@ -557,15 +620,14 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       }
     }
 
-    // Prepare AVAssetWriter (true segmented fMP4: ftyp + moov upfront + 2s moof/mdat fragments)
-    try setupAssetWriter(
+    let preparedWriter = try buildAssetWriter(
       outputSize: outputSize,
       includeAudio: wantSystemAudio || wantMicAudio
     )
 
     let mixerInstance: AudioMixer?
     if wantSystemAudio || wantMicAudio {
-      let mixer = AudioMixer(
+      mixerInstance = AudioMixer(
         enableSystem: wantSystemAudio,
         enableMic: wantMicAudio,
         onWarning: { code, message in
@@ -574,13 +636,6 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
           )
         }
       )
-      // Sync any mute commands that arrived during startup before capture started
-      let (initialMicMuted, initialSysMuted) = stateLock.withLock {
-        (timeline.isMicMuted, timeline.isSysMuted)
-      }
-      mixer.setMicMuted(initialMicMuted)
-      mixer.setSystemMuted(initialSysMuted)
-      mixerInstance = mixer
     } else {
       mixerInstance = nil
     }
@@ -605,7 +660,20 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       )
     }
 
-    stateLock.withLock {
+    let abortedBeforeStart: Bool = stateLock.withLock {
+      if isFinishing {
+        return true
+      }
+      if let mixer = mixerInstance {
+        mixer.setMicMuted(timeline.isMicMuted)
+        mixer.setSystemMuted(timeline.isSysMuted)
+      }
+      self.segmentSink = preparedWriter.sink
+      self.writer = preparedWriter.writer
+      self.videoInput = preparedWriter.videoInput
+      self.pixelBufferAdaptor = preparedWriter.adaptor
+      self.audioInput = preparedWriter.audioInput
+      self.legacyMicSession = preparedLegacyMic
       self.targetDisplayId = resolvedDisplayId
       self.targetDisplayBounds = resolvedDisplayBounds
       self.captureQuartzBounds = initialCaptureBounds
@@ -616,11 +684,32 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       self.streamConfig = scConfig
       self.audioMixer = mixerInstance
       self.stream = scStream
+      return false
+    }
+
+    if abortedBeforeStart {
+      preparedWriter.writer.cancelWriting()
+      preparedWriter.sink.close()
+      return
     }
 
     try await scStream.startCapture()
 
-    if let legacyMic = legacyMicSession {
+    let postStart: (aborted: Bool, needsExclusionCatchup: Bool, legacyMic: AVCaptureSession?) = stateLock.withLock {
+      if isFinishing {
+        return (true, false, nil)
+      }
+      isRunning = true
+      let catchup = timeline.markExclusionsApplied(version: initialExclusions.version)
+      return (false, catchup, self.legacyMicSession)
+    }
+
+    if postStart.aborted {
+      try? await scStream.stopCapture()
+      return
+    }
+
+    if let legacyMic = postStart.legacyMic {
       legacyMic.startRunning()
     }
 
@@ -648,13 +737,8 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       recorder.start()
     }
 
-    let needsExclusionCatchup: Bool = stateLock.withLock {
-      isRunning = true
-      return timeline.markExclusionsApplied(version: initialExclusions.version)
-    }
-
-    if needsExclusionCatchup {
-      await applyLatestExclusionsIfNeeded()
+    if postStart.needsExclusionCatchup {
+      enqueueLatestExclusions()
     }
 
     startTimers()
@@ -672,9 +756,26 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     )
   }
 
-  private func setupAssetWriter(outputSize: EvenSize, includeAudio: Bool) throws {
+  private struct PreparedWriter {
+    let sink: FragmentedMp4FileSink
+    let writer: AVAssetWriter
+    let videoInput: AVAssetWriterInput
+    let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    let audioInput: AVAssetWriterInput?
+  }
+
+  private func buildAssetWriter(outputSize: EvenSize, includeAudio: Bool) throws -> PreparedWriter {
     let outputURL = URL(fileURLWithPath: config.outputPath)
-    let sink = try FragmentedMp4FileSink(outputURL: outputURL)
+    let sink = try FragmentedMp4FileSink(outputURL: outputURL) { [weak self] error in
+      guard let self else { return }
+      if self.stateLock.withLock({ self.isFinishing }) { return }
+      ThreadSafeIO.shared.emitNDJSON(
+        RecordEventPayload.error(code: "disk-write-failed", message: error.localizedDescription)
+      )
+      Task {
+        await self.finalizeRecording(aborted: false, emitStoppedEvent: false)
+      }
+    }
 
     // True segmented fragmented MP4: emits `ftyp + moov` upfront followed by atomic 2s `moof + mdat`
     // fragments streamed straight to disk for real crash-resilient recovery.
@@ -709,6 +810,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     )
 
     guard writer.canAdd(vInput) else {
+      sink.close()
       throw RecordCommandError.writerSetupFailed("Cannot add video input to AVAssetWriter")
     }
     writer.add(vInput)
@@ -733,34 +835,35 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       )
     }
 
-    self.segmentSink = sink
-    self.writer = writer
-    self.videoInput = vInput
-    self.pixelBufferAdaptor = adaptor
-    self.audioInput = aInput
+    return PreparedWriter(
+      sink: sink,
+      writer: writer,
+      videoInput: vInput,
+      adaptor: adaptor,
+      audioInput: aInput
+    )
   }
 
-  private func setupLegacyMicrophoneCapture(deviceId: String?) -> Bool {
+  private func buildLegacyMicrophoneCapture(deviceId: String?) -> AVCaptureSession? {
     let device: AVCaptureDevice?
     if let deviceId, !deviceId.isEmpty {
       device = AVCaptureDevice(uniqueID: deviceId) ?? AVCaptureDevice.default(for: .audio)
     } else {
       device = AVCaptureDevice.default(for: .audio)
     }
-    guard let micDevice = device else { return false }
+    guard let micDevice = device else { return nil }
 
     do {
       let session = AVCaptureSession()
       let input = try AVCaptureDeviceInput(device: micDevice)
       let output = AVCaptureAudioDataOutput()
       output.setSampleBufferDelegate(self, queue: audioQueue)
-      guard session.canAddInput(input), session.canAddOutput(output) else { return false }
+      guard session.canAddInput(input), session.canAddOutput(output) else { return nil }
       session.addInput(input)
       session.addOutput(output)
-      self.legacyMicSession = session
-      return true
+      return session
     } catch {
-      return false
+      return nil
     }
   }
 
@@ -802,6 +905,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   }
 
   public func stream(_ stream: SCStream, didStopWithError error: Error) {
+    guard stateLock.withLock({ !isFinishing }) else { return }
     let nsErr = error as NSError
     if nsErr.code == SCStreamError.userDeclined.rawValue || nsErr.code == -3801 {
       ThreadSafeIO.shared.emitNDJSON(
@@ -835,46 +939,48 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
     guard rawPTS.isValid, !rawPTS.isIndefinite else { return }
 
-    let nowHost = CFAbsoluteTimeGetCurrent()
+    let nowHost = Self.monotonicHostSeconds()
 
-    stateLock.lock()
-    guard isRunning, !timeline.isPaused, !isFinishing,
-          let writer = self.writer,
-          let vInput = self.videoInput,
-          let adaptor = self.pixelBufferAdaptor,
-          writer.status == .writing
-    else {
-      stateLock.unlock()
-      return
+    let prepared: (adaptor: AVAssetWriterInputPixelBufferAdaptor, pts: CMTime)? = stateLock.withLock {
+      guard isRunning, !timeline.isPaused, !isFinishing,
+            let writer = self.writer,
+            let vInput = self.videoInput,
+            let adaptor = self.pixelBufferAdaptor,
+            writer.status == .writing,
+            vInput.isReadyForMoreMediaData
+      else {
+        return nil
+      }
+
+      guard let next = timeline.nextVideoPTS(rawPTS: rawPTS, nowHost: nowHost) else {
+        return nil
+      }
+
+      if next.isFirstSessionFrame && !writerSessionStarted {
+        writer.startSession(atSourceTime: .zero)
+        writerSessionStarted = true
+      }
+      return (adaptor, next.pts)
     }
 
-    guard let next = timeline.nextVideoPTS(rawPTS: rawPTS, nowHost: nowHost) else {
-      stateLock.unlock()
-      return
-    }
+    guard let prepared else { return }
 
-    if next.isFirstSessionFrame && !writerSessionStarted {
-      writer.startSession(atSourceTime: .zero)
-      writerSessionStarted = true
-    }
-
-    let copied = copyPixelBuffer(pixelBuffer)
-    if let copied {
-      cachedLastPixelBuffer = copied
-    }
-
-    if vInput.isReadyForMoreMediaData {
-      if adaptor.append(pixelBuffer, withPresentationTime: next.pts) {
-        timeline.recordVideoFrameWritten(pts: next.pts, nowHost: nowHost)
+    // Append and cache outside stateLock so 50Hz audio drain and 10Hz meter never block on 4K frame copies.
+    if prepared.adaptor.append(pixelBuffer, withPresentationTime: prepared.pts) {
+      let copied = copyPixelBuffer(pixelBuffer, pool: prepared.adaptor.pixelBufferPool)
+      stateLock.withLock {
+        if let copied {
+          cachedLastPixelBuffer = copied
+        }
+        timeline.recordVideoFrameWritten(pts: prepared.pts, nowHost: nowHost)
       }
     }
-    stateLock.unlock()
   }
 
   /// Must be called ONLY on `mediaQueue` while holding `stateLock`.
   /// Appends the cached last frame at `stopPTS` before pausing or stopping so static desktop
   /// scenes preserve exact visual duration without premature freeze truncation.
-  private func appendTrailingStaticFrameOnMediaQueueLocked(nowHost: CFAbsoluteTime) {
+  private func appendTrailingStaticFrameOnMediaQueueLocked(nowHost: Double) {
     guard writerSessionStarted,
           let writer = self.writer,
           let vInput = self.videoInput,
@@ -891,24 +997,36 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     }
   }
 
-  private func copyPixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
+  private func copyPixelBuffer(_ source: CVPixelBuffer, pool: CVPixelBufferPool?) -> CVPixelBuffer? {
     let width = CVPixelBufferGetWidth(source)
     let height = CVPixelBufferGetHeight(source)
     let pixelFormat = CVPixelBufferGetPixelFormatType(source)
     var copy: CVPixelBuffer?
-    let attrs: [CFString: Any] = [
-      kCVPixelBufferCGImageCompatibilityKey: true,
-      kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-    ]
-    let status = CVPixelBufferCreate(
-      kCFAllocatorDefault,
-      width,
-      height,
-      pixelFormat,
-      attrs as CFDictionary,
-      &copy
-    )
-    guard status == kCVReturnSuccess, let dst = copy else { return nil }
+    if let pool,
+       CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &copy) == kCVReturnSuccess,
+       let pooled = copy,
+       CVPixelBufferGetWidth(pooled) == width,
+       CVPixelBufferGetHeight(pooled) == height,
+       CVPixelBufferGetPixelFormatType(pooled) == pixelFormat
+    {
+      copy = pooled
+    } else {
+      copy = nil
+      let attrs: [CFString: Any] = [
+        kCVPixelBufferCGImageCompatibilityKey: true,
+        kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+      ]
+      let status = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        width,
+        height,
+        pixelFormat,
+        attrs as CFDictionary,
+        &copy
+      )
+      guard status == kCVReturnSuccess else { return nil }
+    }
+    guard let dst = copy else { return nil }
 
     CVPixelBufferLockBaseAddress(source, .readOnly)
     CVPixelBufferLockBaseAddress(dst, [])
@@ -934,72 +1052,91 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   // MARK: - Timers (10Hz Meter, 1fps Static Heartbeat, 50Hz Audio Drain, 1s Window Probe)
 
   private func startTimers() {
-    // 10Hz Meter Timer
     let meter = DispatchSource.makeTimerSource(queue: timerQueue)
     meter.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
     meter.setEventHandler { [weak self] in
       self?.emitMeterTick()
     }
-    meter.resume()
-    self.meterTimer = meter
 
-    // 1fps Static Screen Heartbeat (confined to mediaQueue)
     let heartbeat = DispatchSource.makeTimerSource(queue: mediaQueue)
     heartbeat.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
     heartbeat.setEventHandler { [weak self] in
       self?.emitStaticHeartbeatIfNeeded()
     }
-    heartbeat.resume()
-    self.heartbeatTimer = heartbeat
 
-    // 20ms Audio Mixer Drain Timer (confined to audioQueue)
-    if audioMixer != nil {
-      let drain = DispatchSource.makeTimerSource(queue: audioQueue)
-      drain.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20))
-      drain.setEventHandler { [weak self] in
+    let hasMixer = stateLock.withLock { self.audioMixer != nil }
+    var drain: DispatchSourceTimer?
+    if hasMixer {
+      let d = DispatchSource.makeTimerSource(queue: audioQueue)
+      d.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20))
+      d.setEventHandler { [weak self] in
         self?.drainAudioToWriter()
       }
-      drain.resume()
-      self.audioDrainTimer = drain
+      drain = d
     }
 
-    // 1s Target Window Liveness Probe (window mode only)
+    var probe: DispatchSourceTimer?
     if case let .window(windowId, _, _) = config.target {
-      let probe = DispatchSource.makeTimerSource(queue: timerQueue)
-      probe.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
-      probe.setEventHandler { [weak self] in
+      let p = DispatchSource.makeTimerSource(queue: timerQueue)
+      p.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+      p.setEventHandler { [weak self] in
         self?.checkWindowLiveness(windowId: windowId)
       }
-      probe.resume()
+      probe = p
+    }
+
+    let shouldResume: Bool = stateLock.withLock {
+      if isFinishing { return false }
+      self.meterTimer = meter
+      self.heartbeatTimer = heartbeat
+      self.audioDrainTimer = drain
       self.windowProbeTimer = probe
+      return true
+    }
+
+    if shouldResume {
+      meter.resume()
+      heartbeat.resume()
+      drain?.resume()
+      probe?.resume()
+    } else {
+      meter.cancel()
+      heartbeat.cancel()
+      drain?.cancel()
+      probe?.cancel()
     }
   }
 
   private func stopTimers() {
-    meterTimer?.cancel()
-    meterTimer = nil
-    heartbeatTimer?.cancel()
-    heartbeatTimer = nil
-    audioDrainTimer?.cancel()
-    audioDrainTimer = nil
-    windowProbeTimer?.cancel()
-    windowProbeTimer = nil
+    let timers: [DispatchSourceTimer?] = stateLock.withLock {
+      let all = [meterTimer, heartbeatTimer, audioDrainTimer, windowProbeTimer]
+      meterTimer = nil
+      heartbeatTimer = nil
+      audioDrainTimer = nil
+      windowProbeTimer = nil
+      return all
+    }
+    for timer in timers {
+      timer?.cancel()
+    }
   }
 
   private func emitMeterTick() {
-    let nowHost = CFAbsoluteTimeGetCurrent()
-    let (active, elapsedMs): (Bool, Int) = stateLock.withLock {
+    let nowHost = Self.monotonicHostSeconds()
+    let (active, elapsedMs, mixer, sink): (Bool, Int, AudioMixer?, FragmentedMp4FileSink?) = stateLock.withLock {
       (
         isRunning && !timeline.isPaused && !isFinishing,
-        Int((timeline.currentElapsedSeconds(nowHost: nowHost) * 1000.0).rounded())
+        Int((timeline.currentElapsedSeconds(nowHost: nowHost) * 1000.0).rounded()),
+        self.audioMixer,
+        self.segmentSink
       )
     }
 
     guard active else { return }
 
-    let levels: (micRms: Double, sysRms: Double) = audioMixer?.currentLevels() ?? (micRms: 0.0, sysRms: 0.0)
+    let levels: (micRms: Double, sysRms: Double) = mixer?.currentLevels() ?? (micRms: 0.0, sysRms: 0.0)
     let bytesWritten: Int64
-    if let sink = segmentSink {
+    if let sink {
       bytesWritten = sink.bytesWritten
     } else {
       var st = stat()
@@ -1018,7 +1155,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
 
   /// Runs exclusively on `mediaQueue`.
   private func emitStaticHeartbeatIfNeeded() {
-    let now = CFAbsoluteTimeGetCurrent()
+    let now = Self.monotonicHostSeconds()
     stateLock.lock()
     defer { stateLock.unlock() }
     guard isRunning, !timeline.isPaused, !isFinishing, writerSessionStarted else { return }
@@ -1029,7 +1166,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
 
   /// Runs exclusively on `audioQueue`.
   private func drainAudioToWriter() {
-    let nowHost = CFAbsoluteTimeGetCurrent()
+    let nowHost = Self.monotonicHostSeconds()
     let snapshot: (active: Bool, elapsed: Double, aInput: AVAssetWriterInput?, writerStatus: AVAssetWriter.Status?, mixer: AudioMixer?) = stateLock.withLock {
       (
         isRunning && !timeline.isPaused && !isFinishing && writerSessionStarted,
@@ -1081,7 +1218,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   // MARK: - Workspace & Device Observers
 
   private func installWorkspaceObservers() {
-    spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+    let spaceObs = NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.activeSpaceDidChangeNotification,
       object: nil,
       queue: nil
@@ -1120,16 +1257,18 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       ThreadSafeIO.shared.emitNDJSON(RecordEventPayload.spaceChanged())
     }
 
-    deviceDisconnectObserver = NotificationCenter.default.addObserver(
+    let devObs = NotificationCenter.default.addObserver(
       forName: AVCaptureDevice.wasDisconnectedNotification,
       object: nil,
       queue: nil
     ) { [weak self] notification in
       guard let self else { return }
-      let active = self.stateLock.withLock { self.isRunning && !self.isFinishing && self.hasMicAudioActive }
+      let (active, mixer): (Bool, AudioMixer?) = self.stateLock.withLock {
+        (self.isRunning && !self.isFinishing && self.hasMicAudioActive, self.audioMixer)
+      }
       guard active else { return }
       let deviceName = (notification.object as? AVCaptureDevice)?.localizedName ?? "Audio device"
-      self.audioMixer?.resetConverter(for: .microphone)
+      mixer?.resetConverter(for: .microphone)
       ThreadSafeIO.shared.emitNDJSON(
         RecordEventPayload.audioWarning(
           code: "device-disconnected",
@@ -1137,16 +1276,31 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
         )
       )
     }
+
+    let alreadyFinishing: Bool = stateLock.withLock {
+      if isFinishing { return true }
+      self.spaceObserver = spaceObs
+      self.deviceDisconnectObserver = devObs
+      return false
+    }
+    if alreadyFinishing {
+      NSWorkspace.shared.notificationCenter.removeObserver(spaceObs)
+      NotificationCenter.default.removeObserver(devObs)
+    }
   }
 
   private func removeWorkspaceObservers() {
-    if let obs = spaceObserver {
-      NSWorkspace.shared.notificationCenter.removeObserver(obs)
+    let (spaceObs, devObs): (NSObjectProtocol?, NSObjectProtocol?) = stateLock.withLock {
+      let pair = (spaceObserver, deviceDisconnectObserver)
       spaceObserver = nil
-    }
-    if let obs = deviceDisconnectObserver {
-      NotificationCenter.default.removeObserver(obs)
       deviceDisconnectObserver = nil
+      return pair
+    }
+    if let obs = spaceObs {
+      NSWorkspace.shared.notificationCenter.removeObserver(obs)
+    }
+    if let obs = devObs {
+      NotificationCenter.default.removeObserver(obs)
     }
   }
 
@@ -1196,17 +1350,18 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     case let .setMicMuted(muted):
       handleSetMicMuted(muted)
     case let .setSysAudioMuted(muted):
-      stateLock.withLock { timeline.setSysMuted(muted) }
-      audioMixer?.setSystemMuted(muted)
+      let mixer: AudioMixer? = stateLock.withLock {
+        timeline.setSysMuted(muted)
+        return self.audioMixer
+      }
+      mixer?.setSystemMuted(muted)
     case let .updateExclusions(windowIds):
       let shouldApplyNow: Bool = stateLock.withLock {
         _ = timeline.updateExclusions(windowIds)
         return isRunning && !isFinishing
       }
       if shouldApplyNow {
-        Task {
-          await self.applyLatestExclusionsIfNeeded()
-        }
+        enqueueLatestExclusions()
       }
     case .markHighlight:
       telemetryRecorder?.recordHighlightMark()
@@ -1222,15 +1377,16 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   }
 
   private func handleSetMicMuted(_ muted: Bool) {
-    let shouldResumeHardware: Bool = stateLock.withLock {
-      timeline.setMicMuted(
+    let (shouldResumeHardware, mixer): (Bool, AudioMixer?) = stateLock.withLock {
+      let resume = timeline.setMicMuted(
         muted,
         isRunning: isRunning,
         isFinishing: isFinishing,
         hasMicAudioActive: hasMicAudioActive
       )
+      return (resume, self.audioMixer)
     }
-    audioMixer?.setMicMuted(muted)
+    mixer?.setMicMuted(muted)
     if shouldResumeHardware {
       enqueueMicrophoneHardwareUpdate(suspend: false)
     }
@@ -1238,21 +1394,21 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
 
   private func handlePause() {
     // Run on mediaQueue so trailing static frame append never races with handleVideoSampleBuffer
-    let result: (didPause: Bool, elapsedMs: Int, suspendMicHardware: Bool) = mediaQueue.sync {
-      let nowHost = CFAbsoluteTimeGetCurrent()
+    let result: (didPause: Bool, elapsedMs: Int, suspendMicHardware: Bool, mixer: AudioMixer?) = mediaQueue.sync {
+      let nowHost = Self.monotonicHostSeconds()
       return stateLock.withLock {
         guard isRunning, !timeline.isPaused, !isFinishing else {
-          return (false, 0, false)
+          return (false, 0, false, nil)
         }
         appendTrailingStaticFrameOnMediaQueueLocked(nowHost: nowHost)
         let transition = timeline.beginPause(nowHost: nowHost, hasMicAudioActive: hasMicAudioActive)
-        return (true, transition.elapsedMs, transition.suspendMicHardware)
+        return (true, transition.elapsedMs, transition.suspendMicHardware, self.audioMixer)
       }
     }
 
     guard result.didPause else { return }
 
-    audioMixer?.setPaused(true)
+    result.mixer?.setPaused(true)
     if result.suspendMicHardware {
       enqueueMicrophoneHardwareUpdate(suspend: true)
     }
@@ -1260,18 +1416,18 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   }
 
   private func handleResume() {
-    let nowHost = CFAbsoluteTimeGetCurrent()
-    let result: (didResume: Bool, elapsedMs: Int, resumeMicHardware: Bool) = stateLock.withLock {
+    let nowHost = Self.monotonicHostSeconds()
+    let result: (didResume: Bool, elapsedMs: Int, resumeMicHardware: Bool, mixer: AudioMixer?) = stateLock.withLock {
       guard isRunning, timeline.isPaused, !isFinishing else {
-        return (false, 0, false)
+        return (false, 0, false, nil)
       }
       let transition = timeline.endPause(nowHost: nowHost, hasMicAudioActive: hasMicAudioActive)
-      return (true, transition.elapsedMs, transition.resumeMicHardware)
+      return (true, transition.elapsedMs, transition.resumeMicHardware, self.audioMixer)
     }
 
     guard result.didResume else { return }
 
-    audioMixer?.setPaused(false)
+    result.mixer?.setPaused(false)
     if result.resumeMicHardware {
       enqueueMicrophoneHardwareUpdate(suspend: false)
     }
@@ -1279,29 +1435,27 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   }
 
   private func enqueueMicrophoneHardwareUpdate(suspend: Bool) {
-    Task {
-      await self.streamControl.run { [weak self] in
-        guard let self else { return }
-        let (scStream, cfg, legacyMic, stillActive): (SCStream?, SCStreamConfiguration?, AVCaptureSession?, Bool) = self.stateLock.withLock {
-          (self.stream, self.streamConfig, self.legacyMicSession, self.isRunning && !self.isFinishing)
-        }
-        guard stillActive else { return }
-        if #available(macOS 15.0, *), let scStream, let cfg {
-          cfg.captureMicrophone = !suspend
-          try? await scStream.updateConfiguration(cfg)
-        } else if let legacyMic {
-          if suspend {
-            legacyMic.stopRunning()
-          } else {
-            legacyMic.startRunning()
-          }
+    streamControl.enqueue { [weak self] in
+      guard let self else { return }
+      let (scStream, cfg, legacyMic, stillActive): (SCStream?, SCStreamConfiguration?, AVCaptureSession?, Bool) = self.stateLock.withLock {
+        (self.stream, self.streamConfig, self.legacyMicSession, self.isRunning && !self.isFinishing)
+      }
+      guard stillActive else { return }
+      if #available(macOS 15.0, *), let scStream, let cfg {
+        cfg.captureMicrophone = !suspend
+        try? await scStream.updateConfiguration(cfg)
+      } else if let legacyMic {
+        if suspend {
+          legacyMic.stopRunning()
+        } else {
+          legacyMic.startRunning()
         }
       }
     }
   }
 
-  private func applyLatestExclusionsIfNeeded() async {
-    await streamControl.run { [weak self] in
+  private func enqueueLatestExclusions() {
+    streamControl.enqueue { [weak self] in
       guard let self else { return }
       while true {
         let snapshot: (displayId: CGDirectDisplayID?, active: Bool, scStream: SCStream?, ids: Set<UInt32>, version: UInt64) = self.stateLock.withLock {
@@ -1365,27 +1519,35 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   }
 
   private func finalizeRecording(aborted: Bool, emitStoppedEvent: Bool) async {
-    let nowHost = CFAbsoluteTimeGetCurrent()
+    let nowHost = Self.monotonicHostSeconds()
     let snapshot: (
       alreadyFinishing: Bool,
       wasPaused: Bool,
       finalElapsedMs: Int,
       outSize: EvenSize,
       sysActive: Bool,
-      micActive: Bool
+      micActive: Bool,
+      legacyMic: AVCaptureSession?,
+      scStream: SCStream?
     ) = stateLock.withLock {
       if isFinishing {
-        return (true, false, 0, lockedOutputSize, hasSystemAudioActive, hasMicAudioActive)
+        return (true, false, 0, lockedOutputSize, hasSystemAudioActive, hasMicAudioActive, nil, nil)
       }
       isFinishing = true
       isRunning = false
+      let mic = self.legacyMicSession
+      self.legacyMicSession = nil
+      let stream = self.stream
+      self.stream = nil
       return (
         false,
         timeline.isPaused,
         Int((timeline.currentElapsedSeconds(nowHost: nowHost) * 1000.0).rounded()),
         lockedOutputSize,
         hasSystemAudioActive,
-        hasMicAudioActive
+        hasMicAudioActive,
+        mic,
+        stream
       )
     }
     if snapshot.alreadyFinishing {
@@ -1396,18 +1558,18 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     let sysActive = snapshot.sysActive
     let micActive = snapshot.micActive
 
-    orphanGuard?.stop()
+    streamControl.finish()
+    let guardRef = stateLock.withLock { self.orphanGuard }
+    guardRef?.stop()
     stopTimers()
     removeWorkspaceObservers()
 
-    if let legacyMic = legacyMicSession {
+    if let legacyMic = snapshot.legacyMic {
       legacyMic.stopRunning()
-      legacyMicSession = nil
     }
 
-    if let scStream = stream {
+    if let scStream = snapshot.scStream {
       try? await scStream.stopCapture()
-      stateLock.withLock { self.stream = nil }
     }
 
     // Drain any in-flight video callbacks on mediaQueue, pad trailing frame, and mark videoInput finished
@@ -1417,7 +1579,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       self.stateLock.lock()
       defer { self.stateLock.unlock() }
       if !aborted && !snapshot.wasPaused {
-        self.appendTrailingStaticFrameOnMediaQueueLocked(nowHost: CFAbsoluteTimeGetCurrent())
+        self.appendTrailingStaticFrameOnMediaQueueLocked(nowHost: Self.monotonicHostSeconds())
       }
       if !aborted && self.writerSessionStarted {
         self.videoInput?.markAsFinished()
@@ -1441,7 +1603,11 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       audioState.aInput?.markAsFinished()
     }
 
-    let (writerRef, sessionStarted) = stateLock.withLock { (self.writer, self.writerSessionStarted) }
+    let (writerRef, sessionStarted, sinkRef): (AVAssetWriter?, Bool, FragmentedMp4FileSink?) = stateLock.withLock {
+      let s = self.segmentSink
+      self.segmentSink = nil
+      return (self.writer, self.writerSessionStarted, s)
+    }
     if let writerRef {
       if aborted || !sessionStarted {
         writerRef.cancelWriting()
@@ -1449,8 +1615,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
         await writerRef.finishWriting()
       }
     }
-    segmentSink?.close()
-    segmentSink = nil
+    sinkRef?.close()
 
     telemetryRecorder?.stop(deleteFile: aborted)
     telemetryRecorder = nil
@@ -1480,7 +1645,24 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
       return
     }
 
-    // Generate poster JPEG & measure actual written output metadata
+    let sinkWriteError = sinkRef?.writeError
+    let writerFailed = (writerRef == nil || !sessionStarted || writerRef?.status != .completed || sinkWriteError != nil)
+    if writerFailed {
+      if !sessionStarted {
+        try? FileManager.default.removeItem(atPath: config.outputPath)
+      }
+      if emitStoppedEvent {
+        let message = sinkWriteError?.localizedDescription
+          ?? writerRef?.error?.localizedDescription
+          ?? "Recording stopped before any video frame was written"
+        ThreadSafeIO.shared.emitNDJSON(
+          RecordEventPayload.error(code: "writer-failed", message: message)
+        )
+      }
+      cleanupAndExit(exitCode: 1)
+      return
+    }
+
     var actualDurationMs = finalElapsedMs
     var actualSizeBytes: Int64 = 0
     if FileManager.default.fileExists(atPath: config.outputPath) {
@@ -1535,10 +1717,20 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
   }
 
   private func cleanupAndExit(exitCode: Int32) {
-    orphanGuard?.stop()
+    streamControl.finish()
+    let (guardRef, handler): (OrphanGuard?, (() -> Void)?) = stateLock.withLock {
+      self._finalExitCode = exitCode
+      let h = self.completionHandler
+      self.completionHandler = nil
+      return (self.orphanGuard, h)
+    }
+    guardRef?.stop()
     stopTimers()
     removeWorkspaceObservers()
-    completionHandler?()
-    exit(exitCode)
+    if let handler {
+      handler()
+    } else {
+      exit(exitCode)
+    }
   }
 }

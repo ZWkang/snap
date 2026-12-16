@@ -1,7 +1,6 @@
 import AVFoundation
 import CoreGraphics
 import Foundation
-import VideoToolbox
 
 public struct EvenSize: Equatable, Sendable {
   public let width: Int
@@ -121,23 +120,24 @@ public enum EncodingMath {
 
     var targetW = sourceWidth
     var targetH = sourceHeight
-    if videoBitrate < 600_000 && targetW > 960 {
+    let isPortrait = sourceHeight > sourceWidth
+    if videoBitrate < 600_000 && max(targetW, targetH) > 960 {
       let sized = evenPhysicalSize(
         logicalWidth: Double(sourceWidth),
         logicalHeight: Double(sourceHeight),
         scaleFactor: 1.0,
-        maxWidth: 960,
-        maxHeight: 540
+        maxWidth: isPortrait ? 540 : 960,
+        maxHeight: isPortrait ? 960 : 540
       )
       targetW = sized.width
       targetH = sized.height
-    } else if videoBitrate < 1_800_000 && targetW > 1280 {
+    } else if videoBitrate < 1_800_000 && max(targetW, targetH) > 1280 {
       let sized = evenPhysicalSize(
         logicalWidth: Double(sourceWidth),
         logicalHeight: Double(sourceHeight),
         scaleFactor: 1.0,
-        maxWidth: 1280,
-        maxHeight: 720
+        maxWidth: isPortrait ? 720 : 1280,
+        maxHeight: isPortrait ? 1280 : 720
       )
       targetW = sized.width
       targetH = sized.height

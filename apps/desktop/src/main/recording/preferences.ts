@@ -113,6 +113,7 @@ export class FileRecordingPreferencesStore implements RecordingPreferencesStore 
   private readonly getFilePath: () => string;
   private current: RecordingPreferences = DEFAULT_RECORDING_PREFERENCES;
   private loaded = false;
+  private loadPromise: Promise<RecordingPreferences> | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(filePath: string | (() => string)) {
@@ -123,15 +124,20 @@ export class FileRecordingPreferencesStore implements RecordingPreferencesStore 
     if (this.loaded) {
       return this.current;
     }
-    try {
-      const text = await readFile(this.getFilePath(), "utf8");
-      const parsed: unknown = JSON.parse(text);
-      this.current = normalizeRecordingPreferences(parsed, DEFAULT_RECORDING_PREFERENCES);
-    } catch {
-      this.current = DEFAULT_RECORDING_PREFERENCES;
+    if (!this.loadPromise) {
+      this.loadPromise = (async () => {
+        try {
+          const text = await readFile(this.getFilePath(), "utf8");
+          const parsed: unknown = JSON.parse(text);
+          this.current = normalizeRecordingPreferences(parsed, DEFAULT_RECORDING_PREFERENCES);
+        } catch {
+          this.current = DEFAULT_RECORDING_PREFERENCES;
+        }
+        this.loaded = true;
+        return this.current;
+      })();
     }
-    this.loaded = true;
-    return this.current;
+    return this.loadPromise;
   }
 
   get(): RecordingPreferences {

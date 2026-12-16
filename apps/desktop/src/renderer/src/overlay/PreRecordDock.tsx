@@ -288,7 +288,7 @@ export function PreRecordDock({
             )}
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-foreground">麦克风设备（只读列表）</span>
+              <span className="font-medium text-foreground">选择麦克风设备</span>
               <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
                 {inputDevices.length} 台
               </span>

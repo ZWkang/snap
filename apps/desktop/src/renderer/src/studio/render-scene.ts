@@ -209,33 +209,91 @@ function drawRedactNode(
     return;
   }
 
-  // Irreversible Gaussian blur clipped strictly to the redact rect
-  const pad = 24;
-  const px0 = clampNumber(x - pad, 0, doc.source.width);
-  const py0 = clampNumber(y - pad, 0, doc.source.height);
-  const px1 = clampNumber(x + width + pad, px0 + 1, doc.source.width);
-  const py1 = clampNumber(y + height + pad, py0 + 1, doc.source.height);
-  const pw = px1 - px0;
-  const ph = py1 - py0;
-
+  // Irreversible Gaussian blur clipped strictly to the redact rect.
+  // Render onto an edge-extended opaque offscreen canvas with `pad = ceil(blurPx * 3)`
+  // so Gaussian kernels at image borders and 2x+ export scales never bleed unblurred pixels underneath.
   const blurPx = Math.max(8, Math.round(10 * targetScale));
+  const pad = Math.ceil(blurPx * 3);
+  const fullW = Math.max(1, Math.ceil(width + pad * 2));
+  const fullH = Math.max(1, Math.ceil(height + pad * 2));
+
+  const srcCanvas = document.createElement("canvas");
+  srcCanvas.width = fullW;
+  srcCanvas.height = fullH;
+  const srcCtx = srcCanvas.getContext("2d");
+
+  const blurCanvas = document.createElement("canvas");
+  blurCanvas.width = fullW;
+  blurCanvas.height = fullH;
+  const blurCtx = blurCanvas.getContext("2d");
+
+  if (!srcCtx || !blurCtx) {
+    ctx.save();
+    ctx.fillStyle = "#171717";
+    ctx.fillRect(x, y, width, height);
+    ctx.restore();
+    return;
+  }
+
+  const sx0 = clampNumber(x - pad, 0, doc.source.width);
+  const sy0 = clampNumber(y - pad, 0, doc.source.height);
+  const sx1 = clampNumber(x + width + pad, sx0 + 1, doc.source.width);
+  const sy1 = clampNumber(y + height + pad, sy0 + 1, doc.source.height);
+  const sw = sx1 - sx0;
+  const sh = sy1 - sy0;
+
+  const dx = sx0 - (x - pad);
+  const dy = sy0 - (y - pad);
+
+  // Fill base canvas with stretched edge-matched pixels first so out-of-bounds margins stay 100% opaque
+  srcCtx.drawImage(
+    image,
+    sx0 * ratioX,
+    sy0 * ratioY,
+    Math.max(1, sw * ratioX),
+    Math.max(1, sh * ratioY),
+    0,
+    0,
+    fullW,
+    fullH,
+  );
+  // Draw exact aligned region on top
+  srcCtx.drawImage(
+    image,
+    sx0 * ratioX,
+    sy0 * ratioY,
+    Math.max(1, sw * ratioX),
+    Math.max(1, sh * ratioY),
+    dx,
+    dy,
+    sw,
+    sh,
+  );
+  // Extend 1px edges cleanly into any out-of-bounds padding strips
+  if (dx > 0) {
+    srcCtx.drawImage(srcCanvas, dx, dy, 1, sh, 0, dy, dx, sh);
+  }
+  const rightGap = fullW - (dx + sw);
+  if (rightGap > 0) {
+    srcCtx.drawImage(srcCanvas, dx + sw - 1, dy, 1, sh, dx + sw, dy, rightGap, sh);
+  }
+  if (dy > 0) {
+    srcCtx.drawImage(srcCanvas, 0, dy, fullW, 1, 0, 0, fullW, dy);
+  }
+  const bottomGap = fullH - (dy + sh);
+  if (bottomGap > 0) {
+    srcCtx.drawImage(srcCanvas, 0, dy + sh - 1, fullW, 1, 0, dy + sh, fullW, bottomGap);
+  }
+
+  blurCtx.filter = `blur(${blurPx}px)`;
+  blurCtx.drawImage(srcCanvas, 0, 0);
+  blurCtx.filter = "none";
+
   ctx.save();
   ctx.beginPath();
   ctx.rect(x, y, width, height);
   ctx.clip();
-  ctx.filter = `blur(${blurPx}px)`;
-  ctx.drawImage(
-    image,
-    px0 * ratioX,
-    py0 * ratioY,
-    Math.max(1, pw * ratioX),
-    Math.max(1, ph * ratioY),
-    px0,
-    py0,
-    pw,
-    ph,
-  );
-  ctx.filter = "none";
+  ctx.drawImage(blurCanvas, pad, pad, width, height, x, y, width, height);
   ctx.restore();
 }
 
@@ -248,21 +306,58 @@ function drawSpotlights(
   const dimOpacity = clampNumber(spotlights[0]?.dimOpacity ?? 0.58, 0.1, 0.92);
 
   ctx.save();
-  ctx.beginPath();
-  ctx.rect(crop.x, crop.y, crop.width, crop.height);
-  for (const node of spotlights) {
-    if (node.rect.width < 1 || node.rect.height < 1) continue;
-    addRoundedRectPath(
-      ctx,
-      node.rect.x,
-      node.rect.y,
-      node.rect.width,
-      node.rect.height,
-      node.radius,
-    );
+  if (spotlights.length === 1 || typeof document === "undefined") {
+    ctx.beginPath();
+    ctx.rect(crop.x, crop.y, crop.width, crop.height);
+    for (const node of spotlights) {
+      if (node.rect.width < 1 || node.rect.height < 1) continue;
+      addRoundedRectPath(
+        ctx,
+        node.rect.x,
+        node.rect.y,
+        node.rect.width,
+        node.rect.height,
+        node.radius,
+      );
+    }
+    ctx.fillStyle = `rgba(0, 0, 0, ${dimOpacity})`;
+    ctx.fill("evenodd");
+  } else {
+    // Use a destination-out mask so overlapping spotlight rects union into lit cutouts instead of inverting dark
+    const maskCanvas = document.createElement("canvas");
+    maskCanvas.width = Math.max(1, Math.ceil(crop.width));
+    maskCanvas.height = Math.max(1, Math.ceil(crop.height));
+    const maskCtx = maskCanvas.getContext("2d");
+    if (maskCtx) {
+      maskCtx.fillStyle = `rgba(0, 0, 0, ${dimOpacity})`;
+      maskCtx.fillRect(0, 0, maskCanvas.width, maskCanvas.height);
+      maskCtx.globalCompositeOperation = "destination-out";
+      maskCtx.fillStyle = "#000000";
+      for (const node of spotlights) {
+        if (node.rect.width < 1 || node.rect.height < 1) continue;
+        traceRoundedRect(
+          maskCtx,
+          node.rect.x - crop.x,
+          node.rect.y - crop.y,
+          node.rect.width,
+          node.rect.height,
+          node.radius,
+        );
+        maskCtx.fill();
+      }
+      ctx.drawImage(
+        maskCanvas,
+        0,
+        0,
+        maskCanvas.width,
+        maskCanvas.height,
+        crop.x,
+        crop.y,
+        crop.width,
+        crop.height,
+      );
+    }
   }
-  ctx.fillStyle = `rgba(0, 0, 0, ${dimOpacity})`;
-  ctx.fill("evenodd");
 
   // Crisp subtle edge highlight around spotlight cutouts
   ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
@@ -830,6 +925,29 @@ export async function exportBurnedRawPngBytes(
  * Computes approximate logical bounding box of an annotation node for selection
  * hit-testing and visual selection outlines in AnnotationCanvas.
  */
+let cachedMeasureCtx: CanvasRenderingContext2D | null | undefined;
+
+function measureTextLineWidth(line: string, node: TextAnnotationNode): number {
+  if (typeof document !== "undefined") {
+    if (cachedMeasureCtx === undefined) {
+      cachedMeasureCtx = document.createElement("canvas").getContext("2d");
+    }
+    if (cachedMeasureCtx) {
+      cachedMeasureCtx.font = buildTextFont(node);
+      const measured = cachedMeasureCtx.measureText(line).width;
+      if (Number.isFinite(measured) && measured > 0) {
+        return measured;
+      }
+    }
+  }
+  let units = 0;
+  for (const ch of line) {
+    const cp = ch.codePointAt(0) ?? 0;
+    units += cp > 0x2e7f ? 1.0 : 0.62;
+  }
+  return units * node.fontSize;
+}
+
 export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
   switch (node.type) {
     case "rect":
@@ -879,9 +997,10 @@ export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
       };
     case "text": {
       const lines = node.text.split("\n");
-      const longestChars = Math.max(1, ...lines.map((line) => line.length));
-      const estWidth = Math.max(40, longestChars * node.fontSize * 0.65);
-      const estHeight = Math.max(node.fontSize * 1.35, lines.length * node.fontSize * 1.35);
+      const lineHeight = Math.round(node.fontSize * 1.35);
+      const maxLineWidth = Math.max(0, ...lines.map((line) => measureTextLineWidth(line, node)));
+      const estWidth = Math.max(40, maxLineWidth);
+      const estHeight = Math.max(lineHeight, lines.length * lineHeight);
       const padX = node.withPill ? TEXT_PILL_PAD_X : 2;
       const padY = node.withPill ? TEXT_PILL_PAD_Y : 2;
       return {

@@ -1829,4 +1829,117 @@ final class SnapHelperTests: XCTestCase {
     let gifBytes = try Data(contentsOf: outGif)
     XCTAssertEqual(String(data: gifBytes.prefix(6), encoding: .ascii), "GIF89a")
   }
+
+  func testStreamControlSerializerEnforcesStrictNonReentrantFifoOrder() async {
+    final class TraceBox: @unchecked Sendable {
+      private let lock = NSLock()
+      private var events: [String] = []
+      private var inFlight = 0
+      private var maxInFlight = 0
+
+      func enter(_ tag: String) {
+        lock.withLock {
+          inFlight += 1
+          if inFlight > maxInFlight { maxInFlight = inFlight }
+          events.append("start:\(tag)")
+        }
+      }
+
+      func leave(_ tag: String) {
+        lock.withLock {
+          inFlight -= 1
+          events.append("end:\(tag)")
+        }
+      }
+
+      func snapshot() -> (events: [String], maxInFlight: Int) {
+        lock.withLock { (events, maxInFlight) }
+      }
+    }
+
+    let serializer = StreamControlSerializer()
+    let trace = TraceBox()
+    let done = expectation(description: "all operations complete")
+
+    serializer.enqueue {
+      trace.enter("1")
+      try? await Task.sleep(nanoseconds: 40_000_000)
+      trace.leave("1")
+    }
+    serializer.enqueue {
+      trace.enter("2")
+      try? await Task.sleep(nanoseconds: 10_000_000)
+      trace.leave("2")
+    }
+    serializer.enqueue {
+      trace.enter("3")
+      trace.leave("3")
+      done.fulfill()
+    }
+
+    await fulfillment(of: [done], timeout: 2.0)
+    serializer.finish()
+    let snap = trace.snapshot()
+    XCTAssertEqual(snap.maxInFlight, 1)
+    XCTAssertEqual(snap.events, ["start:1", "end:1", "start:2", "end:2", "start:3", "end:3"])
+  }
+
+  func testOrphanGuardStartTriggersImmediatelyForReparentedPidAndOnChildExit() {
+    let reparentedExp = expectation(description: "pid 1 triggers immediately")
+    let reparentedGuard = OrphanGuard(parentPid: 1) { reason in
+      XCTAssertEqual(reason, "parent-already-exited")
+      reparentedExp.fulfill()
+    }
+    reparentedGuard.start()
+    wait(for: [reparentedExp], timeout: 1.0)
+    reparentedGuard.stop()
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    proc.arguments = ["0.05"]
+    do {
+      try proc.run()
+    } catch {
+      XCTFail("Failed to launch sleep helper process: \(error)")
+      return
+    }
+    let exitExp = expectation(description: "child exit triggers orphan guard")
+    let exitGuard = OrphanGuard(parentPid: proc.processIdentifier) { _ in
+      exitExp.fulfill()
+    }
+    exitGuard.start()
+    wait(for: [exitExp], timeout: 2.0)
+    exitGuard.stop()
+    proc.waitUntilExit()
+  }
+
+  func testIsoBmffWriteTruncatedCopyRejectsSamePathAndShortRead() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("snap-isobmff-guard-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let src = dir.appendingPathComponent("source.mp4")
+    let payload = Data(repeating: 0xAB, count: 64)
+    try payload.write(to: src)
+
+    XCTAssertThrowsError(try IsoBmffScanner.writeTruncatedCopy(from: src, to: src, validByteLength: 32))
+    XCTAssertEqual(try Data(contentsOf: src), payload)
+
+    let dst = dir.appendingPathComponent("dst.mp4")
+    XCTAssertThrowsError(try IsoBmffScanner.writeTruncatedCopy(from: src, to: dst, validByteLength: 128))
+  }
+
+  func testPrBitratePlanDownscalesPortraitVideoUnderTightBudget() {
+    let plan = EncodingMath.computePrBitratePlan(
+      sourceWidth: 1080,
+      sourceHeight: 1920,
+      durationSec: 180.0,
+      includeAudio: true
+    )
+    XCTAssertLessThanOrEqual(plan.outputSize.height, 960)
+    XCTAssertLessThanOrEqual(plan.outputSize.width, 540)
+    XCTAssertEqual(plan.outputSize.width % 2, 0)
+    XCTAssertEqual(plan.outputSize.height % 2, 0)
+  }
 }

@@ -94,6 +94,9 @@ export const IPC_CHANNELS = {
   recordingMarkHighlight: "recording:mark-highlight",
   recordingGetState: "recording:get-state",
   recordingHudMoveBy: "recording:hud-move-by",
+  recordingHudDragStart: "recording:hud-drag-start",
+  recordingHudDragMove: "recording:hud-drag-move",
+  recordingHudDragEnd: "recording:hud-drag-end",
   recordingHudSetCollapsed: "recording:hud-set-collapsed",
   recordingStateChanged: "recording:state-changed",
   recordingMeter: "recording:meter",
@@ -576,6 +579,9 @@ export interface DesktopApi {
     markHighlight(): Promise<{ ok: boolean }>;
     getState(): Promise<RecordingStateSnapshot>;
     hudMoveBy(dx: number, dy: number): void;
+    hudStartDrag(): void;
+    hudDragMove(): void;
+    hudEndDrag(): void;
     hudSetCollapsed(collapsed: boolean): Promise<void>;
     onStateChanged(listener: (snapshot: RecordingStateSnapshot) => void): () => void;
     onMeter(listener: (meter: RecordingMeterPayload) => void): () => void;

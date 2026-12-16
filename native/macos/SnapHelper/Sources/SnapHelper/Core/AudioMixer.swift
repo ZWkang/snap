@@ -37,8 +37,12 @@ public final class AudioMixer: @unchecked Sendable {
 
   private var latestSystemRms: Double = 0.0
   private var latestMicRms: Double = 0.0
-  private var lastSystemPacketTime: CFAbsoluteTime = 0
-  private var lastMicPacketTime: CFAbsoluteTime = 0
+  private var lastSystemPacketTime: Double = 0
+  private var lastMicPacketTime: Double = 0
+
+  private static func monotonicNow() -> Double {
+    CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+  }
 
   private var totalEmittedFrames: Int64 = 0
   private let onWarning: @Sendable (String, String) -> Void
@@ -112,7 +116,7 @@ public final class AudioMixer: @unchecked Sendable {
   public func currentLevels() -> (micRms: Double, sysRms: Double) {
     lock.lock()
     defer { lock.unlock() }
-    let now = CFAbsoluteTimeGetCurrent()
+    let now = Self.monotonicNow()
     let mic = (micMuted || paused || now - lastMicPacketTime > 0.25) ? 0.0 : latestMicRms
     let sys = (systemMuted || paused || now - lastSystemPacketTime > 0.25) ? 0.0 : latestSystemRms
     return (mic, sys)
@@ -139,8 +143,7 @@ public final class AudioMixer: @unchecked Sendable {
   /// to 48kHz Stereo Float32 interleaved PCM, updates RMS, and appends to its ring buffer.
   public func ingest(sampleBuffer: CMSampleBuffer, source: AudioSourceKind) {
     guard CMSampleBufferDataIsReady(sampleBuffer),
-          let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
-          let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)
+          let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer)
     else {
       return
     }
@@ -161,7 +164,8 @@ public final class AudioMixer: @unchecked Sendable {
       return
     }
 
-    guard let sourceFormat = AVAudioFormat(streamDescription: asbdPtr) else { return }
+    let sourceFormat = AVAudioFormat(cmAudioFormatDescription: formatDesc)
+    guard sourceFormat.sampleRate > 0, sourceFormat.channelCount > 0 else { return }
     guard let inputPCM = AVAudioPCMBuffer(
       pcmFormat: sourceFormat,
       frameCapacity: AVAudioFrameCount(frameCount)
@@ -182,9 +186,12 @@ public final class AudioMixer: @unchecked Sendable {
     guard !converted.isEmpty else { return }
 
     let rms = computeRms(converted)
-    let now = CFAbsoluteTimeGetCurrent()
+    let now = Self.monotonicNow()
 
     lock.lock()
+    defer { lock.unlock() }
+    let stillActive = !paused && !((source == .system) ? systemMuted : micMuted)
+    guard stillActive else { return }
     switch source {
     case .system:
       latestSystemRms = rms
@@ -201,7 +208,6 @@ public final class AudioMixer: @unchecked Sendable {
         micRing.removeFirst(micRing.count - maxRingFloats)
       }
     }
-    lock.unlock()
   }
 
   /// Drains mixed 20ms chunks up to `targetElapsedSeconds` so audio stays locked to video PTS,
@@ -235,9 +241,13 @@ public final class AudioMixer: @unchecked Sendable {
       if enableMic && !micMuted && !micRing.isEmpty {
         let take = min(chunkFloats, micRing.count)
         for i in 0..<take {
-          mixed[i] = softClip(mixed[i] + micRing[i])
+          mixed[i] += micRing[i]
         }
         micRing.removeFirst(take)
+      }
+
+      for i in 0..<chunkFloats {
+        mixed[i] = softClip(mixed[i])
       }
 
       let pts = CMTime(value: totalEmittedFrames, timescale: CMTimeScale(Self.sampleRate))
@@ -249,8 +259,11 @@ public final class AudioMixer: @unchecked Sendable {
     }
 
     // If audio drifted > 250ms behind video (e.g. writer backpressure), jump frame counter cleanly
+    // and discard stale queued ring audio so resumed audio stays aligned with video PTS.
     if targetFrames - totalEmittedFrames > Int64(Self.sampleRate * 0.25) {
       totalEmittedFrames = targetFrames
+      systemRing.removeAll(keepingCapacity: true)
+      micRing.removeAll(keepingCapacity: true)
     }
 
     return buffers

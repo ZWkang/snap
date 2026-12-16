@@ -103,7 +103,8 @@ public enum DevicesCommand {
       &ids
     )
     guard readStatus == noErr else { return [] }
-    return ids
+    let actualCount = min(count, Int(dataSize) / MemoryLayout<AudioDeviceID>.size)
+    return Array(ids.prefix(actualCount))
   }
 
   private static func readDefaultDeviceId(selector: AudioObjectPropertySelector) -> AudioDeviceID {
@@ -151,16 +152,28 @@ public enum DevicesCommand {
       return 0
     }
 
+    let allocatedBytes = Int(dataSize)
     let rawPtr = UnsafeMutableRawPointer.allocate(
-      byteCount: Int(dataSize),
+      byteCount: allocatedBytes,
       alignment: MemoryLayout<AudioBufferList>.alignment
     )
+    rawPtr.initializeMemory(as: UInt8.self, repeating: 0, count: allocatedBytes)
     defer { rawPtr.deallocate() }
 
     let readStatus = AudioObjectGetPropertyData(deviceId, &address, 0, nil, &dataSize, rawPtr)
-    guard readStatus == noErr else { return 0 }
+    guard readStatus == noErr,
+          dataSize >= UInt32(MemoryLayout<AudioBufferList>.size),
+          Int(dataSize) <= allocatedBytes
+    else {
+      return 0
+    }
 
     let bufferListPtr = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
+    let declaredBuffers = Int(bufferListPtr.pointee.mNumberBuffers)
+    let headerSize = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers) ?? MemoryLayout<UInt32>.size
+    let maxBuffers = max(0, (Int(dataSize) - headerSize) / MemoryLayout<AudioBuffer>.stride)
+    guard declaredBuffers >= 0, declaredBuffers <= maxBuffers else { return 0 }
+
     let buffers = UnsafeMutableAudioBufferListPointer(bufferListPtr)
     var total = 0
     for buffer in buffers {

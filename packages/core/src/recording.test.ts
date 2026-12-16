@@ -281,10 +281,20 @@ describe("@snap/core recording & generic history contracts", () => {
       ]);
       expect(computeEffectiveDurationMs(migrated)).toBe(4500);
 
-      // Mute toggle
+      // Mute toggle counts as an edit only when the source has an audio track
       let muteOnly = createVideoProjectDocument(baseSource);
       muteOnly = setVideoMuted(muteOnly, true);
       expect(hasVideoEdits(muteOnly)).toBe(true);
+
+      const silentMuted = setVideoMuted(
+        createVideoProjectDocument({
+          ...baseSource,
+          hasSystemAudio: false,
+          hasMicAudio: false,
+        }),
+        true,
+      );
+      expect(hasVideoEdits(silentMuted)).toBe(false);
     });
   });
 
@@ -442,6 +452,8 @@ describe("@snap/core recording & generic history contracts", () => {
 
       expect(shouldDebounceStopHotkey(1000, 1599)).toBe(true);
       expect(shouldDebounceStopHotkey(1000, 1600)).toBe(false);
+      // Backward clock step must not block the stop hotkey
+      expect(shouldDebounceStopHotkey(10_000, 9_500)).toBe(false);
       expect(requiresDiscardConfirmation(2999)).toBe(false);
       expect(requiresDiscardConfirmation(3000)).toBe(true);
       expect(isDiscardConfirmationActive(5000, 4999)).toBe(true);

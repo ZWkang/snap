@@ -415,17 +415,27 @@ function ImageStudioEditor({
 
   const loadedItemIdRef = useRef<string>(item.id);
   const lastSavedTickRef = useRef<number>(0);
+  const saveSeqRef = useRef<number>(0);
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  const haloEnabledRef = useRef(haloEnabled);
+  haloEnabledRef.current = haloEnabled;
+  const pendingSaveRef = useRef<{
+    readonly itemId: string;
+    readonly doc: SnapDocument;
+    readonly tick: number;
+    readonly image: HTMLImageElement;
+  } | null>(null);
   const fallbackImageUrlRef = useRef<string>(item.rawImageUrl || item.imageUrl);
   fallbackImageUrlRef.current = item.rawImageUrl || item.imageUrl;
   const copiedTimerRef = useRef<number | null>(null);
 
-  const loadedImage =
-    loadedImageState && loadedImageState.itemId === item.id ? loadedImageState.image : null;
   const loadedImageReadyForSave = Boolean(
     loadedImageState &&
     loadedImageState.itemId === item.id &&
     loadedImageState.reloadToken === imageReloadToken,
   );
+  const loadedImage = loadedImageReadyForSave && loadedImageState ? loadedImageState.image : null;
 
   const doc = history.present;
   const selectedNode = selectedNodeId ? (doc.nodes[selectedNodeId] ?? null) : null;
@@ -519,6 +529,67 @@ function ImageStudioEditor({
     };
   }, []);
 
+  const flushPendingSave = useCallback(
+    (payload: {
+      readonly itemId: string;
+      readonly doc: SnapDocument;
+      readonly tick: number;
+      readonly image: HTMLImageElement;
+    }) => {
+      const desktop = window.desktop;
+      if (!desktop || payload.tick <= lastSavedTickRef.current) return;
+      const seq = ++saveSeqRef.current;
+      pendingSaveRef.current = null;
+      if (loadedItemIdRef.current === payload.itemId) {
+        setSaving(true);
+      }
+      void (async () => {
+        try {
+          const renderedBytes = await exportDocumentToPngBytes(payload.image, payload.doc, {
+            scale: "original",
+            includeBackdrop: true,
+          });
+          if (saveSeqRef.current !== seq && loadedItemIdRef.current === payload.itemId) return;
+          const res = await desktop.studio.saveDocument(payload.itemId, payload.doc, renderedBytes);
+          if (res.ok) {
+            if (loadedItemIdRef.current === payload.itemId) {
+              lastSavedTickRef.current = Math.max(lastSavedTickRef.current, payload.tick);
+            }
+            if (res.item) {
+              onDocumentSaved?.(res.item);
+            }
+          } else if (loadedItemIdRef.current === payload.itemId) {
+            toast.error("自动保存失败，请使用 ⌘S 手动保存");
+          }
+        } catch {
+          if (loadedItemIdRef.current === payload.itemId) {
+            toast.error("自动保存失败，请使用 ⌘S 手动保存");
+          }
+        } finally {
+          if (loadedItemIdRef.current === payload.itemId && saveSeqRef.current === seq) {
+            setSaving(false);
+          }
+        }
+      })();
+    },
+    [onDocumentSaved],
+  );
+
+  // Flush any dirty edits when unmounting or closing the Studio window
+  useEffect(() => {
+    const flushNow = () => {
+      const pending = pendingSaveRef.current;
+      if (pending) {
+        flushPendingSave(pending);
+      }
+    };
+    window.addEventListener("beforeunload", flushNow);
+    return () => {
+      window.removeEventListener("beforeunload", flushNow);
+      flushNow();
+    };
+  }, [flushPendingSave]);
+
   // Debounced non-destructive auto-save (~500ms)
   useEffect(() => {
     if (
@@ -530,38 +601,20 @@ function ImageStudioEditor({
     ) {
       return;
     }
-    const itemId = item.id;
-    const snapshot = doc;
-    const targetTick = saveTick;
-    const imageForSave = loadedImage;
+    const payload = {
+      itemId: item.id,
+      doc,
+      tick: saveTick,
+      image: loadedImage,
+    };
+    pendingSaveRef.current = payload;
 
     const timer = window.setTimeout(() => {
-      void (async () => {
-        lastSavedTickRef.current = Math.max(lastSavedTickRef.current, targetTick);
-        setSaving(true);
-        try {
-          const renderedBytes = await exportDocumentToPngBytes(imageForSave, snapshot, {
-            scale: "original",
-            includeBackdrop: true,
-          });
-          if (loadedItemIdRef.current !== itemId) return;
-          const res = await window.desktop.studio.saveDocument(itemId, snapshot, renderedBytes);
-          if (loadedItemIdRef.current !== itemId) return;
-          if (res.ok && res.item) {
-            onDocumentSaved?.(res.item);
-          }
-        } catch {
-          // Silent autosave failure; explicit save/copy surfaces toast
-        } finally {
-          if (loadedItemIdRef.current === itemId) {
-            setSaving(false);
-          }
-        }
-      })();
+      flushPendingSave(payload);
     }, AUTOSAVE_DEBOUNCE_MS);
 
     return () => window.clearTimeout(timer);
-  }, [saveTick, doc, item.id, loadedImage, loadedImageReadyForSave, onDocumentSaved]);
+  }, [saveTick, doc, item.id, loadedImage, loadedImageReadyForSave, flushPendingSave]);
 
   const commitDocument = useCallback((next: SnapDocument, coalesceKey?: string) => {
     setHistory((prev) =>
@@ -575,19 +628,15 @@ function ImageStudioEditor({
   }, []);
 
   const handleUndo = useCallback(() => {
-    setHistory((prev) => {
-      if (!canUndo(prev)) return prev;
-      setSaveTick((n) => n + 1);
-      return undoDocument(prev);
-    });
+    if (!canUndo(historyRef.current)) return;
+    setHistory((prev) => (canUndo(prev) ? undoDocument(prev) : prev));
+    setSaveTick((n) => n + 1);
   }, []);
 
   const handleRedo = useCallback(() => {
-    setHistory((prev) => {
-      if (!canRedo(prev)) return prev;
-      setSaveTick((n) => n + 1);
-      return redoDocument(prev);
-    });
+    if (!canRedo(historyRef.current)) return;
+    setHistory((prev) => (canRedo(prev) ? redoDocument(prev) : prev));
+    setSaveTick((n) => n + 1);
   }, []);
 
   const handleSelectTool = useCallback((tool: StudioTool) => {
@@ -631,16 +680,14 @@ function ImageStudioEditor({
   );
 
   const handleToggleHalo = useCallback(() => {
-    setHaloEnabled((prev) => {
-      const next = !prev;
-      if (selectedNodeId && doc.nodes[selectedNodeId]) {
-        commitDocument(
-          updateAnnotationNode(doc, selectedNodeId, (node) => ({ ...node, halo: next })),
-          `halo-${selectedNodeId}`,
-        );
-      }
-      return next;
-    });
+    const next = !haloEnabledRef.current;
+    setHaloEnabled(next);
+    if (selectedNodeId && doc.nodes[selectedNodeId]) {
+      commitDocument(
+        updateAnnotationNode(doc, selectedNodeId, (node) => ({ ...node, halo: next })),
+        `halo-${selectedNodeId}`,
+      );
+    }
   }, [commitDocument, doc, selectedNodeId]);
 
   const handleSelectRedactMode = useCallback(
@@ -1014,10 +1061,11 @@ function ImageStudioEditor({
       }
 
       if (event.key === "Escape") {
-        if (selectedNodeId !== null || framePickerOpen) {
+        if (selectedNodeId !== null || framePickerOpen || privacyInspectorOpen) {
           event.preventDefault();
           setSelectedNodeId(null);
           setFramePickerOpen(false);
+          setPrivacyInspectorOpen(false);
         }
         return;
       }
@@ -1536,7 +1584,7 @@ function ImageStudioEditor({
             </Button>
           }
         />
-        <TooltipContent>提取当前截图文字并复制 (Vision OCR)</TooltipContent>
+        <TooltipContent>提取当前截图文字并复制 (OCR)</TooltipContent>
       </Tooltip>
 
       <Tooltip>

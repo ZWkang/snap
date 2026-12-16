@@ -319,7 +319,8 @@ public enum TranscodeCommand {
     let naturalSize = try await srcVideo.load(.naturalSize)
     let preferredTransform = try await srcVideo.load(.preferredTransform)
     let nominalFps = try await srcVideo.load(.nominalFrameRate)
-    let targetFps = nominalFps >= 45 ? 60 : max(1, Int(nominalFps.rounded()) == 0 ? 30 : Int(nominalFps.rounded()))
+    let safeNominalFps = (nominalFps.isFinite && nominalFps > 0) ? Double(nominalFps) : 30.0
+    let targetFps = safeNominalFps >= 45.0 ? 60 : max(1, Int(safeNominalFps.rounded()))
 
     let transformedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
     let srcW = max(16.0, abs(transformedRect.width))
@@ -610,15 +611,31 @@ public enum TranscodeCommand {
       throw TranscodeError.readerFailed(reader.error?.localizedDescription ?? "startReading failed")
     }
 
-    let frameDelayCs = max(2, Int((100.0 / Double(clampedFps)).rounded()))
+    var emittedCs = 0
+    var frameIndex = 0
     var frames: [GifFrameInput] = []
     let expectedFrameCount = max(1, Int((compDurationSec * Double(clampedFps)).rounded()))
     var lastReportedProgress = 0.0
 
-    while let sampleBuffer = videoOutput.copyNextSampleBuffer() {
-      guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
-      let rgba = extractRGBA(from: pixelBuffer, expectedWidth: gifSize.width, expectedHeight: gifSize.height)
-      frames.append(GifFrameInput(rgba: rgba, durationCs: frameDelayCs))
+    while true {
+      let didReadFrame: Bool = autoreleasepool {
+        guard let sampleBuffer = videoOutput.copyNextSampleBuffer() else {
+          return false
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+          return true
+        }
+        let rgba = extractRGBA(from: pixelBuffer, expectedWidth: gifSize.width, expectedHeight: gifSize.height)
+        frameIndex += 1
+        let targetEndCs = Int((Double(frameIndex) * 100.0 / Double(clampedFps)).rounded())
+        let delayCs = max(2, targetEndCs - emittedCs)
+        emittedCs += delayCs
+        frames.append(GifFrameInput(rgba: rgba, durationCs: delayCs))
+        return true
+      }
+      if !didReadFrame {
+        break
+      }
 
       let decodeProgress = min(0.55, Double(frames.count) / Double(expectedFrameCount) * 0.55)
       if decodeProgress - lastReportedProgress >= 0.05 {
@@ -742,12 +759,18 @@ public enum TranscodeCommand {
         let clampedAudio = clampedVideo.intersection(audioRange)
         let audioOrigSec = CMTimeGetSeconds(clampedAudio.duration)
         if clampedAudio.duration.isValid, audioOrigSec > 0.001 {
-          try compAudio.insertTimeRange(clampedAudio, of: srcAudio, at: insertCursor)
+          let audioOffset = CMTimeSubtract(clampedAudio.start, clampedVideo.start)
+          let audioOffsetSec = max(0.0, CMTimeGetSeconds(audioOffset))
+          let scaledOffset = abs(speed - 1.0) > 0.001
+            ? CMTime(seconds: audioOffsetSec / speed, preferredTimescale: 600)
+            : audioOffset
+          let audioInsertAt = CMTimeAdd(insertCursor, scaledOffset)
+          try compAudio.insertTimeRange(clampedAudio, of: srcAudio, at: audioInsertAt)
           let audioDur: CMTime
           if abs(speed - 1.0) > 0.001 {
             let scaledAudio = CMTime(seconds: max(0.01, audioOrigSec / speed), preferredTimescale: 600)
             compAudio.scaleTimeRange(
-              CMTimeRange(start: insertCursor, duration: clampedAudio.duration),
+              CMTimeRange(start: audioInsertAt, duration: clampedAudio.duration),
               toDuration: scaledAudio
             )
             audioDur = scaledAudio
@@ -759,8 +782,8 @@ public enum TranscodeCommand {
           let audioDurSec = CMTimeGetSeconds(audioDur)
           if speed >= 2.0, audioDurSec >= 0.06, let params = audioParams {
             let fade = CMTime(seconds: 0.015, preferredTimescale: 600)
-            params.setVolumeRamp(fromStartVolume: 0.0, toEndVolume: 1.0, timeRange: CMTimeRange(start: insertCursor, duration: fade))
-            let fadeOutStart = CMTimeSubtract(CMTimeAdd(insertCursor, audioDur), fade)
+            params.setVolumeRamp(fromStartVolume: 0.0, toEndVolume: 1.0, timeRange: CMTimeRange(start: audioInsertAt, duration: fade))
+            let fadeOutStart = CMTimeSubtract(CMTimeAdd(audioInsertAt, audioDur), fade)
             params.setVolumeRamp(fromStartVolume: 1.0, toEndVolume: 0.0, timeRange: CMTimeRange(start: fadeOutStart, duration: fade))
             hasAudioRamps = true
           }
@@ -948,30 +971,89 @@ public enum TranscodeCommand {
       let value: T
     }
 
-    let readerBox = UncheckedBox(value: reader)
+    final class PipelineState: @unchecked Sendable {
+      private let lock = NSLock()
+      private var videoFinished = false
+      private var audioFinished: Bool
+      private var failed = false
+
+      init(hasAudio: Bool) {
+        self.audioFinished = !hasAudio
+      }
+
+      var isFailed: Bool {
+        lock.withLock { failed }
+      }
+
+      func markFailed() {
+        lock.withLock { failed = true }
+      }
+
+      func claimFinishVideo() -> Bool {
+        lock.withLock {
+          if videoFinished { return false }
+          videoFinished = true
+          return true
+        }
+      }
+
+      func claimFinishAudio() -> Bool {
+        lock.withLock {
+          if audioFinished { return false }
+          audioFinished = true
+          return true
+        }
+      }
+    }
+
     let videoOutputBox = UncheckedBox(value: videoOutput)
     let videoInputBox = UncheckedBox(value: videoInput)
+    let audioInputBox = audioInput.map { UncheckedBox(value: $0) }
+    let audioOutputBox = audioOutput.map { UncheckedBox(value: $0) }
+    let state = PipelineState(hasAudio: audioOutput != nil && audioInput != nil)
     let group = DispatchGroup()
     let videoQueue = DispatchQueue(label: "com.snap.helper.transcode.video")
     let audioQueue = DispatchQueue(label: "com.snap.helper.transcode.audio")
 
+    let finishVideoOnVideoQueue: @Sendable () -> Void = {
+      if state.claimFinishVideo() {
+        videoInputBox.value.markAsFinished()
+        group.leave()
+      }
+    }
+    let finishAudioOnAudioQueue: @Sendable () -> Void = {
+      if state.claimFinishAudio() {
+        audioInputBox?.value.markAsFinished()
+        group.leave()
+      }
+    }
+
     group.enter()
     var lastProgress = 0.0
-    var videoDone = false
     videoInput.requestMediaDataWhenReady(on: videoQueue) {
-      guard !videoDone else { return }
+      if state.isFailed {
+        finishVideoOnVideoQueue()
+        return
+      }
       let vInput = videoInputBox.value
       let vOutput = videoOutputBox.value
-      let r = readerBox.value
       while vInput.isReadyForMoreMediaData {
-        if let sample = vOutput.copyNextSampleBuffer() {
+        if state.isFailed {
+          finishVideoOnVideoQueue()
+          return
+        }
+        enum StepOutcome {
+          case continued
+          case finished
+          case failed
+        }
+        let outcome: StepOutcome = autoreleasepool {
+          guard let sample = vOutput.copyNextSampleBuffer() else {
+            return .finished
+          }
           let ptsSec = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
           if !vInput.append(sample) {
-            r.cancelReading()
-            videoDone = true
-            vInput.markAsFinished()
-            group.leave()
-            return
+            return .failed
           }
           if ptsSec.isFinite && durationSec > 0 {
             let p = clampFinite01(ptsSec / durationSec)
@@ -980,38 +1062,62 @@ public enum TranscodeCommand {
               onProgress(p)
             }
           }
-        } else {
-          videoDone = true
-          vInput.markAsFinished()
-          group.leave()
+          return .continued
+        }
+        switch outcome {
+        case .continued:
+          continue
+        case .finished:
+          finishVideoOnVideoQueue()
+          return
+        case .failed:
+          state.markFailed()
+          finishVideoOnVideoQueue()
+          audioQueue.async {
+            finishAudioOnAudioQueue()
+          }
           return
         }
       }
     }
 
-    if let ao = audioOutput, let ai = audioInput {
-      let aoBox = UncheckedBox(value: ao)
-      let aiBox = UncheckedBox(value: ai)
-      var audioDone = false
+    if let aoBox = audioOutputBox, let aiBox = audioInputBox {
       group.enter()
-      ai.requestMediaDataWhenReady(on: audioQueue) {
-        guard !audioDone else { return }
+      aiBox.value.requestMediaDataWhenReady(on: audioQueue) {
+        if state.isFailed {
+          finishAudioOnAudioQueue()
+          return
+        }
         let aIn = aiBox.value
         let aOut = aoBox.value
-        let r = readerBox.value
         while aIn.isReadyForMoreMediaData {
-          if let sample = aOut.copyNextSampleBuffer() {
-            if !aIn.append(sample) {
-              r.cancelReading()
-              audioDone = true
-              aIn.markAsFinished()
-              group.leave()
-              return
+          if state.isFailed {
+            finishAudioOnAudioQueue()
+            return
+          }
+          enum StepOutcome {
+            case continued
+            case finished
+            case failed
+          }
+          let outcome: StepOutcome = autoreleasepool {
+            guard let sample = aOut.copyNextSampleBuffer() else {
+              return .finished
             }
-          } else {
-            audioDone = true
-            aIn.markAsFinished()
-            group.leave()
+            return aIn.append(sample) ? .continued : .failed
+          }
+          switch outcome {
+          case .continued:
+            continue
+          case .finished:
+            finishAudioOnAudioQueue()
+            return
+          case .failed:
+            state.markFailed()
+            finishAudioOnAudioQueue()
+            videoQueue.async {
+              finishVideoOnVideoQueue()
+            }
             return
           }
         }
@@ -1024,9 +1130,17 @@ public enum TranscodeCommand {
       }
     }
 
+    if state.isFailed && reader.status == .reading {
+      reader.cancelReading()
+    }
+
     if reader.status == .failed {
       writer.cancelWriting()
       throw TranscodeError.readerFailed(reader.error?.localizedDescription ?? "Reader failed")
+    }
+    if state.isFailed {
+      writer.cancelWriting()
+      throw TranscodeError.writerFailed(writer.error?.localizedDescription ?? "Writer append failed")
     }
 
     await writer.finishWriting()

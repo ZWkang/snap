@@ -55,6 +55,21 @@ export class RendererErrorBoundary extends Component<
       return null;
     }
 
+    if (windowKind === "hud") {
+      return (
+        <div className="fixed inset-0 flex items-center justify-between gap-2 overflow-hidden rounded-xl border border-destructive/45 bg-popover px-2.5 text-[11px] text-popover-foreground shadow-[var(--shadow-overlay)]">
+          <span className="truncate font-medium">录屏控制栏异常</span>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="inline-flex h-6 shrink-0 items-center rounded-md bg-primary px-2 text-[10px] font-medium text-primary-foreground hover:opacity-90"
+          >
+            重载
+          </button>
+        </div>
+      );
+    }
+
     if (windowKind === "pin") {
       return (
         <div className="fixed inset-0 flex flex-col items-center justify-center gap-2 rounded-lg border border-border bg-popover p-3 text-center text-xs text-popover-foreground shadow-[var(--shadow-overlay)]">

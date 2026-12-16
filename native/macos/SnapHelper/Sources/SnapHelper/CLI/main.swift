@@ -1,6 +1,10 @@
 import AppKit
+import Darwin
 import Foundation
 import SnapHelperCore
+
+// Ignore SIGPIPE so OrphanGuard can finish emergency fMP4 flushes when Electron exits and closes pipes.
+signal(SIGPIPE, SIG_IGN)
 
 private func usageAndExit() -> Never {
   ThreadSafeIO.shared.writeStderr(
@@ -52,7 +56,11 @@ let subArgs = Array(cliArgs.dropFirst())
 switch command {
 case "windows":
   let windows: [WindowTargetPayload]
-  if let windowId = WindowsCommand.parseWindowId(args: subArgs) {
+  if subArgs.contains("--window-id") {
+    guard let windowId = WindowsCommand.parseWindowId(args: subArgs), windowId > 0 else {
+      ThreadSafeIO.shared.writeStderr("Invalid --window-id argument")
+      exit(1)
+    }
     windows = WindowsCommand.findWindow(windowId: windowId).map { [$0] } ?? []
   } else {
     let excludePid = WindowsCommand.parseExcludePid(args: subArgs)
@@ -132,7 +140,8 @@ case "record":
   controller.start {
     CFRunLoopStop(CFRunLoopGetMain())
   }
-  RunLoop.main.run()
+  CFRunLoopRun()
+  exit(controller.finalExitCode)
 
 case "recover":
   guard subArgs.count >= 3 else {

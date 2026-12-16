@@ -339,21 +339,20 @@ export function parseTranscodeHelperEvent(
 }
 
 function killChildWithEscalation(child: ChildProcess): void {
-  if (child.killed || child.exitCode !== null) {
+  if (child.killed || child.exitCode !== null || child.signalCode !== null) {
     return;
   }
   try {
     child.kill("SIGTERM");
   } catch {
-    // Process may have already exited
     return;
   }
   const timer = setTimeout(() => {
-    if (child.exitCode === null) {
+    if (child.exitCode === null && child.signalCode === null) {
       try {
         child.kill("SIGKILL");
       } catch {
-        // Ignore if already dead
+        // Process already exited before SIGKILL escalation
       }
     }
   }, FORCE_KILL_DELAY_MS);
@@ -454,15 +453,20 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
 
   async startRecording(config: RecordHelperConfig): Promise<RecordingSessionHandle> {
     const binaryPath = this.requireBinaryPath();
-    const configPath = join(
-      tmpdir(),
-      `snap-record-config-${config.sessionId}-${randomUUID()}.json`,
-    );
+    const configPath = join(tmpdir(), `snap-record-config-${randomUUID()}.json`);
     await writeFile(configPath, JSON.stringify(config), { encoding: "utf8", mode: 0o600 });
 
-    const child = spawn(binaryPath, ["record", "--config-file", configPath], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    const spawnRecordingChild = () => {
+      try {
+        return spawn(binaryPath, ["record", "--config-file", configPath], {
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+      } catch (error) {
+        void rm(configPath, { force: true }).catch(() => undefined);
+        throw error;
+      }
+    };
+    const child = spawnRecordingChild();
 
     const listeners = new Set<(event: RecordHelperEvent) => void>();
     const bufferedEvents: RecordHelperEvent[] = [];
@@ -553,7 +557,7 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
         finalizeExit(null, null);
       });
 
-      child.once("exit", (code, signal) => {
+      child.once("close", (code, signal) => {
         finalizeExit(code, signal);
       });
     });
@@ -649,7 +653,7 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
             return;
           }
 
-          const configPath = join(tmpdir(), `snap-transcode-config-${jobId}.json`);
+          const configPath = join(tmpdir(), `snap-transcode-config-${randomUUID()}.json`);
           try {
             await writeFile(configPath, JSON.stringify(config), { encoding: "utf8", mode: 0o600 });
           } catch (error) {
@@ -666,24 +670,42 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
             return;
           }
 
-          const spawned = spawn(binaryPath, ["transcode", "--config-file", configPath], {
-            stdio: ["ignore", "pipe", "pipe"],
-          });
+          let spawned: ReturnType<typeof spawn>;
+          try {
+            spawned = spawn(binaryPath, ["transcode", "--config-file", configPath], {
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+          } catch (error) {
+            await rm(configPath, { force: true }).catch(() => undefined);
+            const message = error instanceof Error ? error.message : "Failed to spawn snap-helper";
+            emitEvent({ type: "error", code: "spawn-failed", message });
+            settleReject(error instanceof Error ? error : new Error(message));
+            return;
+          }
           child = spawned;
 
           const stderrChunks: string[] = [];
-          spawned.stderr.setEncoding("utf8");
-          spawned.stderr.on("data", (chunk: string) => {
+          spawned.stderr?.setEncoding("utf8");
+          spawned.stderr?.on("data", (chunk: string) => {
             if (stderrChunks.length < 32) {
               stderrChunks.push(chunk);
             }
           });
 
+          if (!spawned.stdout) {
+            killChildWithEscalation(spawned);
+            await rm(configPath, { force: true }).catch(() => undefined);
+            const message = "snap-helper transcode stdout pipe unavailable";
+            emitEvent({ type: "error", code: "spawn-failed", message });
+            settleReject(new Error(message));
+            return;
+          }
           const stdoutReader = createInterface({
             input: spawned.stdout,
             crlfDelay: Number.POSITIVE_INFINITY,
           });
           stdoutReader.on("line", (line) => {
+            if (cancelled || settled) return;
             const trimmed = line.trim();
             if (trimmed.length === 0) return;
             try {
@@ -696,6 +718,7 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
               if (event.type === "done") {
                 settleResolve(event);
               } else if (event.type === "error") {
+                killChildWithEscalation(spawned);
                 settleReject(new Error(`${event.code}: ${event.message}`));
               }
             } catch {
@@ -705,6 +728,7 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
                 message: `Invalid JSON from snap-helper transcode: ${trimmed.slice(0, 200)}`,
               };
               emitEvent(errEvent);
+              killChildWithEscalation(spawned);
               settleReject(new Error(errEvent.message));
             }
           });
@@ -718,7 +742,7 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
             settleReject(error);
           });
 
-          spawned.once("exit", (code, signal) => {
+          spawned.once("close", (code, signal) => {
             stdoutReader.close();
             void rm(configPath, { force: true }).catch(() => undefined);
             if (settled) return;
@@ -791,7 +815,7 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
     timeMs: number,
     outputPngPath: string,
   ): Promise<ExtractFrameHelperResult> {
-    const safeTimeMs = Math.max(0, Math.round(timeMs));
+    const safeTimeMs = Math.max(0, Math.round(isFiniteNumber(timeMs) ? timeMs : 0));
     const raw = await this.runJsonCommand(
       ["extract-frame", videoPath, String(safeTimeMs), outputPngPath],
       EXTRACT_FRAME_TIMEOUT_MS,

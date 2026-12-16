@@ -474,9 +474,12 @@ export function transitionRecordingSession(
       if (state.phase !== "recording" && state.phase !== "paused") {
         return state;
       }
+      const nextElapsed = Number.isFinite(event.elapsedMs)
+        ? Math.max(0, Math.round(event.elapsedMs))
+        : state.elapsedMs;
       return {
         ...state,
-        elapsedMs: Math.max(0, Math.round(event.elapsedMs)),
+        elapsedMs: nextElapsed,
       };
     }
 
@@ -688,10 +691,11 @@ export function transitionRecordingSession(
 }
 
 export function shouldDebounceStopHotkey(startedAtMs: number | null, nowMs: number): boolean {
-  if (startedAtMs === null) {
+  if (startedAtMs === null || !Number.isFinite(startedAtMs) || !Number.isFinite(nowMs)) {
     return false;
   }
-  return nowMs - startedAtMs < RECORDING_LIMITS.stopHotkeyDebounceMs;
+  const elapsed = nowMs - startedAtMs;
+  return elapsed >= 0 && elapsed < RECORDING_LIMITS.stopHotkeyDebounceMs;
 }
 
 export function requiresDiscardConfirmation(elapsedMs: number): boolean {

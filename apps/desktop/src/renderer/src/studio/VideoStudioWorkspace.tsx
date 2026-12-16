@@ -12,6 +12,7 @@ import {
   deleteVideoClip,
   estimateVideoExportBytes,
   evaluateVideoFrame,
+  hasUnexportedPrivacyProtections,
   hasVideoEdits,
   isGifAsset,
   pushHistoryState,
@@ -351,28 +352,51 @@ export function VideoStudioWorkspace({
     };
   }, [posterSrc]);
 
-  // Debounced non-destructive auto-save of VideoProjectDocument v2
-  useEffect(() => {
-    const desktop = window.desktop;
-    if (!desktop) return;
-    if (docSignature === savedSignatureRef.current) return;
-
-    const timer = window.setTimeout(() => {
-      const snapshot = docRef.current;
+  const flushVideoSave = useCallback(
+    (snapshot: VideoProjectDocument) => {
+      const desktop = window.desktop;
+      if (!desktop) return;
       const sig = buildDocSignature(snapshot);
+      if (sig === savedSignatureRef.current) return;
       void desktop.studio
         .saveVideoDocument(item.id, snapshot)
         .then((res) => {
           if (res.ok) {
             savedSignatureRef.current = sig;
             if (res.item) onDocumentSaved?.(res.item);
+          } else {
+            toast.error("视频工程自动保存失败");
           }
         })
-        .catch(() => undefined);
+        .catch(() => {
+          toast.error("视频工程自动保存失败");
+        });
+    },
+    [item.id, onDocumentSaved],
+  );
+
+  // Flush dirty video project edits on unmount or window close
+  useEffect(() => {
+    const flushNow = () => {
+      flushVideoSave(docRef.current);
+    };
+    window.addEventListener("beforeunload", flushNow);
+    return () => {
+      window.removeEventListener("beforeunload", flushNow);
+      flushNow();
+    };
+  }, [flushVideoSave]);
+
+  // Debounced non-destructive auto-save of VideoProjectDocument v2
+  useEffect(() => {
+    if (!window.desktop || docSignature === savedSignatureRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      flushVideoSave(docRef.current);
     }, AUTOSAVE_DEBOUNCE_MS);
 
     return () => window.clearTimeout(timer);
-  }, [docSignature, item.id, onDocumentSaved]);
+  }, [docSignature, flushVideoSave]);
 
   // Subscribe to native export progress events
   useEffect(() => {
@@ -850,14 +874,33 @@ export function VideoStudioWorkspace({
   );
 
   const copyVideoPath = useCallback(async () => {
+    const desktop = window.desktop;
+    if (!desktop) return;
+    if (!activeExportMatchesDoc && hasUnexportedPrivacyProtections(docRef.current)) {
+      toast.warning("存在未导出的隐私遮罩、删减或静音修改，请先合成成片");
+      return;
+    }
     const variant: StudioMediaDragVariant = activeExportMatchesDoc ? "exported" : "primary";
-    const res = await window.desktop?.studio.copyPath(item.id, "path", undefined, variant);
-    if (res?.ok) toast.success("已复制视频路径");
+    const res = await desktop.studio.copyPath(item.id, "path", undefined, variant);
+    if (res.ok) {
+      toast.success("已复制视频路径");
+    } else {
+      toast.error(variant === "exported" ? "成品文件不存在，请重新导出" : "复制路径失败");
+    }
   }, [activeExportMatchesDoc, item.id]);
 
   const revealInFinder = useCallback(async () => {
+    const desktop = window.desktop;
+    if (!desktop) return;
+    if (!activeExportMatchesDoc && hasUnexportedPrivacyProtections(docRef.current)) {
+      toast.warning("存在未导出的隐私遮罩、删减或静音修改，请先合成后再定位成片");
+      return;
+    }
     const variant: StudioMediaDragVariant = activeExportMatchesDoc ? "exported" : "primary";
-    await window.desktop?.studio.revealItem(item.id, variant);
+    const res = await desktop.studio.revealItem(item.id, variant);
+    if (!res.ok) {
+      toast.error(variant === "exported" ? "成品文件不存在，请重新导出" : "无法定位本地文件");
+    }
   }, [activeExportMatchesDoc, item.id]);
 
   const retakeLast = useCallback(async () => {
