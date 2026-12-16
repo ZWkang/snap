@@ -11,7 +11,11 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,6 +27,8 @@ jobs:
       - run: bun run check
       - run: bun run desktop:build && bun run design:build
       - name: Check commit messages
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             COMMITS=$(git log --no-merges --format=%s "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}")
