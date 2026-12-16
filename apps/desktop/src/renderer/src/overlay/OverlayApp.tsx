@@ -682,6 +682,7 @@ export function OverlayApp() {
                           bounds: validInitSelection,
                         };
                     setSnappedWindow(IS_MAC ? restoredWindow : null);
+                    setDowngradedFromWindow(IS_MAC ? null : restoredWindow);
                     setRecordingTargetKind(IS_MAC ? "window" : "region");
                   } else if (restoredTarget.kind === "fullscreen") {
                     setSnappedWindow(null);
@@ -1159,6 +1160,7 @@ export function OverlayApp() {
         window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
         updateSelection(clamped);
         setSnappedWindow(IS_MAC ? targetWin : null);
+        setDowngradedFromWindow(IS_MAC ? null : targetWin);
         setRecordingTargetKind(IS_MAC ? "window" : "region");
         return;
       }
@@ -1609,7 +1611,7 @@ export function OverlayApp() {
         updateSelection(candidate.bounds);
         const allowMotionWindowTarget = session?.intent !== "motion" || IS_MAC;
         setSnappedWindow(allowMotionWindowTarget ? candidate : null);
-        setDowngradedFromWindow(null);
+        setDowngradedFromWindow(session?.intent === "motion" && !IS_MAC ? candidate : null);
         setRecordingTargetKind(allowMotionWindowTarget ? "window" : "region");
         updateHoveredWindow(null);
         if (session?.intent !== "motion" && session?.initialAction === "ocr") {
@@ -2319,16 +2321,22 @@ export function OverlayApp() {
                     >
                       <span className="inline-flex items-center gap-1.5 rounded-sm bg-warning-soft px-1.5 py-0.5 font-medium text-warning">
                         <AlertTriangleIcon className="size-3.5 shrink-0" />
-                        <span>已切为「屏幕区域录制」· 选区内通知/弹窗将入镜</span>
+                        <span>
+                          {IS_MAC
+                            ? "已切为「屏幕区域录制」· 选区内通知/弹窗将入镜"
+                            : "已按窗口范围设为「屏幕区域录制」· 选区内其他窗口/通知将入镜"}
+                        </span>
                       </span>
-                      <button
-                        type="button"
-                        onClick={restoreDowngradedWindow}
-                        className="inline-flex h-5 shrink-0 items-center gap-1 rounded-md border border-warning/40 bg-card px-1.5 font-medium text-foreground transition-colors hover:bg-muted"
-                      >
-                        <RotateCcwIcon className="size-3 shrink-0" />
-                        <span>恢复仅录此窗口</span>
-                      </button>
+                      {IS_MAC ? (
+                        <button
+                          type="button"
+                          onClick={restoreDowngradedWindow}
+                          className="inline-flex h-5 shrink-0 items-center gap-1 rounded-md border border-warning/40 bg-card px-1.5 font-medium text-foreground transition-colors hover:bg-muted"
+                        >
+                          <RotateCcwIcon className="size-3 shrink-0" />
+                          <span>恢复仅录此窗口</span>
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
 

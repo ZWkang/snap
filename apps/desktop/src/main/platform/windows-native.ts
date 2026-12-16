@@ -674,6 +674,15 @@ export class WindowsNativeBridge implements PlatformNativeBridge {
         };
       }
       const parsedLines = parseOcrLines(container);
+      if (container.lines.length > 0 && parsedLines.length !== container.lines.length) {
+        return {
+          ok: false,
+          engine: "windows-ocr",
+          fullText: "",
+          lines: [],
+          error: "Windows OCR 返回了格式无效的识别行数据",
+        };
+      }
       const rows = groupLinesIntoRows(parsedLines);
       const orderedLines = rows.flat();
       const fullText = formatOcrText(rows, mode);

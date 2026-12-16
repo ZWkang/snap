@@ -1,6 +1,7 @@
 import type {
   RecordingFps,
   Rect,
+  RedactEffectBlock,
   VideoClip,
   VideoEffectBlock,
   VideoGlobalEffects,
@@ -178,6 +179,10 @@ export type TranscodeHelperEvent =
 export interface RecoverHelperResult {
   readonly ok: boolean;
   readonly recovered: boolean;
+  readonly partial?: boolean;
+  readonly hasAudio?: boolean;
+  readonly fps?: number;
+  readonly codec?: string;
   readonly durationMs?: number;
   readonly width?: number;
   readonly height?: number;
@@ -185,11 +190,16 @@ export interface RecoverHelperResult {
   readonly reason?: string;
 }
 
+export interface ExtractFrameHelperOptions {
+  readonly redactions?: readonly RedactEffectBlock[];
+}
+
 export interface ExtractFrameHelperResult {
   readonly ok: boolean;
   readonly outputPath: string;
   readonly width: number;
   readonly height: number;
+  readonly redactionsApplied?: boolean;
   readonly error?: string;
 }
 
@@ -239,6 +249,7 @@ export interface RecordingBackend {
     videoPath: string,
     timeMs: number,
     outputPngPath: string,
+    options?: ExtractFrameHelperOptions,
   ): Promise<ExtractFrameHelperResult>;
   copyFileToClipboard(filePath: string): Promise<ClipboardFileHelperResult>;
   getTimelinePreview?(

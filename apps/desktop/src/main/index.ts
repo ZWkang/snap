@@ -13,6 +13,7 @@ import {
   type RecordingPreferences,
   type RecordingTarget,
   type Rect,
+  type RedactEffectBlock,
   type SnapDocument,
   type VideoProjectDocument,
 } from "@snap/core";
@@ -148,7 +149,7 @@ const recordingBackend = createRecordingBackend(process.platform, {
       return null;
     }
     const displays = screen.getAllDisplays();
-    const display = displays.find((d) => d.id === target.displayId) ?? screen.getPrimaryDisplay();
+    const display = displays.find((d) => d.id === target.displayId);
     if (!display) {
       return null;
     }
@@ -478,6 +479,8 @@ const recordingHost: RecordingHost = {
   hideRecordingReview: () => hideStudioForRecording(),
   createPinForImageItem: (itemId) => createPinForItem(itemId),
   writePngToClipboard: (pngBuffer) => writePngToClipboard(pngBuffer),
+  applyImageRedactions: async (pngBuffer, redactions) =>
+    applyRedactionsToPngBuffer(pngBuffer, redactions),
   showSaveVideoDialog: async (defaultFileName, extension) => {
     const targetWindow =
       studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()
@@ -551,6 +554,77 @@ async function writePngToClipboard(pngBuffer: Buffer): Promise<void> {
     "image/png": new Blob([new Uint8Array(pngBuffer)], { type: "image/png" }),
   });
   await clipboard.write([item]);
+}
+
+function applyRedactionsToPngBuffer(
+  pngBuffer: Buffer,
+  redactions: readonly RedactEffectBlock[],
+): Buffer {
+  if (redactions.length === 0) return pngBuffer;
+  const img = nativeImage.createFromBuffer(pngBuffer);
+  const { width, height } = img.getSize();
+  if (width <= 0 || height <= 0) {
+    throw new Error("无法解码待脱敏的视频帧图像");
+  }
+  const bitmap = Buffer.from(img.toBitmap());
+  for (const block of redactions) {
+    const x0 = Math.max(0, Math.min(width - 1, Math.floor(block.rect.x * width)));
+    const y0 = Math.max(0, Math.min(height - 1, Math.floor(block.rect.y * height)));
+    const x1 = Math.max(
+      x0 + 1,
+      Math.min(width, Math.ceil((block.rect.x + block.rect.width) * width)),
+    );
+    const y1 = Math.max(
+      y0 + 1,
+      Math.min(height, Math.ceil((block.rect.y + block.rect.height) * height)),
+    );
+    if (block.mode === "solid") {
+      for (let y = y0; y < y1; y += 1) {
+        for (let x = x0; x < x1; x += 1) {
+          const offset = (y * width + x) * 4;
+          bitmap[offset] = 0;
+          bitmap[offset + 1] = 0;
+          bitmap[offset + 2] = 0;
+          bitmap[offset + 3] = 255;
+        }
+      }
+      continue;
+    }
+    const blockSize = Math.max(4, Math.min(48, Math.round(block.intensity || 12)));
+    for (let by = y0; by < y1; by += blockSize) {
+      const byEnd = Math.min(y1, by + blockSize);
+      for (let bx = x0; bx < x1; bx += blockSize) {
+        const bxEnd = Math.min(x1, bx + blockSize);
+        let sumB = 0;
+        let sumG = 0;
+        let sumR = 0;
+        let count = 0;
+        for (let y = by; y < byEnd; y += 1) {
+          for (let x = bx; x < bxEnd; x += 1) {
+            const offset = (y * width + x) * 4;
+            sumB += bitmap[offset] ?? 0;
+            sumG += bitmap[offset + 1] ?? 0;
+            sumR += bitmap[offset + 2] ?? 0;
+            count += 1;
+          }
+        }
+        if (count === 0) continue;
+        const avgB = Math.round(sumB / count);
+        const avgG = Math.round(sumG / count);
+        const avgR = Math.round(sumR / count);
+        for (let y = by; y < byEnd; y += 1) {
+          for (let x = bx; x < bxEnd; x += 1) {
+            const offset = (y * width + x) * 4;
+            bitmap[offset] = avgB;
+            bitmap[offset + 1] = avgG;
+            bitmap[offset + 2] = avgR;
+            bitmap[offset + 3] = 255;
+          }
+        }
+      }
+    }
+  }
+  return nativeImage.createFromBitmap(bitmap, { width, height }).toPNG();
 }
 
 function pad2(n: number): string {

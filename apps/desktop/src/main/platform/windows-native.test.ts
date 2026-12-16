@@ -200,6 +200,12 @@ describe("WindowsNativeBridge", () => {
       assert.equal(badShapeOcr.ok, false);
       assert.ok(badShapeOcr.error?.includes("boom"));
 
+      const malformedLinesOcr = await makeBridge('{"lines":[{"bad":123}]}').recognizeImageBuffer(
+        Buffer.from("png"),
+      );
+      assert.equal(malformedLinesOcr.ok, false);
+      assert.ok(malformedLinesOcr.error?.includes("格式无效"));
+
       const legitimateBlankOcr = await makeBridge('{"lines":[]}').recognizeImageBuffer(
         Buffer.from("png"),
       );

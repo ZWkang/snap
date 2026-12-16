@@ -858,10 +858,18 @@ export function VideoStudioWorkspace({
         }
 
         if (mode === "copy") {
-          setCopiedFlash(true);
-          if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-          copiedTimerRef.current = window.setTimeout(() => setCopiedFlash(false), 2000);
-          toast.success("已合成特效并复制文件到剪贴板");
+          if (res.copiedToClipboard === false) {
+            toast.warning(
+              res.clipboardError
+                ? `文件已导出，但复制失败：${res.clipboardError}`
+                : "文件已导出，但写入剪贴板失败",
+            );
+          } else {
+            setCopiedFlash(true);
+            if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+            copiedTimerRef.current = window.setTimeout(() => setCopiedFlash(false), 2000);
+            toast.success("已合成特效并复制文件到剪贴板");
+          }
         } else if (res.outputPath) {
           toast.success("已导出成片文件");
         }
@@ -892,7 +900,10 @@ export function VideoStudioWorkspace({
       const sourceMs = mapping ? Math.round(mapping.sourceTimeMs) : 0;
       setExtractingFrame(true);
       try {
-        const res = await desktop.studio.extractVideoFrame(item.id, sourceMs, { action });
+        const res = await desktop.studio.extractVideoFrame(item.id, sourceMs, {
+          action,
+          document: docRef.current,
+        });
         if (!res.ok) {
           toast.error(res.error ?? "抽帧失败");
           return;

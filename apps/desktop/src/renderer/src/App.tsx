@@ -117,7 +117,7 @@ function hasOpenMenuOrDialog(): boolean {
 
 const WELCOME_SHORTCUTS: readonly { readonly label: string; readonly key: string }[] = [
   { label: "区域 / 智能窗口截屏", key: formatKey("Control+Shift+A") },
-  { label: "区域 / 窗口录屏", key: formatKey("Control+Shift+V") },
+  { label: IS_MAC ? "区域 / 窗口录屏" : "区域 / 全屏录屏", key: formatKey("Control+Shift+V") },
   { label: "框选离线 OCR 识字", key: formatKey("Control+Shift+O") },
   { label: "全屏直复剪贴板", key: formatKey("Control+Shift+F") },
   { label: "显隐所有置顶贴图", key: formatKey("Control+Shift+H") },
@@ -1036,7 +1036,7 @@ export function App() {
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => void handleStartRecording("mp4")}>
                             <VideoIcon className="size-3.5 text-destructive" />
-                            <span>区域 / 窗口录屏</span>
+                            <span>{IS_MAC ? "区域 / 窗口录屏" : "区域 / 全屏录屏"}</span>
                             <Kbd className="ml-auto">{formatKey("Control+Shift+V")}</Kbd>
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => void handleStartCapture("ocr")}>
@@ -1279,7 +1279,7 @@ export function App() {
                             <EmptyTitle className="text-sm">尚无捕获画面</EmptyTitle>
                             <EmptyDescription>
                               {isElectron
-                                ? `按 ${formatKey("Control+Shift+A")} 冻屏截屏（Tab 切窗口 · R 标尺 · C 取色 · P 贴图 · O OCR），或按 ${formatKey("Control+Shift+V")} 启动区域/窗口录屏。`
+                                ? `按 ${formatKey("Control+Shift+A")} 冻屏截屏（Tab 切窗口 · R 标尺 · C 取色 · P 贴图 · O OCR），或按 ${formatKey("Control+Shift+V")} 启动${IS_MAC ? "区域/窗口录屏" : "区域/全屏录屏"}。`
                                 : "当前处于浏览器预览模式，请通过 bun run desktop:dev 启动 Electron 桌面端。"}
                             </EmptyDescription>
                           </EmptyHeader>

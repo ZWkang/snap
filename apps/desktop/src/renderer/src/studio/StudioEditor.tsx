@@ -640,11 +640,11 @@ function ImageStudioEditor({
               onDocumentSaved?.(res.item);
             }
           } else if (loadedItemIdRef.current === payload.itemId) {
-            toast.error(`自动保存失败，请使用 ${formatKey("Mod+S")} 手动保存`);
+            toast.error(`自动保存失败，请使用 ${formatKey("CommandOrControl+S")} 手动保存`);
           }
         } catch {
           if (loadedItemIdRef.current === payload.itemId) {
-            toast.error(`自动保存失败，请使用 ${formatKey("Mod+S")} 手动保存`);
+            toast.error(`自动保存失败，请使用 ${formatKey("CommandOrControl+S")} 手动保存`);
           }
         } finally {
           if (loadedItemIdRef.current === payload.itemId && saveSeqRef.current === seq) {
@@ -1486,7 +1486,7 @@ function ImageStudioEditor({
         />
         <TooltipContent>
           <span>撤销</span>
-          <Kbd>{formatKey("Mod+Z")}</Kbd>
+          <Kbd>{formatKey("CommandOrControl+Z")}</Kbd>
         </TooltipContent>
       </Tooltip>
 
@@ -1507,7 +1507,7 @@ function ImageStudioEditor({
         />
         <TooltipContent>
           <span>重做</span>
-          <Kbd>{formatKey("Mod+Shift+Z")}</Kbd>
+          <Kbd>{formatKey("CommandOrControl+Shift+Z")}</Kbd>
         </TooltipContent>
       </Tooltip>
     </>
@@ -1890,7 +1890,7 @@ function ImageStudioEditor({
         />
         <TooltipContent>
           <span>置顶悬浮贴图</span>
-          <Kbd>{formatKey("Mod+P")}</Kbd>
+          <Kbd>{formatKey("CommandOrControl+P")}</Kbd>
         </TooltipContent>
       </Tooltip>
     </>
@@ -1969,7 +1969,7 @@ function ImageStudioEditor({
                         type="button"
                         disabled={scanningPrivacy}
                         aria-pressed={privacyInspectorOpen}
-                        aria-label={`本地自动脱敏扫描 (${formatKey("Mod+Shift+X")})`}
+                        aria-label={`本地自动脱敏扫描 (${formatKey("CommandOrControl+Shift+X")})`}
                         onClick={() => void handleRunAutoRedact()}
                         className={cn(
                           "relative inline-flex h-7 w-7.5 shrink-0 items-center justify-center rounded-md border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -2002,7 +2002,7 @@ function ImageStudioEditor({
                   />
                   <TooltipContent side="right">
                     <span>本地自动脱敏扫描</span>
-                    <Kbd>{formatKey("Mod+Shift+X")}</Kbd>
+                    <Kbd>{formatKey("CommandOrControl+Shift+X")}</Kbd>
                   </TooltipContent>
                 </Tooltip>
               ) : null}
@@ -2154,7 +2154,7 @@ function ImageStudioEditor({
                 render={
                   <button
                     type="button"
-                    aria-label={`实际大小 100% (${formatKey("Mod+0")})`}
+                    aria-label={`实际大小 100% (${formatKey("CommandOrControl+0")})`}
                     onClick={handleZoomActual}
                     className="px-1.5 font-mono text-[11px] font-medium text-foreground tabular-nums hover:text-muted-foreground"
                   >
@@ -2164,7 +2164,7 @@ function ImageStudioEditor({
               />
               <TooltipContent>
                 <span>实际大小 100%</span>
-                <Kbd>{formatKey("Mod+0")}</Kbd>
+                <Kbd>{formatKey("CommandOrControl+0")}</Kbd>
               </TooltipContent>
             </Tooltip>
             <button
@@ -2184,7 +2184,7 @@ function ImageStudioEditor({
                 <button
                   type="button"
                   aria-pressed={zoomMode === "fit"}
-                  aria-label={`适配窗口 (${formatKey("Mod+9")})`}
+                  aria-label={`适配窗口 (${formatKey("CommandOrControl+9")})`}
                   onClick={handleFitToWindow}
                   className={cn(
                     "inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -2202,7 +2202,7 @@ function ImageStudioEditor({
               <span>
                 {zoomMode === "fit" ? `已适配窗口 (${fitZoom}%)` : "适配当前窗口完整显示"}
               </span>
-              <Kbd>{formatKey("Mod+9")}</Kbd>
+              <Kbd>{formatKey("CommandOrControl+9")}</Kbd>
             </TooltipContent>
           </Tooltip>
 

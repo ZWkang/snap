@@ -9,6 +9,7 @@ export function isWindowsPlatform(platform: string): boolean {
 const MAC_TOKEN_MAP: Readonly<Record<string, string>> = {
   commandorcontrol: "⌘",
   cmdorctrl: "⌘",
+  mod: "⌘",
   command: "⌘",
   cmd: "⌘",
   meta: "⌘",
@@ -28,6 +29,7 @@ const MAC_TOKEN_MAP: Readonly<Record<string, string>> = {
 const NON_MAC_TOKEN_MAP: Readonly<Record<string, string>> = {
   commandorcontrol: "Ctrl",
   cmdorctrl: "Ctrl",
+  mod: "Ctrl",
   command: "Ctrl",
   cmd: "Ctrl",
   meta: "Win",

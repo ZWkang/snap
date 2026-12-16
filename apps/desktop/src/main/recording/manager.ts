@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { access, readFile, rm, writeFile } from "node:fs/promises";
+import { access, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   EMPTY_VIDEO_TELEMETRY,
   INITIAL_RECORDING_SESSION,
@@ -23,6 +23,7 @@ import {
   type RecordingSessionState,
   type RecordingTarget,
   type Rect,
+  type RedactEffectBlock,
   type VideoExportPreset,
   type VideoProjectDocument,
   type VideoProjectSource,
@@ -144,6 +145,10 @@ export interface RecordingHost {
   hideRecordingReview?(): void | Promise<void>;
   createPinForImageItem(itemId: string): Promise<{ ok: boolean; pinId?: string }>;
   writePngToClipboard(pngBuffer: Buffer): Promise<void>;
+  applyImageRedactions?(
+    pngBuffer: Buffer,
+    redactions: readonly RedactEffectBlock[],
+  ): Promise<Buffer>;
   showSaveVideoDialog(defaultFileName: string, extension: "mp4" | "gif"): Promise<string | null>;
   openQuickLook(filePath: string): Promise<{ ok: boolean; error?: string }>;
   startMicTestMeter?(deviceId: string | null, onRms: (rms: number) => void): Promise<() => void>;
@@ -1733,13 +1738,17 @@ export class RecordingManager {
       if (this.activeExportJobs.has(jobId)) {
         return { ok: false, jobId, error: "该导出任务已在进行中" };
       }
-      tempOutputPath =
-        userSavePath ?? join(tmpdir(), `snap-export-${item.id}-${jobId}.${extension}`);
+      tempOutputPath = userSavePath
+        ? join(dirname(userSavePath), `.${basename(userSavePath)}.snap-tmp-${jobId}.${extension}`)
+        : join(tmpdir(), `snap-export-${item.id}-${jobId}.${extension}`);
 
       const edited = document ? hasVideoEdits(document) : false;
       const needsComposite = document ? needsVideoCompositeExport(document) : false;
+      const explicitlyMuted = Boolean(
+        document && (document.audio.mute || document.clips.some((clip) => clip.mute)),
+      );
       const format: TranscodeHelperFormat =
-        request.preset === "mp4-original" && !edited && !needsComposite
+        request.preset === "mp4-original" && !edited && !needsComposite && !explicitlyMuted
           ? "faststart-remux"
           : request.preset;
 
@@ -1758,7 +1767,8 @@ export class RecordingManager {
         inputPath: videoPath,
         outputPath: tempOutputPath,
         format,
-        ...(document && (edited || needsComposite || request.preset !== "mp4-original")
+        ...(document &&
+        (edited || needsComposite || explicitlyMuted || request.preset !== "mp4-original")
           ? {
               clips: document.clips,
               globalEffects: document.globalEffects,
@@ -1799,9 +1809,14 @@ export class RecordingManager {
       });
 
       const doneEvent = await job.done;
+      let exportedSourcePath = doneEvent.outputPath;
+      if (userSavePath !== null) {
+        await rename(doneEvent.outputPath, userSavePath);
+        exportedSourcePath = userSavePath;
+      }
       const recorded = await this.libraryStore.recordExportedVariant(
         request.itemId,
-        doneEvent.outputPath,
+        exportedSourcePath,
         {
           mediaKind: extension === "gif" ? "gif" : "video",
           savedPath: userSavePath ?? undefined,
@@ -1827,6 +1842,8 @@ export class RecordingManager {
       if (finalOutputPath && recorded) {
         this.latestExportedPaths.set(request.itemId, finalOutputPath);
       }
+      let copiedToClipboard: boolean | undefined;
+      let clipboardError: string | undefined;
       if (request.mode === "copy") {
         const clip = await this.backend
           .copyFileToClipboard(finalOutputPath)
@@ -1834,11 +1851,13 @@ export class RecordingManager {
             ok: false as const,
             error: clipError instanceof Error ? clipError.message : "写入剪贴板失败",
           }));
+        copiedToClipboard = clip.ok;
         if (!clip.ok) {
+          clipboardError = clip.error ?? getPlatformLabels(process.platform).fallbackRevealHint;
           this.emitToast({
             tone: "warning",
             title: "文件已导出，但写入剪贴板失败",
-            detail: clip.error ?? getPlatformLabels(process.platform).fallbackRevealHint,
+            detail: clipboardError,
           });
         }
       }
@@ -1859,9 +1878,11 @@ export class RecordingManager {
         ...(recorded ? { item: recorded.item } : {}),
         outputPath: finalOutputPath,
         byteSize: doneEvent.sizeBytes,
+        ...(copiedToClipboard !== undefined ? { copiedToClipboard } : {}),
+        ...(clipboardError ? { clipboardError } : {}),
       };
     } catch (error) {
-      if (userSavePath === null && tempOutputPath) {
+      if (tempOutputPath) {
         await rm(tempOutputPath, { force: true }).catch(() => undefined);
       }
       const message = error instanceof Error ? error.message : "视频导出失败";
@@ -1990,12 +2011,49 @@ export class RecordingManager {
     const tempPngPath = join(tmpdir(), `snap-frame-${itemId}-${randomUUID()}.png`);
     this.libraryStore.acquireItemRef(itemId);
     try {
-      const extracted = await this.backend.extractFrame(videoPath, timeMs, tempPngPath);
+      const activeDoc =
+        options.document ?? (await this.libraryStore.getVideoDocument(itemId))?.document ?? null;
+      const activeRedactions: RedactEffectBlock[] = [];
+      if (activeDoc) {
+        const fps = activeDoc.source.fps > 0 ? activeDoc.source.fps : 30;
+        const frameDurationMs = 1000 / fps;
+        const matchingClipIds = new Set(
+          activeDoc.clips
+            .filter(
+              (clip) =>
+                timeMs >= clip.sourceStartMs - frameDurationMs && timeMs <= clip.sourceEndMs,
+            )
+            .map((clip) => clip.id),
+        );
+        for (const effect of activeDoc.effects) {
+          if (!effect.enabled || effect.kind !== "redact") continue;
+          if (matchingClipIds.size > 0 && !matchingClipIds.has(effect.clipId)) continue;
+          if (timeMs >= effect.sourceStartMs - frameDurationMs && timeMs <= effect.sourceEndMs) {
+            activeRedactions.push(effect);
+          }
+        }
+      }
+
+      const extracted = await this.backend.extractFrame(
+        videoPath,
+        timeMs,
+        tempPngPath,
+        activeRedactions.length > 0 ? { redactions: activeRedactions } : undefined,
+      );
       if (!extracted.ok) {
         return { ok: false, error: extracted.error ?? "视频抽帧失败" };
       }
 
-      const pngBuffer = await readFile(extracted.outputPath);
+      let pngBuffer: Buffer = await readFile(extracted.outputPath);
+      if (activeRedactions.length > 0 && !extracted.redactionsApplied) {
+        if (!this.host.applyImageRedactions) {
+          return {
+            ok: false,
+            error: "当前帧包含隐私遮罩，无法直接抽取未脱敏原帧，请先导出成片",
+          };
+        }
+        pngBuffer = await this.host.applyImageRedactions(pngBuffer, activeRedactions);
+      }
       const safeScale = item.scaleFactor > 0 ? item.scaleFactor : 1;
       const physicalWidth = extracted.width || item.width;
       const physicalHeight = extracted.height || item.height;
@@ -2231,13 +2289,16 @@ export class RecordingManager {
       }
 
       const hidesCursorInRaw = this.backend.getCapabilities?.().hidesCursorInRaw ?? true;
+      const recoveredHasAudio = res.hasAudio === true;
+      const recoveredFps = res.fps && res.fps > 0 ? res.fps : 30;
+      const recoveredCodec = res.codec || "h264";
       const recoveredSource: VideoProjectSource = {
         durationMs: res.durationMs ?? 0,
         width: res.width ?? 1280,
         height: res.height ?? 720,
-        fps: 30,
-        codec: "h264",
-        hasSystemAudio: false,
+        fps: recoveredFps,
+        codec: recoveredCodec,
+        hasSystemAudio: recoveredHasAudio,
         hasMicAudio: false,
         byteSize: res.sizeBytes,
         cursorHiddenInRaw: hidesCursorInRaw && Boolean(recoveredTelemetryPath),
@@ -2264,14 +2325,23 @@ export class RecordingManager {
         width: res.width ?? 1280,
         height: res.height ?? 720,
         durationMs: res.durationMs ?? 0,
-        fps: 30,
-        codec: "h264",
-        hasSystemAudio: false,
+        fps: recoveredFps,
+        codec: recoveredCodec,
+        hasSystemAudio: recoveredHasAudio,
         hasMicAudio: false,
         byteSize: res.sizeBytes,
       });
 
-      await this.libraryStore.discardStagingSession(recoverableId).catch(() => undefined);
+      if (res.partial) {
+        this.emitToast({
+          tone: "warning",
+          title: "已恢复部分有效录屏分段",
+          detail: "检测到损坏分段，原始暂存素材已保留供人工排查",
+          durationMs: 6_000,
+        });
+      } else {
+        await this.libraryStore.discardStagingSession(recoverableId).catch(() => undefined);
+      }
       this.host.notifyCaptureCreated(item);
       return { ok: true, item };
     } catch (error) {

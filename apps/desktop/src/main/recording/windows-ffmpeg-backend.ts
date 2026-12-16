@@ -2,10 +2,12 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
+  FRAME_PRESETS,
   RECORDING_LIMITS,
+  computeStageLayout,
   serializeVideoTelemetryJsonl,
   toEvenPhysicalRect,
   type Rect,
@@ -25,6 +27,7 @@ import type {
 import { copyWindowsFileToClipboard, type PowerShellRunner } from "../platform/windows-native";
 import type {
   ClipboardFileHelperResult,
+  ExtractFrameHelperOptions,
   ExtractFrameHelperResult,
   RecordHelperCommand,
   RecordHelperConfig,
@@ -48,6 +51,7 @@ const TIMELINE_PREVIEW_TIMEOUT_MS = 60_000;
 const RECOVER_TIMEOUT_MS = 90_000;
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const GRACEFUL_STOP_TIMEOUT_MS = 5_000;
+const DEFAULT_STARTUP_CONFIRM_MS = 300;
 const TELEMETRY_POLL_INTERVAL_MS = 33;
 
 export interface ResolvedWindowsCaptureGeometry {
@@ -60,6 +64,7 @@ export interface WindowsFfmpegRecordingBackendOptions {
   readonly ffmpegPath?: string | null;
   readonly ffprobePath?: string | null;
   readonly searchOptions?: FfmpegSearchOptions;
+  readonly startupConfirmMs?: number;
   readonly resolveCaptureGeometry?: (
     target: RecordHelperTarget,
   ) => Promise<ResolvedWindowsCaptureGeometry | null>;
@@ -93,17 +98,43 @@ const LOOPBACK_DEVICE_PATTERN =
   /stereo mix|立体声混音|loopback|what u hear|cable output|voicemeeter/i;
 const BUILTIN_DEVICE_PATTERN = /microphone array|麦克风阵列|realtek|integrated|internal|built-in/i;
 
+export function isLoopbackAudioDevice(device: Pick<AudioDeviceInfo, "name">): boolean {
+  return LOOPBACK_DEVICE_PATTERN.test(device.name);
+}
+
 /**
  * Parses `ffmpeg -list_devices true -f dshow -i dummy` stderr output.
  * Supports both legacy sectioned output (`DirectShow audio devices`) and modern ffmpeg 6+/7+
  * inline tagged output (`"Mic Name" (audio)` + `Alternative name "..."`).
+ * Separates loopback capture devices (Stereo Mix, VB-Cable, etc.) into `outputs` so they
+ * are never accidentally selected as the default microphone when system audio is disabled.
  */
 export function parseDirectShowDevices(stderr: string): AudioDevicesSnapshot {
   const inputs: AudioDeviceInfo[] = [];
+  const outputs: AudioDeviceInfo[] = [];
   const seenIds = new Set<string>();
 
   let section: "none" | "video" | "audio" = "none";
-  let lastAddedIndex = -1;
+  const lastAddedTarget: { current: { list: AudioDeviceInfo[]; index: number } | null } = {
+    current: null,
+  };
+
+  const pushAudioDevice = (name: string): void => {
+    if (!name || seenIds.has(name)) {
+      lastAddedTarget.current = null;
+      return;
+    }
+    seenIds.add(name);
+    const loopback = LOOPBACK_DEVICE_PATTERN.test(name);
+    const targetList = loopback ? outputs : inputs;
+    targetList.push({
+      id: name,
+      name,
+      isDefault: targetList.length === 0,
+      isBuiltIn: !loopback && BUILTIN_DEVICE_PATTERN.test(name),
+    });
+    lastAddedTarget.current = { list: targetList, index: targetList.length - 1 };
+  };
 
   for (const rawLine of stderr.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -111,25 +142,26 @@ export function parseDirectShowDevices(stderr: string): AudioDevicesSnapshot {
 
     if (/DirectShow video devices/i.test(line)) {
       section = "video";
-      lastAddedIndex = -1;
+      lastAddedTarget.current = null;
       continue;
     }
     if (/DirectShow audio devices/i.test(line)) {
       section = "audio";
-      lastAddedIndex = -1;
+      lastAddedTarget.current = null;
       continue;
     }
 
     const altMatch = /Alternative name\s+"([^"]+)"/i.exec(line);
-    if (altMatch && lastAddedIndex >= 0) {
+    if (altMatch && lastAddedTarget.current) {
+      const target = lastAddedTarget.current;
       const altId = altMatch[1];
-      const existing = inputs[lastAddedIndex];
+      const existing = target.list[target.index];
       if (altId && existing && !seenIds.has(altId)) {
         seenIds.delete(existing.id);
         seenIds.add(altId);
-        inputs[lastAddedIndex] = { ...existing, id: altId };
+        target.list[target.index] = { ...existing, id: altId };
       }
-      lastAddedIndex = -1;
+      lastAddedTarget.current = null;
       continue;
     }
 
@@ -137,17 +169,10 @@ export function parseDirectShowDevices(stderr: string): AudioDevicesSnapshot {
     if (modernMatch) {
       const name = modernMatch[1];
       const kind = modernMatch[2]?.toLowerCase();
-      if (name && kind === "audio" && !seenIds.has(name)) {
-        seenIds.add(name);
-        inputs.push({
-          id: name,
-          name,
-          isDefault: inputs.length === 0,
-          isBuiltIn: BUILTIN_DEVICE_PATTERN.test(name),
-        });
-        lastAddedIndex = inputs.length - 1;
+      if (name && kind === "audio") {
+        pushAudioDevice(name);
       } else {
-        lastAddedIndex = -1;
+        lastAddedTarget.current = null;
       }
       continue;
     }
@@ -155,28 +180,26 @@ export function parseDirectShowDevices(stderr: string): AudioDevicesSnapshot {
     if (section === "audio") {
       const legacyMatch = /\]\s+"([^"]+)"\s*$/.exec(line);
       const name = legacyMatch?.[1];
-      if (name && !seenIds.has(name)) {
-        seenIds.add(name);
-        inputs.push({
-          id: name,
-          name,
-          isDefault: inputs.length === 0,
-          isBuiltIn: BUILTIN_DEVICE_PATTERN.test(name),
-        });
-        lastAddedIndex = inputs.length - 1;
+      if (name) {
+        pushAudioDevice(name);
       }
     }
   }
 
   return {
     inputs,
-    outputs: [],
+    outputs,
     echoRisk: false,
   };
 }
 
 export function findLoopbackAudioDevice(snapshot: AudioDevicesSnapshot): AudioDeviceInfo | null {
-  return snapshot.inputs.find((device) => LOOPBACK_DEVICE_PATTERN.test(device.name)) ?? null;
+  return (
+    snapshot.outputs.find((device) => isLoopbackAudioDevice(device)) ??
+    snapshot.outputs[0] ??
+    snapshot.inputs.find((device) => isLoopbackAudioDevice(device)) ??
+    null
+  );
 }
 
 /**
@@ -401,6 +424,74 @@ export function clampBoxBlurParamsForYuv420p(
   return { lumaRadius, lumaPower, chromaRadius, chromaPower };
 }
 
+export function alignRedactionRectEvenOutward(
+  rect: Rect,
+  width: number,
+  height: number,
+): { readonly rx: number; readonly ry: number; readonly rw: number; readonly rh: number } {
+  const maxEvenW = Math.max(2, width - (width % 2));
+  const maxEvenH = Math.max(2, height - (height % 2));
+  const rawLeft = Math.max(0, Math.min(maxEvenW - 2, Math.floor(rect.x * width)));
+  const rawTop = Math.max(0, Math.min(maxEvenH - 2, Math.floor(rect.y * height)));
+  const rawRight = Math.max(
+    rawLeft + 2,
+    Math.min(maxEvenW, Math.ceil((rect.x + rect.width) * width)),
+  );
+  const rawBottom = Math.max(
+    rawTop + 2,
+    Math.min(maxEvenH, Math.ceil((rect.y + rect.height) * height)),
+  );
+  const rx = rawLeft - (rawLeft % 2);
+  const ry = rawTop - (rawTop % 2);
+  const evenRight = Math.min(maxEvenW, Math.max(rx + 2, rawRight + (rawRight % 2)));
+  const evenBottom = Math.min(maxEvenH, Math.max(ry + 2, rawBottom + (rawBottom % 2)));
+  return { rx, ry, rw: evenRight - rx, rh: evenBottom - ry };
+}
+
+function appendRedactionBlockFilter(
+  filters: string[],
+  currentLabel: string,
+  nextLabel: string,
+  prefix: string,
+  block: RedactEffectBlock,
+  width: number,
+  height: number,
+  enableExpr: string | null,
+): void {
+  const { rx, ry, rw, rh } = alignRedactionRectEvenOutward(block.rect, width, height);
+  const enableSuffix = enableExpr ? `:enable='${enableExpr}'` : "";
+
+  if (block.mode === "solid") {
+    filters.push(
+      `[${currentLabel}]drawbox=x=${rx}:y=${ry}:w=${rw}:h=${rh}:color=black@1.0:t=fill${enableSuffix}[${nextLabel}]`,
+    );
+  } else if (block.mode === "mosaic") {
+    const blockSize = Math.max(4, Math.min(48, Math.round(block.intensity || 12)));
+    let downW = Math.max(1, Math.min(rw, Math.round(rw / blockSize)));
+    let downH = Math.max(1, Math.min(rh, Math.round(rh / blockSize)));
+    if (rw >= 4 && downW >= rw) downW = Math.max(1, Math.floor(rw / 2));
+    if (rh >= 4 && downH >= rh) downH = Math.max(1, Math.floor(rh / 2));
+    filters.push(
+      `[${currentLabel}]split[${prefix}_mb][${prefix}_mc]`,
+      `[${prefix}_mc]crop=${rw}:${rh}:${rx}:${ry},format=rgba,scale=${downW}:${downH}:flags=area,scale=${rw}:${rh}:flags=neighbor[${prefix}_mp]`,
+      `[${prefix}_mb][${prefix}_mp]overlay=${rx}:${ry}${enableSuffix}[${nextLabel}]`,
+    );
+  } else {
+    const blur = clampBoxBlurParamsForYuv420p(rw, rh, block.intensity);
+    if (blur.lumaRadius <= 0) {
+      filters.push(
+        `[${currentLabel}]drawbox=x=${rx}:y=${ry}:w=${rw}:h=${rh}:color=black@1.0:t=fill${enableSuffix}[${nextLabel}]`,
+      );
+    } else {
+      filters.push(
+        `[${currentLabel}]split[${prefix}_bb][${prefix}_bc]`,
+        `[${prefix}_bc]crop=${rw}:${rh}:${rx}:${ry},boxblur=${blur.lumaRadius}:${blur.lumaPower}:${blur.chromaRadius}:${blur.chromaPower}[${prefix}_bp]`,
+        `[${prefix}_bb][${prefix}_bp]overlay=${rx}:${ry}${enableSuffix}[${nextLabel}]`,
+      );
+    }
+  }
+}
+
 function buildClipRedactionFilters(
   baseLabel: string,
   clip: VideoClip,
@@ -408,6 +499,7 @@ function buildClipRedactionFilters(
   effects: readonly VideoEffectBlock[],
   width: number,
   height: number,
+  sourceFps: number,
 ): { readonly filters: readonly string[]; readonly outLabel: string } {
   const redacts = effects.filter(
     (effect): effect is RedactEffectBlock =>
@@ -417,6 +509,7 @@ function buildClipRedactionFilters(
     return { filters: [], outLabel: baseLabel };
   }
 
+  const frameDurationMs = 1000 / (sourceFps > 0 ? sourceFps : 30);
   const filters: string[] = [];
   let current = baseLabel;
   let idx = 0;
@@ -426,53 +519,35 @@ function buildClipRedactionFilters(
     const overlapEndMs = Math.min(clip.sourceEndMs, block.sourceEndMs);
     if (overlapEndMs <= overlapStartMs) continue;
 
-    const coversStart = block.sourceStartMs <= clip.sourceStartMs;
+    // A frame at PTS `t` covers `[t, t + frameDurationMs)`. Expand start outward by one
+    // frame duration so sub-frame redaction starts (e.g. 1001ms / 1016ms at 30fps) mask
+    // the overlapping frame (1000ms) instead of leaking a raw frame.
+    const expandedStartMs = overlapStartMs - frameDurationMs;
+    const coversStart =
+      block.sourceStartMs <= clip.sourceStartMs || expandedStartMs <= clip.sourceStartMs;
     const coversEnd = block.sourceEndMs >= clip.sourceEndMs;
+    const startSecStr = (Math.max(0, expandedStartMs) / 1000).toFixed(4);
+    const endSecStr = (overlapEndMs / 1000 + 0.0005).toFixed(4);
     let enableExpr: string | null = null;
     if (!coversStart && !coversEnd) {
-      enableExpr = `between(t,${(overlapStartMs / 1000).toFixed(3)},${(overlapEndMs / 1000).toFixed(3)})`;
+      enableExpr = `between(t,${startSecStr},${endSecStr})`;
     } else if (coversStart && !coversEnd) {
-      enableExpr = `lte(t,${(overlapEndMs / 1000).toFixed(3)})`;
+      enableExpr = `lte(t,${endSecStr})`;
     } else if (!coversStart && coversEnd) {
-      enableExpr = `gte(t,${(overlapStartMs / 1000).toFixed(3)})`;
+      enableExpr = `gte(t,${startSecStr})`;
     }
-    const enableSuffix = enableExpr ? `:enable='${enableExpr}'` : "";
 
-    const rx = Math.max(0, Math.min(width - 2, Math.round(block.rect.x * width)));
-    const ry = Math.max(0, Math.min(height - 2, Math.round(block.rect.y * height)));
-    const rw = Math.max(2, Math.min(width - rx, Math.round(block.rect.width * width)));
-    const rh = Math.max(2, Math.min(height - ry, Math.round(block.rect.height * height)));
     const nextLabel = `v${clipIndex}_red${idx}`;
-
-    if (block.mode === "solid") {
-      filters.push(
-        `[${current}]drawbox=x=${rx}:y=${ry}:w=${rw}:h=${rh}:color=black@1.0:t=fill${enableSuffix}[${nextLabel}]`,
-      );
-    } else if (block.mode === "mosaic") {
-      const blockSize = Math.max(4, Math.min(48, Math.round(block.intensity || 12)));
-      let downW = Math.max(1, Math.min(rw, Math.round(rw / blockSize)));
-      let downH = Math.max(1, Math.min(rh, Math.round(rh / blockSize)));
-      if (rw >= 4 && downW >= rw) downW = Math.max(1, Math.floor(rw / 2));
-      if (rh >= 4 && downH >= rh) downH = Math.max(1, Math.floor(rh / 2));
-      filters.push(
-        `[${current}]split[v${clipIndex}_mb${idx}][v${clipIndex}_mc${idx}]`,
-        `[v${clipIndex}_mc${idx}]crop=${rw}:${rh}:${rx}:${ry},format=rgba,scale=${downW}:${downH}:flags=area,scale=${rw}:${rh}:flags=neighbor[v${clipIndex}_mp${idx}]`,
-        `[v${clipIndex}_mb${idx}][v${clipIndex}_mp${idx}]overlay=${rx}:${ry}${enableSuffix}[${nextLabel}]`,
-      );
-    } else {
-      const blur = clampBoxBlurParamsForYuv420p(rw, rh, block.intensity);
-      if (blur.lumaRadius <= 0) {
-        filters.push(
-          `[${current}]drawbox=x=${rx}:y=${ry}:w=${rw}:h=${rh}:color=black@1.0:t=fill${enableSuffix}[${nextLabel}]`,
-        );
-      } else {
-        filters.push(
-          `[${current}]split[v${clipIndex}_bb${idx}][v${clipIndex}_bc${idx}]`,
-          `[v${clipIndex}_bc${idx}]crop=${rw}:${rh}:${rx}:${ry},boxblur=${blur.lumaRadius}:${blur.lumaPower}:${blur.chromaRadius}:${blur.chromaPower}[v${clipIndex}_bp${idx}]`,
-          `[v${clipIndex}_bb${idx}][v${clipIndex}_bp${idx}]overlay=${rx}:${ry}${enableSuffix}[${nextLabel}]`,
-        );
-      }
-    }
+    appendRedactionBlockFilter(
+      filters,
+      current,
+      nextLabel,
+      `v${clipIndex}_r${idx}`,
+      block,
+      width,
+      height,
+      enableExpr,
+    );
 
     current = nextLabel;
     idx += 1;
@@ -624,8 +699,7 @@ export function buildWindowsTranscodeArgs(
         "-y",
         "-i",
         config.inputPath,
-        "-c",
-        "copy",
+        ...(config.muteAudio ? ["-c:v", "copy", "-an"] : ["-c", "copy"]),
         "-movflags",
         "+faststart",
         "-progress",
@@ -672,6 +746,7 @@ export function buildWindowsTranscodeArgs(
       config.effects ?? [],
       source.width,
       source.height,
+      source.fps,
     );
 
     const postTrimOps = [`setpts=(PTS-STARTPTS)/${speed.toFixed(4)}`];
@@ -717,14 +792,33 @@ export function buildWindowsTranscodeArgs(
   }
   const audioLabel = includeAudio ? (clips.length === 1 ? "a0" : "acat") : null;
 
-  const backdrop = config.globalEffects?.backdrop;
-  if (backdrop && backdrop.preset !== "none" && backdrop.padding > 0) {
-    const padPx = Math.max(2, Math.round(backdrop.padding) * 2);
-    const color = normalizeHexColorForFfmpeg(backdrop.background);
-    filterParts.push(
-      `[${videoLabel}]pad=iw+${padPx * 2}:ih+${padPx * 2}:${padPx}:${padPx}:color=${color}[vpad]`,
-    );
-    videoLabel = "vpad";
+  const backdrop = config.globalEffects?.backdrop ?? FRAME_PRESETS.none;
+  const aspectRatio = config.globalEffects?.aspectRatio ?? "auto";
+  if (backdrop.preset !== "none" || aspectRatio !== "auto") {
+    const layout = computeStageLayout(source.width, source.height, backdrop, aspectRatio);
+    const color =
+      backdrop.preset !== "none" ? normalizeHexColorForFfmpeg(backdrop.background) : "0x000000";
+    const stageOps: string[] = [];
+    if (
+      layout.videoFrameRect.width !== source.width ||
+      layout.videoFrameRect.height !== source.height
+    ) {
+      stageOps.push(
+        `scale=${layout.videoFrameRect.width}:${layout.videoFrameRect.height}:flags=lanczos`,
+      );
+    }
+    if (
+      layout.stageWidth !== layout.videoFrameRect.width ||
+      layout.stageHeight !== layout.videoFrameRect.height
+    ) {
+      stageOps.push(
+        `pad=${layout.stageWidth}:${layout.stageHeight}:${layout.videoFrameRect.x}:${layout.videoFrameRect.y}:color=${color}`,
+      );
+    }
+    if (stageOps.length > 0) {
+      filterParts.push(`[${videoLabel}]${stageOps.join(",")}[vstage]`);
+      videoLabel = "vstage";
+    }
   }
 
   const expectedDurationMs = Math.max(100, Math.round(totalOutputSec * 1000));
@@ -902,6 +996,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
   ) => Promise<ResolvedWindowsCaptureGeometry | null>;
   private readonly getCursorScreenPoint?: () => { readonly x: number; readonly y: number };
   private readonly runPowerShell?: PowerShellRunner;
+  private readonly startupConfirmMs: number;
   private readonly spawnProcess: typeof spawn;
   private readonly execCommand: (
     binary: string,
@@ -914,6 +1009,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     this.explicitFfmpegPath = options.ffmpegPath ?? null;
     this.explicitFfprobePath = options.ffprobePath ?? null;
     this.searchOptions = options.searchOptions ?? {};
+    this.startupConfirmMs = Math.max(0, options.startupConfirmMs ?? DEFAULT_STARTUP_CONFIRM_MS);
     this.resolveCaptureGeometry = options.resolveCaptureGeometry;
     this.getCursorScreenPoint = options.getCursorScreenPoint;
     this.runPowerShell = options.runPowerShell;
@@ -1141,11 +1237,12 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     let hasSystemAudio = false;
 
     if (config.captureMicrophone) {
+      const micCandidates = devicesSnapshot.inputs.filter((d) => !isLoopbackAudioDevice(d));
       const requested = config.microphoneDeviceId
-        ? devicesSnapshot.inputs.find(
+        ? micCandidates.find(
             (d) => d.id === config.microphoneDeviceId || d.name === config.microphoneDeviceId,
           )
-        : (devicesSnapshot.inputs.find((d) => d.isDefault) ?? devicesSnapshot.inputs[0]);
+        : (micCandidates.find((d) => d.isDefault) ?? micCandidates[0]);
       if (requested) {
         audioDeviceNames.push(requested.id);
         hasMicAudio = true;
@@ -1338,6 +1435,48 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         });
 
         let progressBuf = "";
+        let startupTimer: ReturnType<typeof setTimeout> | null = null;
+        const clearStartupTimer = (): void => {
+          if (startupTimer !== null) {
+            clearTimeout(startupTimer);
+            startupTimer = null;
+          }
+        };
+        const confirmSegmentStarted = (): void => {
+          if (spawnSettled || child.exitCode !== null || child.signalCode !== null) return;
+          clearStartupTimer();
+          spawnSettled = true;
+          segmentPaths.push(partPath);
+          if (!startedEmitted) {
+            startedEmitted = true;
+            startTelemetryPolling();
+            emit({
+              type: "started",
+              sessionId: config.sessionId,
+              width: resolvedWidth,
+              height: resolvedHeight,
+              fps: config.fps,
+              codec: "h264",
+              hasSystemAudio,
+              hasMicAudio,
+            });
+            if (startupAudioWarnings.length === 1) {
+              emit({
+                type: "audio-warning",
+                code: startupAudioWarnings[0]!.code,
+                message: startupAudioWarnings[0]!.message,
+              });
+            } else if (startupAudioWarnings.length > 1) {
+              emit({
+                type: "audio-warning",
+                code: "audio_inputs_unavailable",
+                message: startupAudioWarnings.map((w) => w.message).join("；"),
+              });
+            }
+          }
+          resolveSpawn();
+        };
+
         child.stdout?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => {
           progressBuf += chunk;
@@ -1349,6 +1488,9 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           }
           if (parsed.totalSizeBytes !== undefined) {
             totalBytesApprox = parsed.totalSizeBytes;
+          }
+          if (parsed.outTimeMs !== undefined || parsed.progress === "continue") {
+            confirmSegmentStarted();
           }
           if (parsed.progress === "continue") {
             emit({
@@ -1362,6 +1504,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         });
 
         child.once("error", (err) => {
+          clearStartupTimer();
           if (activeChild === child) {
             activeChild = null;
           }
@@ -1380,33 +1523,15 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
 
         child.once("spawn", () => {
           if (spawnSettled) return;
-          spawnSettled = true;
-          segmentPaths.push(partPath);
-          if (!startedEmitted) {
-            startedEmitted = true;
-            startTelemetryPolling();
-            emit({
-              type: "started",
-              sessionId: config.sessionId,
-              width: resolvedWidth,
-              height: resolvedHeight,
-              fps: config.fps,
-              codec: "h264",
-              hasSystemAudio,
-              hasMicAudio,
-            });
-            for (const warning of startupAudioWarnings) {
-              emit({
-                type: "audio-warning",
-                code: warning.code,
-                message: warning.message,
-              });
-            }
-          }
-          resolveSpawn();
+          // Wait briefly for FFmpeg progress output or startup stability so immediate
+          // DirectShow/gdigrab open failures reject cleanly instead of emitting a false "started".
+          startupTimer = setTimeout(() => {
+            confirmSegmentStarted();
+          }, this.startupConfirmMs);
         });
 
         child.once("close", (code) => {
+          clearStartupTimer();
           if (activeChild === child) {
             activeChild = null;
           }
@@ -1554,6 +1679,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         }
 
         const verifiedParts: string[] = [];
+        let expectedTotalDurationMs = 0;
         for (const p of segmentPaths) {
           try {
             const st = await stat(p);
@@ -1566,12 +1692,27 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
               resolveExitOnce({ code: 1, signal: null });
               return;
             }
-            verifiedParts.push(p);
           } catch {
             emit({
               type: "error",
               code: "segment_missing",
               message: "录屏分段文件缺失，已保留其余素材供恢复",
+            });
+            resolveExitOnce({ code: 1, signal: null });
+            return;
+          }
+          try {
+            const partInfo = await this.probeMedia(p);
+            expectedTotalDurationMs += partInfo.durationMs;
+            verifiedParts.push(p);
+          } catch (error) {
+            emit({
+              type: "error",
+              code: "segment_corrupt",
+              message:
+                error instanceof Error
+                  ? `检测到损坏的录屏分段，已保留原始素材供恢复：${error.message}`
+                  : "检测到损坏的录屏分段，已保留原始素材供恢复",
             });
             resolveExitOnce({ code: 1, signal: null });
             return;
@@ -1591,6 +1732,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-xerror",
                 "-y",
                 "-i",
                 verifiedParts[0]!,
@@ -1614,6 +1756,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-xerror",
                 "-y",
                 "-f",
                 "concat",
@@ -1648,6 +1791,21 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           }
 
           const probed = await this.probeMedia(tempFinalPath);
+
+          if (
+            verifiedParts.length > 1 &&
+            expectedTotalDurationMs > 500 &&
+            probed.durationMs < Math.floor(expectedTotalDurationMs * 0.9)
+          ) {
+            await rm(tempFinalPath, { force: true }).catch(() => undefined);
+            emit({
+              type: "error",
+              code: "finalize_truncated",
+              message: "录屏分段拼接时长异常缩短，已中止清理并保留全部原始分段供恢复",
+            });
+            resolveExitOnce({ code: 1, signal: null });
+            return;
+          }
 
           if (killed) {
             await rm(tempFinalPath, { force: true }).catch(() => undefined);
@@ -1897,51 +2055,71 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       const ffmpegPath = this.requireFfmpegPath();
       this.requireFfprobePath();
       const source = await this.probeMedia(config.inputPath);
-      const pass1 = buildWindowsTranscodeArgs(config, source);
-
-      await runFfmpegPass(ffmpegPath, pass1.args, pass1.expectedDurationMs, 0, 0.94);
-
-      let outInfo = await this.probeMedia(config.outputPath, {
-        allowZeroDuration: config.format === "gif-compact",
-      });
-
-      if (pass1.prPlan && outInfo.sizeBytes > pass1.prPlan.hardLimitBytes) {
-        const tightenedTargetBytes = Math.floor(
-          pass1.prPlan.targetBytes * ((pass1.prPlan.hardLimitBytes * 0.8) / outInfo.sizeBytes),
-        );
-        const pass2 = buildWindowsTranscodeArgs(config, source, {
-          prTargetBytesOverride: tightenedTargetBytes,
-        });
-        await runFfmpegPass(ffmpegPath, pass2.args, pass2.expectedDurationMs, 0.5, 0.98);
-        outInfo = await this.probeMedia(config.outputPath);
-
-        if (outInfo.sizeBytes > pass1.prPlan.hardLimitBytes) {
-          await rm(config.outputPath, { force: true }).catch(() => undefined);
-          const actualMb = (outInfo.sizeBytes / (1024 * 1024)).toFixed(1);
-          const limitMb = (pass1.prPlan.hardLimitBytes / (1024 * 1024)).toFixed(1);
-          throw new Error(
-            `导出文件 (${actualMb} MB) 仍超过 PR 大小限制 (${limitMb} MB)，请先裁剪视频时长后再导出`,
-          );
-        }
-      }
-
-      if (config.posterPath) {
-        await this.extractPoster(ffmpegPath, config.outputPath, config.posterPath);
-      }
-
-      const doneEvent: Extract<TranscodeHelperEvent, { readonly type: "done" }> = {
-        type: "done",
-        outputPath: config.outputPath,
-        posterPath: config.posterPath ?? null,
-        durationMs: outInfo.durationMs || pass1.expectedDurationMs,
-        width: outInfo.width,
-        height: outInfo.height,
-        sizeBytes: outInfo.sizeBytes,
-        format: config.format,
+      const outputExt =
+        extname(config.outputPath) || (config.format === "gif-compact" ? ".gif" : ".mp4");
+      const workingOutputPath = join(
+        dirname(config.outputPath),
+        `.snap-transcode-${jobId}.tmp${outputExt}`,
+      );
+      const workingConfig: TranscodeHelperConfig = {
+        ...config,
+        outputPath: workingOutputPath,
       };
-      emit({ type: "progress", progress: 1, stage: "done" });
-      emit(doneEvent);
-      return doneEvent;
+      const pass1 = buildWindowsTranscodeArgs(workingConfig, source);
+
+      try {
+        await runFfmpegPass(ffmpegPath, pass1.args, pass1.expectedDurationMs, 0, 0.94);
+
+        let outInfo = await this.probeMedia(workingOutputPath, {
+          allowZeroDuration: config.format === "gif-compact",
+        });
+
+        if (pass1.prPlan && outInfo.sizeBytes > pass1.prPlan.hardLimitBytes) {
+          const tightenedTargetBytes = Math.floor(
+            pass1.prPlan.targetBytes * ((pass1.prPlan.hardLimitBytes * 0.8) / outInfo.sizeBytes),
+          );
+          const pass2 = buildWindowsTranscodeArgs(workingConfig, source, {
+            prTargetBytesOverride: tightenedTargetBytes,
+          });
+          await runFfmpegPass(ffmpegPath, pass2.args, pass2.expectedDurationMs, 0.5, 0.98);
+          outInfo = await this.probeMedia(workingOutputPath);
+
+          if (outInfo.sizeBytes > pass1.prPlan.hardLimitBytes) {
+            const actualMb = (outInfo.sizeBytes / (1024 * 1024)).toFixed(1);
+            const limitMb = (pass1.prPlan.hardLimitBytes / (1024 * 1024)).toFixed(1);
+            throw new Error(
+              `导出文件 (${actualMb} MB) 仍超过 PR 大小限制 (${limitMb} MB)，请先裁剪视频时长后再导出`,
+            );
+          }
+        }
+
+        if (cancelled) {
+          throw new Error("导出已取消");
+        }
+
+        await rename(workingOutputPath, config.outputPath);
+
+        if (config.posterPath) {
+          await this.extractPoster(ffmpegPath, config.outputPath, config.posterPath);
+        }
+
+        const doneEvent: Extract<TranscodeHelperEvent, { readonly type: "done" }> = {
+          type: "done",
+          outputPath: config.outputPath,
+          posterPath: config.posterPath ?? null,
+          durationMs: outInfo.durationMs || pass1.expectedDurationMs,
+          width: outInfo.width,
+          height: outInfo.height,
+          sizeBytes: outInfo.sizeBytes,
+          format: config.format,
+        };
+        emit({ type: "progress", progress: 1, stage: "done" });
+        emit(doneEvent);
+        return doneEvent;
+      } catch (error) {
+        await rm(workingOutputPath, { force: true }).catch(() => undefined);
+        throw error;
+      }
     })();
 
     done.catch((error: unknown) => {
@@ -2010,6 +2188,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     const workDir = await mkdtemp(join(tmpdir(), "snap-win-recover-"));
     try {
       let recoverOk = false;
+      let partial = false;
       let lastError = "";
 
       if (sourceFiles.length === 1) {
@@ -2035,38 +2214,69 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         recoverOk = res.exitCode === 0;
         lastError = res.stderr.trim();
       } else {
-        const concatListPath = join(workDir, "concat.txt");
-        const directContent = sourceFiles.map((p) => `file '${escapeConcatPath(p)}'`).join("\n");
-        await writeFile(concatListPath, directContent, "utf8");
-        const directRes = await this.execCommand(
-          ffmpegPath,
-          [
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-err_detect",
-            "ignore_err",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            concatListPath,
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            outputPath,
-          ],
-          RECOVER_TIMEOUT_MS,
-        );
-        if (directRes.exitCode === 0) {
-          recoverOk = true;
-        } else {
-          lastError = directRes.stderr.trim();
-          // Fallback: salvage each segment individually so one corrupted trailing fragment doesn't lose prior segments.
+        let healthyCount = 0;
+        let healthyDurationMs = 0;
+        for (const file of sourceFiles) {
+          try {
+            const segInfo = await this.probeMedia(file);
+            healthyCount += 1;
+            healthyDurationMs += segInfo.durationMs;
+          } catch {
+            // Will trigger per-segment salvage below
+          }
+        }
+
+        if (healthyCount === sourceFiles.length) {
+          const concatListPath = join(workDir, "concat.txt");
+          const directContent = sourceFiles.map((p) => `file '${escapeConcatPath(p)}'`).join("\n");
+          await writeFile(concatListPath, directContent, "utf8");
+          const directRes = await this.execCommand(
+            ffmpegPath,
+            [
+              "-hide_banner",
+              "-loglevel",
+              "error",
+              "-xerror",
+              "-y",
+              "-f",
+              "concat",
+              "-safe",
+              "0",
+              "-i",
+              concatListPath,
+              "-c",
+              "copy",
+              "-movflags",
+              "+faststart",
+              outputPath,
+            ],
+            RECOVER_TIMEOUT_MS,
+          );
+          if (directRes.exitCode === 0) {
+            try {
+              const directInfo = await this.probeMedia(outputPath);
+              if (
+                healthyDurationMs <= 500 ||
+                directInfo.durationMs >= Math.floor(healthyDurationMs * 0.9)
+              ) {
+                recoverOk = true;
+              } else {
+                lastError = "直接拼接时长异常缩短，正在尝试逐段恢复";
+                await rm(outputPath, { force: true }).catch(() => undefined);
+              }
+            } catch {
+              lastError = "直接拼接结果校验失败，正在尝试逐段恢复";
+              await rm(outputPath, { force: true }).catch(() => undefined);
+            }
+          } else {
+            lastError = directRes.stderr.trim();
+          }
+        }
+
+        if (!recoverOk) {
+          // Salvage each segment individually so a corrupted middle or trailing fragment never loses intact segments.
           const salvaged: string[] = [];
+          let salvagedDurationMs = 0;
           for (let i = 0; i < sourceFiles.length; i += 1) {
             const fixedPath = join(workDir, `salvaged-${String(i).padStart(3, "0")}.mp4`);
             const segRes = await this.execCommand(
@@ -2090,13 +2300,15 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             );
             if (segRes.exitCode === 0) {
               try {
-                await this.probeMedia(fixedPath);
+                const segProbed = await this.probeMedia(fixedPath);
                 salvaged.push(fixedPath);
+                salvagedDurationMs += segProbed.durationMs;
               } catch {
                 // Skip unsalvageable segment
               }
             }
           }
+          partial = salvaged.length < sourceFiles.length;
           if (salvaged.length === 1) {
             await rename(salvaged[0]!, outputPath);
             recoverOk = true;
@@ -2113,6 +2325,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-xerror",
                 "-y",
                 "-f",
                 "concat",
@@ -2128,8 +2341,21 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
               ],
               RECOVER_TIMEOUT_MS,
             );
-            recoverOk = concatRes.exitCode === 0;
-            if (!recoverOk) {
+            if (concatRes.exitCode === 0) {
+              try {
+                const concatInfo = await this.probeMedia(outputPath);
+                if (
+                  salvagedDurationMs <= 500 ||
+                  concatInfo.durationMs >= Math.floor(salvagedDurationMs * 0.9)
+                ) {
+                  recoverOk = true;
+                } else {
+                  lastError = "逐段恢复拼接后时长异常缩短";
+                }
+              } catch {
+                lastError = "逐段恢复拼接校验失败";
+              }
+            } else {
               lastError = concatRes.stderr.trim() || lastError;
             }
           }
@@ -2161,6 +2387,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       return {
         ok: true,
         recovered: true,
+        partial,
+        hasAudio: info.hasAudio,
+        fps: info.fps,
+        codec: info.codec,
         durationMs: info.durationMs,
         width: info.width,
         height: info.height,
@@ -2175,6 +2405,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     videoPath: string,
     timeMs: number,
     outputPngPath: string,
+    options?: ExtractFrameHelperOptions,
   ): Promise<ExtractFrameHelperResult> {
     const ffmpegPath = this.resolveFfmpegPath();
     const ffprobePath = this.resolveFfprobePath();
@@ -2188,9 +2419,59 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       };
     }
     const sec = Math.max(0, timeMs / 1000).toFixed(3);
-    const res = await this.execCommand(
-      ffmpegPath,
-      [
+    const activeRedactions = (options?.redactions ?? []).filter(
+      (block) => block.enabled && block.kind === "redact",
+    );
+
+    let ffmpegArgs: string[];
+    if (activeRedactions.length > 0) {
+      let srcInfo: ProbedMediaInfo;
+      try {
+        srcInfo = await this.probeMedia(videoPath);
+      } catch (error) {
+        return {
+          ok: false,
+          outputPath: outputPngPath,
+          width: 0,
+          height: 0,
+          error: error instanceof Error ? error.message : "无法读取源视频分辨率以应用隐私遮罩",
+        };
+      }
+      const filters: string[] = [];
+      let currentLabel = "0:v";
+      for (let i = 0; i < activeRedactions.length; i += 1) {
+        const nextLabel = `ef_red${i}`;
+        appendRedactionBlockFilter(
+          filters,
+          currentLabel,
+          nextLabel,
+          `ef_r${i}`,
+          activeRedactions[i]!,
+          srcInfo.width,
+          srcInfo.height,
+          null,
+        );
+        currentLabel = nextLabel;
+      }
+      ffmpegArgs = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        sec,
+        "-i",
+        videoPath,
+        "-filter_complex",
+        filters.join(";"),
+        "-map",
+        `[${currentLabel}]`,
+        "-frames:v",
+        "1",
+        outputPngPath,
+      ];
+    } else {
+      ffmpegArgs = [
         "-hide_banner",
         "-loglevel",
         "error",
@@ -2202,9 +2483,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         "-frames:v",
         "1",
         outputPngPath,
-      ],
-      EXTRACT_FRAME_TIMEOUT_MS,
-    );
+      ];
+    }
+
+    const res = await this.execCommand(ffmpegPath, ffmpegArgs, EXTRACT_FRAME_TIMEOUT_MS);
     if (res.exitCode !== 0) {
       return {
         ok: false,
@@ -2221,6 +2503,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         outputPath: outputPngPath,
         width: info.width,
         height: info.height,
+        redactionsApplied: true,
       };
     } catch (error) {
       return {

@@ -59,7 +59,7 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         click: () => callbacks.onCapture("area", "default"),
       },
       {
-        label: "区域 / 窗口录屏",
+        label: process.platform === "darwin" ? "区域 / 窗口录屏" : "区域 / 全屏录屏",
         accelerator: DEFAULT_HOTKEYS.record,
         click: () => callbacks.onStartRecording(),
       },

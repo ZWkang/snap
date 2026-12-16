@@ -432,6 +432,8 @@ export interface VideoExportResult {
   readonly item?: CaptureItemSummary;
   readonly outputPath?: string | null;
   readonly byteSize?: number;
+  readonly copiedToClipboard?: boolean;
+  readonly clipboardError?: string;
   readonly cancelled?: boolean;
   readonly error?: string;
 }
@@ -449,6 +451,7 @@ export interface VideoExportProgressPayload {
 
 export interface ExtractVideoFrameOptions {
   readonly action?: "studio" | "pin" | "copy";
+  readonly document?: VideoProjectDocument;
 }
 
 export type StudioWindowMode = "standard" | "review";

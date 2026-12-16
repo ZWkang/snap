@@ -25,6 +25,8 @@ describe("shared platform helpers", () => {
     assert.equal(formatShortcutLabel("Shift+CommandOrControl+Z", "win32"), "Shift+Ctrl+Z");
     assert.equal(formatShortcutLabel("CommandOrControl+Alt+C", "darwin"), "⌘⌥C");
     assert.equal(formatShortcutLabel("CommandOrControl+Alt+C", "linux"), "Ctrl+Alt+C");
+    assert.equal(formatShortcutLabel("Mod+S", "darwin"), "⌘S");
+    assert.equal(formatShortcutLabel("Mod+S", "win32"), "Ctrl+S");
   });
 
   it("returns platform-appropriate UI labels", () => {

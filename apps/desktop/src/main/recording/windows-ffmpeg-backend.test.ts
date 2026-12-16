@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, type ChildProcess, type spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -43,6 +43,7 @@ interface MockChildHandle {
   readonly child: ChildProcess;
   readonly stdinWrites: string[];
   emitSpawn(): void;
+  emitProgress(text: string): void;
   emitError(err: Error): void;
   emitClose(code: number | null): void;
 }
@@ -80,6 +81,9 @@ function createMockChild(): MockChildHandle {
     stdinWrites,
     emitSpawn() {
       emitter.emit("spawn");
+    },
+    emitProgress(text: string) {
+      stdout.write(text);
     },
     emitError(err: Error) {
       emitter.emit("error", err);
@@ -136,23 +140,33 @@ describe("ffmpeg binary resolver", () => {
 });
 
 describe("WindowsFfmpegRecordingBackend parsers & builders", () => {
-  it("parses modern and legacy DirectShow audio device lists and identifies loopback devices", () => {
+  it("parses modern and legacy DirectShow audio device lists and separates loopback devices from default microphones", () => {
+    // Stereo Mix listed BEFORE real microphone must NOT become default microphone!
     const modernStderr = [
       `[dshow @ 000001] "Integrated Webcam" (video)`,
       `[dshow @ 000001]   Alternative name "@device_pnp_video_1"`,
-      `[dshow @ 000001] "Microphone Array (Realtek Audio)" (audio)`,
-      `[dshow @ 000001]   Alternative name "@device_cm_mic_1"`,
       `[dshow @ 000001] "Stereo Mix (Realtek Audio)" (audio)`,
       `[dshow @ 000001]   Alternative name "@device_cm_loopback_1"`,
+      `[dshow @ 000001] "Microphone Array (Realtek Audio)" (audio)`,
+      `[dshow @ 000001]   Alternative name "@device_cm_mic_1"`,
     ].join("\r\n");
 
     const parsed = parseDirectShowDevices(modernStderr);
-    assert.equal(parsed.inputs.length, 2);
+    assert.equal(parsed.inputs.length, 1);
+    assert.equal(parsed.outputs.length, 1);
     assert.equal(parsed.inputs[0]?.id, "@device_cm_mic_1");
     assert.equal(parsed.inputs[0]?.name, "Microphone Array (Realtek Audio)");
     assert.equal(parsed.inputs[0]?.isDefault, true);
     assert.equal(parsed.inputs[0]?.isBuiltIn, true);
     assert.equal(findLoopbackAudioDevice(parsed)?.id, "@device_cm_loopback_1");
+
+    const loopbackOnlyStderr = [
+      `[dshow @ 000001] "Stereo Mix (Realtek Audio)" (audio)`,
+      `[dshow @ 000001]   Alternative name "@loop"`,
+    ].join("\n");
+    const loopbackOnly = parseDirectShowDevices(loopbackOnlyStderr);
+    assert.equal(loopbackOnly.inputs.length, 0);
+    assert.equal(findLoopbackAudioDevice(loopbackOnly)?.id, "@loop");
 
     const legacyStderr = [
       `[dshow @ 000001] DirectShow video devices`,
@@ -428,6 +442,7 @@ describe("WindowsFfmpegRecordingBackend parsers & builders", () => {
         ffmpegPath: "C:\\tools\\ffmpeg.exe",
         ffprobePath: "C:\\tools\\ffprobe.exe",
         searchOptions: { isExecutable: () => true },
+        startupConfirmMs: 10,
         resolveCaptureGeometry: async () => ({
           logicalRect: { x: 0, y: 0, width: 640, height: 360 },
           physicalRect: { x: 0, y: 0, width: 640, height: 360 },
@@ -443,7 +458,10 @@ describe("WindowsFfmpegRecordingBackend parsers & builders", () => {
               return;
             }
             if (outPart) {
-              void writeFile(outPart, "fragment-data").then(() => mock.emitSpawn());
+              void writeFile(outPart, "fragment-data").then(() => {
+                mock.emitSpawn();
+                mock.emitProgress("out_time_us=100000\nprogress=continue\n");
+              });
             } else {
               mock.emitSpawn();
             }
@@ -453,6 +471,16 @@ describe("WindowsFfmpegRecordingBackend parsers & builders", () => {
         execCommand: async (binary, args) => {
           if (args.includes("-list_devices")) {
             return { stdout: "", stderr: "", exitCode: 0 };
+          }
+          if (binary.includes("ffprobe")) {
+            return {
+              stdout: JSON.stringify({
+                format: { duration: "1.0", size: "13" },
+                streams: [{ codec_type: "video", codec_name: "h264", width: 640, height: 360 }],
+              }),
+              stderr: "",
+              exitCode: 0,
+            };
           }
           if (binary.includes("ffmpeg") && muxShouldFail) {
             return { stdout: "", stderr: "disk full during mux", exitCode: 1 };
@@ -481,16 +509,15 @@ describe("WindowsFfmpegRecordingBackend parsers & builders", () => {
         maxHeight: 1080,
       });
 
-      // Subscribe AFTER startRecording resolves -> buffered startup + audio warnings must replay!
+      // Subscribe AFTER startRecording resolves -> buffered startup + merged audio warnings must replay!
       const events: RecordHelperEvent[] = [];
       handle.onEvent((ev) => events.push(ev));
       assert.equal(events[0]?.type, "started");
-      assert.ok(
-        events.some((e) => e.type === "audio-warning" && e.code === "microphone_device_not_found"),
-      );
-      assert.ok(
-        events.some((e) => e.type === "audio-warning" && e.code === "system_audio_unavailable"),
-      );
+      const audioWarnings = events.filter((e) => e.type === "audio-warning");
+      assert.equal(audioWarnings.length, 1);
+      assert.equal(audioWarnings[0]?.code, "audio_inputs_unavailable");
+      assert.ok(audioWarnings[0]?.message.includes("麦克风"));
+      assert.ok(audioWarnings[0]?.message.includes("系统声音"));
 
       // Live mute commands must reject explicitly
       await assert.rejects(
@@ -926,10 +953,252 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         );
         assert.equal(recovered.ok, true);
         assert.equal(recovered.recovered, true);
+        assert.equal(recovered.partial, false);
         assert.equal(recovered.width, 160);
         assert.equal(recovered.height, 120);
         assert.ok((recovered.durationMs ?? 0) >= 1800);
         assert.equal(existsSync(recoveredPoster), true);
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "covers sub-frame redaction starts (1001ms/1016ms), even-aligns odd YUV420p edges, burns redactions into extractFrame, and preserves aspectRatio 1:1",
+    { skip: !LOCAL_FFMPEG || !LOCAL_FFPROBE },
+    async () => {
+      const workDir = await mkdtemp(join(tmpdir(), "snap-ffmpeg-subframe-test-"));
+      try {
+        const src = join(workDir, "white30.mp4");
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=white:s=320x180:r=30:d=2",
+          "-f",
+          "lavfi",
+          "-i",
+          "sine=frequency=440:duration=2",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "ultrafast",
+          "-pix_fmt",
+          "yuv420p",
+          "-c:a",
+          "aac",
+          src,
+        ]);
+
+        const backend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: LOCAL_FFMPEG!,
+          ffprobePath: LOCAL_FFPROBE!,
+          searchOptions: { isExecutable: () => true },
+        });
+
+        // 1) Sub-frame starts 1000ms, 1001ms, 1016ms must ALL mask the 1000ms frame (frame 30)
+        for (const startMs of [1000, 1001, 1016]) {
+          const out = join(workDir, `sub-${startMs}.mp4`);
+          await backend.startTranscode({
+            inputPath: src,
+            outputPath: out,
+            format: "mp4-original",
+            clips: [{ id: "c1", sourceStartMs: 0, sourceEndMs: 2000, speed: 1, mute: false }],
+            effects: [
+              {
+                id: "r1",
+                clipId: "c1",
+                kind: "redact",
+                sourceStartMs: startMs,
+                sourceEndMs: 1500,
+                enabled: true,
+                origin: "manual",
+                rect: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+                mode: "solid",
+                intensity: 12,
+              },
+            ],
+          }).done;
+
+          const rawGray = execFileSync(
+            LOCAL_FFMPEG!,
+            [
+              "-hide_banner",
+              "-loglevel",
+              "error",
+              "-i",
+              out,
+              "-f",
+              "rawvideo",
+              "-pix_fmt",
+              "gray",
+              "pipe:1",
+            ],
+            { maxBuffer: 16 * 1024 * 1024 },
+          );
+          const frameBytes = 320 * 180;
+          const frame30Center = rawGray[30 * frameBytes + 90 * 320 + 160] ?? 255;
+          assert.ok(
+            frame30Center < 20,
+            `startMs=${startMs}: expected frame 30 center luma <20, got ${frame30Center}`,
+          );
+        }
+
+        // 2) Redacted extractFrame must burn solid black mask into extracted PNG
+        const redactedPng = join(workDir, "frame-redacted.png");
+        const frameRes = await backend.extractFrame(src, 1000, redactedPng, {
+          redactions: [
+            {
+              id: "ef-r1",
+              clipId: "c1",
+              kind: "redact",
+              sourceStartMs: 0,
+              sourceEndMs: 2000,
+              enabled: true,
+              origin: "manual",
+              rect: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+              mode: "solid",
+              intensity: 12,
+            },
+          ],
+        });
+        assert.equal(frameRes.ok, true);
+        assert.equal(frameRes.redactionsApplied, true);
+        const pngGray = execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-i",
+          redactedPng,
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "gray",
+          "pipe:1",
+        ]);
+        assert.ok((pngGray[90 * 320 + 160] ?? 255) < 20);
+
+        // 3) 1:1 aspect ratio stage layout + explicit mute drops audio cleanly
+        const squareOut = join(workDir, "square-muted.mp4");
+        const squareDone = await backend.startTranscode({
+          inputPath: src,
+          outputPath: squareOut,
+          format: "mp4-original",
+          muteAudio: true,
+          globalEffects: {
+            preset: "raw",
+            backdrop: {
+              preset: "none",
+              background: "#000000",
+              padding: 0,
+              innerRadius: 0,
+              outerRadius: 0,
+              shadow: false,
+            },
+            aspectRatio: "1:1",
+            cursor: {
+              mode: "hidden",
+              scale: 1,
+              smoothing: "none",
+              clickRipple: "none",
+              autoHideIdleMs: 0,
+            },
+          },
+        }).done;
+        assert.equal(squareDone.width, 320);
+        assert.equal(squareDone.height, 320);
+        const squareProbed = await backend.probeMedia(squareOut);
+        assert.equal(squareProbed.hasAudio, false);
+
+        // 4) Failed transcode onto an existing file must NOT destroy or truncate original file
+        const existingTarget = join(workDir, "precious-existing.mp4");
+        await writeFile(existingTarget, "ORIGINAL-PRECIOUS-BYTES", "utf8");
+        await assert.rejects(
+          () =>
+            backend.startTranscode({
+              inputPath: join(workDir, "missing-source.mp4"),
+              outputPath: existingTarget,
+              format: "mp4-original",
+            }).done,
+        );
+        assert.equal(await readFile(existingTarget, "utf8"), "ORIGINAL-PRECIOUS-BYTES");
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "salvages intact segments around a corrupted middle segment and reports partial + hasAudio",
+    { skip: !LOCAL_FFMPEG || !LOCAL_FFPROBE },
+    async () => {
+      const workDir = await mkdtemp(join(tmpdir(), "snap-ffmpeg-corrupt-mid-test-"));
+      try {
+        const backend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: LOCAL_FFMPEG!,
+          ffprobePath: LOCAL_FFPROBE!,
+          searchOptions: { isExecutable: () => true },
+        });
+
+        const partsDir = join(workDir, WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(partsDir, { recursive: true });
+
+        // Part 0: valid 1s with audio; Part 1: non-empty corrupted garbage; Part 2: valid 1s with audio
+        for (const [idx, color] of [
+          [0, "red"],
+          [2, "blue"],
+        ] as const) {
+          execFileSync(LOCAL_FFMPEG!, [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            `color=c=${color}:s=160x120:r=15:d=1`,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            join(partsDir, `part-00${idx}.mp4`),
+          ]);
+        }
+        await writeFile(join(partsDir, "part-001.mp4"), Buffer.alloc(4096, 0xde));
+
+        const recoveredMp4 = join(workDir, "recovered.mp4");
+        const recoveredPoster = join(workDir, "recovered.jpg");
+        const recovered = await backend.recoverRecording(
+          join(workDir, "raw.mp4"),
+          recoveredMp4,
+          recoveredPoster,
+        );
+        assert.equal(recovered.ok, true);
+        assert.equal(recovered.recovered, true);
+        assert.equal(recovered.partial, true);
+        assert.equal(recovered.hasAudio, true);
+        // Must recover BOTH part 0 and part 2 (~2000ms), NOT stop at corrupt part 1 (1000ms)
+        assert.ok(
+          (recovered.durationMs ?? 0) >= 1800,
+          `Expected >=1800ms recovered across parts 0 & 2, got ${recovered.durationMs}ms`,
+        );
       } finally {
         await rm(workDir, { recursive: true, force: true });
       }
