@@ -3738,6 +3738,178 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       assert.ok(scrEvents.some((e) => e.type === "error" && e.code === "ffmpeg_unexpected_exit"));
       const scrExit = await scrHandle.waitForExit();
       assert.equal(scrExit.code, 1);
+
+      // 21) Round-11 P1-7: `exit` arriving BEFORE trailing stdout `out_time_us`/`progress=end` + `close`
+      // MUST wait for stdout drain before clearing activeChildEntry so truncated segments are caught
+      // as `segment_incomplete` and win-parts/ is preserved.
+      const exitBeforeDrainDir = join(workDir, "exit-before-stdout-drain");
+      await mkdir(exitBeforeDrainDir, { recursive: true });
+      const exitBeforeDrainBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        gracefulStopTimeoutMs: 500,
+        searchOptions: { isExecutable: () => true },
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          const rawChild = mock.child as ChildProcess & {
+            exitCode: number | null;
+            signalCode: NodeJS.Signals | null;
+          };
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=60\nout_time_us=2000000\nprogress=continue\n");
+          });
+          mock.child.stdin?.on("data", (chunk: Buffer) => {
+            if (chunk.toString("utf8").includes("q")) {
+              // Emit `exit` FIRST while trailing stdout chunk is still buffered in pipe
+              setTimeout(() => {
+                rawChild.exitCode = 0;
+                rawChild.emit("exit", 0, null);
+                setTimeout(() => {
+                  mock.emitProgress("out_time_us=2533000\nprogress=end\n");
+                  mock.emitClose(0);
+                }, 15);
+              }, 5);
+            }
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+        execCommand: async (binary, args) => {
+          if (binary.includes("ffprobe")) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                format: { duration: "2.000", size: "65536" },
+                streams: [
+                  {
+                    codec_type: "video",
+                    codec_name: "h264",
+                    width: 320,
+                    height: 240,
+                    avg_frame_rate: "30/1",
+                    nb_frames: "60",
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          // Create dummy segment file if needed (ffmpeg mux won't be reached when incomplete)
+          const outArg = args.at(-1);
+          if (outArg && !outArg.startsWith("-")) {
+            await writeFile(outArg, Buffer.from("fake-mp4"));
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+      const exitBeforeDrainOut = join(exitBeforeDrainDir, "raw.mp4");
+      const exitBeforeDrainPartsDir = join(exitBeforeDrainDir, WINDOWS_RECORDING_PARTS_DIR);
+      const exitDrainHandle = await exitBeforeDrainBackend.startRecording({
+        sessionId: "r11-p1-7-exit-before-drain",
+        outputPath: exitBeforeDrainOut,
+        posterPath: join(exitBeforeDrainDir, "poster.jpg"),
+        telemetryPath: join(exitBeforeDrainDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      // Ensure part-000.mp4 exists on disk for ffprobe
+      await writeFile(join(exitBeforeDrainPartsDir, "part-000.mp4"), Buffer.from("part-0-bytes"));
+      const exitDrainEvents: RecordHelperEvent[] = [];
+      exitDrainHandle.onEvent((ev) => exitDrainEvents.push(ev));
+      await exitDrainHandle.sendCommand({ type: "stop" });
+      assert.ok(
+        exitDrainEvents.some((e) => e.type === "error" && e.code === "segment_incomplete"),
+        "Trailing out_time_us=2533000 after exit MUST be drained and trigger segment_incomplete",
+      );
+      assert.equal(
+        exitDrainEvents.some((e) => e.type === "stopped"),
+        false,
+        "Truncated segment after exit->stdout->close MUST NOT emit stopped",
+      );
+      assert.equal(
+        existsSync(exitBeforeDrainPartsDir),
+        true,
+        "win-parts/ MUST be preserved when trailing stdout detects truncation",
+      );
+
+      // 22) Round-11 P2-2: Synchronous exit error + listener synchronously calling handle.kill()
+      // MUST preserve real exit { code: 1, signal: null } instead of overwriting with SIGKILL.
+      const syncKillOrderDir = join(workDir, "sync-error-kill-order");
+      await mkdir(syncKillOrderDir, { recursive: true });
+      let skoSpawnCount = 0;
+      const skoBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        spawnProcess: (() => {
+          skoSpawnCount += 1;
+          const mock = createMockChild();
+          if (skoSpawnCount === 1) {
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+            });
+            mock.child.stdin?.on("data", (chunk: Buffer) => {
+              if (chunk.toString("utf8").includes("q")) {
+                queueMicrotask(() => mock.emitClose(0));
+              }
+            });
+          } else {
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              mock.emitProgress("frame=1\nout_time_us=33000\nprogress=continue\n");
+              mock.emitClose(1);
+            });
+          }
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const skoHandle = await skoBackend.startRecording({
+        sessionId: "r11-p2-2-exit-order",
+        outputPath: join(syncKillOrderDir, "raw.mp4"),
+        posterPath: join(syncKillOrderDir, "poster.jpg"),
+        telemetryPath: join(syncKillOrderDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+      // Mirror RecordingManager.handleHelperEvent calling handle.kill() synchronously on error
+      skoHandle.onEvent((ev) => {
+        if (ev.type === "error") {
+          skoHandle.kill();
+        }
+      });
+      await skoHandle.sendCommand({ type: "pause" });
+      await assert.rejects(skoHandle.sendCommand({ type: "resume" }), /意外退出|失败/);
+      const skoExit = await skoHandle.waitForExit();
+      assert.deepEqual(
+        skoExit,
+        { code: 1, signal: null },
+        "Real exit code 1 MUST be recorded before emitting error so synchronous handle.kill() cannot overwrite it with SIGKILL",
+      );
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

@@ -565,7 +565,7 @@ export interface DesktopApi {
     bridgeFromScreenshot(
       request: BridgeFromScreenshotRequest,
     ): Promise<{ ok: boolean; error?: string }>;
-    revertToScreenshot(): Promise<{ ok: boolean; error?: string }>;
+    revertToScreenshot(): Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
     enterArranging(
       pendingSelection?: RecordingTarget | null,
       downgradedFromWindow?: WindowSnapTarget | null,

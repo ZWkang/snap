@@ -10,6 +10,11 @@ import {
   type OverlayPreparePayload,
   type RecordingToastPayload,
 } from "../../shared/ipc";
+import {
+  dismissHudToast,
+  enqueueHudToast,
+  type HudToastEntry,
+} from "../../renderer/src/recording-hud/toast-queue";
 import { CaptureLibraryStore } from "../storage";
 import type { RecordingBackend, RecordingSessionHandle } from "./backend";
 import { RecordingManager, type RecordingHost } from "./manager";
@@ -782,6 +787,248 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
       manager.dispose();
     } finally {
       pool.destroyAll();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves HUD FIFO toast queue without shortening long toasts (Round-11 P2-1) and serializes revertToScreenshot vs begin (Round-11 P2-3)", async () => {
+    // 1) Round-11 P2-1a: Renderer FIFO toast queue helper
+    let queue: readonly HudToastEntry[] = [];
+    queue = enqueueHudToast(
+      queue,
+      { id: "toast-a", tone: "warning", title: "Toast-A", durationMs: 5_000 },
+      1,
+    );
+    queue = enqueueHudToast(
+      queue,
+      { id: "dup", tone: "info", title: "Dup-Old", durationMs: 2_000 },
+      2,
+    );
+    queue = enqueueHudToast(
+      queue,
+      { id: "toast-b", tone: "error", title: "Toast-B", durationMs: 1_800 },
+      3,
+    );
+    queue = enqueueHudToast(
+      queue,
+      { id: "dup", tone: "info", title: "Dup-New", durationMs: 2_500 },
+      4,
+    );
+
+    assert.deepEqual(
+      queue.map((t) => t.title),
+      ["Toast-A", "Toast-B", "Dup-New"],
+      "Cold-start FIFO burst MUST preserve Toast-A, Toast-B, and deduplicated Dup-New in order",
+    );
+    assert.equal(queue[0]?.seq, 1, "Active Toast-A seq MUST NOT change when shorter toast arrives");
+    assert.equal(
+      queue[0]?.durationMs,
+      5_000,
+      "Active 5000ms toast MUST NOT be cut short by a subsequent 1800ms toast",
+    );
+
+    queue = dismissHudToast(queue, "toast-a");
+    assert.deepEqual(
+      queue.map((t) => t.title),
+      ["Toast-B", "Dup-New"],
+    );
+    queue = dismissHudToast(queue, "toast-b");
+    assert.deepEqual(
+      queue.map((t) => t.title),
+      ["Dup-New"],
+    );
+    // Same-id update at head updates in place with new seq
+    queue = enqueueHudToast(
+      queue,
+      { id: "dup", tone: "info", title: "Dup-Refreshed", durationMs: 3_000 },
+      5,
+    );
+    assert.equal(queue.length, 1);
+    assert.equal(queue[0]?.title, "Dup-Refreshed");
+    assert.equal(queue[0]?.seq, 5);
+
+    // 2) Round-11 P2-1b: Main RecordingHudWindow deadline extends monotonically for FIFO playback
+    FakeBrowserWindow.instances = [];
+    const hud = new RecordingHudWindow();
+    const hudInternal = hud as unknown as { toastDeadlineMs: number };
+    const beforeBurst = Date.now();
+    hud.pushToast({ id: "cold-a", tone: "warning", title: "A", durationMs: 4_000 });
+    hud.pushToast({ id: "cold-dup", tone: "info", title: "Dup-Old", durationMs: 4_000 });
+    hud.pushToast({ id: "cold-b", tone: "error", title: "B", durationMs: 4_000 });
+    hud.pushToast({ id: "cold-dup", tone: "info", title: "Dup-New", durationMs: 4_000 });
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    hud.flushPendingToast(win.webContents as unknown as Electron.WebContents);
+    assert.ok(
+      hudInternal.toastDeadlineMs >= beforeBurst + 12_000,
+      `HUD window deadline must cover full 12s cold-start FIFO burst, got ${hudInternal.toastDeadlineMs - beforeBurst}ms`,
+    );
+
+    // Live 5000ms toast followed by 1800ms toast MUST extend, never shrink, the window deadline
+    const liveHud = new RecordingHudWindow();
+    const liveInternal = liveHud as unknown as { toastDeadlineMs: number };
+    liveHud.pushToast({ id: "init", tone: "info", title: "Init", durationMs: 1_000 });
+    const liveWin = FakeBrowserWindow.instances.at(-1)!;
+    liveHud.flushPendingToast(liveWin.webContents as unknown as Electron.WebContents);
+    // Reset deadline by forcing a fresh burst
+    liveInternal.toastDeadlineMs = 0;
+    const tLong = Date.now();
+    liveHud.pushToast({ id: "long-1", tone: "warning", title: "Long", durationMs: 5_000 });
+    const deadlineAfterLong = liveInternal.toastDeadlineMs;
+    assert.ok(deadlineAfterLong >= tLong + 5_000);
+    liveHud.pushToast({ id: "short-2", tone: "info", title: "Short", durationMs: 1_800 });
+    assert.ok(
+      liveInternal.toastDeadlineMs >= deadlineAfterLong + 1_800,
+      "Shorter live toast MUST extend rather than shorten the HUD window toast deadline",
+    );
+    hud.destroy();
+    liveHud.destroy();
+
+    // 3) Round-11 P2-3: Concurrent revertToScreenshot() + begin() MUST NOT corrupt state or leave selecting stuck
+    const workDir = await mkdtemp(join(tmpdir(), "snap-r11-p2-3-"));
+    try {
+      const store = new CaptureLibraryStore({
+        baseDir: workDir,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      let releaseRevert: ((ok: boolean) => void) | null = null;
+      let releaseMic: ((perm: "granted") => void) | null = null;
+      let holdMic = false;
+      const host: RecordingHost = {
+        getDisplays: () => [
+          {
+            id: 1,
+            bounds: fakeDisplay.bounds,
+            workArea: fakeDisplay.workArea,
+            scaleFactor: 2,
+            isFocused: true,
+          },
+        ],
+        getCursorScreenPoint: () => ({ x: 400, y: 300 }),
+        listWindows: async () => [],
+        getScreenPermission: () => "granted",
+        openScreenPermissionGuide: () => undefined,
+        requestMicrophoneAccess: async () => {
+          if (!holdMic) return "granted";
+          return new Promise<"granted">((resolve) => {
+            releaseMic = resolve;
+          });
+        },
+        showMotionOverlay: async () => undefined,
+        hideOverlay: () => undefined,
+        bridgeOverlayFromScreenshot: async () => true,
+        revertOverlayToScreenshot: async () =>
+          new Promise<boolean>((resolve) => {
+            releaseRevert = resolve;
+          }),
+        releaseBridgedScreenshotFrames: () => undefined,
+        showHudForArranging: () => undefined,
+        showHudForRecording: () => undefined,
+        updateHudCollapsed: () => undefined,
+        moveHudBy: () => undefined,
+        hideHud: () => undefined,
+        showBorderWindow: () => undefined,
+        hideBorderWindow: () => undefined,
+        showPreviewChip: () => undefined,
+        dismissPreviewChip: () => undefined,
+        notifyCaptureCreated: () => undefined,
+        notifyHistoryChanged: () => undefined,
+        openItemInStudio: () => undefined,
+        createPinForImageItem: async () => ({ ok: true }),
+        writePngToClipboard: async () => undefined,
+        showSaveVideoDialog: async () => null,
+        openQuickLook: async () => ({ ok: true }),
+        broadcastState: () => undefined,
+        broadcastMeter: () => undefined,
+        broadcastToast: () => undefined,
+        broadcastExportProgress: () => undefined,
+        collectExclusionWindowIds: () => [],
+        registerShortcut: () => true,
+        unregisterShortcut: () => undefined,
+      };
+
+      const manager = new RecordingManager({
+        backend: createNoopBackend(),
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host,
+      });
+
+      // Case A: revertToScreenshot in flight when user presses Enter (begin)
+      const bridgeA = await manager.bridgeFromScreenshot({
+        sessionId: "p2-3-a",
+        displayId: 1,
+        selection: { x: 20, y: 20, width: 400, height: 300 },
+        scaleFactor: 2,
+      });
+      assert.equal(bridgeA.ok, true);
+      const revertPromise = manager.revertToScreenshot();
+      await new Promise((r) => setTimeout(r, 10));
+      const concurrentBegin = await manager.begin({
+        sessionId: manager.getStateSnapshot().sessionId ?? undefined,
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 20, y: 20, width: 400, height: 300 },
+          scaleFactor: 2,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 3,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(
+        concurrentBegin.ok,
+        false,
+        "begin() during in-flight revertToScreenshot() MUST be rejected cleanly",
+      );
+      assert.equal(manager.getStateSnapshot().phase, "selecting");
+      const finishRevert = releaseRevert as ((ok: boolean) => void) | null;
+      assert.ok(finishRevert);
+      finishRevert(true);
+      const revertRes = await revertPromise;
+      assert.equal(revertRes.ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+
+      // Case B: begin() in flight when late revertToScreenshot() arrives -> returns cancelled: true
+      holdMic = true;
+      const bridgeB = await manager.bridgeFromScreenshot({
+        sessionId: "p2-3-b",
+        displayId: 1,
+        selection: { x: 20, y: 20, width: 400, height: 300 },
+        scaleFactor: 2,
+      });
+      assert.equal(bridgeB.ok, true);
+      const beginPromise = manager.begin({
+        sessionId: manager.getStateSnapshot().sessionId ?? undefined,
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 20, y: 20, width: 400, height: 300 },
+          scaleFactor: 2,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 3,
+        audio: { captureSystemAudio: false, captureMicrophone: true, microphoneDeviceId: null },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      const lateRevert = await manager.revertToScreenshot();
+      assert.equal(lateRevert.ok, false);
+      assert.equal(
+        lateRevert.cancelled,
+        true,
+        "Late revertToScreenshot during begin() MUST report cancelled: true so OverlayApp never calls discard(true)",
+      );
+      const finishMic = releaseMic as ((perm: "granted") => void) | null;
+      assert.ok(finishMic);
+      finishMic("granted");
+      const beginRes = await beginPromise;
+      assert.equal(beginRes.ok, true);
+      assert.equal(manager.getStateSnapshot().phase, "countdown");
+      manager.dispose();
+    } finally {
       await rm(workDir, { recursive: true, force: true });
     }
   });

@@ -36,9 +36,14 @@ import type {
 } from "../../../shared/ipc";
 import { formatDurationClock } from "../lib/format-media";
 import { IS_MAC, formatKey } from "../lib/platform";
+import {
+  DEFAULT_HUD_TOAST_DURATION_MS,
+  dismissHudToast,
+  enqueueHudToast,
+  type HudToastEntry,
+} from "./toast-queue";
 
 const DRAG_MOVE_THRESHOLD_PX = 3;
-const DEFAULT_TOAST_DURATION_MS = 3500;
 
 interface DragSession {
   readonly pointerId: number;
@@ -47,16 +52,12 @@ interface DragSession {
   totalTravel: number;
 }
 
-interface ActiveToast extends RecordingToastPayload {
-  readonly createdAt: number;
-}
-
 export function RecordingHudApp() {
   useTheme("system");
 
   const [snapshot, setSnapshot] = useState<RecordingStateSnapshot | null>(null);
   const [meter, setMeter] = useState<RecordingMeterPayload | null>(null);
-  const [toasts, setToasts] = useState<readonly ActiveToast[]>([]);
+  const [toastQueue, setToastQueue] = useState<readonly HudToastEntry[]>([]);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [markPulse, setMarkPulse] = useState(false);
   const [localDiscardConfirmUntilMs, setLocalDiscardConfirmUntilMs] = useState<number | null>(null);
@@ -76,16 +77,11 @@ export function RecordingHudApp() {
 
   const dragRef = useRef<DragSession | null>(null);
   const lastDragTravelRef = useRef(0);
-  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const toastSeqRef = useRef(0);
   const discardExpiresAtRef = useRef<number | null>(null);
 
   const dismissToast = useCallback((id: string) => {
-    const existingTimer = toastTimersRef.current.get(id);
-    if (existingTimer !== undefined) {
-      window.clearTimeout(existingTimer);
-      toastTimersRef.current.delete(id);
-    }
-    setToasts((prev) => prev.filter((item) => item.id !== id));
+    setToastQueue((prev) => dismissHudToast(prev, id));
     if (id === "discard-confirm") {
       setLocalDiscardConfirmUntilMs(null);
       setDismissedDiscardUntilMs(discardExpiresAtRef.current ?? Date.now());
@@ -93,27 +89,24 @@ export function RecordingHudApp() {
   }, []);
 
   const pushToast = useCallback((payload: RecordingToastPayload) => {
-    for (const timerId of toastTimersRef.current.values()) {
-      window.clearTimeout(timerId);
-    }
-    toastTimersRef.current.clear();
-
-    // Fixed 84px HUD toast expansion fits 1 notification cleanly without vertical clipping (AP-09)
-    setToasts([{ ...payload, createdAt: Date.now() }]);
-
-    const duration = payload.durationMs ?? DEFAULT_TOAST_DURATION_MS;
-    if (duration > 0) {
-      const timerId = window.setTimeout(() => {
-        toastTimersRef.current.delete(payload.id);
-        setToasts((prev) => prev.filter((item) => item.id !== payload.id));
-        if (payload.id === "discard-confirm") {
-          setLocalDiscardConfirmUntilMs(null);
-          setDismissedDiscardUntilMs(discardExpiresAtRef.current ?? Date.now());
-        }
-      }, duration);
-      toastTimersRef.current.set(payload.id, timerId);
-    }
+    // Fixed 84px HUD toast expansion displays 1 notification at a time without clipping (AP-09),
+    // while preserving consecutive cold-start / burst notifications in a FIFO queue.
+    const seq = ++toastSeqRef.current;
+    setToastQueue((prev) => enqueueHudToast(prev, payload, seq, DEFAULT_HUD_TOAST_DURATION_MS));
   }, []);
+
+  const activeToast = toastQueue[0] ?? null;
+
+  useEffect(() => {
+    if (!activeToast || activeToast.durationMs <= 0) return;
+    const activeId = activeToast.id;
+    const timerId = window.setTimeout(() => {
+      dismissToast(activeId);
+    }, activeToast.durationMs);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [activeToast?.id, activeToast?.seq, activeToast?.durationMs, dismissToast]);
 
   useEffect(() => {
     const desktop = window.desktop;
@@ -158,16 +151,11 @@ export function RecordingHudApp() {
         // Ignore if recording service is not initialized yet
       });
 
-    const timersMap = toastTimersRef.current;
     return () => {
       cancelled = true;
       unsubState();
       unsubMeter();
       unsubToast();
-      for (const timerId of timersMap.values()) {
-        window.clearTimeout(timerId);
-      }
-      timersMap.clear();
     };
   }, [pushToast]);
 
@@ -274,7 +262,7 @@ export function RecordingHudApp() {
   }, [discardExpiresAt, dismissedDiscardUntilMs]);
 
   const handleToastAction = useCallback(
-    (toastItem: ActiveToast, action: RecordingToastAction) => {
+    (toastItem: HudToastEntry, action: RecordingToastAction) => {
       const desktop = window.desktop;
       dismissToast(toastItem.id);
       if (!desktop) return;
@@ -301,7 +289,7 @@ export function RecordingHudApp() {
     [dismissToast],
   );
 
-  if (!snapshot && toasts.length === 0) {
+  if (!snapshot && activeToast === null) {
     return null;
   }
 
@@ -324,10 +312,10 @@ export function RecordingHudApp() {
     isPaused &&
     snapshot?.pauseReason === "space-changed" &&
     !spaceBannerDismissed &&
-    toasts.length === 0;
+    activeToast === null;
 
   const hasVisibleHud = isArranging || isRecording || isPaused || isFinalizing;
-  if (!hasVisibleHud && toasts.length === 0) {
+  if (!hasVisibleHud && activeToast === null) {
     return null;
   }
 
@@ -712,58 +700,60 @@ export function RecordingHudApp() {
           </div>
         ) : null}
 
-        {toasts.map((item) => (
+        {activeToast ? (
           <div
-            key={item.id}
-            role={item.tone === "error" ? "alert" : "status"}
+            key={activeToast.id}
+            role={activeToast.tone === "error" ? "alert" : "status"}
             className={cn(
               "flex max-w-full items-center gap-2 rounded-lg border bg-popover px-2.5 py-1 text-[11px] shadow-[var(--shadow-overlay)]",
-              item.tone === "error"
+              activeToast.tone === "error"
                 ? "border-destructive/45 text-destructive"
-                : item.tone === "warning"
+                : activeToast.tone === "warning"
                   ? "border-warning/45 text-warning"
                   : "border-border text-popover-foreground",
             )}
           >
-            {item.tone === "info" ? (
+            {activeToast.tone === "info" ? (
               <InfoIcon className="size-3.5 shrink-0 text-muted-foreground" />
             ) : (
               <AlertTriangleIcon className="size-3.5 shrink-0" />
             )}
             <div className="flex min-w-0 flex-col">
-              <span className="truncate font-medium text-foreground">{item.title}</span>
-              {item.detail ? (
-                <span className="truncate text-[10px] text-muted-foreground">{item.detail}</span>
+              <span className="truncate font-medium text-foreground">{activeToast.title}</span>
+              {activeToast.detail ? (
+                <span className="truncate text-[10px] text-muted-foreground">
+                  {activeToast.detail}
+                </span>
               ) : null}
             </div>
-            {item.action ? (
+            {activeToast.action ? (
               <button
                 type="button"
                 onClick={() => {
-                  if (item.action) {
-                    handleToastAction(item, item.action);
+                  if (activeToast.action) {
+                    handleToastAction(activeToast, activeToast.action);
                   }
                 }}
                 className={cn(
                   "inline-flex h-5 shrink-0 items-center rounded-md px-1.5 text-[10px] font-medium transition-opacity hover:opacity-90",
-                  item.action.id === "confirm-discard"
+                  activeToast.action.id === "confirm-discard"
                     ? "bg-destructive text-destructive-foreground"
                     : "border border-border bg-secondary text-foreground hover:bg-muted",
                 )}
               >
-                {item.action.label}
+                {activeToast.action.label}
               </button>
             ) : null}
             <button
               type="button"
               aria-label="关闭通知"
-              onClick={() => dismissToast(item.id)}
+              onClick={() => dismissToast(activeToast.id)}
               className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
             >
               <XIcon className="size-3" />
             </button>
           </div>
-        ))}
+        ) : null}
       </div>
     </MotionProvider>
   );

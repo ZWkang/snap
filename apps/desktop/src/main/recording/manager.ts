@@ -395,9 +395,12 @@ export class RecordingManager {
   private pendingDowngradedWindow: WindowSnapTarget | null = null;
   private beginInFlight = false;
   private selectionInFlight = false;
+  private revertInFlight = false;
+  private restartInFlight = false;
   private teardownInFlight = false;
   private pendingAbortPromise: Promise<{ readonly ok: boolean; readonly error?: string }> | null =
     null;
+  private pendingAbortSession: ActiveHelperSession | null = null;
   private pendingLaunchWork: Promise<{
     readonly ok: boolean;
     readonly killFailed?: boolean;
@@ -478,7 +481,13 @@ export class RecordingManager {
   }
 
   isBusy(): boolean {
-    return this.state.phase !== "idle" && this.state.phase !== "failed";
+    return (
+      (this.state.phase !== "idle" && this.state.phase !== "failed") ||
+      this.pendingAbortPromise !== null ||
+      this.pendingLaunchWork !== null ||
+      this.teardownInFlight ||
+      this.lingeringSessions.size > 0
+    );
   }
 
   private getBackendUnavailableMessage(fallback?: string): string {
@@ -705,37 +714,37 @@ export class RecordingManager {
       return { ok: false, error: "正在打开录屏选区，请稍候" };
     }
 
-    const lingeringCheck = await this.ensureNoLingeringProcesses();
-    if (!lingeringCheck.ok) {
-      this.emitToast({
-        tone: "error",
-        title: "无法开始新录屏",
-        detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
-        durationMs: 5_000,
-      });
-      return { ok: false, error: lingeringCheck.error };
-    }
-
-    const screenPermission = this.host.getScreenPermission();
-    if (screenPermission !== "granted") {
-      this.host.openScreenPermissionGuide();
-      return {
-        ok: false,
-        needsPermission: true,
-        error: "需要 macOS「屏幕录制」权限才能录屏",
-      };
-    }
-
-    if (!this.backend.isAvailable()) {
-      const error = this.getBackendUnavailableMessage(
-        "原生录屏组件 snap-helper 不可用，请先执行 bun run helper:build",
-      );
-      this.emitToast({ tone: "error", title: "录屏组件未就绪", detail: error });
-      return { ok: false, error };
-    }
-
     this.selectionInFlight = true;
     try {
+      const lingeringCheck = await this.ensureNoLingeringProcesses();
+      if (!lingeringCheck.ok) {
+        this.emitToast({
+          tone: "error",
+          title: "无法开始新录屏",
+          detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
+          durationMs: 5_000,
+        });
+        return { ok: false, error: lingeringCheck.error };
+      }
+
+      const screenPermission = this.host.getScreenPermission();
+      if (screenPermission !== "granted") {
+        this.host.openScreenPermissionGuide();
+        return {
+          ok: false,
+          needsPermission: true,
+          error: "需要 macOS「屏幕录制」权限才能录屏",
+        };
+      }
+
+      if (!this.backend.isAvailable()) {
+        const error = this.getBackendUnavailableMessage(
+          "原生录屏组件 snap-helper 不可用，请先执行 bun run helper:build",
+        );
+        this.emitToast({ tone: "error", title: "录屏组件未就绪", detail: error });
+        return { ok: false, error };
+      }
+
       this.lowDiskWarnedThisSession = false;
       const diskCheck = await this.checkDiskBeforeStart();
       if (!diskCheck.ok) {
@@ -814,25 +823,25 @@ export class RecordingManager {
       return { ok: false, error: "无效的截屏会话 ID" };
     }
 
-    const lingeringCheck = await this.ensureNoLingeringProcesses();
-    if (!lingeringCheck.ok) {
-      this.emitToast({
-        tone: "error",
-        title: "无法切换录屏",
-        detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
-        durationMs: 5_000,
-      });
-      return { ok: false, error: lingeringCheck.error };
-    }
-
-    if (!this.backend.isAvailable()) {
-      const error = this.getBackendUnavailableMessage("录屏组件不可用");
-      this.emitToast({ tone: "error", title: "无法切换录屏", detail: error });
-      return { ok: false, error };
-    }
-
     this.selectionInFlight = true;
     try {
+      const lingeringCheck = await this.ensureNoLingeringProcesses();
+      if (!lingeringCheck.ok) {
+        this.emitToast({
+          tone: "error",
+          title: "无法切换录屏",
+          detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
+          durationMs: 5_000,
+        });
+        return { ok: false, error: lingeringCheck.error };
+      }
+
+      if (!this.backend.isAvailable()) {
+        const error = this.getBackendUnavailableMessage("录屏组件不可用");
+        this.emitToast({ tone: "error", title: "无法切换录屏", detail: error });
+        return { ok: false, error };
+      }
+
       this.lowDiskWarnedThisSession = false;
       const diskCheck = await this.checkDiskBeforeStart();
       if (!diskCheck.ok) {
@@ -916,38 +925,52 @@ export class RecordingManager {
     }
   }
 
-  async revertToScreenshot(): Promise<{ ok: boolean; error?: string }> {
-    if (this.state.phase !== "selecting" || !this.state.bridgedFromFrozenStill) {
+  async revertToScreenshot(): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> {
+    if (this.revertInFlight) {
+      return { ok: false, cancelled: true, error: "正在退回截屏，请稍候" };
+    }
+    if (this.beginInFlight) {
+      return { ok: false, cancelled: true, error: "正在启动录屏，已取消退回截屏" };
+    }
+    if (this.state.phase !== "selecting") {
+      return { ok: false, cancelled: true, error: "当前不在录屏选区阶段" };
+    }
+    if (!this.state.bridgedFromFrozenStill) {
       return { ok: false, error: "当前录屏选区并非从冻屏截屏桥接而来" };
     }
     const sessionId = this.state.sessionId;
     const generation = this.launchGeneration;
-    await this.testMicStop();
-    if (
-      this.disposed ||
-      this.launchGeneration !== generation ||
-      this.state.phase !== "selecting" ||
-      this.state.sessionId !== sessionId ||
-      !this.state.bridgedFromFrozenStill
-    ) {
-      return { ok: false, error: "已取消退回截屏" };
+    this.revertInFlight = true;
+    try {
+      await this.testMicStop();
+      if (
+        this.disposed ||
+        this.launchGeneration !== generation ||
+        this.state.phase !== "selecting" ||
+        this.state.sessionId !== sessionId ||
+        !this.state.bridgedFromFrozenStill
+      ) {
+        return { ok: false, cancelled: true, error: "已取消退回截屏" };
+      }
+      const restored = await this.host.revertOverlayToScreenshot();
+      if (
+        this.disposed ||
+        this.launchGeneration !== generation ||
+        this.state.phase !== "selecting" ||
+        this.state.sessionId !== sessionId
+      ) {
+        return { ok: false, cancelled: true, error: "已取消退回截屏" };
+      }
+      if (!restored) {
+        return { ok: false, error: "无法恢复原冻屏截屏帧" };
+      }
+      this.pendingDowngradedWindow = null;
+      this.dispatch({ type: "REVERT_TO_STILL" });
+      this.broadcastState();
+      return { ok: true };
+    } finally {
+      this.revertInFlight = false;
     }
-    const restored = await this.host.revertOverlayToScreenshot();
-    if (
-      this.disposed ||
-      this.launchGeneration !== generation ||
-      this.state.phase !== "selecting" ||
-      this.state.sessionId !== sessionId
-    ) {
-      return { ok: false, error: "已取消退回截屏" };
-    }
-    if (!restored) {
-      return { ok: false, error: "无法恢复原冻屏截屏帧" };
-    }
-    this.pendingDowngradedWindow = null;
-    this.dispatch({ type: "REVERT_TO_STILL" });
-    this.broadcastState();
-    return { ok: true };
   }
 
   async cancelSelection(): Promise<void> {
@@ -978,7 +1001,7 @@ export class RecordingManager {
     pendingSelection?: RecordingTarget | null,
     downgradedFromWindow?: WindowSnapTarget | null,
   ): Promise<{ ok: boolean }> {
-    if (this.state.phase !== "selecting") {
+    if (this.state.phase !== "selecting" || this.revertInFlight || this.beginInFlight) {
       return { ok: false };
     }
     await this.testMicStop();
@@ -1050,22 +1073,14 @@ export class RecordingManager {
     if (this.beginInFlight) {
       return { ok: false, error: "正在启动录屏，请稍候" };
     }
+    if (this.revertInFlight) {
+      return { ok: false, error: "正在退回截屏，请稍候" };
+    }
     if (this.state.phase !== "selecting") {
       return { ok: false, error: "当前不在录屏选区阶段" };
     }
     if (request.sessionId && this.state.sessionId && request.sessionId !== this.state.sessionId) {
       return { ok: false, error: "当前选区会话已失效" };
-    }
-
-    const lingeringCheck = await this.ensureNoLingeringProcesses();
-    if (!lingeringCheck.ok) {
-      this.emitToast({
-        tone: "error",
-        title: "无法开始录屏",
-        detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
-        durationMs: 5_000,
-      });
-      return { ok: false, error: lingeringCheck.error };
     }
 
     const startSessionId = this.state.sessionId;
@@ -1078,6 +1093,19 @@ export class RecordingManager {
 
     this.beginInFlight = true;
     try {
+      const lingeringCheck = await this.ensureNoLingeringProcesses();
+      if (!lingeringCheck.ok) {
+        this.emitToast({
+          tone: "error",
+          title: "无法开始录屏",
+          detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
+          durationMs: 5_000,
+        });
+        return { ok: false, error: lingeringCheck.error };
+      }
+      if (isBeginCancelled()) {
+        return { ok: false, error: "录屏启动已取消" };
+      }
       const screenPermission = this.host.getScreenPermission();
       if (screenPermission !== "granted") {
         this.host.openScreenPermissionGuide();
@@ -1191,9 +1219,10 @@ export class RecordingManager {
     session.pendingPauseReason = reason;
     try {
       await session.handle.sendCommand({ type: "pause" });
-    } catch {
+    } catch (error) {
       session.pendingPauseReason = null;
       session.pauseResumeInFlight = false;
+      await this.handleCommandKillFailure(session, "暂停录屏失败", error);
       return { ok: false };
     }
     session.pauseResumeInFlight = false;
@@ -1226,8 +1255,9 @@ export class RecordingManager {
     session.pauseResumeInFlight = true;
     try {
       await session.handle.sendCommand({ type: "resume" });
-    } catch {
+    } catch (error) {
       session.pauseResumeInFlight = false;
+      await this.handleCommandKillFailure(session, "恢复录屏失败", error);
       return { ok: false };
     }
     session.pauseResumeInFlight = false;
@@ -1288,8 +1318,16 @@ export class RecordingManager {
             detail: "已停止旧坐标采集以避免跨屏误录，确认位置后可继续录制",
             durationMs: 4_500,
           });
-        } catch {
+        } catch (pauseErr) {
           session.pauseResumeInFlight = false;
+          await this.handleCommandKillFailure(
+            session,
+            "显示器配置变更，无法终止旧坐标录屏进程",
+            pauseErr,
+          );
+          if (this.activeSession !== session) {
+            return { ok: false };
+          }
           const stopRes = await this.stop();
           this.emitToast({
             id: "recording-display-topology-changed",
@@ -1386,9 +1424,13 @@ export class RecordingManager {
     }
     const session = this.activeSession;
     if (!session) {
-      if (this.launchingGeneration !== null && this.launchingGeneration === this.launchGeneration) {
+      if (
+        this.restartInFlight ||
+        (this.launchingGeneration !== null && this.launchingGeneration === this.launchGeneration)
+      ) {
         const generation = ++this.launchGeneration;
         this.launchingGeneration = null;
+        const inFlightAbort = this.pendingAbortPromise;
         const inFlightLaunch = this.pendingLaunchWork;
         this.abortPendingLaunch();
         this.clearActiveRecordingTimers();
@@ -1396,6 +1438,15 @@ export class RecordingManager {
         this.host.hideBorderWindow();
         this.host.hideHud();
         let killFailedError: string | null = null;
+        if (inFlightAbort) {
+          const abortRes = await inFlightAbort.catch(() => ({
+            ok: false as const,
+            error: "无法终止当前录屏进程，已保留暂存目录",
+          }));
+          if (!abortRes.ok) {
+            killFailedError = abortRes.error ?? "无法终止当前录屏进程，已保留暂存目录";
+          }
+        }
         if (inFlightLaunch && this.backend.reapLingeringProcesses) {
           const launchRes = await inFlightLaunch;
           if (launchRes.killFailed) {
@@ -1461,134 +1512,143 @@ export class RecordingManager {
     if (this.state.phase !== "recording" && this.state.phase !== "paused") {
       return { ok: false, error: "当前没有进行中的录屏" };
     }
-    if (this.teardownInFlight) {
+    if (this.teardownInFlight || this.restartInFlight) {
       return { ok: false, error: "正在重置录屏会话，请稍候" };
     }
-    const generation = ++this.launchGeneration;
-    const inFlightLaunch = this.pendingLaunchWork;
-    this.abortPendingLaunch();
-    const existing = this.activeSession;
-    this.clearActiveRecordingTimers();
-    this.unregisterDynamicShortcuts();
-    this.host.hideBorderWindow();
-    this.host.hideHud();
+    this.restartInFlight = true;
+    try {
+      const generation = ++this.launchGeneration;
+      const inFlightLaunch = this.pendingLaunchWork;
+      this.abortPendingLaunch();
+      const existing = this.activeSession;
+      this.clearActiveRecordingTimers();
+      this.unregisterDynamicShortcuts();
+      this.host.hideBorderWindow();
+      this.host.hideHud();
 
-    let abortResult: { readonly ok: boolean; readonly error?: string } = { ok: true };
-    if (existing) {
-      this.teardownInFlight = true;
-      const abortWork = this.abortHelperSession(existing);
-      this.pendingAbortPromise = abortWork;
-      try {
-        abortResult = await abortWork;
-      } finally {
-        if (this.pendingAbortPromise === abortWork) {
-          this.pendingAbortPromise = null;
-        }
-        this.teardownInFlight = false;
-      }
-    } else if (inFlightLaunch) {
-      this.teardownInFlight = true;
-      try {
-        if (this.backend.reapLingeringProcesses) {
-          const launchRes = await inFlightLaunch;
-          if (launchRes.killFailed) {
-            abortResult = {
-              ok: false,
-              error: launchRes.error ?? "无法终止启动中的录屏子进程，已取消重新录制",
-            };
+      let abortResult: { readonly ok: boolean; readonly error?: string } = { ok: true };
+      if (existing) {
+        this.teardownInFlight = true;
+        this.pendingAbortSession = existing;
+        const abortWork = this.abortHelperSession(existing);
+        this.pendingAbortPromise = abortWork;
+        try {
+          abortResult = await abortWork;
+        } finally {
+          if (this.pendingAbortPromise === abortWork) {
+            this.pendingAbortPromise = null;
           }
-        } else {
-          const launchRes = await this.raceWithTimeout(inFlightLaunch, 1_200);
-          if (!launchRes || launchRes.killFailed) {
-            abortResult = {
-              ok: false,
-              error: launchRes?.error ?? "无法终止启动中的录屏子进程，已取消重新录制",
-            };
+          if (this.pendingAbortSession === existing) {
+            this.pendingAbortSession = null;
           }
+          this.teardownInFlight = false;
         }
-      } finally {
-        this.teardownInFlight = false;
+      } else if (inFlightLaunch) {
+        this.teardownInFlight = true;
+        try {
+          if (this.backend.reapLingeringProcesses) {
+            const launchRes = await inFlightLaunch;
+            if (launchRes.killFailed) {
+              abortResult = {
+                ok: false,
+                error: launchRes.error ?? "无法终止启动中的录屏子进程，已取消重新录制",
+              };
+            }
+          } else {
+            const launchRes = await this.raceWithTimeout(inFlightLaunch, 1_200);
+            if (!launchRes || launchRes.killFailed) {
+              abortResult = {
+                ok: false,
+                error: launchRes?.error ?? "无法终止启动中的录屏子进程，已取消重新录制",
+              };
+            }
+          }
+        } finally {
+          this.teardownInFlight = false;
+        }
       }
-    }
-    if (abortResult.ok) {
-      abortResult = await this.ensureNoLingeringProcesses();
-    }
-
-    if (!abortResult.ok) {
-      const error = abortResult.error ?? "无法终止当前录屏进程，已取消重新录制";
-      if (!this.disposed && this.launchGeneration === generation) {
-        this.dispatch({ type: "FAIL", message: error });
-        this.broadcastState();
-        this.emitToast({
-          tone: "error",
-          title: "无法重新录制",
-          detail: error,
-          durationMs: 5_000,
-        });
+      if (abortResult.ok) {
+        abortResult = await this.ensureNoLingeringProcesses();
       }
-      return { ok: false, error };
-    }
 
-    if (
-      this.disposed ||
-      this.launchGeneration !== generation ||
-      (this.state.phase !== "recording" && this.state.phase !== "paused")
-    ) {
-      return { ok: false, error: "重新录制已取消" };
-    }
-
-    const nextSessionId = randomUUID();
-    const nextState = this.dispatch({
-      type: "RESTART",
-      sessionId: nextSessionId,
-      nowMs: this.now(),
-    });
-    this.lowDiskWarnedThisSession = false;
-    this.gifDurationWarnedThisSession = false;
-
-    if (nextState.phase === "countdown") {
-      this.broadcastState();
-      let shownCountdownOverlay = false;
-      try {
-        shownCountdownOverlay = await this.presentMotionOverlay(
-          nextSessionId,
-          nextState.target,
-          this.preferencesStore.get(),
-          false,
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "重录倒计时覆盖层准备失败";
-        if (this.state.sessionId === nextSessionId) {
-          this.host.hideOverlay(nextSessionId);
-          this.dispatch({ type: "FAIL", message });
+      if (!abortResult.ok) {
+        const error = abortResult.error ?? "无法终止当前录屏进程，已取消重新录制";
+        if (!this.disposed && this.launchGeneration === generation) {
+          this.dispatch({ type: "FAIL", message: error });
           this.broadcastState();
+          this.emitToast({
+            tone: "error",
+            title: "无法重新录制",
+            detail: error,
+            durationMs: 5_000,
+          });
         }
-        this.emitToast({ tone: "error", title: "重新录制失败", detail: message });
-        return { ok: false, error: message };
+        return { ok: false, error };
       }
-      const current = this.getStateSnapshot();
+
       if (
         this.disposed ||
         this.launchGeneration !== generation ||
-        current.phase !== "countdown" ||
-        current.sessionId !== nextSessionId
+        (this.state.phase !== "recording" && this.state.phase !== "paused")
       ) {
-        if (
-          shownCountdownOverlay &&
-          current.phase !== "selecting" &&
-          current.phase !== "countdown"
-        ) {
-          this.host.hideOverlay(nextSessionId);
+        return { ok: false, error: "重新录制已取消" };
+      }
+
+      const nextSessionId = randomUUID();
+      const nextState = this.dispatch({
+        type: "RESTART",
+        sessionId: nextSessionId,
+        nowMs: this.now(),
+      });
+      this.lowDiskWarnedThisSession = false;
+      this.gifDurationWarnedThisSession = false;
+
+      if (nextState.phase === "countdown") {
+        this.broadcastState();
+        let shownCountdownOverlay = false;
+        try {
+          shownCountdownOverlay = await this.presentMotionOverlay(
+            nextSessionId,
+            nextState.target,
+            this.preferencesStore.get(),
+            false,
+          );
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "重录倒计时覆盖层准备失败";
+          if (this.state.sessionId === nextSessionId) {
+            this.host.hideOverlay(nextSessionId);
+            this.dispatch({ type: "FAIL", message });
+            this.broadcastState();
+          }
+          this.emitToast({ tone: "error", title: "重新录制失败", detail: message });
+          return { ok: false, error: message };
         }
+        const current = this.getStateSnapshot();
+        if (
+          this.disposed ||
+          this.launchGeneration !== generation ||
+          current.phase !== "countdown" ||
+          current.sessionId !== nextSessionId
+        ) {
+          if (
+            shownCountdownOverlay &&
+            current.phase !== "selecting" &&
+            current.phase !== "countdown"
+          ) {
+            this.host.hideOverlay(nextSessionId);
+          }
+          return { ok: true };
+        }
+        this.broadcastState();
+        this.startCountdownLoop();
         return { ok: true };
       }
-      this.broadcastState();
-      this.startCountdownLoop();
-      return { ok: true };
-    }
 
-    const launched = await this.launchHelperRecording();
-    return { ok: launched.ok, ...(launched.error ? { error: launched.error } : {}) };
+      const launched = await this.launchHelperRecording();
+      return { ok: launched.ok, ...(launched.error ? { error: launched.error } : {}) };
+    } finally {
+      this.restartInFlight = false;
+    }
   }
 
   async discard(force = false): Promise<{
@@ -1645,6 +1705,7 @@ export class RecordingManager {
     let abortResult: { readonly ok: boolean; readonly error?: string } = { ok: true };
     if (session) {
       this.teardownInFlight = true;
+      this.pendingAbortSession = session;
       const abortWork = this.abortHelperSession(session);
       this.pendingAbortPromise = abortWork;
       try {
@@ -1652,6 +1713,9 @@ export class RecordingManager {
       } finally {
         if (this.pendingAbortPromise === abortWork) {
           this.pendingAbortPromise = null;
+        }
+        if (this.pendingAbortSession === session) {
+          this.pendingAbortSession = null;
         }
         this.teardownInFlight = false;
       }
@@ -1716,16 +1780,56 @@ export class RecordingManager {
       const session = this.activeSession;
       if (!session) {
         if (
-          this.launchingGeneration !== null &&
-          this.launchingGeneration === this.launchGeneration
+          this.restartInFlight ||
+          (this.launchingGeneration !== null && this.launchingGeneration === this.launchGeneration)
         ) {
-          this.launchGeneration += 1;
+          const generation = ++this.launchGeneration;
           this.launchingGeneration = null;
+          const inFlightAbort = this.pendingAbortPromise;
+          const inFlightLaunch = this.pendingLaunchWork;
           this.abortPendingLaunch();
           this.clearActiveRecordingTimers();
           this.unregisterDynamicShortcuts();
           this.host.hideBorderWindow();
           this.host.hideHud();
+          let killFailedError: string | null = null;
+          if (inFlightAbort) {
+            const abortRes = await inFlightAbort.catch(() => ({
+              ok: false as const,
+              error: "无法终止当前录屏进程，已保留暂存目录",
+            }));
+            if (!abortRes.ok) {
+              killFailedError = abortRes.error ?? "无法终止当前录屏进程，已保留暂存目录";
+            }
+          }
+          if (inFlightLaunch && this.backend.reapLingeringProcesses) {
+            const launchRes = await inFlightLaunch;
+            if (launchRes.killFailed) {
+              killFailedError = launchRes.error ?? "无法终止启动中的录屏子进程，已保留暂存目录";
+            }
+          }
+          if (!killFailedError) {
+            const lingeringCheck = await this.ensureNoLingeringProcesses();
+            if (!lingeringCheck.ok) {
+              killFailedError =
+                lingeringCheck.error ?? "无法终止启动中的录屏子进程，已保留暂存目录";
+            }
+          }
+          if (this.disposed || this.launchGeneration !== generation) {
+            return;
+          }
+          if (killFailedError) {
+            this.dispatch({ type: "FAIL", message: killFailedError });
+            this.broadcastState();
+            this.emitToast({
+              id: "recording-display-topology-changed",
+              tone: "error",
+              title: "显示器配置变更，无法终止录屏进程",
+              detail: killFailedError,
+              durationMs: 5_000,
+            });
+            return;
+          }
           this.dispatch({ type: "DISCARD" });
           this.broadcastState();
           this.emitToast({
@@ -1842,6 +1946,14 @@ export class RecordingManager {
                 durationMs: 4_500,
               });
             } catch (pauseErr) {
+              await this.handleCommandKillFailure(
+                session,
+                "检测到显示器排列变化，中止旧坐标恢复失败",
+                pauseErr,
+              );
+              if (this.activeSession !== session) {
+                return;
+              }
               session.handle.kill();
               const stopRes = await this.stop();
               const errDetail =
@@ -1904,262 +2016,279 @@ export class RecordingManager {
       return { ok: false, error: "当前已有录屏任务正在运行" };
     }
 
-    const lingeringCheck = await this.ensureNoLingeringProcesses();
-    if (!lingeringCheck.ok) {
-      this.emitToast({
-        tone: "error",
-        title: "无法开始同选区重录",
-        detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
-        durationMs: 5_000,
-      });
-      return { ok: false, error: lingeringCheck.error };
-    }
-
-    let rawTarget: RecordingTarget | null = null;
-    if (typeof itemId === "string" && itemId.length > 0) {
-      const item = this.libraryStore.getItem(itemId);
-      rawTarget = item?.recordingTarget ?? null;
-      if (!rawTarget) {
-        this.emitToast({
-          tone: "info",
-          title: "该录屏未记录原始选区",
-          detail: "已切换为重新框选录制区域",
-          durationMs: 3_500,
-        });
-        return this.startSelection();
-      }
-    } else {
-      rawTarget = this.state.lastSelection;
-      if (!rawTarget) {
-        return this.startSelection();
-      }
-    }
-
     this.retakeInFlight = true;
     let fallbackToSelection = false;
     let sessionId: string | null = null;
     let retakeResult: { ok: boolean; needsPermission?: boolean; error?: string } | null = null;
     try {
-      // Run all preflight checks BEFORE hiding review/studio window or presenting motion overlay
-      const screenPermission = this.host.getScreenPermission();
-      if (screenPermission !== "granted") {
-        this.host.openScreenPermissionGuide();
-        return {
-          ok: false,
-          needsPermission: true,
-          error: "需要 macOS「屏幕录制」权限才能开始录屏",
-        };
-      }
-
-      if (!this.backend.isAvailable()) {
-        const error = this.getBackendUnavailableMessage("录屏组件不可用");
-        this.emitToast({ tone: "error", title: "无法开始录屏", detail: error });
-        return { ok: false, error };
-      }
-
-      if (
-        rawTarget.kind === "window" &&
-        this.backend.getCapabilities?.().supportsWindowCapture === false
-      ) {
-        const error = "当前平台暂不支持防遮挡单窗口录屏，请选择区域或全屏录屏";
-        this.emitToast({ tone: "warning", title: "不支持单窗口录屏", detail: error });
-        return { ok: false, error };
-      }
-
-      this.lowDiskWarnedThisSession = false;
-      const diskCheck = await this.checkDiskBeforeStart();
-      if (!diskCheck.ok) {
-        return diskCheck;
-      }
-
-      const displays = this.host.getDisplays();
-      let resolvedTarget: RecordingTarget = rawTarget;
-
-      if (rawTarget.kind === "window") {
-        let windowsListFailed = false;
-        const windows = await this.host.listWindows().catch(() => {
-          windowsListFailed = true;
-          return [] as readonly WindowSnapTarget[];
+      const lingeringCheck = await this.ensureNoLingeringProcesses();
+      if (!lingeringCheck.ok) {
+        this.emitToast({
+          tone: "error",
+          title: "无法开始同选区重录",
+          detail: lingeringCheck.error ?? "上一次录屏子进程尚未退出",
+          durationMs: 5_000,
         });
-        let matchedWindow = windows.find((win) => win.windowId === rawTarget.windowId);
-        let foundOnOtherSpace = false;
+        return { ok: false, error: lingeringCheck.error };
+      }
 
-        if (!matchedWindow && this.host.findWindowById) {
-          const probed = await this.host.findWindowById(rawTarget.windowId).catch(() => undefined);
-          if (probed) {
-            matchedWindow = probed;
-            foundOnOtherSpace = true;
-          } else if (probed === undefined) {
-            windowsListFailed = true;
-          }
-        }
-
-        if (!matchedWindow) {
+      let rawTarget: RecordingTarget | null = null;
+      if (typeof itemId === "string" && itemId.length > 0) {
+        const item = this.libraryStore.getItem(itemId);
+        rawTarget = item?.recordingTarget ?? null;
+        if (!rawTarget) {
           this.emitToast({
             tone: "info",
-            title: windowsListFailed ? "暂时无法检测目标窗口状态" : "上次录制的目标窗口已关闭",
+            title: "该录屏未记录原始选区",
             detail: "已切换为重新框选录制区域",
-            durationMs: 4_000,
+            durationMs: 3_500,
           });
           fallbackToSelection = true;
-        } else {
-          if (foundOnOtherSpace) {
-            this.emitToast({
-              tone: "info",
-              title: "目标窗口位于其他桌面",
-              detail: "已直接复用该窗口开始重录",
-              durationMs: 3_500,
-            });
-          }
-          const centerX = matchedWindow.bounds.x + matchedWindow.bounds.width / 2;
-          const centerY = matchedWindow.bounds.y + matchedWindow.bounds.height / 2;
-          const matchedDisplay =
-            displays.find(
-              (d) =>
-                centerX >= d.bounds.x &&
-                centerX < d.bounds.x + d.bounds.width &&
-                centerY >= d.bounds.y &&
-                centerY < d.bounds.y + d.bounds.height,
-            ) ??
-            displays.find((d) => d.id === rawTarget.displayId) ??
-            displays[0];
-          resolvedTarget = {
-            ...rawTarget,
-            displayId: matchedDisplay?.id ?? rawTarget.displayId,
-            scaleFactor: matchedDisplay?.scaleFactor ?? rawTarget.scaleFactor,
-            bounds: matchedWindow.bounds,
-            appName: matchedWindow.appName || rawTarget.appName,
-            windowTitle: matchedWindow.title || rawTarget.windowTitle,
-          };
         }
       } else {
-        const matchedDisplay = displays.find((d) => d.id === rawTarget.displayId);
-        if (!matchedDisplay) {
-          this.emitToast({
-            tone: "info",
-            title: "上次录制的显示器已断开连接",
-            detail: "已切换为重新选择录制区域",
-            durationMs: 4_000,
-          });
+        rawTarget = this.state.lastSelection;
+        if (!rawTarget) {
           fallbackToSelection = true;
-        } else if (rawTarget.kind === "fullscreen") {
-          resolvedTarget = {
-            ...rawTarget,
-            scaleFactor: matchedDisplay.scaleFactor,
-            bounds: matchedDisplay.bounds,
+        }
+      }
+
+      if (!fallbackToSelection && rawTarget) {
+        // Run all preflight checks BEFORE hiding review/studio window or presenting motion overlay
+        const screenPermission = this.host.getScreenPermission();
+        if (screenPermission !== "granted") {
+          this.host.openScreenPermissionGuide();
+          return {
+            ok: false,
+            needsPermission: true,
+            error: "需要 macOS「屏幕录制」权限才能开始录屏",
           };
-        } else {
-          const clampedRect = clampLocalRectToDisplay(
-            rawTarget.localRect,
-            matchedDisplay.bounds.width,
-            matchedDisplay.bounds.height,
-          );
-          if (!clampedRect) {
+        }
+
+        if (!this.backend.isAvailable()) {
+          const error = this.getBackendUnavailableMessage("录屏组件不可用");
+          this.emitToast({ tone: "error", title: "无法开始录屏", detail: error });
+          return { ok: false, error };
+        }
+
+        if (
+          rawTarget.kind === "window" &&
+          this.backend.getCapabilities?.().supportsWindowCapture === false
+        ) {
+          const error = "当前平台暂不支持防遮挡单窗口录屏，请选择区域或全屏录屏";
+          this.emitToast({ tone: "warning", title: "不支持单窗口录屏", detail: error });
+          return { ok: false, error };
+        }
+
+        this.lowDiskWarnedThisSession = false;
+        const diskCheck = await this.checkDiskBeforeStart();
+        if (!diskCheck.ok) {
+          return diskCheck;
+        }
+
+        const displays = this.host.getDisplays();
+        let resolvedTarget: RecordingTarget = rawTarget;
+
+        if (rawTarget.kind === "window") {
+          let windowsListFailed = false;
+          const windows = await this.host.listWindows().catch(() => {
+            windowsListFailed = true;
+            return [] as readonly WindowSnapTarget[];
+          });
+          let matchedWindow = windows.find((win) => win.windowId === rawTarget.windowId);
+          let foundOnOtherSpace = false;
+
+          if (!matchedWindow && this.host.findWindowById) {
+            const probed = await this.host
+              .findWindowById(rawTarget.windowId)
+              .catch(() => undefined);
+            if (probed) {
+              matchedWindow = probed;
+              foundOnOtherSpace = true;
+            } else if (probed === undefined) {
+              windowsListFailed = true;
+            }
+          }
+
+          if (!matchedWindow) {
             this.emitToast({
               tone: "info",
-              title: "上次选区已超出当前屏幕范围",
+              title: windowsListFailed ? "暂时无法检测目标窗口状态" : "上次录制的目标窗口已关闭",
               detail: "已切换为重新框选录制区域",
               durationMs: 4_000,
             });
             fallbackToSelection = true;
           } else {
+            if (foundOnOtherSpace) {
+              this.emitToast({
+                tone: "info",
+                title: "目标窗口位于其他桌面",
+                detail: "已直接复用该窗口开始重录",
+                durationMs: 3_500,
+              });
+            }
+            const centerX = matchedWindow.bounds.x + matchedWindow.bounds.width / 2;
+            const centerY = matchedWindow.bounds.y + matchedWindow.bounds.height / 2;
+            const matchedDisplay =
+              displays.find(
+                (d) =>
+                  centerX >= d.bounds.x &&
+                  centerX < d.bounds.x + d.bounds.width &&
+                  centerY >= d.bounds.y &&
+                  centerY < d.bounds.y + d.bounds.height,
+              ) ??
+              displays.find((d) => d.id === rawTarget.displayId) ??
+              displays[0];
             resolvedTarget = {
               ...rawTarget,
-              localRect: clampedRect,
-              scaleFactor: matchedDisplay.scaleFactor,
+              displayId: matchedDisplay?.id ?? rawTarget.displayId,
+              scaleFactor: matchedDisplay?.scaleFactor ?? rawTarget.scaleFactor,
+              bounds: matchedWindow.bounds,
+              appName: matchedWindow.appName || rawTarget.appName,
+              windowTitle: matchedWindow.title || rawTarget.windowTitle,
             };
           }
-        }
-      }
-
-      if (fallbackToSelection) {
-        retakeResult = null;
-      } else {
-        const prefs = await this.preferencesStore.load();
-        await this.testMicStop();
-
-        if (prefs.captureMicrophone) {
-          const micPermission = await this.host.requestMicrophoneAccess();
-          if (micPermission !== "granted") {
+        } else {
+          const matchedDisplay = displays.find((d) => d.id === rawTarget.displayId);
+          if (!matchedDisplay) {
             this.emitToast({
-              tone: "warning",
-              title: "麦克风权限未授予",
-              detail: "请在系统设置允许麦克风访问，或关闭麦克风后重试",
-              action: { id: "open-settings", label: "前往设置" },
+              tone: "info",
+              title: "上次录制的显示器已断开连接",
+              detail: "已切换为重新选择录制区域",
+              durationMs: 4_000,
             });
-            return {
-              ok: false,
-              needsPermission: true,
-              error: "需要麦克风权限才能采集人声",
+            fallbackToSelection = true;
+          } else if (rawTarget.kind === "fullscreen") {
+            resolvedTarget = {
+              ...rawTarget,
+              scaleFactor: matchedDisplay.scaleFactor,
+              bounds: matchedDisplay.bounds,
             };
+          } else {
+            const clampedRect = clampLocalRectToDisplay(
+              rawTarget.localRect,
+              matchedDisplay.bounds.width,
+              matchedDisplay.bounds.height,
+            );
+            if (!clampedRect) {
+              this.emitToast({
+                tone: "info",
+                title: "上次选区已超出当前屏幕范围",
+                detail: "已切换为重新框选录制区域",
+                durationMs: 4_000,
+              });
+              fallbackToSelection = true;
+            } else {
+              resolvedTarget = {
+                ...rawTarget,
+                localRect: clampedRect,
+                scaleFactor: matchedDisplay.scaleFactor,
+              };
+            }
           }
         }
 
-        if (this.state.phase !== "idle" && this.state.phase !== "failed") {
-          return { ok: false, error: "当前已有录屏任务正在运行" };
-        }
+        if (fallbackToSelection) {
+          retakeResult = null;
+        } else {
+          const prefs = await this.preferencesStore.load();
+          await this.testMicStop();
 
-        this.host.cancelActiveStillCapture?.();
-        this.host.dismissPreviewChip();
-        await this.host.hideRecordingReview?.();
+          if (prefs.captureMicrophone) {
+            const micPermission = await this.host.requestMicrophoneAccess();
+            if (micPermission !== "granted") {
+              this.emitToast({
+                tone: "warning",
+                title: "麦克风权限未授予",
+                detail: "请在系统设置允许麦克风访问，或关闭麦克风后重试",
+                action: { id: "open-settings", label: "前往设置" },
+              });
+              return {
+                ok: false,
+                needsPermission: true,
+                error: "需要麦克风权限才能采集人声",
+              };
+            }
+          }
 
-        sessionId = randomUUID();
-        this.dispatch({
-          type: "START_SELECTION",
-          sessionId,
-          bridgedFromFrozenStill: false,
-          initialTarget: resolvedTarget,
-          format: prefs.format,
-          fps: prefs.fps,
-          countdownSeconds: prefs.countdownSeconds,
-          audio: {
-            captureSystemAudio: prefs.captureSystemAudio,
-            captureMicrophone: prefs.captureMicrophone,
-            microphoneDeviceId: prefs.microphoneDeviceId,
-          },
-          hudCollapsed: prefs.hudCollapsedByDefault,
-        });
-        this.broadcastState();
+          if (this.state.phase !== "idle" && this.state.phase !== "failed") {
+            return { ok: false, error: "当前已有录屏任务正在运行" };
+          }
 
-        if (prefs.countdownSeconds > 0) {
-          const shown = await this.presentMotionOverlay(sessionId, resolvedTarget, prefs, false);
-          const currentState = this.getStateSnapshot();
-          if (currentState.sessionId !== sessionId || currentState.phase !== "selecting") {
-            if (shown && currentState.phase !== "selecting" && currentState.phase !== "countdown") {
+          this.host.cancelActiveStillCapture?.();
+          this.host.dismissPreviewChip();
+          await this.host.hideRecordingReview?.();
+
+          sessionId = randomUUID();
+          this.dispatch({
+            type: "START_SELECTION",
+            sessionId,
+            bridgedFromFrozenStill: false,
+            initialTarget: resolvedTarget,
+            format: prefs.format,
+            fps: prefs.fps,
+            countdownSeconds: prefs.countdownSeconds,
+            audio: {
+              captureSystemAudio: prefs.captureSystemAudio,
+              captureMicrophone: prefs.captureMicrophone,
+              microphoneDeviceId: prefs.microphoneDeviceId,
+            },
+            hudCollapsed: prefs.hudCollapsedByDefault,
+          });
+          this.broadcastState();
+
+          if (prefs.countdownSeconds > 0) {
+            const shown = await this.presentMotionOverlay(sessionId, resolvedTarget, prefs, false);
+            const currentState = this.getStateSnapshot();
+            if (currentState.sessionId !== sessionId || currentState.phase !== "selecting") {
+              if (
+                shown &&
+                currentState.phase !== "selecting" &&
+                currentState.phase !== "countdown"
+              ) {
+                this.host.hideOverlay(sessionId);
+              }
+              return { ok: false, error: "重录已取消" };
+            }
+          }
+
+          const result = await this.begin({
+            sessionId,
+            target: resolvedTarget,
+            format: prefs.format,
+            fps: prefs.fps,
+            countdownSeconds: prefs.countdownSeconds,
+            audio: {
+              captureSystemAudio: prefs.captureSystemAudio,
+              captureMicrophone: prefs.captureMicrophone,
+              microphoneDeviceId: prefs.microphoneDeviceId,
+            },
+          });
+          if (!result.ok) {
+            const currentState = this.getStateSnapshot();
+            const hasLingering =
+              this.lingeringSessions.size > 0 ||
+              (this.backend.reapLingeringProcesses
+                ? !(await this.backend.reapLingeringProcesses(0).catch(() => false))
+                : false);
+            if (currentState.sessionId === sessionId || currentState.phase === "failed") {
               this.host.hideOverlay(sessionId);
-            }
-            return { ok: false, error: "重录已取消" };
-          }
-        }
-
-        const result = await this.begin({
-          sessionId,
-          target: resolvedTarget,
-          format: prefs.format,
-          fps: prefs.fps,
-          countdownSeconds: prefs.countdownSeconds,
-          audio: {
-            captureSystemAudio: prefs.captureSystemAudio,
-            captureMicrophone: prefs.captureMicrophone,
-            microphoneDeviceId: prefs.microphoneDeviceId,
-          },
-        });
-        if (!result.ok) {
-          const currentState = this.getStateSnapshot();
-          if (currentState.sessionId === sessionId || currentState.phase === "failed") {
-            this.host.hideOverlay(sessionId);
-            if (currentState.phase !== "idle") {
-              this.dispatch({ type: "RESET" });
-              this.broadcastState();
+              if (
+                currentState.phase !== "idle" &&
+                !(currentState.phase === "failed" && hasLingering)
+              ) {
+                this.dispatch({ type: "RESET" });
+                this.broadcastState();
+              }
             }
           }
+          retakeResult = result;
         }
-        retakeResult = result;
       }
     } catch (error) {
       if (sessionId !== null && this.getStateSnapshot().sessionId === sessionId) {
         this.host.hideOverlay(sessionId);
-        if (this.getStateSnapshot().phase !== "idle") {
+        const curPhase = this.getStateSnapshot().phase;
+        if (curPhase !== "idle" && !(curPhase === "failed" && this.lingeringSessions.size > 0)) {
           this.dispatch({ type: "RESET" });
           this.broadcastState();
         }
@@ -2211,12 +2340,15 @@ export class RecordingManager {
     }
   }
 
-  async getVideoDocument(itemId: string): Promise<{
+  async getVideoDocument(
+    itemId: string,
+    options?: { readonly strict?: boolean },
+  ): Promise<{
     item: CaptureItemSummary;
     document: VideoProjectDocument;
     telemetry?: VideoTelemetryData;
   } | null> {
-    return this.libraryStore.getVideoDocument(itemId);
+    return this.libraryStore.getVideoDocument(itemId, options);
   }
 
   async saveVideoDocument(
@@ -2277,8 +2409,14 @@ export class RecordingManager {
       if (document) {
         await this.libraryStore.saveVideoDocument(request.itemId, document);
       } else {
-        const loaded = await this.libraryStore.getVideoDocument(request.itemId);
-        document = loaded?.document;
+        const loaded = await this.libraryStore.getVideoDocument(request.itemId, { strict: true });
+        if (!loaded) {
+          return {
+            ok: false,
+            error: "无法读取视频编辑工程文件，已中止导出以避免泄露未脱敏内容",
+          };
+        }
+        document = loaded.document;
       }
 
       if (request.preset === "gif-compact" && document) {
@@ -2467,7 +2605,7 @@ export class RecordingManager {
             exportedSourcePath,
             {
               mediaKind: extension === "gif" ? "gif" : "video",
-              savedPath: undefined,
+              savedPath: null,
               moveSource: true,
             },
           );
@@ -2695,8 +2833,14 @@ export class RecordingManager {
     const tempPngPath = join(tmpdir(), `snap-frame-${itemId}-${randomUUID()}.png`);
     this.libraryStore.acquireItemRef(itemId);
     try {
-      const activeDoc =
-        options.document ?? (await this.libraryStore.getVideoDocument(itemId))?.document ?? null;
+      let activeDoc = options.document ?? null;
+      if (!activeDoc) {
+        const loadedDoc = await this.libraryStore.getVideoDocument(itemId, { strict: true });
+        if (!loadedDoc) {
+          return { ok: false, error: "无法读取视频编辑工程文件，已中止抽帧以避免泄露未脱敏画面" };
+        }
+        activeDoc = loadedDoc.document;
+      }
 
       const fps = activeDoc && activeDoc.source.fps > 0 ? activeDoc.source.fps : 30;
       const frameDurationMs = 1000 / fps;
@@ -2962,7 +3106,10 @@ export class RecordingManager {
   }
 
   async listRecoverableRecordings(): Promise<readonly RecoverableRecordingInfo[]> {
-    await this.reapLingeringSessions();
+    const noLingering = await this.reapLingeringSessions();
+    if (!noLingering) {
+      return [];
+    }
     const excluded = new Set<string>([...this.activeStagingIds, ...this.quarantinedStagingIds]);
     return this.libraryStore.listRecoverableStagingDirs(excluded);
   }
@@ -2974,11 +3121,14 @@ export class RecordingManager {
     quarantinedPath?: string;
     error?: string;
   }> {
-    await this.reapLingeringSessions();
-    if (this.activeStagingIds.has(recoverableId)) {
+    const noLingering = await this.reapLingeringSessions();
+    if (!noLingering) {
+      return { ok: false, error: "上一次录屏子进程尚未退出，暂无法恢复暂存录屏" };
+    }
+    if (this.hasCaseInsensitiveId(this.activeStagingIds, recoverableId)) {
       return { ok: false, error: "该录屏会话仍在运行中" };
     }
-    if (this.quarantinedStagingIds.has(recoverableId)) {
+    if (this.hasCaseInsensitiveId(this.quarantinedStagingIds, recoverableId)) {
       return { ok: false, error: "该受损录屏已完成部分恢复，原始素材已隔离保留" };
     }
     if (!this.backend.isAvailable()) {
@@ -3095,8 +3245,11 @@ export class RecordingManager {
   }
 
   async discardRecoverableRecording(recoverableId: string): Promise<{ ok: boolean }> {
-    await this.reapLingeringSessions();
-    if (this.activeStagingIds.has(recoverableId)) {
+    const noLingering = await this.reapLingeringSessions();
+    if (!noLingering) {
+      return { ok: false };
+    }
+    if (this.hasCaseInsensitiveId(this.activeStagingIds, recoverableId)) {
       return { ok: false };
     }
     const ok = await this.libraryStore.discardStagingSession(recoverableId);
@@ -3119,22 +3272,71 @@ export class RecordingManager {
       this.activeFinalizingJob = null;
     }
 
+    const gracefulBudgetMs = Math.max(100, Math.min(timeoutMs - 300, Math.floor(timeoutMs * 0.6)));
+    let awaitedPendingAbort: Promise<{ readonly ok: boolean; readonly error?: string }> | null =
+      null;
+
     if (this.state.phase === "selecting" || this.state.phase === "arranging") {
       this.host.hideOverlay(this.state.sessionId ?? undefined);
       this.host.hideHud();
       this.host.releaseBridgedScreenshotFrames();
       this.dispatch({ type: "RESET" });
-      return;
-    }
-
-    if (this.state.phase === "recording" || this.state.phase === "paused") {
-      const stopPromise = this.stop().catch(() => ({ ok: false }));
-      await this.raceWithTimeout(stopPromise, timeoutMs);
+    } else if (this.state.phase === "recording" || this.state.phase === "paused") {
+      if (this.pendingAbortPromise) {
+        const abortPromise = this.pendingAbortPromise;
+        const abortSession = this.pendingAbortSession;
+        awaitedPendingAbort = abortPromise;
+        const abortRes = await this.raceWithTimeout(abortPromise, gracefulBudgetMs);
+        if (abortRes === null && abortSession) {
+          abortSession.handle.kill();
+          await this.raceWithTimeout(abortSession.handle.waitForExit(), Math.min(600, timeoutMs));
+        }
+      } else if (this.activeSession) {
+        const stopPromise = this.stop().catch(() => ({ ok: false }));
+        await this.raceWithTimeout(stopPromise, gracefulBudgetMs);
+      } else if (this.pendingLaunchWork) {
+        this.launchGeneration += 1;
+        this.abortPendingLaunch();
+        await this.raceWithTimeout(this.pendingLaunchWork, gracefulBudgetMs);
+      }
     } else if (this.state.phase === "finalizing" && this.finalizingPromise) {
-      await this.raceWithTimeout(this.finalizingPromise, timeoutMs);
+      await this.raceWithTimeout(this.finalizingPromise, gracefulBudgetMs);
     }
 
+    if (this.pendingAbortPromise && this.pendingAbortPromise !== awaitedPendingAbort) {
+      const abortPromise = this.pendingAbortPromise;
+      const abortSession = this.pendingAbortSession;
+      const abortRes = await this.raceWithTimeout(abortPromise, gracefulBudgetMs);
+      if (abortRes === null && abortSession) {
+        abortSession.handle.kill();
+        await this.raceWithTimeout(abortSession.handle.waitForExit(), Math.min(600, timeoutMs));
+      }
+    }
+    if (this.pendingLaunchWork) {
+      this.launchGeneration += 1;
+      this.abortPendingLaunch();
+      await this.raceWithTimeout(this.pendingLaunchWork, Math.min(600, timeoutMs));
+    }
+
+    const remainingActive = this.activeSession;
+    const remainingAbortSession = this.pendingAbortSession;
     this.dispose();
+    if (remainingAbortSession) {
+      remainingAbortSession.handle.kill();
+      await this.raceWithTimeout(
+        remainingAbortSession.handle.waitForExit(),
+        Math.min(500, timeoutMs),
+      );
+    }
+    if (remainingActive) {
+      await this.raceWithTimeout(remainingActive.handle.waitForExit(), Math.min(500, timeoutMs));
+    }
+    const reapWaitMs = Math.min(500, timeoutMs);
+    if (this.lingeringSessions.size > 0) {
+      await this.raceWithTimeout(this.reapLingeringSessions(), reapWaitMs);
+    } else if (this.backend.reapLingeringProcesses) {
+      await this.raceWithTimeout(this.backend.reapLingeringProcesses(reapWaitMs), reapWaitMs + 50);
+    }
   }
 
   dispose(): void {
@@ -4281,6 +4483,51 @@ export class RecordingManager {
       });
       return null;
     }
+  }
+
+  private hasCaseInsensitiveId(set: ReadonlySet<string>, candidate: string): boolean {
+    const lower = candidate.toLowerCase();
+    for (const existing of set) {
+      if (existing.toLowerCase() === lower) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async handleCommandKillFailure(
+    session: ActiveHelperSession,
+    title: string,
+    error: unknown,
+  ): Promise<void> {
+    const backendHasLingering = this.backend.reapLingeringProcesses
+      ? !(await this.backend.reapLingeringProcesses(0).catch(() => false))
+      : false;
+    if (!isChildKillFailedError(error) && !backendHasLingering) {
+      return;
+    }
+    session.aborting = true;
+    if (this.activeSession?.sessionId === session.sessionId) {
+      this.activeSession = null;
+    }
+    this.resolveStopWaiters(session, null);
+    this.clearActiveRecordingTimers();
+    this.clearFinalizingChipTimer();
+    this.unregisterDynamicShortcuts();
+    this.host.hideBorderWindow();
+    this.host.hideHud();
+    this.host.dismissPreviewChip();
+    session.unsubscribe();
+    this.registerLingeringSession(session.staging.stagingId, session.handle);
+    const message = error instanceof Error ? error.message : "录屏子进程尚未退出";
+    this.dispatch({ type: "FAIL", message });
+    this.broadcastState();
+    this.emitToast({
+      tone: "error",
+      title,
+      detail: message,
+      durationMs: 5_000,
+    });
   }
 
   private releaseStagingAfterForceKill(

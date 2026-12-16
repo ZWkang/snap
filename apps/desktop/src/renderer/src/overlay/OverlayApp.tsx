@@ -296,6 +296,7 @@ export function OverlayApp() {
   const micAudioCtxRef = useRef<AudioContext | null>(null);
   const micRafRef = useRef<number | null>(null);
   const startingRecordingRef = useRef(false);
+  const revertingToScreenshotRef = useRef(false);
   const prepareRevisionRef = useRef(0);
   const suppressLostCaptureRef = useRef(false);
 
@@ -431,6 +432,7 @@ export function OverlayApp() {
     }
     stopMicTestIfActive();
     startingRecordingRef.current = false;
+    revertingToScreenshotRef.current = false;
     setIsDragging(false);
     setCursorInside(false);
     setSelection(null);
@@ -612,6 +614,7 @@ export function OverlayApp() {
           dragRef.current = { kind: "none" };
           lastSnapClickRef.current = null;
           startingRecordingRef.current = false;
+          revertingToScreenshotRef.current = false;
           selectionRef.current = validInitSelection;
           cursorRef.current = initPt;
           hoveredWindowRef.current = initialHover;
@@ -1208,11 +1211,17 @@ export function OverlayApp() {
   }, [session]);
 
   const handleRevertToScreenshot = useCallback(async () => {
-    stopMicTestIfActive();
-    setOpenPopover(null);
-    const res = await window.desktop?.recording.revertToScreenshot();
-    if (res && !res.ok) {
-      void window.desktop?.recording.discard(true);
+    if (revertingToScreenshotRef.current || startingRecordingRef.current) return;
+    revertingToScreenshotRef.current = true;
+    try {
+      stopMicTestIfActive();
+      setOpenPopover(null);
+      const res = await window.desktop?.recording.revertToScreenshot();
+      if (res && !res.ok && !res.cancelled) {
+        void window.desktop?.recording.discard(true);
+      }
+    } finally {
+      revertingToScreenshotRef.current = false;
     }
   }, [stopMicTestIfActive]);
 
@@ -1232,7 +1241,15 @@ export function OverlayApp() {
   const handleBeginRecording = useCallback(async () => {
     const desktop = window.desktop;
     const rect = selectionRef.current;
-    if (!desktop || !session || !rect || startingRecordingRef.current) return;
+    if (
+      !desktop ||
+      !session ||
+      !rect ||
+      startingRecordingRef.current ||
+      revertingToScreenshotRef.current
+    ) {
+      return;
+    }
     if (
       recordingTargetKindRef.current === "region" &&
       (rect.width < RECORDING_LIMITS.minDimensionPx ||

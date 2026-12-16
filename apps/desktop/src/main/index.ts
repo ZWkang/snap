@@ -1927,20 +1927,20 @@ function registerIpcHandlers(): void {
           return { ok: false };
         }
       }
-      const loadedDoc = await recordingManager.getVideoDocument(itemId);
-      const docHasEdits = Boolean(loadedDoc?.document && hasVideoEdits(loadedDoc.document));
+      const loadedDoc = await recordingManager.getVideoDocument(itemId, { strict: true });
+      if (!loadedDoc) {
+        return { ok: false };
+      }
+      const docHasEdits = hasVideoEdits(loadedDoc.document);
       if (item.hasVideoEdits || docHasEdits || recordingManager.getLatestExportedPath(itemId)) {
-        if (!item.hasVideoEdits && !loadedDoc?.document) {
-          return { ok: false };
-        }
         const preset =
-          loadedDoc?.document.exportPreset ??
+          loadedDoc.document.exportPreset ??
           (item.mediaKind === "gif" ? "gif-compact" : "mp4-original");
         const exported = await recordingManager.exportVideo({
           itemId,
           preset,
           mode: "copy",
-          ...(loadedDoc?.document ? { document: loadedDoc.document } : {}),
+          document: loadedDoc.document,
         });
         return { ok: exported.ok };
       }
@@ -2305,6 +2305,33 @@ function registerIpcHandlers(): void {
       }
       if (action === "copy") {
         if (item && isVideoAsset(item)) {
+          const exportedPath = await resolveVideoItemMediaPath(itemId, item, "exported");
+          if (exportedPath) {
+            await recordingBackend.copyFileToClipboard(exportedPath).catch(() => undefined);
+            return;
+          }
+          const loadedDoc = await recordingManager.getVideoDocument(itemId, { strict: true });
+          if (!loadedDoc) {
+            return;
+          }
+          if (
+            item.hasVideoEdits ||
+            hasVideoEdits(loadedDoc.document) ||
+            recordingManager.getLatestExportedPath(itemId)
+          ) {
+            const preset =
+              loadedDoc.document.exportPreset ??
+              (item.mediaKind === "gif" ? "gif-compact" : "mp4-original");
+            await recordingManager
+              .exportVideo({
+                itemId,
+                preset,
+                mode: "copy",
+                document: loadedDoc.document,
+              })
+              .catch(() => undefined);
+            return;
+          }
           const primaryPath = await libraryStore.getPrimaryMediaFilePath(itemId);
           if (primaryPath) {
             await recordingBackend.copyFileToClipboard(primaryPath).catch(() => undefined);

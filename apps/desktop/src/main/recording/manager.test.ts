@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -4771,6 +4771,1142 @@ describe("RecordingManager full lifecycle & guards", () => {
       assert.equal(existsSync(p26BakPath), false);
       assert.equal(await readFile(p26GifPath, "utf8"), "GIF89a-R10-NEW");
       assert.equal(await p26Restarted.getPrimaryMediaFilePath(p26Item.id), p26GifPath);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-11 storage regressions: concurrent read lock (P1-1), tx-aware backup recovery (P1-2), pending marker backup fail-closed (P1-3), EBUSY arbitration preservation (P1-4), copy savedPath reset (P1-5), and strict video.json guard (P1-6)", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-r11-storage-"));
+    try {
+      const clock = new FakeClock();
+      const rawSrc = join(workDir, "raw-src.mp4");
+      const fileASrc = join(workDir, "a-unredacted.mp4");
+      const fileBSrc = join(workDir, "b-redacted.mp4");
+      const gifSrc = join(workDir, "new-redacted.gif");
+      await writeFile(rawSrc, Buffer.from("RAW_UNREDACTED"));
+      await writeFile(fileASrc, Buffer.from("A_UNREDACTED"));
+      await writeFile(fileBSrc, Buffer.from("B_REDACTED"));
+      await writeFile(gifSrc, Buffer.from("GIF89a_B_REDACTED"));
+
+      // 1) Round-11 P1-1: Concurrent /exported read during recordExportedVariant swap MUST wait on
+      // item lock and NEVER restore A's .bak over newly written B_REDACTED.
+      const p11Dir = join(workDir, "p1-1");
+      const p11Store = new CaptureLibraryStore({
+        baseDir: p11Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p11Store.init();
+      const p11Item = await p11Store.createVideoItem({
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      await p11Store.recordExportedVariant(p11Item.id, fileASrc, {
+        savedPath: join(workDir, "ext-a.mp4"),
+        moveSource: false,
+      });
+      const p11Internal = p11Store as unknown as { persistIndex: () => Promise<void> };
+      const origP11Persist = p11Internal.persistIndex.bind(p11Store);
+      let releaseP11Persist!: () => void;
+      const persistGate = new Promise<void>((resolve) => {
+        releaseP11Persist = resolve;
+      });
+      let enteredPersist = false;
+      let concurrentReadPromise: Promise<string | null> | null = null;
+      p11Internal.persistIndex = async () => {
+        enteredPersist = true;
+        // Fire concurrent read WHILE recordExportedVariant holds lock & A's .bak is still on disk!
+        concurrentReadPromise = p11Store.resolveMediaFilePath(p11Item.id, "exported");
+        await persistGate;
+        await origP11Persist();
+      };
+      const writeBPromise = p11Store.recordExportedVariant(p11Item.id, fileBSrc, {
+        savedPath: join(workDir, "ext-b.mp4"),
+        moveSource: false,
+      });
+      await waitForCondition(() => enteredPersist);
+      let readSettledEarly = false;
+      void concurrentReadPromise!.then(() => {
+        readSettledEarly = true;
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(
+        readSettledEarly,
+        false,
+        "Concurrent /exported read MUST wait behind item lock during recordExportedVariant",
+      );
+      releaseP11Persist();
+      await writeBPromise;
+      const readPath = await concurrentReadPromise!;
+      assert.ok(readPath);
+      assert.equal(
+        await readFile(readPath, "utf8"),
+        "B_REDACTED",
+        "Concurrent read MUST NOT overwrite B_REDACTED with A's .bak",
+      );
+
+      // 2) Round-11 P1-2 (Direction A & Direction B): Backup recovery distinguishes committed vs uncommitted tx
+      const p12aDir = join(workDir, "p1-2-dir-a");
+      const p12aStore = new CaptureLibraryStore({
+        baseDir: p12aDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p12aStore.init();
+      const p12aItem = await p12aStore.createVideoItem({
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      await p12aStore.recordExportedVariant(p12aItem.id, fileASrc, { moveSource: false });
+      const bRec = await p12aStore.recordExportedVariant(p12aItem.id, fileBSrc, {
+        moveSource: false,
+      });
+      assert.ok(bRec);
+      const bIndexObj = JSON.parse(await readFile(join(p12aDir, "index.json"), "utf8")) as {
+        exportedVariantTimestamps?: Record<string, number>;
+      };
+      const bCommitTs = bIndexObj.exportedVariantTimestamps?.[p12aItem.id] ?? 0;
+      assert.ok(bCommitTs > 0);
+      const p12aItemDir = dirname(bRec.exportedPath);
+      // Simulate committed B whose A backup cleanup hit EBUSY, then B is removed externally
+      const committedABak = join(p12aItemDir, `.exported.mp4.${bCommitTs}.tx-a.bak`);
+      await writeFile(committedABak, Buffer.from("A_UNREDACTED"));
+      await rm(bRec.exportedPath, { force: true });
+      const p12aRestarted = new CaptureLibraryStore({
+        baseDir: p12aDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p12aRestarted.init();
+      assert.equal(
+        existsSync(bRec.exportedPath),
+        false,
+        "Direction A: Committed stale A .bak MUST NEVER be restored when newer B was removed",
+      );
+      assert.equal(
+        existsSync(committedABak),
+        false,
+        "Direction A: Committed stale A .bak MUST be cleaned up on restart",
+      );
+      assert.equal(await p12aRestarted.resolveMediaFilePath(p12aItem.id, "exported"), null);
+
+      // Direction B: B failed persistIndex (ENOSPC) and rollback failed leaving B at livePath AND
+      // uncommitted A .bak (txTs > committedTs) on disk -> restart MUST restore A over uncommitted B!
+      const p12bDir = join(workDir, "p1-2-dir-b");
+      const p12bStore = new CaptureLibraryStore({
+        baseDir: p12bDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p12bStore.init();
+      const p12bItem = await p12bStore.createVideoItem({
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const aRec = await p12bStore.recordExportedVariant(p12bItem.id, fileASrc, {
+        moveSource: false,
+      });
+      assert.ok(aRec);
+      const aIndexObj = JSON.parse(await readFile(join(p12bDir, "index.json"), "utf8")) as {
+        exportedVariantTimestamps?: Record<string, number>;
+      };
+      const aCommitTs = aIndexObj.exportedVariantTimestamps?.[p12bItem.id] ?? 0;
+      const p12bItemDir = dirname(aRec.exportedPath);
+      const uncommittedABak = join(p12bItemDir, `.exported.mp4.${aCommitTs + 5}.tx-b-failed.bak`);
+      await writeFile(uncommittedABak, Buffer.from("A_ORIGINAL_COMMITTED"));
+      await writeFile(aRec.exportedPath, Buffer.from("B_UNCOMMITTED_GARBAGE"));
+      const p12bRestarted = new CaptureLibraryStore({
+        baseDir: p12bDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p12bRestarted.init();
+      assert.equal(
+        await readFile(aRec.exportedPath, "utf8"),
+        "A_ORIGINAL_COMMITTED",
+        "Direction B: Uncommitted tx .bak MUST restore A over uncommitted B instead of deleting A's sole backup",
+      );
+      assert.equal(existsSync(uncommittedABak), false);
+
+      // 3) Round-11 P1-3: Unrecovered .exported-invalidated.<txTs>.<txId>.bak MUST fail closed on
+      // restart while blocked AND restore .exported-invalidated once unlocked (never exposing A).
+      const p13Dir = join(workDir, "p1-3");
+      const p13Store = new CaptureLibraryStore({
+        baseDir: p13Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p13Store.init();
+      const p13Item = await p13Store.createVideoItem({
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const p13Exp = await p13Store.recordExportedVariant(p13Item.id, fileASrc, {
+        savedPath: join(workDir, "p13-ext-a.mp4"),
+        moveSource: false,
+      });
+      assert.ok(p13Exp);
+      const p13ItemDir = dirname(p13Exp.exportedPath);
+      const p13Idx = JSON.parse(await readFile(join(p13Dir, "index.json"), "utf8")) as {
+        exportedVariantTimestamps?: Record<string, number>;
+      };
+      const p13CommittedTs = p13Idx.exportedVariantTimestamps?.[p13Item.id] ?? 1;
+      const p13MarkerPath = join(p13ItemDir, ".exported-invalidated");
+      const p13MarkerBak = join(
+        p13ItemDir,
+        `.exported-invalidated.${p13CommittedTs + 10}.tx-enospc.bak`,
+      );
+      // Simulate rollback where marker backup could not be restored and A_UNREDACTED sits at exported.mp4
+      await writeFile(p13MarkerBak, `invalidated:${p13CommittedTs + 5}`, "utf8");
+      // Block restore target with a non-empty directory so rename & copyFile both fail on restart
+      await mkdir(join(p13MarkerPath, "lock-child"), { recursive: true });
+      try {
+        const p13Restarted = new CaptureLibraryStore({
+          baseDir: p13Dir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await p13Restarted.init();
+        assert.equal(
+          await p13Restarted.resolveMediaFilePath(p13Item.id, "exported"),
+          null,
+          "While marker backup cannot be restored, exported.mp4 MUST fail closed (null)",
+        );
+        assert.equal(
+          await p13Restarted.getTrustedSavedPath(p13Item.id),
+          null,
+          "While marker backup cannot be restored, getTrustedSavedPath MUST fail closed (null)",
+        );
+        // Remove blocker directory -> next read retries recovery, restores .exported-invalidated, stays null!
+        await rm(p13MarkerPath, { recursive: true, force: true });
+        assert.equal(
+          await p13Restarted.resolveMediaFilePath(p13Item.id, "exported"),
+          null,
+          "After marker backup recovers, restored invalidation marker MUST continue blocking A_UNREDACTED",
+        );
+        assert.equal(existsSync(p13MarkerBak), false);
+        assert.equal(existsSync(p13MarkerPath), true);
+      } finally {
+        await rm(p13MarkerPath, { recursive: true, force: true }).catch(() => undefined);
+      }
+
+      // 3b) Round-11 P1-3 (end-to-end ENOSPC during recordExportedVariant + in-process read BEFORE restart):
+      // Reading getTrustedSavedPath() in the current process MUST NOT classify the uncommitted rollback
+      // marker backup as committed or delete it before restart!
+      const p13bDir = join(workDir, "p1-3-e2e");
+      const p13bStore = new CaptureLibraryStore({
+        baseDir: p13bDir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p13bStore.init();
+      const p13bItem = await p13bStore.createVideoItem({
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const p13bExp = await p13bStore.recordExportedVariant(p13bItem.id, fileASrc, {
+        savedPath: join(workDir, "p13b-ext-a.mp4"),
+        moveSource: false,
+      });
+      assert.ok(p13bExp);
+      const p13bItemDir = dirname(p13bExp.exportedPath);
+      const p13bMarkerPath = join(p13bItemDir, ".exported-invalidated");
+      const p13bInternal = p13bStore as unknown as { persistIndex: () => Promise<void> };
+      const origP13bPersist = p13bInternal.persistIndex.bind(p13bStore);
+      // Step 1: invalidateExportedVariant succeeds on disk marker while index.json hits ENOSPC
+      p13bInternal.persistIndex = async () => {
+        throw new Error("ENOSPC");
+      };
+      try {
+        await p13bStore.invalidateExportedVariant(p13bItem.id);
+      } finally {
+        p13bInternal.persistIndex = origP13bPersist;
+      }
+      // Step 2: recordExportedVariant moves marker to .exported-invalidated.<commitMs>.<txId>.bak,
+      // then hits ENOSPC on persistIndex AND markerPath is blocked by a non-empty directory during rollback!
+      p13bInternal.persistIndex = async () => {
+        await mkdir(join(p13bMarkerPath, "block-rollback"), { recursive: true });
+        throw new Error("ENOSPC");
+      };
+      try {
+        await assert.rejects(
+          p13bStore.recordExportedVariant(p13bItem.id, fileBSrc, { moveSource: false }),
+          /ENOSPC/,
+        );
+      } finally {
+        p13bInternal.persistIndex = origP13bPersist;
+      }
+      // Verify in-process read fails closed AND does NOT delete the uncommitted marker backup!
+      assert.equal(await p13bStore.getTrustedSavedPath(p13bItem.id), null);
+      const baksAfterInProcessRead = (await readdir(p13bItemDir)).filter((f) =>
+        f.startsWith(".exported-invalidated."),
+      );
+      assert.equal(
+        baksAfterInProcessRead.length,
+        1,
+        "In-process getTrustedSavedPath MUST NOT delete uncommitted rollback marker backup",
+      );
+      try {
+        const p13bRestarted = new CaptureLibraryStore({
+          baseDir: p13bDir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await p13bRestarted.init();
+        assert.equal(await p13bRestarted.resolveMediaFilePath(p13bItem.id, "exported"), null);
+        assert.equal(await p13bRestarted.getTrustedSavedPath(p13bItem.id), null);
+        await rm(p13bMarkerPath, { recursive: true, force: true });
+        assert.equal(await p13bRestarted.resolveMediaFilePath(p13bItem.id, "exported"), null);
+        assert.equal(await p13bRestarted.getTrustedSavedPath(p13bItem.id), null);
+        assert.equal(existsSync(p13bMarkerPath), true);
+      } finally {
+        await rm(p13bMarkerPath, { recursive: true, force: true }).catch(() => undefined);
+      }
+
+      // 4) Round-11 P1-4: Path A with exported.gif transiently unreadable (EACCES/EBUSY) on init()
+      // MUST preserve winning exportedVariants + exportedVariantTimestamps and NEVER resurrect old MP4.
+      const p14Dir = join(workDir, "p1-4");
+      const p14Store = new CaptureLibraryStore({
+        baseDir: p14Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p14Store.init();
+      const p14Item = await p14Store.createVideoItem({
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const p14GifRec = await p14Store.recordExportedVariant(p14Item.id, gifSrc, {
+        mediaKind: "gif",
+        savedPath: null,
+        moveSource: false,
+      });
+      assert.ok(p14GifRec);
+      const p14ItemDir = dirname(p14GifRec.exportedPath);
+      const p14Idx = JSON.parse(await readFile(join(p14Dir, "index.json"), "utf8")) as {
+        exportedVariantTimestamps?: Record<string, number>;
+      };
+      const p14GifTs = p14Idx.exportedVariantTimestamps?.[p14Item.id] ?? 100;
+      // Place stale unredacted exported.mp4 + older stuck preserve:exported.mp4 marker on disk
+      await writeFile(join(p14ItemDir, "exported.mp4"), Buffer.from("A_UNREDACTED"));
+      await writeFile(
+        join(p14ItemDir, ".exported-invalidated"),
+        `preserve:exported.mp4:${p14GifTs - 1}`,
+        "utf8",
+      );
+      // Make new exported.gif transiently unreadable during init() (0o000 -> EACCES on R_OK)
+      await chmod(p14GifRec.exportedPath, 0o000);
+      try {
+        const p14Restarted = new CaptureLibraryStore({
+          baseDir: p14Dir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await p14Restarted.init();
+        assert.equal(p14Restarted.getItem(p14Item.id)?.mediaKind, "gif");
+        assert.equal(
+          await p14Restarted.resolveMediaFilePath(p14Item.id, "exported"),
+          null,
+          "While winning exported.gif is unreadable, MUST fail closed (null) and never fall back to old MP4",
+        );
+        // Trigger an unrelated index persist (toggleStar) while locked to ensure winning arbitration isn't dropped
+        await p14Restarted.toggleStar(p14Item.id);
+        // Unlock exported.gif -> MUST resolve exported.gif, NEVER old exported.mp4!
+        await chmod(p14GifRec.exportedPath, 0o644);
+        assert.equal(
+          await p14Restarted.resolveMediaFilePath(p14Item.id, "exported"),
+          p14GifRec.exportedPath,
+          "Once unlocked, winning exported.gif MUST resolve instead of resurrecting old exported.mp4",
+        );
+      } finally {
+        await chmod(p14GifRec.exportedPath, 0o644).catch(() => undefined);
+      }
+
+      // 5) Round-11 P1-5: Save-As unredacted A -> Copy-export redacted B MUST clear stale external savedPath
+      const p15Dir = join(workDir, "p1-5");
+      const p15Store = new CaptureLibraryStore({
+        baseDir: p15Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p15Store.init();
+      const p15Item = await p15Store.createVideoItem({
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const extOldA = join(workDir, "p15-external-A.mp4");
+      await writeFile(extOldA, Buffer.from("A_UNREDACTED"));
+      await p15Store.recordExportedVariant(p15Item.id, fileASrc, {
+        savedPath: extOldA,
+        moveSource: false,
+      });
+      assert.equal(await p15Store.getTrustedSavedPath(p15Item.id), extOldA);
+      // Re-export via copy mode (omitting savedPath / passing null)
+      const p15CopyRec = await p15Store.recordExportedVariant(p15Item.id, fileBSrc, {
+        savedPath: undefined,
+        moveSource: false,
+      });
+      assert.ok(p15CopyRec);
+      const p15Restarted = new CaptureLibraryStore({
+        baseDir: p15Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p15Restarted.init();
+      assert.equal(
+        await p15Restarted.getTrustedSavedPath(p15Item.id),
+        null,
+        "Copy export MUST clear stale external savedPath from earlier generation",
+      );
+      assert.equal(await readFile(p15CopyRec.exportedPath, "utf8"), "B_REDACTED");
+      // Removing internal B MUST NOT fall back to old external A
+      await rm(p15CopyRec.exportedPath, { force: true });
+      assert.equal(
+        await resolveVideoMediaVariantPath({
+          variant: "exported",
+          exportedLibraryPath: await p15Restarted.resolveMediaFilePath(p15Item.id, "exported"),
+          savedPath: await p15Restarted.getTrustedSavedPath(p15Item.id),
+          primaryPath: await p15Restarted.getPrimaryMediaFilePath(p15Item.id),
+          rawVideoPath: await p15Restarted.resolveMediaFilePath(p15Item.id, "raw"),
+        }),
+        null,
+      );
+
+      // 6) Round-11 P1-6: Unreadable video.json MUST fail closed in strict getVideoDocument() & exportVideo()
+      const p16Dir = join(workDir, "p1-6");
+      const p16Store = new CaptureLibraryStore({
+        baseDir: p16Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p16Store.init();
+      const p16Item = await p16Store.createVideoItem({
+        sourceVideoPath: rawSrc,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const loadedDoc = await p16Store.getVideoDocument(p16Item.id);
+      assert.ok(loadedDoc);
+      const redactBlock: RedactEffectBlock = {
+        id: "r11-redact",
+        clipId: loadedDoc.document.clips[0]!.id,
+        kind: "redact",
+        sourceStartMs: 0,
+        sourceEndMs: 2_000,
+        enabled: true,
+        origin: "manual",
+        rect: { x: 0.1, y: 0.1, width: 0.4, height: 0.4 },
+        mode: "blur",
+        intensity: 12,
+      };
+      await p16Store.saveVideoDocument(p16Item.id, {
+        ...loadedDoc.document,
+        effects: [redactBlock],
+      });
+      const p16DocPath = join(dirname(p16Store.getVideoFilePath(p16Item.id)!), "video.json");
+      const p16Manager = new RecordingManager({
+        backend: new MockRecordingBackend(),
+        libraryStore: p16Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      // Case A: video.json unreadable (0o000) with hasVideoEdits === true
+      await chmod(p16DocPath, 0o000);
+      try {
+        assert.equal(
+          await p16Manager.getVideoDocument(p16Item.id, { strict: true }),
+          null,
+          "Strict getVideoDocument MUST return null when video.json is unreadable",
+        );
+        const exportRes = await p16Manager.exportVideo({
+          itemId: p16Item.id,
+          preset: "mp4-original",
+          mode: "copy",
+        });
+        assert.equal(
+          exportRes.ok,
+          false,
+          "exportVideo MUST refuse exporting with empty fallback effects when video.json is unreadable",
+        );
+      } finally {
+        await chmod(p16DocPath, 0o644);
+      }
+      // Case B: legacy index with hasVideoEdits === false AND video.json unreadable -> STILL null!
+      const p16IdxPath = join(p16Dir, "index.json");
+      const p16IdxJson = JSON.parse(await readFile(p16IdxPath, "utf8")) as {
+        items: Array<{ id: string; hasVideoEdits?: boolean }>;
+      };
+      for (const entry of p16IdxJson.items) {
+        if (entry.id === p16Item.id) {
+          entry.hasVideoEdits = false;
+        }
+      }
+      await writeFile(p16IdxPath, JSON.stringify(p16IdxJson, null, 2), "utf8");
+      const p16LegacyStore = new CaptureLibraryStore({
+        baseDir: p16Dir,
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p16LegacyStore.init();
+      await chmod(p16DocPath, 0o000);
+      try {
+        assert.equal(
+          await p16LegacyStore.getVideoDocument(p16Item.id, { strict: true }),
+          null,
+          "Strict getVideoDocument MUST return null on legacy index (hasVideoEdits=false) when video.json is unreadable",
+        );
+      } finally {
+        await chmod(p16DocPath, 0o644);
+      }
+      p16Manager.dispose();
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-11 lifecycle regressions: restart+stop cancel (P1-8), kill-failure failed states (P1-9), flushForQuit abort drain (P1-10), global recovery lockout + case-insensitive IDs (P1-11), and begin concurrency mutex (P2-4)", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-r11-lifecycle-"));
+    try {
+      const clock = new FakeClock();
+      const regionTarget: RecordingTarget = {
+        kind: "region",
+        displayId: 1,
+        localRect: { x: 10, y: 10, width: 320, height: 240 },
+        scaleFactor: 1,
+      };
+
+      // 1) Round-11 P1-8: Pressing Stop hotkey during pre-first-frame restart() teardown MUST cancel
+      // the pending restart, never spawn a 2nd capture, and transition to idle.
+      const p18Store = new CaptureLibraryStore({
+        baseDir: join(workDir, "p1-8-lib"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p18Store.init();
+      let p18Spawns = 0;
+      let releaseChild1Exit!: () => void;
+      const p18Backend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 500,
+        startupTimeoutMs: 5_000,
+        spawnProcess: (() => {
+          p18Spawns += 1;
+          const mock = createFakeFfmpegChild();
+          if (p18Spawns === 1) {
+            mock.child.kill = () => {
+              // Hold child exit until stop hotkey has been pressed
+              releaseChild1Exit = () => mock.emitClose(null, "SIGKILL");
+              return true;
+            };
+            queueMicrotask(() => mock.emitSpawn());
+          } else {
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+            });
+          }
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const p18Manager = new RecordingManager({
+        backend: p18Backend,
+        libraryStore: p18Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      await p18Manager.startSelection();
+      const p18Sid = p18Manager.getStateSnapshot().sessionId!;
+      const p18Begin = p18Manager.begin({
+        sessionId: p18Sid,
+        target: regionTarget,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      await waitForCondition(() => p18Spawns === 1);
+      // Advance past 600ms stop debounce
+      clock.advance(1_000);
+      const p18Restart = p18Manager.restart();
+      await waitForCondition(() => typeof releaseChild1Exit === "function");
+      const p18Stop = p18Manager.handleRecordHotkey();
+      // Now let child 1 exit
+      releaseChild1Exit();
+      const [p18BeginRes, p18RestartRes, p18StopRes] = await Promise.all([
+        p18Begin,
+        p18Restart,
+        p18Stop,
+      ]);
+      assert.equal(p18BeginRes.ok, false);
+      assert.equal(p18RestartRes.ok, false, "Pending restart MUST be cancelled by stop hotkey");
+      assert.equal(p18StopRes.ok, false);
+      assert.equal(p18Spawns, 1, "Stop during restart teardown MUST NOT spawn a 2nd capture");
+      assert.equal(p18Manager.getStateSnapshot().phase, "idle");
+      p18Manager.dispose();
+
+      // 2) Round-11 P1-9a: Pre-first-frame display topology change with unkillable child -> phase=failed + error toast
+      const p19aStore = new CaptureLibraryStore({
+        baseDir: join(workDir, "p1-9a-lib"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p19aStore.init();
+      let p19aChild!: ReturnType<typeof createFakeFfmpegChild>;
+      let p19aSpawns = 0;
+      const p19aBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 40,
+        startupTimeoutMs: 5_000,
+        spawnProcess: (() => {
+          p19aSpawns += 1;
+          const mock = createFakeFfmpegChild();
+          p19aChild = mock;
+          mock.child.kill = () => false;
+          queueMicrotask(() => mock.emitSpawn());
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const p19aHost = createMockHost();
+      const p19aManager = new RecordingManager({
+        backend: p19aBackend,
+        libraryStore: p19aStore,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: p19aHost.host,
+        now: () => clock.nowMs,
+      });
+      await p19aManager.startSelection();
+      const p19aBegin = p19aManager.begin({
+        sessionId: p19aManager.getStateSnapshot().sessionId!,
+        target: regionTarget,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      await waitForCondition(() => p19aSpawns === 1);
+      await p19aManager.handleDisplayTopologyChanged();
+      await p19aBegin;
+      assert.equal(
+        p19aManager.getStateSnapshot().phase,
+        "failed",
+        "Pre-first-frame topology change kill failure MUST transition to failed (not idle)",
+      );
+      assert.ok(p19aHost.toasts.some((t) => t.tone === "error"));
+      p19aChild.emitClose(null, "SIGKILL");
+      p19aManager.dispose();
+
+      // 3) Round-11 P1-9b: resume() startup timeout + kill fail -> phase=failed + error toast + lockout
+      const p19bStore = new CaptureLibraryStore({
+        baseDir: join(workDir, "p1-9b-lib"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p19bStore.init();
+      let p19bSpawns = 0;
+      let p19bChild2!: ReturnType<typeof createFakeFfmpegChild>;
+      const p19bBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 40,
+        startupTimeoutMs: 50,
+        spawnProcess: (() => {
+          p19bSpawns += 1;
+          const mock = createFakeFfmpegChild();
+          if (p19bSpawns === 1) {
+            queueMicrotask(() => {
+              mock.emitSpawn();
+              mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+            });
+            mock.child.stdin?.on("data", (chunk: Buffer) => {
+              if (chunk.toString("utf8").includes("q")) {
+                queueMicrotask(() => mock.emitClose(0));
+              }
+            });
+          } else {
+            p19bChild2 = mock;
+            mock.child.kill = () => false;
+            queueMicrotask(() => mock.emitSpawn());
+          }
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const p19bHost = createMockHost();
+      const p19bManager = new RecordingManager({
+        backend: p19bBackend,
+        libraryStore: p19bStore,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: p19bHost.host,
+        now: () => clock.nowMs,
+      });
+      await p19bManager.startSelection();
+      const p19bBegin = await p19bManager.begin({
+        sessionId: p19bManager.getStateSnapshot().sessionId!,
+        target: regionTarget,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      assert.equal(p19bBegin.ok, true);
+      assert.equal((await p19bManager.pause("user")).ok, true);
+      const p19bResume = await p19bManager.resume();
+      assert.equal(p19bResume.ok, false);
+      assert.equal(
+        p19bManager.getStateSnapshot().phase,
+        "failed",
+        "resume() startup timeout + kill fail MUST enter failed (not remain paused)",
+      );
+      assert.ok(p19bHost.toasts.some((t) => t.tone === "error"));
+      p19bChild2.emitClose(null, "SIGKILL");
+      p19bManager.dispose();
+
+      // 4) Round-11 P1-9c: retakeLastTarget() startup timeout + kill fail -> stays failed (not reset to idle)
+      const p19cStore = new CaptureLibraryStore({
+        baseDir: join(workDir, "p1-9c-lib"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p19cStore.init();
+      const rawStub = join(workDir, "retake-raw.mp4");
+      await writeFile(rawStub, Buffer.from("RAW"));
+      const retakeItem = await p19cStore.createVideoItem({
+        sourceVideoPath: rawStub,
+        moveSource: false,
+        width: 320,
+        height: 240,
+        durationMs: 1_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+        recordingTarget: regionTarget,
+      });
+      let p19cChild!: ReturnType<typeof createFakeFfmpegChild>;
+      const p19cBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 40,
+        startupTimeoutMs: 50,
+        spawnProcess: (() => {
+          const mock = createFakeFfmpegChild();
+          p19cChild = mock;
+          mock.child.kill = () => false;
+          queueMicrotask(() => mock.emitSpawn());
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const p19cPrefs = new MemoryRecordingPreferencesStore();
+      await p19cPrefs.update({ countdownSeconds: 0 });
+      const p19cManager = new RecordingManager({
+        backend: p19cBackend,
+        libraryStore: p19cStore,
+        preferencesStore: p19cPrefs,
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      const retakeRes = await p19cManager.retakeLastTarget(retakeItem.id);
+      assert.equal(retakeRes.ok, false);
+      assert.equal(
+        p19cManager.getStateSnapshot().phase,
+        "failed",
+        "retakeLastTarget() startup timeout + kill fail MUST remain failed (not RESET to idle)",
+      );
+      p19cChild.emitClose(null, "SIGKILL");
+      p19cManager.dispose();
+
+      // 5) Round-11 P1-10: flushForQuit() during in-flight async discard() MUST wait for child exit
+      const p110Store = new CaptureLibraryStore({
+        baseDir: join(workDir, "p1-10-lib"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p110Store.init();
+      let p110Child!: ReturnType<typeof createFakeFfmpegChild>;
+      let sawQCommand = false;
+      const p110Backend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 500,
+        startupTimeoutMs: 5_000,
+        spawnProcess: (() => {
+          const mock = createFakeFfmpegChild();
+          p110Child = mock;
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+          });
+          mock.child.stdin?.on("data", (chunk: Buffer) => {
+            if (chunk.toString("utf8").includes("q")) {
+              sawQCommand = true;
+              setTimeout(() => mock.emitClose(0), 60);
+            }
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const p110Manager = new RecordingManager({
+        backend: p110Backend,
+        libraryStore: p110Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      await p110Manager.startSelection();
+      assert.equal(
+        (
+          await p110Manager.begin({
+            sessionId: p110Manager.getStateSnapshot().sessionId!,
+            target: regionTarget,
+            format: "mp4",
+            fps: 30,
+            countdownSeconds: 0,
+            audio: {
+              captureSystemAudio: false,
+              captureMicrophone: false,
+              microphoneDeviceId: null,
+            },
+          })
+        ).ok,
+        true,
+      );
+      const discardPromise = p110Manager.discard(true);
+      await waitForCondition(() => sawQCommand);
+      assert.equal(
+        p110Manager.isBusy(),
+        true,
+        "isBusy() MUST remain true while discard() async abort is in progress",
+      );
+      await p110Manager.flushForQuit(3_000);
+      await discardPromise;
+      assert.equal(
+        p110Child.child.exitCode,
+        0,
+        "flushForQuit() MUST NOT return while discard() child process is still alive",
+      );
+
+      // 5b) Round-11 P1-10 (hung 'q' escalation): if discard() child ignores 'q' while
+      // gracefulStopTimeoutMs (5000ms) > flushForQuit timeoutMs (400ms), flushForQuit MUST
+      // escalate to SIGKILL and wait for child termination before returning.
+      const p110bStore = new CaptureLibraryStore({
+        baseDir: join(workDir, "p1-10b-lib"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p110bStore.init();
+      let p110bChild!: ReturnType<typeof createFakeFfmpegChild>;
+      let p110bSawQ = false;
+      let p110bSawKill = false;
+      const p110bBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 5_000,
+        startupTimeoutMs: 5_000,
+        spawnProcess: (() => {
+          const mock = createFakeFfmpegChild();
+          p110bChild = mock;
+          mock.child.kill = (sig?: NodeJS.Signals | number) => {
+            p110bSawKill = true;
+            const resolvedSig: NodeJS.Signals = typeof sig === "string" ? sig : "SIGKILL";
+            queueMicrotask(() => mock.emitClose(null, resolvedSig));
+            return true;
+          };
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+          });
+          mock.child.stdin?.on("data", (chunk: Buffer) => {
+            if (chunk.toString("utf8").includes("q")) {
+              p110bSawQ = true;
+              // Deliberately ignore 'q' to simulate hung FFmpeg during app quit!
+            }
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const p110bManager = new RecordingManager({
+        backend: p110bBackend,
+        libraryStore: p110bStore,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      await p110bManager.startSelection();
+      assert.equal(
+        (
+          await p110bManager.begin({
+            sessionId: p110bManager.getStateSnapshot().sessionId!,
+            target: regionTarget,
+            format: "mp4",
+            fps: 30,
+            countdownSeconds: 0,
+            audio: {
+              captureSystemAudio: false,
+              captureMicrophone: false,
+              microphoneDeviceId: null,
+            },
+          })
+        ).ok,
+        true,
+      );
+      const p110bDiscard = p110bManager.discard(true);
+      await waitForCondition(() => p110bSawQ);
+      await p110bManager.flushForQuit(400);
+      await p110bDiscard;
+      assert.equal(p110bSawKill, true, "flushForQuit MUST escalate hung discard() to SIGKILL");
+      assert.equal(
+        p110bChild.child.signalCode,
+        "SIGKILL",
+        "Hung discard() child MUST be terminated via SIGKILL before flushForQuit returns",
+      );
+
+      // 6) Round-11 P1-11: Global recovery lockout when lingering process alive + case-insensitive active IDs
+      const p111Store = new CaptureLibraryStore({
+        baseDir: join(workDir, "p1-11-lib"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p111Store.init();
+      // Create an unrelated recoverable staging directory
+      const otherStaging = await p111Store.createStagingSession("Other-Recoverable-1");
+      await writeFile(otherStaging.rawVideoPath, Buffer.alloc(128, 0x55));
+      let p111Child!: ReturnType<typeof createFakeFfmpegChild>;
+      let p111Spawns = 0;
+      const p111Backend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 40,
+        startupTimeoutMs: 5_000,
+        spawnProcess: (() => {
+          p111Spawns += 1;
+          const mock = createFakeFfmpegChild();
+          p111Child = mock;
+          mock.child.kill = () => false;
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.emitProgress("frame=2\nout_time_us=66000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      const p111Manager = new RecordingManager({
+        backend: p111Backend,
+        libraryStore: p111Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      // Active session case-variant protection even before any kill failure
+      await p111Manager.startSelection();
+      assert.equal(
+        (
+          await p111Manager.begin({
+            sessionId: p111Manager.getStateSnapshot().sessionId!,
+            target: regionTarget,
+            format: "mp4",
+            fps: 30,
+            countdownSeconds: 0,
+            audio: {
+              captureSystemAudio: false,
+              captureMicrophone: false,
+              microphoneDeviceId: null,
+            },
+          })
+        ).ok,
+        true,
+      );
+      await waitForCondition(() => p111Spawns === 1);
+      const activeStagingDirs = (await readdir(join(workDir, "p1-11-lib", ".staging"))).filter(
+        (d) => d !== "Other-Recoverable-1",
+      );
+      const activeId = activeStagingDirs[0]!;
+      const flippedCaseId =
+        activeId === activeId.toUpperCase() ? activeId.toLowerCase() : activeId.toUpperCase();
+      assert.equal(
+        (await p111Manager.discardRecoverableRecording(flippedCaseId)).ok,
+        false,
+        "Case-variant active staging ID MUST be blocked from discardRecoverableRecording",
+      );
+      assert.equal(
+        (await p111Manager.recoverRecording(flippedCaseId)).ok,
+        false,
+        "Case-variant active staging ID MUST be blocked from recoverRecording",
+      );
+      // Now trigger kill failure -> lingering process MUST globally lock ALL recovery endpoints (even Other-Recoverable-1)
+      const p111Discard = await p111Manager.discard(true);
+      assert.equal(p111Discard.ok, false);
+      assert.deepEqual(
+        await p111Manager.listRecoverableRecordings(),
+        [],
+        "Global lockout: listRecoverableRecordings MUST return [] while lingering process is alive",
+      );
+      assert.equal(
+        (await p111Manager.recoverRecording("Other-Recoverable-1")).ok,
+        false,
+        "Global lockout: recoverRecording MUST block other staging dirs while lingering process is alive",
+      );
+      assert.equal(
+        (await p111Manager.discardRecoverableRecording("Other-Recoverable-1")).ok,
+        false,
+        "Global lockout: discardRecoverableRecording MUST block other staging dirs while lingering process is alive",
+      );
+      p111Child.emitClose(null, "SIGKILL");
+      assert.ok(
+        (await p111Manager.listRecoverableRecordings()).some((r) => r.id === "Other-Recoverable-1"),
+        "Recovery endpoints unlock once lingering process exits",
+      );
+      p111Manager.dispose();
+
+      // 7) Round-11 P2-4: Concurrent begin() calls with different rects MUST serialize via beginInFlight
+      // set synchronously BEFORE awaiting ensureNoLingeringProcesses()
+      const p24Store = new CaptureLibraryStore({
+        baseDir: join(workDir, "p2-4-lib"),
+        now: () => clock.nowMs,
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await p24Store.init();
+      const capturedTargets: RecordingTarget[] = [];
+      let holdReap = false;
+      let releaseReap!: () => void;
+      const p24Backend: RecordingBackend = Object.assign(new MockRecordingBackend(), {
+        reapLingeringProcesses: async () => {
+          if (!holdReap) {
+            return true;
+          }
+          return new Promise<boolean>((resolve) => {
+            releaseReap = () => resolve(true);
+          });
+        },
+      });
+      const origStart = p24Backend.startRecording.bind(p24Backend);
+      p24Backend.startRecording = async (config, options) => {
+        capturedTargets.push(config.target);
+        return origStart(config, options);
+      };
+      const p24Manager = new RecordingManager({
+        backend: p24Backend,
+        libraryStore: p24Store,
+        preferencesStore: new MemoryRecordingPreferencesStore(),
+        host: createMockHost().host,
+        now: () => clock.nowMs,
+      });
+      await p24Manager.startSelection();
+      holdReap = true;
+      const p24Sid = p24Manager.getStateSnapshot().sessionId!;
+      const rect1Target: RecordingTarget = {
+        kind: "region",
+        displayId: 1,
+        localRect: { x: 10, y: 10, width: 200, height: 150 },
+        scaleFactor: 2,
+      };
+      const rect2Target: RecordingTarget = {
+        kind: "region",
+        displayId: 1,
+        localRect: { x: 300, y: 200, width: 400, height: 300 },
+        scaleFactor: 2,
+      };
+      const begin1 = p24Manager.begin({
+        sessionId: p24Sid,
+        target: rect1Target,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      const begin2 = p24Manager.begin({
+        sessionId: p24Sid,
+        target: rect2Target,
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: { captureSystemAudio: false, captureMicrophone: false, microphoneDeviceId: null },
+      });
+      const res2 = await begin2;
+      assert.equal(res2.ok, false, "Second concurrent begin() MUST be rejected synchronously");
+      await waitForCondition(() => typeof releaseReap === "function");
+      releaseReap();
+      const res1 = await begin1;
+      assert.equal(res1.ok, true, "First begin() MUST succeed with rect 1");
+      assert.equal(capturedTargets.length, 1);
+      assert.deepEqual(
+        capturedTargets[0],
+        rect1Target,
+        "Captured target MUST be rect 1 (never overwritten by concurrent begin #2)",
+      );
+      p24Manager.dispose();
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
