@@ -1,10 +1,13 @@
 import {
+  CLIP_FADE_IN_DURATION_MS,
   computeVideoTimelineLayout,
   type VideoClip,
   type VideoEffectBlock,
   type VideoProjectDocument,
   type VideoTimelineClipSegment,
 } from "@snap/core";
+
+export { CLIP_FADE_IN_DURATION_MS };
 
 export type TimelinePlayheadVisibility = "visible" | "left" | "right";
 

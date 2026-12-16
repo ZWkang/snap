@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  CLIP_FADE_IN_DURATION_MS,
   DEFAULT_RECORDING_EFFECTS,
   FRAME_PRESETS,
   addVideoEffect,
@@ -19,6 +20,7 @@ import {
   parseVideoTelemetryJsonl,
   serializeVideoTelemetryJsonl,
   setVideoClipSpeed,
+  setVideoClipTransitionIn,
   setVideoGlobalEffects,
   sourceNormToStage,
   sourceTimeToTimelineMs,
@@ -291,5 +293,42 @@ describe("@snap/core video effects v2, telemetry & render evaluation", () => {
     // Timeline layout tracks exact speed scaling
     const fastDoc = setVideoClipSpeed(doc, "clip-1", 2);
     expect(computeVideoTimelineLayout(fastDoc)[0]?.timelineDurationMs).toBe(8_000);
+  });
+
+  test("clip transitionIn fade only dims video alpha over opening 200ms (0.2s) and reaches 1.0 at 0.2s", () => {
+    let baseDoc = createVideoProjectDocument({
+      width: 1920,
+      height: 1080,
+      durationMs: 20_000,
+      fps: 30,
+      codec: "h264",
+      hasSystemAudio: true,
+      hasMicAudio: false,
+    });
+    const clipId = baseDoc.clips[0]!.id;
+    // Trim clip to 1.7s–18.7s (17.0s output), matching user test scenario
+    baseDoc = trimVideoClip(baseDoc, clipId, { startMs: 1_700, endMs: 18_700 });
+    const fadeDoc = setVideoClipTransitionIn(baseDoc, clipId, "fade");
+
+    expect(CLIP_FADE_IN_DURATION_MS).toBe(200);
+    // Inside [0, 200ms): strictly ramps 0 -> 1 in output time
+    expect(evaluateVideoFrame(fadeDoc, undefined, 0).clipFadeAlpha).toBe(0);
+    expect(evaluateVideoFrame(baseDoc, undefined, 0).clipFadeAlpha).toBe(1);
+    expect(evaluateVideoFrame(fadeDoc, undefined, 100).clipFadeAlpha).toBeCloseTo(0.5, 5);
+    expect(evaluateVideoFrame(fadeDoc, undefined, 150).clipFadeAlpha).toBeCloseTo(0.75, 5);
+
+    // At exactly 0.2s (200ms) and beyond (e.g. 1.5s): already 1.0, identical to transitionIn="none"
+    expect(evaluateVideoFrame(fadeDoc, undefined, 200).clipFadeAlpha).toBe(1);
+    expect(evaluateVideoFrame(baseDoc, undefined, 200).clipFadeAlpha).toBe(1);
+    expect(evaluateVideoFrame(fadeDoc, undefined, 1_500).clipFadeAlpha).toBe(1);
+
+    // On a split 2x-speed second clip, fade still spans 200ms in output time at clip start
+    let splitDoc = splitVideoClip(baseDoc, clipId, 6_700); // clip1: 1.7–6.7s (5s), clip2: 6.7–18.7s (12s)
+    const clip2Id = splitDoc.clips[1]!.id;
+    splitDoc = setVideoClipSpeed(splitDoc, clip2Id, 2);
+    splitDoc = setVideoClipTransitionIn(splitDoc, clip2Id, "fade");
+    expect(evaluateVideoFrame(splitDoc, undefined, 5_000).clipFadeAlpha).toBe(0);
+    expect(evaluateVideoFrame(splitDoc, undefined, 5_100).clipFadeAlpha).toBeCloseTo(0.5, 5);
+    expect(evaluateVideoFrame(splitDoc, undefined, 5_200).clipFadeAlpha).toBe(1);
   });
 });

@@ -83,6 +83,7 @@ import type { CaptureItemSummary } from "../../../shared/ipc";
 import { formatByteSizeCompact, formatDurationPrecise } from "../lib/format-media";
 import type { VideoTimelineSelection } from "./VideoTimelineV2";
 import {
+  CLIP_FADE_IN_DURATION_MS,
   computeNudgedEffectSourceEndMs,
   resolveClipTimeBasis,
   resolveEffectTimeBasis,
@@ -1652,6 +1653,9 @@ function ClipBlockInspector({
   const effectiveDur = timeBasis?.timelineDurationMs ?? Math.round(srcDur / clip.speed);
   const tlStart = timeBasis?.timelineStartMs ?? 0;
   const tlEnd = timeBasis?.timelineEndMs ?? effectiveDur;
+  const fadeDurationMs = Math.min(CLIP_FADE_IN_DURATION_MS, effectiveDur);
+  const fadeDurationSecLabel = `${(CLIP_FADE_IN_DURATION_MS / 1000).toFixed(1)}s`;
+  const fadeRangeLabel = `${formatDurationPrecise(tlStart)} – ${formatDurationPrecise(tlStart + fadeDurationMs)}`;
 
   return (
     <div className="flex flex-col gap-3">
@@ -1706,11 +1710,17 @@ function ClipBlockInspector({
         type="button"
         role="switch"
         aria-checked={clip.transitionIn === "fade"}
+        title={`仅作用于画面不透明度（成片 ${fadeRangeLabel}，时长 ${fadeDurationSecLabel}），不影响音频`}
         onClick={() => onUpdate({ transitionIn: clip.transitionIn === "fade" ? "none" : "fade" })}
-        className="flex items-center justify-between rounded-md border border-border/75 bg-card/70 px-2.5 py-1.5 text-[11px] transition-colors hover:bg-muted"
+        className="flex items-center justify-between gap-2 rounded-md border border-border/75 bg-card/70 px-2.5 py-1.5 text-left transition-colors hover:bg-muted"
       >
-        <span className="text-foreground">片段开头轻柔淡入</span>
-        <span className="font-mono text-[10px] text-muted-foreground">
+        <span className="flex min-w-0 flex-col gap-0.5">
+          <span className="text-[11px] leading-tight text-foreground">片段开头画面淡入</span>
+          <span className="text-[10px] leading-tight text-muted-foreground">
+            仅画面 · 前 {fadeDurationSecLabel}（不含音频）
+          </span>
+        </span>
+        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
           {clip.transitionIn === "fade" ? "开启" : "关闭"}
         </span>
       </button>

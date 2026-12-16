@@ -1,4 +1,5 @@
 import {
+  CLIP_FADE_IN_DURATION_MS,
   computeEffectiveDurationMs,
   computeVideoTimelineLayout,
   getInkSpec,
@@ -1063,6 +1064,17 @@ export function VideoTimelineV2({
                           />
                         ))}
                       </div>
+                    ) : null}
+
+                    {/* Subtle opening visual fade-in ramp ONLY when enabled (matches CLIP_FADE_IN_DURATION_MS) */}
+                    {seg.clip.transitionIn === "fade" ? (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-y-0 left-0 bg-gradient-to-r from-black/70 via-black/30 to-transparent"
+                        style={{
+                          width: `${Math.min(width, Math.max(6, msToPx(CLIP_FADE_IN_DURATION_MS)))}px`,
+                        }}
+                      />
                     ) : null}
 
                     {/* Non-default speed / mute indicator ONLY when non-default (AP-05) */}
