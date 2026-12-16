@@ -3989,7 +3989,7 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         maxWidth: 1920,
         maxHeight: 1080,
       });
-      await writeFile(join(drainTimeoutPartsDir, "part-0001.mp4"), Buffer.from("truncated-seg"));
+      await writeFile(join(drainTimeoutPartsDir, "part-000.mp4"), Buffer.from("truncated-seg"));
       const drainTimeoutEvents: RecordHelperEvent[] = [];
       drainTimeoutHandle.onEvent((ev) => drainTimeoutEvents.push(ev));
       await drainTimeoutHandle.sendCommand({ type: "stop" }).catch(() => undefined);
@@ -3999,15 +3999,25 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         false,
         "Drain timeout before stdout end MUST NOT emit clean stopped",
       );
+      assert.equal(
+        drainTimeoutEvents.some((e) => e.type === "error" && e.code === "segment_incomplete"),
+        true,
+        "Drain timeout MUST emit segment_incomplete error",
+      );
       assert.equal(drainTimeoutExit.code, 1, "Drain timeout MUST exit non-zero");
       assert.equal(
-        existsSync(drainTimeoutPartsDir),
+        existsSync(join(drainTimeoutPartsDir, "part-000.mp4")),
         true,
-        "Drain timeout MUST preserve win-parts/ for recovery",
+        "Drain timeout MUST preserve part-000.mp4 for recovery",
+      );
+      assert.equal(
+        existsSync(join(drainTimeoutPartsDir, "parts-abnormal.json")),
+        true,
+        "Drain timeout MUST write parts-abnormal.json metadata",
       );
 
-      // 24) Round-12 P2-3: Unwritable stdin triggering SIGINT fallback MUST fail closed
-      // (preserve win-parts/ and never emit `stopped` with exit code 0)
+      // 24) Round-12 P2-3 (verified P2-6): Unwritable stdin triggering SIGINT fallback MUST fail
+      // closed even when ffprobe/mux would otherwise succeed on the actual first segment part-000.mp4.
       const sigintDir = join(workDir, "r12-p2-3-stdin-sigint");
       await mkdir(sigintDir, { recursive: true });
       const sigintPartsDir = join(sigintDir, WINDOWS_RECORDING_PARTS_DIR);
@@ -4038,6 +4048,32 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
           });
           return mock.child;
         }) as unknown as typeof spawn,
+        execCommand: async (binary, args) => {
+          if (binary.includes("ffprobe")) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                format: { duration: "2.000", size: "65536" },
+                streams: [
+                  {
+                    codec_type: "video",
+                    codec_name: "h264",
+                    width: 320,
+                    height: 240,
+                    avg_frame_rate: "30/1",
+                    nb_frames: "60",
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          const outArg = args.at(-1);
+          if (outArg && !outArg.startsWith("-")) {
+            await writeFile(outArg, Buffer.from("muxed-video"));
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
       });
       const sigintHandle = await sigintBackend.startRecording({
         sessionId: "r12-p2-3-sigint",
@@ -4058,7 +4094,7 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         maxWidth: 1920,
         maxHeight: 1080,
       });
-      await writeFile(join(sigintPartsDir, "part-0001.mp4"), Buffer.from("seg-bytes"));
+      await writeFile(join(sigintPartsDir, "part-000.mp4"), Buffer.from("seg-bytes"));
       // Close stdin so stopActiveSegment falls back to SIGINT
       sigintChildRef!.child.stdin?.end();
       const sigintEvents: RecordHelperEvent[] = [];
@@ -4072,13 +4108,18 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       );
       assert.equal(sigintExit.code, 1);
       assert.equal(
-        existsSync(sigintPartsDir),
+        existsSync(join(sigintPartsDir, "part-000.mp4")),
         true,
-        "SIGINT fallback MUST preserve win-parts/ instead of deleting raw segments",
+        "SIGINT fallback MUST preserve part-000.mp4 instead of deleting raw segments",
+      );
+      assert.equal(
+        existsSync(join(sigintPartsDir, "parts-abnormal.json")),
+        true,
+        "SIGINT fallback MUST write parts-abnormal.json metadata",
       );
 
-      // 25) Round-12 P2-4: Late `close` after startup timeout + kill failure MUST NOT delete
-      // a non-empty playable segment written before the child exited.
+      // 25) Round-12 P2-4 (verified P2-6): Late `close` after startup timeout + kill failure MUST
+      // NOT delete actual first segment part-000.mp4 written before the child exited.
       const r12LateCloseDir = join(workDir, "r12-p2-4-late-close");
       await mkdir(r12LateCloseDir, { recursive: true });
       const r12LateClosePartsDir = join(r12LateCloseDir, WINDOWS_RECORDING_PARTS_DIR);
@@ -4125,14 +4166,84 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         }),
         /启动超时/,
       );
-      const latePartPath = join(r12LateClosePartsDir, "part-0001.mp4");
+      const latePartPath = join(r12LateClosePartsDir, "part-000.mp4");
       await writeFile(latePartPath, Buffer.from("playable-2s-segment-bytes"));
       r12LateCloseMock!.emitClose(0);
       await new Promise((r) => setTimeout(r, 25));
       assert.equal(
         existsSync(latePartPath),
         true,
-        "Late close after startup timeout + kill failure MUST preserve non-empty segment",
+        "Late close after startup timeout + kill failure MUST preserve non-empty part-000.mp4",
+      );
+
+      // 26) Round-13 P1-10: Startup timeout where child IS cleanly killed after writing non-empty
+      // part-000.mp4 MUST synchronously write parts-abnormal.json and tag error with preserveStaging=true.
+      const r13TimeoutDir = join(workDir, "r13-p1-10-timeout-preserve");
+      await mkdir(r13TimeoutDir, { recursive: true });
+      const r13TimeoutPartsDir = join(r13TimeoutDir, WINDOWS_RECORDING_PARTS_DIR);
+      const r13TimeoutPartPath = join(r13TimeoutPartsDir, "part-000.mp4");
+      const r13TimeoutBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        startupTimeoutMs: 40,
+        gracefulStopTimeoutMs: 60,
+        searchOptions: { isExecutable: () => true },
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          const rawChild = mock.child as ChildProcess & {
+            kill: (signal?: NodeJS.Signals | number) => boolean;
+          };
+          rawChild.kill = () => {
+            queueMicrotask(() => mock.emitClose(1));
+            return true;
+          };
+          queueMicrotask(async () => {
+            mock.emitSpawn();
+            await writeFile(r13TimeoutPartPath, Buffer.alloc(5000, 0x42));
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+      let r13TimeoutErr: unknown = null;
+      try {
+        await r13TimeoutBackend.startRecording({
+          sessionId: "r13-p1-10-timeout-preserve",
+          outputPath: join(r13TimeoutDir, "raw.mp4"),
+          posterPath: join(r13TimeoutDir, "poster.jpg"),
+          telemetryPath: join(r13TimeoutDir, "telemetry.jsonl"),
+          target: {
+            kind: "region",
+            displayId: 1,
+            localRect: { x: 0, y: 0, width: 320, height: 240 },
+            scaleFactor: 1,
+          },
+          excludeWindowIds: [],
+          fps: 30,
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+          maxWidth: 1920,
+          maxHeight: 1080,
+        });
+      } catch (err) {
+        r13TimeoutErr = err;
+      }
+      assert.ok(r13TimeoutErr instanceof Error, "Startup timeout MUST reject");
+      assert.equal(
+        (r13TimeoutErr as { preserveStaging?: unknown }).preserveStaging,
+        true,
+        "Startup timeout with non-empty part-000.mp4 MUST signal preserveStaging=true",
+      );
+      assert.equal(
+        existsSync(r13TimeoutPartPath),
+        true,
+        "Non-empty part-000.mp4 MUST remain on disk immediately after startup timeout rejection",
+      );
+      assert.equal(
+        existsSync(join(r13TimeoutPartsDir, "parts-abnormal.json")),
+        true,
+        "parts-abnormal.json MUST be persisted synchronously before rejection",
       );
     } finally {
       await rm(workDir, { recursive: true, force: true });

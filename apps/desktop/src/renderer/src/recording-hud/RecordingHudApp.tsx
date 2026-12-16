@@ -82,13 +82,19 @@ export function RecordingHudApp() {
   const toastSeqRef = useRef(0);
   const discardExpiresAtRef = useRef<number | null>(null);
 
-  const dismissToast = useCallback((id: string) => {
-    setToastQueue((prev) => dismissHudToast(prev, id, Date.now()));
-    if (id === "discard-confirm") {
-      setLocalDiscardConfirmUntilMs(null);
-      setDismissedDiscardUntilMs(discardExpiresAtRef.current ?? Date.now());
-    }
-  }, []);
+  const dismissToast = useCallback(
+    (id: string, options?: { readonly cancelDiscardConfirm?: boolean }) => {
+      setToastQueue((prev) => dismissHudToast(prev, id, Date.now()));
+      if (id === "discard-confirm") {
+        setLocalDiscardConfirmUntilMs(null);
+        setDismissedDiscardUntilMs(discardExpiresAtRef.current ?? Date.now());
+        if (options?.cancelDiscardConfirm !== false) {
+          void window.desktop?.recording.clearDiscardConfirm();
+        }
+      }
+    },
+    [],
+  );
 
   const pushToast = useCallback((payload: RecordingToastPayload) => {
     // Fixed 84px HUD toast expansion displays 1 notification at a time without clipping (AP-09),
@@ -285,7 +291,7 @@ export function RecordingHudApp() {
             ...(snapshot?.sessionId ? { sessionId: snapshot.sessionId } : {}),
             expiresAtMs: discardExpiresAt,
           }
-        : undefined,
+        : { armOnly: true },
     );
     if (result.needsConfirm) {
       const expiresAt = result.confirmExpiresAtMs ?? Date.now() + 3000;
@@ -301,7 +307,9 @@ export function RecordingHudApp() {
   const handleToastAction = useCallback(
     (toastItem: HudToastEntry, action: RecordingToastAction) => {
       const desktop = window.desktop;
-      dismissToast(toastItem.id);
+      dismissToast(toastItem.id, {
+        cancelDiscardConfirm: action.id !== "confirm-discard",
+      });
       if (!desktop) return;
       switch (action.id) {
         case "resume":

@@ -148,6 +148,7 @@ export class RecordingHudWindow {
   private discardBannerTimer: ReturnType<typeof setTimeout> | null = null;
   private hasActiveToast = false;
   private hasPersistentBanner = false;
+  private pendingRendererToastReset = false;
   private pendingState: RecordingStateSnapshot | null = null;
   private pendingToasts: readonly HudToastEntry[] = [];
 
@@ -404,9 +405,12 @@ export class RecordingHudWindow {
       return;
     }
     const toastDurationMs = clampToastDurationMs(toast.durationMs);
+    const shouldResetQueue = Boolean(toast.resetQueue) || this.pendingRendererToastReset;
+    this.pendingRendererToastReset = false;
     const normalizedToast: RecordingToastPayload = {
       ...toast,
       durationMs: toastDurationMs,
+      ...(shouldResetQueue ? { resetQueue: true } : {}),
     };
     let remainingMs = 0;
 
@@ -417,7 +421,7 @@ export class RecordingHudWindow {
         this.activeToastHeadStartedAtMs,
         now,
       );
-      const prevHead = advanced.queue[0] ?? null;
+      const prevHead = shouldResetQueue ? null : (advanced.queue[0] ?? null);
       const nextQueue = enqueueHudToast(
         advanced.queue,
         normalizedToast,
@@ -486,7 +490,18 @@ export class RecordingHudWindow {
       queued = dismissHudToast(queued, "discard-confirm", now);
     }
     this.pendingToasts = [];
-    let replayedQueue: readonly HudToastEntry[] = [];
+    // Advance and preserve existing active toasts so repeated getState() / flushPendingToast()
+    // calls never wipe or shorten the currently displayed FIFO queue.
+    const advanced = advanceHudToastQueue(this.activeToasts, this.activeToastHeadStartedAtMs, now);
+    const prevHeadSeq = advanced.queue[0]?.seq;
+    let nextQueue: readonly HudToastEntry[] = pruneExpiredHudToasts(
+      advanced.queue,
+      now,
+      this.pendingState?.sessionId,
+    );
+    if (this.pendingState?.discardConfirmExpiresAtMs === null) {
+      nextQueue = dismissHudToast(nextQueue, "discard-confirm", now);
+    }
     for (const entry of queued) {
       if (entry.expiresAtMs !== undefined && now > entry.expiresAtMs) {
         continue;
@@ -501,8 +516,8 @@ export class RecordingHudWindow {
         ...(entry.sessionId !== undefined ? { sessionId: entry.sessionId } : {}),
         ...(entry.expiresAtMs !== undefined ? { expiresAtMs: entry.expiresAtMs } : {}),
       };
-      replayedQueue = enqueueHudToast(
-        replayedQueue,
+      nextQueue = enqueueHudToast(
+        nextQueue,
         payload,
         ++this.toastSeq,
         entry.durationMs,
@@ -511,8 +526,13 @@ export class RecordingHudWindow {
       );
       this.window.webContents.send(IPC_CHANNELS.recordingToast, payload);
     }
-    this.activeToasts = replayedQueue;
-    this.activeToastHeadStartedAtMs = replayedQueue.length > 0 ? now : 0;
+    this.activeToasts = nextQueue;
+    this.activeToastHeadStartedAtMs =
+      nextQueue.length === 0
+        ? 0
+        : prevHeadSeq !== undefined && nextQueue[0]?.seq === prevHeadSeq
+          ? advanced.headStartedAtMs
+          : now;
     const remainingMs = computeHudToastQueueRemainingMs(
       this.activeToasts,
       this.activeToastHeadStartedAtMs,
@@ -570,6 +590,7 @@ export class RecordingHudWindow {
     this.userDragged = false;
     this.dragAnchor = null;
     this.clearToastExpansion();
+    this.pendingRendererToastReset = false;
     this.pendingState = null;
     this.pendingToasts = [];
     this.loaded = false;
@@ -702,6 +723,9 @@ export class RecordingHudWindow {
     this.activeToastHeadStartedAtMs = 0;
     this.hasActiveToast = false;
     this.hasPersistentBanner = false;
+    if (this.rendererSubscribed) {
+      this.pendingRendererToastReset = true;
+    }
   }
 
   private syncPersistentBanner(snapshot: RecordingStateSnapshot): void {

@@ -26,6 +26,7 @@ import {
   type PreviewChipAction,
   type PreviewChipPayload,
   type PruneRecordingsOptions,
+  type RecordingDiscardConfirmContext,
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
   type RecordingToastPayload,
@@ -140,10 +141,9 @@ const desktopApi: DesktopApi = {
     stop: () => ipcRenderer.invoke(IPC_CHANNELS.recordingStop),
     restart: () => ipcRenderer.invoke(IPC_CHANNELS.recordingRestart),
     retakeLast: (itemId?: string) => ipcRenderer.invoke(IPC_CHANNELS.recordingRetakeLast, itemId),
-    discard: (
-      force?: boolean,
-      confirmContext?: { readonly sessionId?: string; readonly expiresAtMs?: number },
-    ) => ipcRenderer.invoke(IPC_CHANNELS.recordingDiscard, force, confirmContext),
+    discard: (force?: boolean, confirmContext?: RecordingDiscardConfirmContext) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingDiscard, force, confirmContext),
+    clearDiscardConfirm: () => ipcRenderer.invoke(IPC_CHANNELS.recordingClearDiscardConfirm),
     toggleMicMute: (muted?: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingToggleMicMute, muted),
     toggleSysAudioMute: (muted?: boolean) =>

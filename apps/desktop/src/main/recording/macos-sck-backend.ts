@@ -342,10 +342,24 @@ export function parseTranscodeHelperEvent(
 }
 
 const sigtermSentChildren = new WeakSet<ChildProcess>();
+const closedChildren = new WeakSet<ChildProcess>();
 const pendingEscalationTimers = new WeakMap<ChildProcess, ReturnType<typeof setTimeout>>();
 
 function hasChildExited(child: ChildProcess): boolean {
-  return child.exitCode !== null || child.signalCode !== null;
+  return (
+    closedChildren.has(child) ||
+    (typeof child.exitCode === "number" && Number.isFinite(child.exitCode)) ||
+    typeof child.signalCode === "string"
+  );
+}
+
+function isProcessMissingError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { readonly code?: unknown }).code === "ESRCH"
+  );
 }
 
 function clearPendingEscalationTimer(child: ChildProcess): void {
@@ -370,15 +384,18 @@ function killChildWithEscalation(
     try {
       child.kill("SIGKILL");
     } catch {
-      // Process already exited before SIGKILL escalation
+      // Keep child tracked in lingeringChildren until actual exit/close event fires
     }
     return;
   }
   sigtermSentChildren.add(child);
   try {
     child.kill("SIGTERM");
-  } catch {
-    return;
+  } catch (error) {
+    if (isProcessMissingError(error) || hasChildExited(child)) {
+      return;
+    }
+    // Non-ESRCH error (e.g. EPERM): process may still be alive — still schedule SIGKILL escalation.
   }
   const delayMs = Math.max(20, options?.delayMs ?? FORCE_KILL_DELAY_MS);
   clearPendingEscalationTimer(child);
@@ -388,7 +405,7 @@ function killChildWithEscalation(
       try {
         child.kill("SIGKILL");
       } catch {
-        // Process already exited before SIGKILL escalation
+        // Keep child tracked until exit/close
       }
     }
   }, delayMs);
@@ -577,7 +594,13 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       }
     };
     const child = spawnRecordingChild();
+    let spawned = typeof child.pid === "number" && child.pid > 0;
+    let killRequested = false;
+    child.once("spawn", () => {
+      spawned = true;
+    });
     child.once("exit", () => {
+      closedChildren.add(child);
       clearPendingEscalationTimer(child);
       this.lingeringChildren.delete(child);
     });
@@ -664,7 +687,21 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
         resolveExit({ code, signal });
       };
 
-      child.once("error", (error) => {
+      child.on("error", (error) => {
+        if (spawned || killRequested) {
+          // Post-spawn / post-kill errors (e.g. kill() EPERM) do NOT mean the OS process exited:
+          // keep waitForExit() pending and keep the child tracked in lingeringChildren until an
+          // actual exit/close event fires.
+          if (!exited && !hasChildExited(child)) {
+            this.lingeringChildren.add(child);
+          }
+          emitEvent({
+            type: "error",
+            code: killRequested ? "kill_failed" : "helper-error",
+            message: error.message,
+          });
+          return;
+        }
         emitEvent({
           type: "error",
           code: "spawn-failed",
@@ -674,6 +711,7 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       });
 
       child.once("close", (code, signal) => {
+        closedChildren.add(child);
         finalizeExit(code, signal);
       });
     });
@@ -715,6 +753,7 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
         return exitPromise;
       },
       kill: (): void => {
+        killRequested = true;
         if (!exited && !hasChildExited(child)) {
           this.lingeringChildren.add(child);
         }

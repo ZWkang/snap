@@ -1190,4 +1190,155 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
     assert.equal(pool.getActiveSessionId(), "still-B");
     pool.destroyAll();
   });
+
+  it("closes Round-13 HUD queue regressions: repeated flushPendingToast preserves active queue (P2-2) and forceHide syncs renderer queue reset before launch-failure toast (P2-3)", () => {
+    // 1) Round-13 P2-2: Repeated flushPendingToast() MUST NOT wipe activeToasts or shrink deadline
+    FakeBrowserWindow.instances = [];
+    const hudP22 = new RecordingHudWindow();
+    const startMs = Date.now();
+    hudP22.pushToast({
+      id: "r13-p22-a",
+      tone: "warning",
+      title: "告警 A",
+      durationMs: 5_000,
+    });
+    hudP22.pushToast({
+      id: "r13-p22-b",
+      tone: "info",
+      title: "提示 B",
+      durationMs: 2_500,
+    });
+    const winP22 = FakeBrowserWindow.instances.at(-1)!;
+    hudP22.flushPendingToast(winP22.webContents as unknown as Electron.WebContents);
+    const deadlineAfterFirstFlush = hudP22.getToastDeadlineMs();
+    assert.ok(
+      deadlineAfterFirstFlush - startMs >= 7_400,
+      `First flush deadline should cover 5000+2500+300ms (~7800ms), got ${deadlineAfterFirstFlush - startMs}ms`,
+    );
+
+    // Second flushPendingToast() (e.g. duplicate recording:get-state) MUST preserve active queue
+    hudP22.flushPendingToast(winP22.webContents as unknown as Electron.WebContents);
+    const deadlineAfterSecondFlush = hudP22.getToastDeadlineMs();
+    assert.ok(
+      deadlineAfterSecondFlush - startMs >= 7_400,
+      `Second flush MUST preserve ~7800ms deadline, got ${deadlineAfterSecondFlush - startMs}ms`,
+    );
+
+    // Enqueuing a third toast after second flush MUST append behind the preserved 7500ms queue
+    hudP22.pushToast({
+      id: "r13-p22-c",
+      tone: "info",
+      title: "提示 C",
+      durationMs: 2_500,
+    });
+    const deadlineAfterThirdToast = hudP22.getToastDeadlineMs();
+    assert.ok(
+      deadlineAfterThirdToast - startMs >= 9_800,
+      `Third toast after repeated flush MUST extend beyond preserved queue (~10300ms), got ${deadlineAfterThirdToast - startMs}ms`,
+    );
+    hudP22.destroy();
+
+    // 2) Round-13 P2-3: forceHide() clearing main activeToasts MUST send resetQueue: true on the
+    // subsequent toast-only launch-failure toast so renderer drops stale 4500ms warnings and renders
+    // the error toast immediately instead of hiding the window before it ever appears.
+    FakeBrowserWindow.instances = [];
+    const hudP23 = new RecordingHudWindow();
+    hudP23.showForRecording(
+      {
+        phase: "recording",
+        sessionId: "sess-p23",
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        countdownRemaining: 0,
+        startedAtMs: 1_000,
+        pausedAtMs: null,
+        elapsedMs: 1_000,
+        pauseReason: null,
+        audio: {
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+          micMuted: false,
+          sysAudioMuted: false,
+        },
+        hudCollapsed: false,
+        bridgedFromFrozenStill: false,
+        lastSelection: null,
+        pendingSelection: null,
+        lastError: null,
+        discardConfirmExpiresAtMs: null,
+        micTestActive: false,
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 100, y: 100, width: 320, height: 240 },
+          scaleFactor: 2,
+        },
+      },
+      { x: 100, y: 100, width: 320, height: 240 },
+      fakeDisplay.workArea,
+      true,
+    );
+    const winP23 = FakeBrowserWindow.instances.at(-1)!;
+    hudP23.flushPendingToast(winP23.webContents as unknown as Electron.WebContents);
+
+    // Simulate renderer queue mirroring IPC messages
+    let rendererQueue: readonly HudToastEntry[] = [];
+    let seq = 0;
+    const applySentToasts = (fromIndex: number): void => {
+      for (let i = fromIndex; i < winP23.webContents.sent.length; i += 1) {
+        const msg = winP23.webContents.sent[i]!;
+        if (msg.channel === IPC_CHANNELS.recordingToast) {
+          rendererQueue = enqueueHudToast(
+            rendererQueue,
+            msg.payload as RecordingToastPayload,
+            ++seq,
+            3_500,
+            undefined,
+            Date.now(),
+          );
+        }
+      }
+    };
+
+    const beforeWarnIdx = winP23.webContents.sent.length;
+    hudP23.pushToast({
+      id: "existing-warning",
+      tone: "warning",
+      title: "旧告警",
+      durationMs: 4_500,
+    });
+    applySentToasts(beforeWarnIdx);
+    assert.equal(rendererQueue.length, 1);
+    assert.equal(rendererQueue[0]?.id, "existing-warning");
+
+    // Recording launch fails -> main hides region HUD (forceHide), then emits 3500ms launch error
+    hudP23.hide();
+    const beforeErrIdx = winP23.webContents.sent.length;
+    hudP23.pushToast({
+      id: "launch-fail-error",
+      tone: "error",
+      title: "启动录屏失败",
+      durationMs: 3_500,
+    });
+    const sentErrPayload = winP23.webContents.sent
+      .slice(beforeErrIdx)
+      .find((m) => m.channel === IPC_CHANNELS.recordingToast)?.payload as
+      | RecordingToastPayload
+      | undefined;
+    assert.equal(
+      sentErrPayload?.resetQueue,
+      true,
+      "First toast after forceHide() MUST carry resetQueue: true",
+    );
+    applySentToasts(beforeErrIdx);
+    assert.equal(
+      rendererQueue.length,
+      1,
+      "Renderer queue MUST drop stale pre-hide warning so error toast renders immediately",
+    );
+    assert.equal(rendererQueue[0]?.id, "launch-fail-error");
+    hudP23.destroy();
+  });
 });

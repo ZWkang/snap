@@ -50,13 +50,18 @@ export function enqueueHudToast(
   maxQueue = MAX_HUD_TOAST_QUEUE,
   nowMs?: number,
 ): readonly HudToastEntry[] {
-  const baseQueue = nowMs !== undefined ? pruneExpiredHudToasts(queue, nowMs) : queue;
+  const baseQueue = payload.resetQueue
+    ? []
+    : nowMs !== undefined
+      ? pruneExpiredHudToasts(queue, nowMs)
+      : queue;
   if (nowMs !== undefined && payload.expiresAtMs !== undefined && nowMs > payload.expiresAtMs) {
     return baseQueue;
   }
   const durationMs = payload.durationMs ?? defaultDurationMs;
+  const { resetQueue: _resetQueue, ...cleanPayload } = payload;
   const nextEntry: HudToastEntry = {
-    ...payload,
+    ...cleanPayload,
     seq,
     durationMs,
   };

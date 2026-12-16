@@ -47,6 +47,7 @@ import {
   type OverlayPreparePayload,
   type PreviewChipAction,
   type PruneRecordingsOptions,
+  type RecordingDiscardConfirmContext,
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
   type RecordingToastPayload,
@@ -1633,12 +1634,13 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.recordingDiscard,
-    (
-      _event,
-      force?: boolean,
-      confirmContext?: { readonly sessionId?: string; readonly expiresAtMs?: number },
-    ) => recordingManager.discard(Boolean(force), confirmContext),
+    (_event, force?: boolean, confirmContext?: RecordingDiscardConfirmContext) =>
+      recordingManager.discard(Boolean(force), confirmContext),
   );
+
+  ipcMain.handle(IPC_CHANNELS.recordingClearDiscardConfirm, () => {
+    recordingManager.clearDiscardConfirm();
+  });
 
   ipcMain.handle(IPC_CHANNELS.recordingToggleMicMute, (_event, muted?: boolean) =>
     recordingManager.toggleMicMute(muted),
@@ -2204,9 +2206,10 @@ function registerIpcHandlers(): void {
     if (!item) return;
 
     if (isVideoAsset(item)) {
-      // Strictly use poster.jpg as the drag icon thumbnail — never pass MP4 bytes to nativeImage
+      // Strictly use poster.jpg as the drag icon thumbnail — never pass MP4 bytes to nativeImage,
+      // and resolve via resolveVideoItemMediaPath so invalidated/untrusted raw.mp4 is never dragged.
       void Promise.all([
-        libraryStore.getPrimaryMediaFilePath(itemId),
+        resolveVideoItemMediaPath(itemId, item, undefined),
         libraryStore.readPosterBuffer(itemId),
       ])
         .then(([filePath, posterBuffer]) => {

@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { statSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
@@ -2159,27 +2159,31 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           );
         };
         const finishStartupTimeout = (exited: boolean): void => {
+          let preservedMedia = false;
           if (exited) {
-            void stat(partPath)
-              .then((st) => {
-                if (!st.isFile() || st.size === 0) {
-                  return rm(partPath, { force: true });
-                }
+            try {
+              const st = statSync(partPath);
+              if (st.isFile() && st.size > 0) {
+                preservedMedia = true;
                 persistPartsMetaSync(true, "ffmpeg 启动超时但已写入非空分段，已保留供恢复");
-                return undefined;
-              })
-              .catch(() => {
+              } else {
                 void rm(partPath, { force: true }).catch(() => undefined);
-              });
+              }
+            } catch {
+              void rm(partPath, { force: true }).catch(() => undefined);
+            }
           } else {
             preservePartOnLateClose = true;
+            preservedMedia = true;
             persistPartsMetaSync(true, "ffmpeg 启动超时且无法强制终止录屏子进程");
           }
-          rejectSpawn(
-            exited
-              ? new Error(stderrTail.trim() || "ffmpeg 启动超时，未收到录屏画面进度")
-              : createChildKillFailedError("ffmpeg 启动超时且无法强制终止录屏子进程"),
-          );
+          const timeoutError = exited
+            ? Object.assign(
+                new Error(stderrTail.trim() || "ffmpeg 启动超时，未收到录屏画面进度"),
+                preservedMedia ? { preserveStaging: true as const } : {},
+              )
+            : createChildKillFailedError("ffmpeg 启动超时且无法强制终止录屏子进程");
+          rejectSpawn(timeoutError);
         };
         const onStartupAbort = (): void => {
           if (spawnSettled) return;

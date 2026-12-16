@@ -89,6 +89,7 @@ export const IPC_CHANNELS = {
   recordingRestart: "recording:restart",
   recordingRetakeLast: "recording:retake-last",
   recordingDiscard: "recording:discard",
+  recordingClearDiscardConfirm: "recording:clear-discard-confirm",
   recordingToggleMicMute: "recording:toggle-mic-mute",
   recordingToggleSysAudioMute: "recording:toggle-sys-audio-mute",
   recordingMarkHighlight: "recording:mark-highlight",
@@ -423,11 +424,15 @@ export interface RecordingToastPayload {
   readonly sessionId?: string;
   /** Optional absolute expiration epoch ms; expired toasts are pruned before display */
   readonly expiresAtMs?: number;
+  /** When true, clears any stale pre-hide queued toasts before enqueuing this toast */
+  readonly resetQueue?: boolean;
 }
 
 export interface RecordingDiscardConfirmContext {
   readonly sessionId?: string;
   readonly expiresAtMs?: number;
+  /** When true, clicking the normal "放弃" button only arms confirmation (never consumes an armed window). */
+  readonly armOnly?: boolean;
 }
 
 export interface VideoExportRequest {
@@ -600,6 +605,7 @@ export interface DesktopApi {
       confirmExpiresAtMs?: number;
       error?: string;
     }>;
+    clearDiscardConfirm(): Promise<void>;
     toggleMicMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
     toggleSysAudioMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
     markHighlight(): Promise<{ ok: boolean }>;
