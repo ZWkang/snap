@@ -53,6 +53,12 @@ import {
   translateAnnotationNode,
 } from "./render-scene";
 import {
+  computeCornerResizedNode,
+  isResizableBoxNode,
+  type ResizableBoxNode,
+  type ResizeCorner,
+} from "./shape-resize-geometry";
+import {
   TEXT_EDITOR_PLACEHOLDER,
   computeInlineTextEditorGeometry,
   computeTextHitBounds,
@@ -123,6 +129,26 @@ interface VectorHandleSession {
   changed: boolean;
   latestNode: EditableVectorNode;
 }
+
+interface BoxResizeSession {
+  readonly corner: ResizeCorner;
+  readonly nodeId: string;
+  readonly pointerId: number;
+  readonly originNode: ResizableBoxNode;
+  changed: boolean;
+  latestNode: ResizableBoxNode;
+}
+
+const BOX_RESIZE_CORNERS: readonly {
+  readonly corner: ResizeCorner;
+  readonly label: string;
+  readonly cursor: string;
+}[] = [
+  { corner: "nw", label: "拖动左上角缩放（按住 Shift 等比）", cursor: "cursor-nwse-resize" },
+  { corner: "ne", label: "拖动右上角缩放（按住 Shift 等比）", cursor: "cursor-nesw-resize" },
+  { corner: "sw", label: "拖动左下角缩放（按住 Shift 等比）", cursor: "cursor-nesw-resize" },
+  { corner: "se", label: "拖动右下角缩放（按住 Shift 等比）", cursor: "cursor-nwse-resize" },
+];
 
 type PointerSession =
   | { readonly kind: "idle" }
@@ -364,8 +390,9 @@ export function AnnotationCanvas({
   const textCancelledRef = useRef(false);
 
   const [draftNode, setDraftNode] = useState<AnnotationNode | null>(null);
-  const [draftEditNode, setDraftEditNode] = useState<EditableVectorNode | null>(null);
+  const [draftEditNode, setDraftEditNode] = useState<AnnotationNode | null>(null);
   const [activeVectorHandle, setActiveVectorHandle] = useState<VectorHandleKind | null>(null);
+  const [activeResizeCorner, setActiveResizeCorner] = useState<ResizeCorner | null>(null);
   const [handleReadout, setHandleReadout] = useState<{
     readonly label: string;
     readonly left: number;
@@ -374,6 +401,7 @@ export function AnnotationCanvas({
   const [draftCrop, setDraftCrop] = useState<Rect | null>(null);
   const [textEditor, setTextEditor] = useState<TextEditorState | null>(null);
   const vectorHandleSessionRef = useRef<VectorHandleSession | null>(null);
+  const boxResizeSessionRef = useRef<BoxResizeSession | null>(null);
 
   const scale = Math.max(0.25, zoom / 100);
   const crop = useMemo(() => getEffectiveCropRect(doc), [doc]);
@@ -381,15 +409,18 @@ export function AnnotationCanvas({
   const displayWidth = Math.max(1, Math.round(layout.canvasWidth * scale));
   const displayHeight = Math.max(1, Math.round(layout.canvasHeight * scale));
 
-  // Clear any in-flight vector handle draft if selection changes externally (e.g., Escape or Undo)
+  // Clear any in-flight handle draft if selection changes externally (e.g., Escape or Undo)
   useEffect(() => {
-    if (
-      vectorHandleSessionRef.current &&
-      vectorHandleSessionRef.current.nodeId !== selectedNodeId
-    ) {
+    const staleVector =
+      vectorHandleSessionRef.current && vectorHandleSessionRef.current.nodeId !== selectedNodeId;
+    const staleBox =
+      boxResizeSessionRef.current && boxResizeSessionRef.current.nodeId !== selectedNodeId;
+    if (staleVector || staleBox) {
       vectorHandleSessionRef.current = null;
+      boxResizeSessionRef.current = null;
       setDraftEditNode(null);
       setActiveVectorHandle(null);
+      setActiveResizeCorner(null);
       setHandleReadout(null);
     }
   }, [selectedNodeId]);
@@ -970,6 +1001,127 @@ export function AnnotationCanvas({
     [doc, onCommitDocument],
   );
 
+  const handleBoxResizePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>, node: ResizableBoxNode, corner: ResizeCorner) => {
+      if (event.button !== 0 || !image) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      boxResizeSessionRef.current = {
+        corner,
+        nodeId: node.id,
+        pointerId: event.pointerId,
+        originNode: node,
+        changed: false,
+        latestNode: node,
+      };
+      setActiveResizeCorner(corner);
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore synthetic pointer events without active pointer capture
+      }
+    },
+    [image],
+  );
+
+  const handleBoxResizePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      const session = boxResizeSessionRef.current;
+      if (!session || session.pointerId !== event.pointerId) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      const pt = toDocPoint(event.clientX, event.clientY);
+      const nextNode = computeCornerResizedNode(session.originNode, session.corner, pt, {
+        preserveAspect: event.shiftKey,
+      });
+
+      const nextBounds = getAnnotationNodeBounds(nextNode);
+      const originBounds = getAnnotationNodeBounds(session.originNode);
+      const changed =
+        nextBounds.x !== originBounds.x ||
+        nextBounds.y !== originBounds.y ||
+        nextBounds.width !== originBounds.width ||
+        nextBounds.height !== originBounds.height;
+
+      session.changed = changed;
+      session.latestNode = nextNode;
+      setDraftEditNode(nextNode);
+
+      const overlayRect = toOverlayRect(nextBounds);
+      const anchorX =
+        session.corner === "nw" || session.corner === "sw"
+          ? overlayRect.left
+          : overlayRect.left + overlayRect.width;
+      const anchorY =
+        session.corner === "nw" || session.corner === "ne"
+          ? overlayRect.top
+          : overlayRect.top + overlayRect.height;
+      setHandleReadout({
+        label: `${Math.round(nextBounds.width)} × ${Math.round(nextBounds.height)}`,
+        left: anchorX,
+        top: anchorY,
+      });
+    },
+    [toDocPoint, toOverlayRect],
+  );
+
+  const finishBoxResizeSession = useCallback(
+    (commit: boolean, target?: HTMLButtonElement, pointerId?: number) => {
+      const session = boxResizeSessionRef.current;
+      if (!session) return;
+      if (pointerId !== undefined && session.pointerId !== pointerId) return;
+
+      boxResizeSessionRef.current = null;
+      if (target && target.hasPointerCapture(session.pointerId)) {
+        try {
+          target.releasePointerCapture(session.pointerId);
+        } catch {
+          // Ignore if pointer capture already ended
+        }
+      }
+      setActiveResizeCorner(null);
+      setHandleReadout(null);
+      setDraftEditNode(null);
+
+      if (commit && session.changed && doc.nodes[session.nodeId]) {
+        onCommitDocument(updateAnnotationNode(doc, session.nodeId, () => session.latestNode));
+      }
+    },
+    [doc, onCommitDocument],
+  );
+
+  const handleBoxResizePointerUp = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (
+        !boxResizeSessionRef.current ||
+        boxResizeSessionRef.current.pointerId !== event.pointerId
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      finishBoxResizeSession(true, event.currentTarget, event.pointerId);
+    },
+    [finishBoxResizeSession],
+  );
+
+  const handleBoxResizePointerCancel = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (
+        !boxResizeSessionRef.current ||
+        boxResizeSessionRef.current.pointerId !== event.pointerId
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      finishBoxResizeSession(false, event.currentTarget, event.pointerId);
+    },
+    [finishBoxResizeSession],
+  );
+
   const selectedNode = selectedNodeId ? (doc.nodes[selectedNodeId] ?? null) : null;
   const activeSelectedNode =
     selectedNode && draftEditNode && draftEditNode.id === selectedNode.id
@@ -980,6 +1132,9 @@ export function AnnotationCanvas({
     (activeSelectedNode.type === "arrow" || activeSelectedNode.type === "line")
       ? activeSelectedNode
       : null;
+  const selectedResizableNode: ResizableBoxNode | null = isResizableBoxNode(activeSelectedNode)
+    ? activeSelectedNode
+    : null;
 
   const selectedBox = useMemo(() => {
     if (!activeSelectedNode || selectedVectorNode) return null;
@@ -1240,39 +1395,80 @@ export function AnnotationCanvas({
               <span className="size-1 rounded-full bg-foreground" />
             </span>
           </button>
-
-          {/* Compact Live Readout Pill (Shown Only During Active Handle Drag) */}
-          {handleReadout ? (
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute z-30 -translate-x-1/2 -translate-y-full rounded-sm border bg-popover px-1.5 py-0.5 font-mono text-[10px] font-medium text-popover-foreground tabular-nums whitespace-nowrap shadow-[var(--shadow-card)]"
-              style={{
-                left: handleReadout.left,
-                top: Math.max(22, handleReadout.top - 16),
-              }}
-            >
-              {handleReadout.label}
-            </div>
-          ) : null}
         </>
       ) : null}
 
-      {/* Selected Node Bounding Frame (Non-Vector Shapes) */}
+      {/* Selected Node Bounding Frame (Interactive 4-Corner Resize for Highlighter / Shapes; Clean Frame Only for Text / Step) */}
       {selectedBox && !textEditor ? (
+        <>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute border border-foreground/80"
+            style={{
+              left: selectedBox.left - 2,
+              top: selectedBox.top - 2,
+              width: selectedBox.width + 4,
+              height: selectedBox.height + 4,
+            }}
+          />
+          {selectedResizableNode
+            ? BOX_RESIZE_CORNERS.map((item) => {
+                const cornerLeft =
+                  item.corner === "nw" || item.corner === "sw"
+                    ? selectedBox.left - 2
+                    : selectedBox.left + selectedBox.width + 2;
+                const cornerTop =
+                  item.corner === "nw" || item.corner === "ne"
+                    ? selectedBox.top - 2
+                    : selectedBox.top + selectedBox.height + 2;
+                const isActive = activeResizeCorner === item.corner;
+
+                return (
+                  <button
+                    key={item.corner}
+                    type="button"
+                    aria-label={item.label}
+                    title={item.label}
+                    onPointerDown={(e) =>
+                      handleBoxResizePointerDown(e, selectedResizableNode, item.corner)
+                    }
+                    onPointerMove={handleBoxResizePointerMove}
+                    onPointerUp={handleBoxResizePointerUp}
+                    onPointerCancel={handleBoxResizePointerCancel}
+                    onLostPointerCapture={() => finishBoxResizeSession(true)}
+                    className={cn(
+                      "group absolute z-20 flex size-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full touch-none outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      item.cursor,
+                    )}
+                    style={{
+                      left: cornerLeft,
+                      top: cornerTop,
+                    }}
+                  >
+                    <span
+                      className={cn(
+                        "block size-2.5 rounded-xs border-[1.5px] border-foreground bg-background shadow-xs transition-transform group-hover:scale-125",
+                        isActive && "scale-125 ring-2 ring-ring/40",
+                      )}
+                    />
+                  </button>
+                );
+              })
+            : null}
+        </>
+      ) : null}
+
+      {/* Compact Live Readout Pill (Shown Only During Active Vector or Corner Handle Drag) */}
+      {handleReadout && !textEditor ? (
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute border border-foreground/80"
+          className="pointer-events-none absolute z-30 -translate-x-1/2 -translate-y-full rounded-sm border bg-popover px-1.5 py-0.5 font-mono text-[10px] font-medium text-popover-foreground tabular-nums whitespace-nowrap shadow-[var(--shadow-card)]"
           style={{
-            left: selectedBox.left - 2,
-            top: selectedBox.top - 2,
-            width: selectedBox.width + 4,
-            height: selectedBox.height + 4,
+            left: handleReadout.left,
+            top: Math.max(22, handleReadout.top - 16),
           }}
         >
-          <span className="absolute -top-1 -left-1 size-2 rounded-xs border border-foreground bg-background" />
-          <span className="absolute -top-1 -right-1 size-2 rounded-xs border border-foreground bg-background" />
-          <span className="absolute -bottom-1 -left-1 size-2 rounded-xs border border-foreground bg-background" />
-          <span className="absolute -right-1 -bottom-1 size-2 rounded-xs border border-foreground bg-background" />
+          {handleReadout.label}
         </div>
       ) : null}
 
