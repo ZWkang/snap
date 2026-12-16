@@ -117,7 +117,12 @@ export function WorkbenchApp() {
             </nav>
 
             <div className="pt-4">
-              <ThemeSwitcher value={preference} onValueChange={setPreference} className="w-full" />
+              <ThemeSwitcher
+                value={preference}
+                resolved={resolved}
+                onValueChange={setPreference}
+                className="w-full"
+              />
             </div>
           </aside>
 

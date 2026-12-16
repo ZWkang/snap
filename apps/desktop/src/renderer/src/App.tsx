@@ -42,7 +42,6 @@ import {
   ArrowLeftIcon,
   CameraIcon,
   ChevronDownIcon,
-  CommandIcon,
   CrosshairIcon,
   Loader2Icon,
   Maximize2Icon,
@@ -1105,22 +1104,29 @@ export function App() {
                     <Button
                       size="xs"
                       variant="ghost"
-                      className="h-7 px-1.5"
+                      className="h-7 px-1 text-muted-foreground hover:text-foreground"
                       onClick={() => setCommandOpen(true)}
                       aria-label="打开命令面板"
                     >
-                      <CommandIcon className="size-3.5" />
-                      <Kbd>⌘K</Kbd>
+                      <Kbd className="h-5 border border-border/70 bg-muted/75 px-1.5 font-mono text-[11px] text-current">
+                        ⌘K
+                      </Kbd>
                     </Button>
                   }
                 />
-                <TooltipContent>
+                <TooltipContent side="bottom" sideOffset={6}>
                   <span>命令面板</span>
                   <Kbd>⌘K</Kbd>
                 </TooltipContent>
               </Tooltip>
 
-              <ThemeSwitcher value={preference} onValueChange={setPreference} showLabels={false} />
+              <ThemeSwitcher
+                size="compact"
+                value={preference}
+                resolved={resolved}
+                onValueChange={setPreference}
+                showLabels={false}
+              />
             </div>
           </header>
 
@@ -1314,7 +1320,7 @@ export function App() {
             onStartCapture={() => void handleStartCapture("area")}
           />
         </div>
-        <Toaster position="bottom-right" closeButton />
+        <Toaster theme={resolved} position="bottom-right" closeButton />
       </TooltipProvider>
     </MotionProvider>
   );
