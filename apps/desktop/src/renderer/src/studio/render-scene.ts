@@ -15,6 +15,14 @@ import {
   type StepCounterAnnotationNode,
   type TextAnnotationNode,
 } from "@snap/core";
+import {
+  TEXT_MONO_FONT_STACK,
+  TEXT_PILL_RADIUS,
+  computeTextVisualBounds,
+  estimateTextLineWidthFallback,
+  getTextSurfaceSpec,
+  getTextTypographySpec,
+} from "./text-annotation-layout";
 
 export interface ExportOptions {
   readonly scale: "original" | "1x" | "2x" | "ai-1568";
@@ -30,14 +38,7 @@ export interface BackdropLayout {
   readonly cropHeight: number;
 }
 
-const SANS_FONT_STACK =
-  '"Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif';
-const MONO_FONT_STACK =
-  '"JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-
 const STEP_RADIUS = 12;
-const TEXT_PILL_PAD_X = 8;
-const TEXT_PILL_PAD_Y = 4;
 const AI_MAX_LONGEST_EDGE = 1568;
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -598,7 +599,7 @@ function drawStepNode(ctx: CanvasRenderingContext2D, node: StepCounterAnnotation
   ctx.fillStyle = ink.hex;
   ctx.fill();
 
-  ctx.font = `700 12px ${MONO_FONT_STACK}`;
+  ctx.font = `700 12px ${TEXT_MONO_FONT_STACK}`;
   ctx.fillStyle = ink.fg;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
@@ -606,64 +607,61 @@ function drawStepNode(ctx: CanvasRenderingContext2D, node: StepCounterAnnotation
   ctx.restore();
 }
 
-function buildTextFont(node: TextAnnotationNode): string {
-  const size = Math.max(10, node.fontSize);
-  if (node.fontFamily === "mono") {
-    return `500 ${size}px ${MONO_FONT_STACK}`;
-  }
-  return `600 ${size}px ${SANS_FONT_STACK}`;
-}
-
 function drawTextNode(ctx: CanvasRenderingContext2D, node: TextAnnotationNode): void {
   if (!node.text.trim()) return;
   const ink = getInkSpec(node.ink);
   const lines = node.text.split("\n");
-  const lineHeight = Math.round(node.fontSize * 1.35);
+  const typography = getTextTypographySpec(node.fontFamily, node.fontSize);
+  const surface = getTextSurfaceSpec(node.ink, node.withPill);
 
   ctx.save();
-  ctx.font = buildTextFont(node);
+  ctx.font = typography.canvasFont;
   ctx.textAlign = "left";
-  ctx.textBaseline = "top";
+  ctx.textBaseline = "middle";
 
-  let maxLineWidth = 0;
-  for (const line of lines) {
-    const measured = ctx.measureText(line).width;
-    if (measured > maxLineWidth) maxLineWidth = measured;
-  }
+  const visualBounds = computeTextVisualBounds({
+    position: node.position,
+    lines,
+    fontFamily: node.fontFamily,
+    fontSize: node.fontSize,
+    withPill: node.withPill,
+    measureLine: (line) => ctx.measureText(line).width,
+  });
 
-  const textHeight = Math.max(lineHeight, lines.length * lineHeight);
   const { x, y } = node.position;
+  const { lineHeight } = typography;
 
   if (node.withPill) {
-    const isLightPill = node.ink === "obsidian";
-    const pillX = x - TEXT_PILL_PAD_X;
-    const pillY = y - TEXT_PILL_PAD_Y;
-    const pillW = maxLineWidth + TEXT_PILL_PAD_X * 2;
-    const pillH = textHeight + TEXT_PILL_PAD_Y * 2;
-
-    traceRoundedRect(ctx, pillX, pillY, pillW, pillH, 6);
-    ctx.fillStyle = isLightPill ? "#fafafa" : "#0a0a0a";
+    traceRoundedRect(
+      ctx,
+      visualBounds.x,
+      visualBounds.y,
+      visualBounds.width,
+      visualBounds.height,
+      TEXT_PILL_RADIUS,
+    );
+    ctx.fillStyle = surface.backgroundColor;
     ctx.fill();
-    ctx.strokeStyle = isLightPill ? "rgba(23, 23, 23, 0.16)" : "rgba(255, 255, 255, 0.16)";
+    ctx.strokeStyle = surface.borderColor;
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    ctx.fillStyle = isLightPill ? "#171717" : ink.hex;
+    ctx.fillStyle = surface.textColor;
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i] ?? "";
-      ctx.fillText(line, x, y + i * lineHeight + 1);
+      ctx.fillText(line, x, y + i * lineHeight + lineHeight / 2);
     }
   } else {
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i] ?? "";
-      const ly = y + i * lineHeight;
+      const ly = y + i * lineHeight + lineHeight / 2;
       if (node.halo) {
         ctx.strokeStyle = ink.halo;
         ctx.lineWidth = 3;
         ctx.lineJoin = "round";
         ctx.strokeText(line, x, ly);
       }
-      ctx.fillStyle = ink.hex;
+      ctx.fillStyle = surface.textColor;
       ctx.fillText(line, x, ly);
     }
   }
@@ -928,24 +926,20 @@ export async function exportBurnedRawPngBytes(
 let cachedMeasureCtx: CanvasRenderingContext2D | null | undefined;
 
 function measureTextLineWidth(line: string, node: TextAnnotationNode): number {
+  if (line.length === 0) return 0;
   if (typeof document !== "undefined") {
     if (cachedMeasureCtx === undefined) {
       cachedMeasureCtx = document.createElement("canvas").getContext("2d");
     }
     if (cachedMeasureCtx) {
-      cachedMeasureCtx.font = buildTextFont(node);
+      cachedMeasureCtx.font = getTextTypographySpec(node.fontFamily, node.fontSize).canvasFont;
       const measured = cachedMeasureCtx.measureText(line).width;
       if (Number.isFinite(measured) && measured > 0) {
         return measured;
       }
     }
   }
-  let units = 0;
-  for (const ch of line) {
-    const cp = ch.codePointAt(0) ?? 0;
-    units += cp > 0x2e7f ? 1.0 : 0.62;
-  }
-  return units * node.fontSize;
+  return estimateTextLineWidthFallback(line, node.fontSize);
 }
 
 export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
@@ -996,19 +990,14 @@ export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
         height: (STEP_RADIUS + 2) * 2,
       };
     case "text": {
-      const lines = node.text.split("\n");
-      const lineHeight = Math.round(node.fontSize * 1.35);
-      const maxLineWidth = Math.max(0, ...lines.map((line) => measureTextLineWidth(line, node)));
-      const estWidth = Math.max(40, maxLineWidth);
-      const estHeight = Math.max(lineHeight, lines.length * lineHeight);
-      const padX = node.withPill ? TEXT_PILL_PAD_X : 2;
-      const padY = node.withPill ? TEXT_PILL_PAD_Y : 2;
-      return {
-        x: node.position.x - padX,
-        y: node.position.y - padY,
-        width: estWidth + padX * 2,
-        height: estHeight + padY * 2,
-      };
+      return computeTextVisualBounds({
+        position: node.position,
+        lines: node.text.split("\n"),
+        fontFamily: node.fontFamily,
+        fontSize: node.fontSize,
+        withPill: node.withPill,
+        measureLine: (line) => measureTextLineWidth(line, node),
+      });
     }
   }
 }

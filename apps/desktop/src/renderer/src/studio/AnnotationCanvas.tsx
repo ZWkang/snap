@@ -41,6 +41,13 @@ import {
   renderDocumentToCanvas,
   translateAnnotationNode,
 } from "./render-scene";
+import {
+  TEXT_EDITOR_PLACEHOLDER,
+  computeInlineTextEditorGeometry,
+  computeTextHitBounds,
+  getTextSurfaceSpec,
+  getTextTypographySpec,
+} from "./text-annotation-layout";
 
 export type StudioTool =
   | "select"
@@ -89,6 +96,7 @@ interface TextEditorState {
   readonly fontSize: number;
   readonly fontFamily: "sans" | "mono";
   readonly withPill: boolean;
+  readonly halo: boolean;
 }
 
 type PointerSession =
@@ -157,6 +165,15 @@ function hitTestNode(node: AnnotationNode, pt: Point): boolean {
   }
 
   const bounds = getAnnotationNodeBounds(node);
+  if (node.type === "text") {
+    const hitBounds = computeTextHitBounds(bounds, 4);
+    return (
+      pt.x >= hitBounds.x &&
+      pt.x <= hitBounds.x + hitBounds.width &&
+      pt.y >= hitBounds.y &&
+      pt.y <= hitBounds.y + hitBounds.height
+    );
+  }
   return (
     pt.x >= bounds.x - 4 &&
     pt.x <= bounds.x + bounds.width + 4 &&
@@ -340,16 +357,21 @@ export function AnnotationCanvas({
   const displayHeight = Math.max(1, Math.round(layout.canvasHeight * scale));
 
   const previewDoc = useMemo(() => {
-    if (!draftNode) return doc;
-    return addAnnotationNode(doc, draftNode);
-  }, [doc, draftNode]);
+    const baseDoc = textEditor?.nodeId ? removeAnnotationNode(doc, textEditor.nodeId) : doc;
+    if (!draftNode) return baseDoc;
+    return addAnnotationNode(baseDoc, draftNode);
+  }, [doc, draftNode, textEditor?.nodeId]);
 
   // Focus text input whenever inline editor opens
   useEffect(() => {
     if (!textEditor) return;
     textCancelledRef.current = false;
     const frame = window.requestAnimationFrame(() => {
-      textInputRef.current?.focus();
+      const input = textInputRef.current;
+      if (!input) return;
+      input.focus();
+      const end = input.value.length;
+      input.setSelectionRange(end, end);
     });
     return () => window.cancelAnimationFrame(frame);
   }, [textEditor?.position.x, textEditor?.position.y, textEditor?.nodeId]);
@@ -432,6 +454,11 @@ export function AnnotationCanvas({
       }
 
       if (editor.nodeId && doc.nodes[editor.nodeId]) {
+        const existingNode = doc.nodes[editor.nodeId];
+        if (existingNode?.type === "text" && existingNode.text === trimmed) {
+          onSelectNode(editor.nodeId);
+          return;
+        }
         const nextDoc = updateAnnotationNode(doc, editor.nodeId, (existing) =>
           existing.type === "text" ? { ...existing, text: trimmed } : existing,
         );
@@ -445,7 +472,7 @@ export function AnnotationCanvas({
         type: "text",
         ink: editor.ink,
         strokeWidth,
-        halo: haloEnabled,
+        halo: editor.halo,
         position: editor.position,
         text: trimmed,
         fontSize: editor.fontSize,
@@ -455,7 +482,7 @@ export function AnnotationCanvas({
       onCommitDocument(addAnnotationNode(doc, newNode));
       onSelectNode(newNode.id);
     },
-    [doc, haloEnabled, onCommitDocument, onSelectNode, strokeWidth],
+    [doc, onCommitDocument, onSelectNode, strokeWidth],
   );
 
   const handlePointerDown = useCallback(
@@ -515,6 +542,7 @@ export function AnnotationCanvas({
           fontSize: 14,
           fontFamily: "sans",
           withPill: true,
+          halo: haloEnabled,
         });
         return;
       }
@@ -670,6 +698,7 @@ export function AnnotationCanvas({
           fontSize: hit.fontSize,
           fontFamily: hit.fontFamily,
           withPill: hit.withPill,
+          halo: hit.halo,
         });
       }
     },
@@ -716,12 +745,23 @@ export function AnnotationCanvas({
         ? "cursor-text"
         : "cursor-crosshair";
 
-  const textEditorInk = textEditor ? getInkSpec(textEditor.ink) : null;
-  const textEditorPos = textEditor
-    ? {
-        left: (textEditor.position.x - crop.x + layout.imageOffsetX) * scale,
-        top: (textEditor.position.y - crop.y + layout.imageOffsetY) * scale,
-      }
+  const textEditorTypography = textEditor
+    ? getTextTypographySpec(textEditor.fontFamily, textEditor.fontSize)
+    : null;
+  const textEditorSurface = textEditor
+    ? getTextSurfaceSpec(textEditor.ink, textEditor.withPill)
+    : null;
+  const textEditorBox = textEditor
+    ? computeInlineTextEditorGeometry({
+        position: textEditor.position,
+        cropOrigin: { x: crop.x, y: crop.y },
+        imageOffset: { x: layout.imageOffsetX, y: layout.imageOffsetY },
+        scale,
+        displayWidth,
+        fontFamily: textEditor.fontFamily,
+        fontSize: textEditor.fontSize,
+        withPill: textEditor.withPill,
+      })
     : null;
 
   return (
@@ -838,42 +878,81 @@ export function AnnotationCanvas({
         );
       })}
 
-      {/* Native Inline Text Input (Full Chinese IME Support) */}
-      {textEditor && textEditorPos && textEditorInk ? (
-        <input
-          ref={textInputRef}
-          type="text"
-          value={textEditor.value}
-          placeholder="输入注释，回车确认..."
-          onChange={(e) =>
-            setTextEditor((prev) => (prev ? { ...prev, value: e.target.value } : null))
-          }
-          onCompositionStart={() => {
-            isComposingRef.current = true;
-          }}
-          onCompositionEnd={() => {
-            isComposingRef.current = false;
-          }}
-          onKeyDown={handleTextKeyDown}
-          onBlur={() => {
-            if (!textCancelledRef.current && textEditor) {
-              commitTextEditor(textEditor);
-            }
-          }}
+      {/* Native WYSIWYG Inline Text Input (Auto-sized to match rendered text + full Chinese IME support) */}
+      {textEditor && textEditorBox && textEditorTypography && textEditorSurface ? (
+        <div
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute z-30 min-w-36 rounded-md px-2 py-1 text-sm font-medium outline-none ring-2 ring-ring"
+          className="absolute z-30 inline-flex items-center overflow-hidden"
           style={{
-            left: Math.max(4, textEditorPos.left - 8),
-            top: Math.max(4, textEditorPos.top - 4),
-            backgroundColor: textEditor.ink === "obsidian" ? "#fafafa" : "#0a0a0a",
-            color: textEditor.ink === "obsidian" ? "#171717" : textEditorInk.hex,
-            border:
-              textEditor.ink === "obsidian"
-                ? "1px solid rgba(23, 23, 23, 0.2)"
-                : "1px solid rgba(255, 255, 255, 0.2)",
-            fontSize: `${Math.max(12, Math.round(textEditor.fontSize * scale))}px`,
+            left: textEditorBox.left,
+            top: textEditorBox.top,
+            height: textEditorBox.height,
+            maxWidth: textEditorBox.maxWidth,
+            backgroundColor: textEditorSurface.backgroundColor,
+            borderRadius: `${textEditorBox.borderRadius}px`,
+            boxShadow: textEditor.withPill
+              ? `inset 0 0 0 ${textEditorBox.borderWidth}px ${textEditorSurface.borderColor}, 0 0 0 1.5px var(--ring)`
+              : "0 0 0 1.5px var(--ring)",
           }}
-        />
+        >
+          <span
+            aria-hidden="true"
+            className="pointer-events-none invisible block whitespace-pre"
+            style={{
+              fontFamily: textEditorTypography.fontFamily,
+              fontWeight: textEditorTypography.fontWeight,
+              fontSize: `${textEditorBox.fontSize}px`,
+              lineHeight: `${textEditorBox.lineHeight}px`,
+              letterSpacing: "0px",
+              paddingLeft: `${textEditorBox.padX}px`,
+              paddingRight: `${textEditorBox.padRight}px`,
+              minWidth: `${textEditorBox.minWidth}px`,
+            }}
+          >
+            {textEditor.value.length > 0 ? textEditor.value : TEXT_EDITOR_PLACEHOLDER}
+          </span>
+          <input
+            ref={textInputRef}
+            type="text"
+            size={1}
+            aria-label="文字标注内容"
+            value={textEditor.value}
+            placeholder={TEXT_EDITOR_PLACEHOLDER}
+            onChange={(e) =>
+              setTextEditor((prev) => (prev ? { ...prev, value: e.target.value } : null))
+            }
+            onCompositionStart={() => {
+              isComposingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              isComposingRef.current = false;
+            }}
+            onKeyDown={handleTextKeyDown}
+            onBlur={() => {
+              if (!textCancelledRef.current && textEditor) {
+                commitTextEditor(textEditor);
+              }
+            }}
+            className="absolute inset-0 size-full border-0 bg-transparent p-0 outline-none placeholder:text-current/45"
+            style={{
+              fontFamily: textEditorTypography.fontFamily,
+              fontWeight: textEditorTypography.fontWeight,
+              fontSize: `${textEditorBox.fontSize}px`,
+              lineHeight: `${textEditorBox.lineHeight}px`,
+              letterSpacing: "0px",
+              paddingLeft: `${textEditorBox.padX}px`,
+              paddingRight: `${textEditorBox.padRight}px`,
+              paddingTop: `${textEditorBox.padY}px`,
+              paddingBottom: `${textEditorBox.padY}px`,
+              color: textEditorSurface.textColor,
+              caretColor: textEditorSurface.textColor,
+              textShadow:
+                !textEditor.withPill && textEditor.halo
+                  ? `0 0 2px ${getInkSpec(textEditor.ink).halo}`
+                  : undefined,
+            }}
+          />
+        </div>
       ) : null}
     </div>
   );
