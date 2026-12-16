@@ -331,4 +331,112 @@ describe("@snap/core video effects v2, telemetry & render evaluation", () => {
     expect(evaluateVideoFrame(splitDoc, undefined, 5_100).clipFadeAlpha).toBeCloseTo(0.5, 5);
     expect(evaluateVideoFrame(splitDoc, undefined, 5_200).clipFadeAlpha).toBe(1);
   });
+
+  test("splitting a clip across spanning spotlight, callout, and zoom preserves seamless continuity at the split seam", () => {
+    let doc = createVideoProjectDocument({
+      width: 1440,
+      height: 900,
+      durationMs: 3_858,
+      fps: 30,
+      codec: "h264",
+      hasSystemAudio: false,
+      hasMicAudio: false,
+    });
+    const clipId = doc.clips[0]!.id;
+
+    // Spotlight spanning 2.5s (1.0s–3.5s, fadeMs=180) matching exact user repro
+    doc = addVideoEffect(doc, {
+      id: "spot-1",
+      kind: "spotlight",
+      clipId,
+      sourceStartMs: 1_000,
+      sourceEndMs: 3_500,
+      enabled: true,
+      origin: "manual",
+      rect: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+      dimOpacity: 0.58,
+      radius: 10,
+      fadeMs: 180,
+    });
+    // Faded callout & zoom also spanning 2.5s
+    doc = addVideoEffect(doc, {
+      id: "call-1",
+      kind: "callout",
+      clipId,
+      sourceStartMs: 1_000,
+      sourceEndMs: 3_500,
+      enabled: true,
+      origin: "manual",
+      fadeMs: 180,
+      annotation: {
+        id: "ann-1",
+        type: "rect",
+        ink: "crimson",
+        strokeWidth: 3.5,
+        halo: true,
+        rect: { x: 200, y: 200, width: 300, height: 180 },
+        radius: 6,
+        fillOpacity: 0,
+      },
+    });
+    doc = addVideoEffect(doc, {
+      id: "zoom-1",
+      kind: "zoom",
+      clipId,
+      sourceStartMs: 1_000,
+      sourceEndMs: 3_500,
+      enabled: true,
+      origin: "manual",
+      scale: 1.8,
+      focusMode: "fixed-point",
+      anchor: { x: 0.5, y: 0.5 },
+      enterMs: 320,
+      exitMs: 380,
+      easing: "smooth",
+    });
+
+    // Split clip right through the middle at 2.5s
+    const splitDoc = splitVideoClip(doc, clipId, 2_500);
+    expect(splitDoc.clips).toHaveLength(2);
+
+    const spots = splitDoc.effects.filter((e) => e.kind === "spotlight");
+    expect(spots).toHaveLength(2);
+    expect(spots[0]?.fadeInMs).toBe(180);
+    expect(spots[0]?.fadeOutMs).toBe(0);
+    expect(spots[1]?.fadeInMs).toBe(0);
+    expect(spots[1]?.fadeOutMs).toBe(180);
+
+    // No brightness flash or disappearance at 2.4s, 2.499s, 2.5s, 2.501s, 2.6s!
+    for (const tMs of [2_350, 2_400, 2_499, 2_500, 2_501, 2_600, 2_650]) {
+      const frame = evaluateVideoFrame(splitDoc, undefined, tMs);
+      expect(frame.spotlights).toHaveLength(1);
+      expect(frame.spotlights[0]?.opacity).toBeCloseTo(1, 5);
+      expect(frame.callouts).toHaveLength(1);
+      expect(frame.callouts[0]?.opacity).toBeCloseTo(1, 5);
+      expect(frame.camera.scale).toBeCloseTo(1.8, 5);
+    }
+
+    // Outer start (1.0s) and outer end (3.5s) still fade smoothly as before
+    expect(evaluateVideoFrame(splitDoc, undefined, 1_090).spotlights[0]?.opacity).toBeCloseTo(
+      0.5,
+      5,
+    );
+    expect(evaluateVideoFrame(splitDoc, undefined, 3_410).spotlights[0]?.opacity).toBeCloseTo(
+      0.5,
+      5,
+    );
+
+    // Second split inside the right clip (at 3.0s) leaves middle piece seamless on BOTH sides
+    const clip2Id = splitDoc.clips[1]!.id;
+    const doubleSplitDoc = splitVideoClip(splitDoc, clip2Id, 3_000);
+    const middleSpots = doubleSplitDoc.effects
+      .filter((e) => e.kind === "spotlight")
+      .filter((e) => e.clipId === clip2Id);
+    expect(middleSpots).toHaveLength(1);
+    expect(middleSpots[0]?.fadeInMs).toBe(0);
+    expect(middleSpots[0]?.fadeOutMs).toBe(0);
+    expect(evaluateVideoFrame(doubleSplitDoc, undefined, 2_500).spotlights[0]?.opacity).toBe(1);
+    expect(evaluateVideoFrame(doubleSplitDoc, undefined, 2_950).spotlights[0]?.opacity).toBe(1);
+    expect(evaluateVideoFrame(doubleSplitDoc, undefined, 3_000).spotlights[0]?.opacity).toBe(1);
+  });
 });

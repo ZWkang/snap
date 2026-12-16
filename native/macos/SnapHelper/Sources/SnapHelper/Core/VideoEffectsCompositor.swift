@@ -518,8 +518,12 @@ public enum VideoEffectsEvaluator {
 
     let realInMs = (sourceTimeMs - zoom.sourceStartMs) / speed
     let realOutMs = (zoom.sourceEndMs - sourceTimeMs) / speed
-    let enterMs = min(max(0.0, zoom.enterMs ?? 350.0), realDurMs * 0.5)
-    let exitMs = min(max(0.0, zoom.exitMs ?? 420.0), realDurMs * 0.5)
+    let rawEnter = max(0.0, zoom.enterMs ?? 350.0)
+    let rawExit = max(0.0, zoom.exitMs ?? 420.0)
+    let totalRamp = rawEnter + rawExit
+    let rampScale = totalRamp > realDurMs ? realDurMs / totalRamp : 1.0
+    let enterMs = rawEnter * rampScale
+    let exitMs = rawExit * rampScale
     let easing = zoom.easing ?? "smooth"
 
     let progress: Double
@@ -575,18 +579,24 @@ public enum VideoEffectsEvaluator {
     sourceTimeMs: Double,
     startMs: Double,
     endMs: Double,
-    fadeMs: Double,
+    fadeInMs: Double,
+    fadeOutMs: Double,
     clipSpeed: Double
   ) -> Double {
     let speed = normalizeSpeed(clipSpeed)
     let realDur = max(0.0, (endMs - startMs) / speed)
     guard realDur > 0 else { return 0 }
-    let f = min(max(0.0, fadeMs), realDur * 0.5)
-    guard f > 0 else { return 1.0 }
+    let rawIn = max(0.0, fadeInMs)
+    let rawOut = max(0.0, fadeOutMs)
+    guard rawIn > 0 || rawOut > 0 else { return 1.0 }
+    let totalFade = rawIn + rawOut
+    let scale = totalFade > realDur ? realDur / totalFade : 1.0
+    let effIn = rawIn * scale
+    let effOut = rawOut * scale
     let rIn = (sourceTimeMs - startMs) / speed
     let rOut = (endMs - sourceTimeMs) / speed
-    if rIn < f { return clamp(rIn / f, 0, 1) }
-    if rOut < f { return clamp(rOut / f, 0, 1) }
+    if effIn > 0, rIn < effIn { return clamp(rIn / effIn, 0, 1) }
+    if effOut > 0, rOut < effOut { return clamp(rOut / effOut, 0, 1) }
     return 1.0
   }
 
@@ -650,20 +660,24 @@ public enum VideoEffectsEvaluator {
       case "redact":
         redacts.append((eff, 1.0))
       case "spotlight":
+        let fallbackFade = eff.fadeMs ?? 180.0
         let op = evaluateFadeOpacity(
           sourceTimeMs: sourceTimeMs,
           startMs: eff.sourceStartMs,
           endMs: eff.sourceEndMs,
-          fadeMs: eff.fadeMs ?? 180.0,
+          fadeInMs: eff.fadeInMs ?? fallbackFade,
+          fadeOutMs: eff.fadeOutMs ?? fallbackFade,
           clipSpeed: speed
         )
         if op > 0.005 { spotlights.append((eff, op)) }
       case "callout":
+        let fallbackFade = eff.fadeMs ?? 180.0
         let op = evaluateFadeOpacity(
           sourceTimeMs: sourceTimeMs,
           startMs: eff.sourceStartMs,
           endMs: eff.sourceEndMs,
-          fadeMs: eff.fadeMs ?? 180.0,
+          fadeInMs: eff.fadeInMs ?? fallbackFade,
+          fadeOutMs: eff.fadeOutMs ?? fallbackFade,
           clipSpeed: speed
         )
         if op > 0.005 { callouts.append((eff, op)) }

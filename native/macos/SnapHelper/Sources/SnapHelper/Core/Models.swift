@@ -730,6 +730,8 @@ public struct TranscodeEffectSpec: Codable, Equatable, Sendable {
   public let dimOpacity: Double?
   public let radius: Double?
   public let fadeMs: Double?
+  public let fadeInMs: Double?
+  public let fadeOutMs: Double?
   // Callout
   public let annotation: TranscodeAnnotationPayload?
 
@@ -753,6 +755,8 @@ public struct TranscodeEffectSpec: Codable, Equatable, Sendable {
     dimOpacity: Double? = nil,
     radius: Double? = nil,
     fadeMs: Double? = nil,
+    fadeInMs: Double? = nil,
+    fadeOutMs: Double? = nil,
     annotation: TranscodeAnnotationPayload? = nil
   ) {
     self.id = id
@@ -774,6 +778,8 @@ public struct TranscodeEffectSpec: Codable, Equatable, Sendable {
     self.dimOpacity = dimOpacity
     self.radius = radius
     self.fadeMs = fadeMs
+    self.fadeInMs = fadeInMs
+    self.fadeOutMs = fadeOutMs
     self.annotation = annotation
   }
 }

@@ -125,6 +125,9 @@ export interface SpotlightEffectBlock extends BaseEffectBlock {
   readonly dimOpacity: number;
   readonly radius: number;
   readonly fadeMs: number;
+  /** Optional per-edge fade override (defaults to `fadeMs`; set to 0 at split seams) */
+  readonly fadeInMs?: number;
+  readonly fadeOutMs?: number;
 }
 
 export type CalloutAnnotationNode = Exclude<
@@ -137,6 +140,9 @@ export interface CalloutEffectBlock extends BaseEffectBlock {
   /** Vector annotation in source video pixel space (0..source.width, 0..source.height) */
   readonly annotation: CalloutAnnotationNode;
   readonly fadeMs: number;
+  /** Optional per-edge fade override (defaults to `fadeMs`; set to 0 at split seams) */
+  readonly fadeInMs?: number;
+  readonly fadeOutMs?: number;
 }
 
 export type VideoEffectBlock =
@@ -464,12 +470,45 @@ function sanitizeEffectBlock(effect: VideoEffectBlock): VideoEffectBlock {
       dimOpacity: clampNumber(effect.dimOpacity, 0.1, 0.92),
       radius: clampNumber(Math.round(effect.radius), 0, 64),
       fadeMs: clampNumber(Math.round(effect.fadeMs), 0, 1500),
+      ...(effect.fadeInMs !== undefined
+        ? { fadeInMs: clampNumber(Math.round(effect.fadeInMs), 0, 1500) }
+        : {}),
+      ...(effect.fadeOutMs !== undefined
+        ? { fadeOutMs: clampNumber(Math.round(effect.fadeOutMs), 0, 1500) }
+        : {}),
     };
   }
   return {
     ...effect,
     fadeMs: clampNumber(Math.round(effect.fadeMs), 0, 1500),
+    ...(effect.fadeInMs !== undefined
+      ? { fadeInMs: clampNumber(Math.round(effect.fadeInMs), 0, 1500) }
+      : {}),
+    ...(effect.fadeOutMs !== undefined
+      ? { fadeOutMs: clampNumber(Math.round(effect.fadeOutMs), 0, 1500) }
+      : {}),
   };
+}
+
+/**
+ * Suppresses unintended fade-out/fade-in dips and zoom-out/zoom-in bounces across
+ * internal split seams while preserving outer start/end transitions.
+ */
+function withSplitSeamTransition(
+  effect: VideoEffectBlock,
+  side: "left" | "right",
+): VideoEffectBlock {
+  if (effect.kind === "zoom") {
+    return side === "left" ? { ...effect, exitMs: 0 } : { ...effect, enterMs: 0 };
+  }
+  if (effect.kind === "spotlight" || effect.kind === "callout") {
+    const startFade = effect.fadeInMs ?? effect.fadeMs;
+    const endFade = effect.fadeOutMs ?? effect.fadeMs;
+    return side === "left"
+      ? { ...effect, fadeInMs: startFade, fadeOutMs: 0 }
+      : { ...effect, fadeInMs: 0, fadeOutMs: endFade };
+  }
+  return effect;
 }
 
 /**
@@ -920,8 +959,11 @@ export function splitVideoClip(
         clipId: rightClipId,
       });
     } else {
-      // Spans the split point -> preserve seamlessly on both halves
-      const leftPart = clampEffectToClip({ ...effect, sourceEndMs: splitAt }, leftClip);
+      // Spans the split point -> preserve seamlessly on both halves without seam fade/zoom bounce
+      const leftPart = clampEffectToClip(
+        withSplitSeamTransition({ ...effect, sourceEndMs: splitAt }, "left"),
+        leftClip,
+      );
       if (leftPart) {
         nextEffects.push(leftPart);
       }
@@ -930,12 +972,15 @@ export function splitVideoClip(
         `${effect.id}-b`,
       );
       const rightPart = clampEffectToClip(
-        {
-          ...effect,
-          id: rightEffectId,
-          clipId: rightClipId,
-          sourceStartMs: splitAt,
-        },
+        withSplitSeamTransition(
+          {
+            ...effect,
+            id: rightEffectId,
+            clipId: rightClipId,
+            sourceStartMs: splitAt,
+          },
+          "right",
+        ),
         rightClip,
       );
       if (rightPart) {
@@ -1388,15 +1433,27 @@ export function addCutSegment(
   const nextEffects: VideoEffectBlock[] = [];
   for (const effect of doc.effects) {
     const mappedClips = clipRemap.get(effect.clipId) ?? [];
+    const spansMultiple =
+      mappedClips.length > 1 &&
+      mappedClips.filter(
+        (targetClip) =>
+          Math.min(effect.sourceEndMs, targetClip.sourceEndMs) >
+          Math.max(effect.sourceStartMs, targetClip.sourceStartMs),
+      ).length > 1;
+    let emitted = 0;
     for (let i = 0; i < mappedClips.length; i += 1) {
       const targetClip = mappedClips[i]!;
       const id =
-        i === 0
+        emitted === 0
           ? effect.id
           : generateNextEffectId([...doc.effects, ...nextEffects], `${effect.id}-b`);
-      const clamped = clampEffectToClip({ ...effect, id, clipId: targetClip.id }, targetClip);
+      const seamAdjusted = spansMultiple
+        ? withSplitSeamTransition(effect, i === 0 ? "left" : "right")
+        : effect;
+      const clamped = clampEffectToClip({ ...seamAdjusted, id, clipId: targetClip.id }, targetClip);
       if (clamped) {
         nextEffects.push(clamped);
+        emitted += 1;
       }
     }
   }

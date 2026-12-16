@@ -564,16 +564,29 @@ export function VideoStudioWorkspace({
         (currentMapping ? layout[currentMapping.clipIndex] : layout[0]) ?? layout[0]!;
       const curSrcMs = videoEl.currentTime * 1000;
 
+      const nextSeg = layout[currentSeg.index + 1];
+      const isContiguousSeam = Boolean(
+        nextSeg && Math.abs(nextSeg.clip.sourceStartMs - currentSeg.clip.sourceEndMs) <= 2,
+      );
+      const seamThresholdMs = isContiguousSeam
+        ? currentSeg.clip.sourceEndMs
+        : currentSeg.clip.sourceEndMs - 14;
+
       // Check if we crossed end of current clip
-      if (curSrcMs >= currentSeg.clip.sourceEndMs - 14) {
-        const nextSeg = layout[currentSeg.index + 1];
+      if (curSrcMs >= seamThresholdMs) {
         if (nextSeg) {
-          playheadRef.current = nextSeg.timelineStartMs;
-          setPlayheadMs(nextSeg.timelineStartMs);
-          videoEl.currentTime = nextSeg.clip.sourceStartMs / 1000;
+          const nextLocalSrc = isContiguousSeam
+            ? clamp(curSrcMs - nextSeg.clip.sourceStartMs, 0, nextSeg.sourceDurationMs)
+            : 0;
+          const nextTlMs = nextSeg.timelineStartMs + nextLocalSrc / nextSeg.clip.speed;
+          playheadRef.current = nextTlMs;
+          setPlayheadMs(nextTlMs);
+          if (!isContiguousSeam) {
+            videoEl.currentTime = nextSeg.clip.sourceStartMs / 1000;
+          }
           videoEl.playbackRate = nextSeg.clip.speed;
           videoEl.muted = currentDoc.audio.mute || nextSeg.clip.mute;
-          drawFrameAt(nextSeg.timelineStartMs);
+          drawFrameAt(nextTlMs);
           rafId = window.requestAnimationFrame(tick);
           return;
         }

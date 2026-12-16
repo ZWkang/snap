@@ -83,22 +83,29 @@ function evaluateFadeOpacity(
   sourceTimeMs: number,
   sourceStartMs: number,
   sourceEndMs: number,
-  fadeMs: number,
+  fadeInMs: number,
+  fadeOutMs: number,
   clipSpeed: number,
 ): number {
   const speed = normalizeVideoClipSpeed(clipSpeed);
   const realDurationMs = Math.max(0, (sourceEndMs - sourceStartMs) / speed);
   if (realDurationMs <= 0) return 0;
-  const effectiveFade = Math.min(Math.max(0, fadeMs), realDurationMs * 0.5);
-  if (effectiveFade <= 0) return 1;
+  const rawIn = Math.max(0, fadeInMs);
+  const rawOut = Math.max(0, fadeOutMs);
+  if (rawIn <= 0 && rawOut <= 0) return 1;
+
+  const totalFade = rawIn + rawOut;
+  const scale = totalFade > realDurationMs ? realDurationMs / totalFade : 1;
+  const effectiveIn = rawIn * scale;
+  const effectiveOut = rawOut * scale;
 
   const realIn = (sourceTimeMs - sourceStartMs) / speed;
   const realOut = (sourceEndMs - sourceTimeMs) / speed;
-  if (realIn < effectiveFade) {
-    return clamp(realIn / effectiveFade, 0, 1);
+  if (effectiveIn > 0 && realIn < effectiveIn) {
+    return clamp(realIn / effectiveIn, 0, 1);
   }
-  if (realOut < effectiveFade) {
-    return clamp(realOut / effectiveFade, 0, 1);
+  if (effectiveOut > 0 && realOut < effectiveOut) {
+    return clamp(realOut / effectiveOut, 0, 1);
   }
   return 1;
 }
@@ -133,8 +140,12 @@ export function evaluateCameraZoom(
 
   const realInMs = (sourceTimeMs - zoom.sourceStartMs) / speed;
   const realOutMs = (zoom.sourceEndMs - sourceTimeMs) / speed;
-  const enterMs = Math.min(Math.max(0, zoom.enterMs), realDurationMs * 0.5);
-  const exitMs = Math.min(Math.max(0, zoom.exitMs), realDurationMs * 0.5);
+  const rawEnter = Math.max(0, zoom.enterMs);
+  const rawExit = Math.max(0, zoom.exitMs);
+  const totalRamp = rawEnter + rawExit;
+  const rampScale = totalRamp > realDurationMs ? realDurationMs / totalRamp : 1;
+  const enterMs = rawEnter * rampScale;
+  const exitMs = rawExit * rampScale;
 
   let progress = 1;
   if (enterMs > 0 && realInMs < enterMs) {
@@ -321,7 +332,8 @@ export function evaluateVideoFrame(
           sourceTimeMs,
           effect.sourceStartMs,
           effect.sourceEndMs,
-          effect.fadeMs,
+          effect.fadeInMs ?? effect.fadeMs,
+          effect.fadeOutMs ?? effect.fadeMs,
           clip.speed,
         );
         if (opacity > 0.005) {
@@ -334,7 +346,8 @@ export function evaluateVideoFrame(
           sourceTimeMs,
           effect.sourceStartMs,
           effect.sourceEndMs,
-          effect.fadeMs,
+          effect.fadeInMs ?? effect.fadeMs,
+          effect.fadeOutMs ?? effect.fadeMs,
           clip.speed,
         );
         if (opacity > 0.005) {
