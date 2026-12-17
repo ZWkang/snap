@@ -4,6 +4,7 @@ import { readFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
+import type { Rect } from "@snap/core";
 import { app, desktopCapturer, screen, systemPreferences, type Display } from "electron";
 import type { CapturePermissions, ScreenPermissionState } from "../../shared/ipc";
 
@@ -17,8 +18,16 @@ export interface CapturedDisplayFrame {
   readonly physicalHeight: number;
 }
 
+export interface CapturedRegionFrame {
+  readonly buffer: Buffer;
+  readonly mimeType: "image/bmp" | "image/png";
+  readonly physicalWidth: number;
+  readonly physicalHeight: number;
+}
+
 export interface CaptureBackend {
   captureAllDisplays(): Promise<readonly CapturedDisplayFrame[]>;
+  captureRegion(display: Display, localRect: Rect): Promise<CapturedRegionFrame | null>;
   getPermissions(nativeOcrAvailable?: boolean): CapturePermissions;
 }
 
@@ -161,6 +170,76 @@ function getOrderedDisplays(): readonly Display[] {
   return [primary, ...all.filter((d) => d.id !== primaryId)];
 }
 
+async function captureMacRegionBmp(
+  display: Display,
+  localRect: Rect,
+): Promise<CapturedRegionFrame> {
+  const globalX = Math.round(display.bounds.x + localRect.x);
+  const globalY = Math.round(display.bounds.y + localRect.y);
+  const width = Math.max(1, Math.round(localRect.width));
+  const height = Math.max(1, Math.round(localRect.height));
+  const tmpFile = join(tmpdir(), `snap-region-${randomUUID()}.bmp`);
+  const rectArg = `${globalX},${globalY},${width},${height}`;
+  try {
+    await execFileAsync("/usr/sbin/screencapture", ["-x", "-t", "bmp", `-R${rectArg}`, tmpFile], {
+      timeout: SCREENCAPTURE_TIMEOUT_MS,
+    });
+    const buffer = await readFile(tmpFile);
+    const parsed = readBmpDimensions(buffer);
+    return {
+      buffer,
+      mimeType: "image/bmp",
+      physicalWidth: parsed?.width ?? Math.round(width * display.scaleFactor),
+      physicalHeight: parsed?.height ?? Math.round(height * display.scaleFactor),
+    };
+  } finally {
+    await unlink(tmpFile).catch(() => undefined);
+  }
+}
+
+async function captureRegionViaDesktopCapturer(
+  display: Display,
+  localRect: Rect,
+): Promise<CapturedRegionFrame | null> {
+  const fullW = Math.max(1, Math.round(display.bounds.width * display.scaleFactor));
+  const fullH = Math.max(1, Math.round(display.bounds.height * display.scaleFactor));
+  const sources = await desktopCapturer.getSources({
+    types: ["screen"],
+    thumbnailSize: { width: fullW, height: fullH },
+  });
+  const match =
+    sources.find((s) => s.display_id === String(display.id)) ??
+    (sources.length === 1 ? sources[0] : undefined);
+  if (!match || match.thumbnail.isEmpty()) return null;
+  const imgSize = match.thumbnail.getSize();
+  if (imgSize.width <= 0 || imgSize.height <= 0) return null;
+  const scaleX = imgSize.width / Math.max(1, display.bounds.width);
+  const scaleY = imgSize.height / Math.max(1, display.bounds.height);
+  const cropX = Math.max(0, Math.min(imgSize.width - 1, Math.round(localRect.x * scaleX)));
+  const cropY = Math.max(0, Math.min(imgSize.height - 1, Math.round(localRect.y * scaleY)));
+  const cropW = Math.max(1, Math.min(imgSize.width - cropX, Math.round(localRect.width * scaleX)));
+  const cropH = Math.max(
+    1,
+    Math.min(imgSize.height - cropY, Math.round(localRect.height * scaleY)),
+  );
+  const cropped = match.thumbnail.crop({
+    x: cropX,
+    y: cropY,
+    width: cropW,
+    height: cropH,
+  });
+  if (cropped.isEmpty()) return null;
+  const size = cropped.getSize();
+  const buffer = cropped.toPNG();
+  if (buffer.byteLength === 0) return null;
+  return {
+    buffer,
+    mimeType: "image/png",
+    physicalWidth: size.width || cropW,
+    physicalHeight: size.height || cropH,
+  };
+}
+
 export function createCaptureBackend(): CaptureBackend {
   return {
     getPermissions: readPermissionStatus,
@@ -177,6 +256,16 @@ export function createCaptureBackend(): CaptureBackend {
         }
       }
       return captureViaDesktopCapturer(displays);
+    },
+    async captureRegion(display: Display, localRect: Rect): Promise<CapturedRegionFrame | null> {
+      if (process.platform === "darwin") {
+        try {
+          return await captureMacRegionBmp(display, localRect);
+        } catch {
+          return captureRegionViaDesktopCapturer(display, localRect);
+        }
+      }
+      return captureRegionViaDesktopCapturer(display, localRect);
     },
   };
 }

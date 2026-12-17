@@ -19,6 +19,7 @@ import {
   type RecordingTarget,
   type Rect,
   type RedactEffectBlock,
+  type RgbaFrame,
   type SettingsTabId,
   type SnapDocument,
   type VideoProjectDocument,
@@ -34,6 +35,7 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  Notification,
   screen,
   session,
   shell,
@@ -46,10 +48,14 @@ import {
   type BridgeFromScreenshotRequest,
   type CaptureCommitRequest,
   type CaptureCommitResult,
+  type CaptureDelaySeconds,
+  type CaptureDelayStateSnapshot,
+  type CaptureInitialAction,
   type CaptureItemSummary,
   type ExtractVideoFrameOptions,
   type HotkeyRegistrationMap,
   type ImageBytesPayload,
+  type LastStillSelection,
   type OverlayPreparePayload,
   type PreviewChipAction,
   type PruneRecordingsOptions,
@@ -58,6 +64,9 @@ import {
   type RecordingStateSnapshot,
   type RecordingToastPayload,
   type ScreenPermissionState,
+  type ScrollCaptureCommitAction,
+  type ScrollCaptureStartRequest,
+  type ScrollCaptureStateSnapshot,
   type SettingsStateSnapshot,
   type StartRecordingSelectionOptions,
   type StudioMediaDragVariant,
@@ -75,6 +84,7 @@ import {
   probeScreenRecordingRegistration,
   resolveMacAppBundlePath,
 } from "./capture/backend";
+import { CaptureDelayController } from "./capture/delay-countdown";
 import { createAppDragIcon } from "./icons";
 import {
   BackgroundOcrQueue,
@@ -104,6 +114,10 @@ import {
 } from "./recording/manager";
 import { FileRecordingPreferencesStore } from "./recording/preferences";
 import { appendRuntimeLog, installRuntimeDiagnostics } from "./runtime-log";
+import { clampRectToDisplayBounds } from "./scroll-capture/geometry";
+import { ScrollCaptureHudController } from "./scroll-capture/hud-window";
+import { bgraToRgba, rgbaToBgra } from "./scroll-capture/pixel-format";
+import { ScrollCaptureController } from "./scroll-capture/session-controller";
 import { SettingsWindowManager } from "./settings-window";
 import { CaptureLibraryStore } from "./storage";
 import {
@@ -215,6 +229,7 @@ const settingsWindowManager = new SettingsWindowManager({
     if (hotkeyCapturePaused) {
       hotkeyCapturePaused = false;
       registerShortcuts();
+      syncCaptureEscapeShortcut();
       broadcastSettingsChanged();
     }
   },
@@ -222,6 +237,7 @@ const settingsWindowManager = new SettingsWindowManager({
     if (hotkeyCapturePaused) {
       hotkeyCapturePaused = false;
       registerShortcuts();
+      syncCaptureEscapeShortcut();
       broadcastSettingsChanged();
     }
   },
@@ -232,6 +248,8 @@ let hotkeyRegistrationStatus: HotkeyRegistrationMap = {
   area: true,
   fullscreen: true,
   ocr: true,
+  scroll: true,
+  repeatLast: true,
   record: true,
   togglePins: true,
   togglePinClickThrough: true,
@@ -256,6 +274,117 @@ let quitFlushCompleted = false;
 let sessionState: CaptureSessionState = INITIAL_CAPTURE_SESSION;
 let restoreStudioAfterCapture = false;
 let captureEscapeRegistered = false;
+let lastStillSelection: LastStillSelection | null = null;
+let scrollStartGeneration = 0;
+let repeatCaptureInFlight = false;
+
+function setLastStillSelection(next: LastStillSelection | null): void {
+  lastStillSelection = next;
+  appTray?.updateLastStillSelectionAvailable(Boolean(next));
+  if (studioWindow && !studioWindow.isDestroyed()) {
+    studioWindow.webContents.send(IPC_CHANNELS.captureLastSelectionChanged, next);
+  }
+}
+
+function notifyScrollCaptureFailure(message: string): void {
+  appendRuntimeLog("error", `[scroll-capture] ${message}`);
+  try {
+    if (Notification.isSupported()) {
+      new Notification({ title: "snap 滚动长截图", body: message }).show();
+    }
+  } catch {
+    // Ignore notification errors on headless environments
+  }
+}
+
+function resolveDisplayAndClampedRect(
+  displayId: number,
+  rect: Rect,
+): {
+  readonly display: Display;
+  readonly localRect: Rect;
+  readonly globalRect: Rect;
+} | null {
+  if (!Number.isFinite(displayId)) {
+    return null;
+  }
+  const display = screen.getAllDisplays().find((d) => d.id === displayId);
+  if (!display) {
+    return null;
+  }
+  const clamped = clampRectToDisplayBounds(display.bounds, rect);
+  if (!clamped) {
+    return null;
+  }
+  return { display, ...clamped };
+}
+
+function broadcastDelayState(state: CaptureDelayStateSnapshot): void {
+  if (studioWindow && !studioWindow.isDestroyed()) {
+    studioWindow.webContents.send(IPC_CHANNELS.captureDelayStateChanged, state);
+  }
+  appTray?.updateDelayCountdown(state.active ? state.remainingSeconds : 0);
+}
+
+const captureDelayController = new CaptureDelayController({
+  onStateChanged: (state) => {
+    broadcastDelayState(state);
+  },
+  onFireError: (error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    appendRuntimeLog("error", `[delay-capture] failed to launch delayed capture: ${message}`);
+  },
+});
+
+const scrollCaptureHud = new ScrollCaptureHudController({
+  onHudTerminated: () => {
+    cancelActiveScrollCapture();
+  },
+});
+
+const scrollCaptureController = new ScrollCaptureController({
+  grabRegionFrame: async (target: ScrollCaptureStartRequest): Promise<RgbaFrame | null> => {
+    const resolved = resolveDisplayAndClampedRect(target.displayId, target.rect);
+    if (!resolved) {
+      return null;
+    }
+    const captured = await captureBackend.captureRegion(resolved.display, resolved.localRect);
+    if (!captured) {
+      return null;
+    }
+    const image = nativeImage.createFromBuffer(captured.buffer);
+    if (image.isEmpty()) {
+      return null;
+    }
+    const size = image.getSize();
+    if (size.width <= 0 || size.height <= 0) {
+      return null;
+    }
+    const bitmap = image.toBitmap();
+    if (bitmap.byteLength !== size.width * size.height * 4) {
+      return null;
+    }
+    return bgraToRgba(bitmap, size.width, size.height);
+  },
+  encodePng: (frame: RgbaFrame): Buffer => {
+    const bgra = rgbaToBgra(frame);
+    return nativeImage.createFromBitmap(bgra, { width: frame.width, height: frame.height }).toPNG();
+  },
+  onStateChanged: (snapshot: ScrollCaptureStateSnapshot) => {
+    scrollCaptureHud.pushState(snapshot);
+    if (snapshot.phase === "idle") {
+      scrollCaptureHud.hide();
+      syncCaptureEscapeShortcut();
+    }
+  },
+});
+
+function cancelActiveScrollCapture(): void {
+  scrollStartGeneration += 1;
+  scrollCaptureController.cancel();
+  scrollCaptureHud.hide();
+  syncCaptureEscapeShortcut();
+}
 
 const permissionGuideManager = new PermissionGuideManager({
   getPermissions: () => captureBackend.getPermissions(nativeBridge.isOcrAvailable()),
@@ -469,6 +598,8 @@ const recordingHost: RecordingHost = {
   listWindows: () => nativeBridge.listWindows(process.pid),
   findWindowById: (windowId) => nativeBridge.findWindowById(windowId),
   cancelActiveStillCapture: () => {
+    captureDelayController.cancel();
+    cancelActiveScrollCapture();
     if (sessionState.phase !== "idle") {
       cancelActiveCapture(false);
     }
@@ -554,6 +685,9 @@ const recordingHost: RecordingHost = {
     if (hudId !== null) ids.add(hudId);
     const previewId = previewChipManager.getWindowId();
     if (previewId !== null) ids.add(previewId);
+    for (const id of scrollCaptureHud.getExcludedWindowIds()) {
+      ids.add(id);
+    }
     if (excludePins) {
       for (const id of pinManager.getWindowIds()) {
         ids.add(id);
@@ -703,6 +837,10 @@ function registerCaptureEscapeShortcut(): void {
   if (captureEscapeRegistered) return;
   try {
     captureEscapeRegistered = globalShortcut.register("Escape", () => {
+      if (scrollCaptureController.isActive()) {
+        cancelActiveScrollCapture();
+        return;
+      }
       const recPhase = recordingManager.getStateSnapshot().phase;
       if (recPhase === "selecting" || recPhase === "arranging" || recPhase === "countdown") {
         return;
@@ -725,6 +863,23 @@ function unregisterCaptureEscapeShortcut(): void {
     globalShortcut.unregister("Escape");
   } catch {
     // Ignore unregister errors during shutdown
+  }
+}
+
+function syncCaptureEscapeShortcut(): void {
+  const recPhase = recordingManager.getStateSnapshot().phase;
+  const recordingOwnsEscape =
+    recPhase === "selecting" || recPhase === "arranging" || recPhase === "countdown";
+  const shouldBeRegistered =
+    !hotkeyCapturePaused &&
+    !recordingOwnsEscape &&
+    (scrollCaptureController.isActive() ||
+      sessionState.phase === "preparing" ||
+      sessionState.phase === "selecting");
+  if (shouldBeRegistered) {
+    registerCaptureEscapeShortcut();
+  } else {
+    unregisterCaptureEscapeShortcut();
   }
 }
 
@@ -1242,11 +1397,18 @@ function cancelActiveCapture(restoreFocusToPreviousApp: boolean): void {
 
 async function startCapture(
   mode: CaptureMode = "area",
-  initialAction: "default" | "ocr" = "default",
+  initialAction: CaptureInitialAction = "default",
 ): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }> {
   if (recordingManager.isBlockingScreenshotHotkeys()) {
     recordingManager.notifyScreenshotBlockedDuringRecording();
     return { ok: false, error: "录屏进行中，已暂停截屏快捷键" };
+  }
+
+  captureDelayController.cancel();
+  cancelActiveScrollCapture();
+
+  if (repeatCaptureInFlight) {
+    return { ok: false, error: "正在执行重复截屏，请稍候" };
   }
 
   const recPhase = recordingManager.getStateSnapshot().phase;
@@ -1385,6 +1547,7 @@ async function startCapture(
     }
 
     sessionFrameStore.clearAllSessions();
+    const overlayPrefs = appPreferencesStore.get();
     const payloads: OverlayPreparePayload[] = frames.map((frame) => {
       const imageUrl = sessionFrameStore.registerSessionFrame(
         sessionId,
@@ -1414,6 +1577,8 @@ async function startCapture(
         isFocusedDisplay: frame.display.id === focusedDisplay.id,
         initialAction,
         intent: "still",
+        windowSnapClickBehavior: overlayPrefs.windowSnapClickBehavior,
+        lastStillSelection,
       };
     });
 
@@ -1461,6 +1626,34 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
   overlayPool.consumeSavedStillSessionId();
   overlayPool.hideAll();
   sessionFrameStore.clearAllSessions();
+
+  if (
+    Number.isFinite(request.displayId) &&
+    Number.isFinite(request.rect.x) &&
+    Number.isFinite(request.rect.y) &&
+    Number.isFinite(request.rect.width) &&
+    Number.isFinite(request.rect.height) &&
+    request.rect.width > 0 &&
+    request.rect.height > 0
+  ) {
+    setLastStillSelection({
+      displayId: request.displayId,
+      rect: {
+        x: Math.round(request.rect.x),
+        y: Math.round(request.rect.y),
+        width: Math.max(1, Math.round(request.rect.width)),
+        height: Math.max(1, Math.round(request.rect.height)),
+      },
+      scaleFactor:
+        Number.isFinite(request.scaleFactor) && request.scaleFactor > 0 ? request.scaleFactor : 1,
+      ...(typeof request.appName === "string" && request.appName
+        ? { appName: request.appName }
+        : {}),
+      ...(typeof request.windowTitle === "string" && request.windowTitle
+        ? { windowTitle: request.windowTitle }
+        : {}),
+    });
+  }
 
   try {
     const pngBuffer = Buffer.from(request.pngBytes);
@@ -1605,16 +1798,473 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
   }
 }
 
+const VALID_SCROLL_FINISH_ACTIONS = new Set<ScrollCaptureCommitAction>([
+  "copy",
+  "studio",
+  "pin",
+  "save",
+]);
+
+function isValidCaptureMode(value: unknown): value is CaptureMode {
+  return value === "area" || value === "fullscreen";
+}
+
+function isValidInitialAction(value: unknown): value is CaptureInitialAction {
+  return value === "default" || value === "ocr" || value === "scroll";
+}
+
+async function startDelayedCapture(
+  delaySeconds: CaptureDelaySeconds,
+  mode: CaptureMode = "area",
+  initialAction: CaptureInitialAction = "default",
+): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }> {
+  if (delaySeconds !== 3 && delaySeconds !== 5) {
+    return { ok: false, error: "仅支持 3 秒或 5 秒延时截屏" };
+  }
+  const safeMode: CaptureMode = isValidCaptureMode(mode) ? mode : "area";
+  const safeInitialAction: CaptureInitialAction = isValidInitialAction(initialAction)
+    ? initialAction
+    : "default";
+
+  if (recordingManager.isBlockingScreenshotHotkeys()) {
+    recordingManager.notifyScreenshotBlockedDuringRecording();
+    return { ok: false, error: "录屏进行中，已暂停截屏快捷键" };
+  }
+  if (sessionState.phase === "exporting") {
+    return { ok: false, error: "正在处理上一次截屏，请稍候" };
+  }
+
+  const perms = captureBackend.getPermissions(nativeBridge.isOcrAvailable());
+  if (process.platform === "darwin" && perms.screen !== "granted") {
+    permissionGuideManager.open("intro");
+    return {
+      ok: false,
+      needsPermission: true,
+      error: "需要 macOS「屏幕录制」权限才能捕获其他窗口画面",
+    };
+  }
+
+  cancelActiveScrollCapture();
+  const recPhase = recordingManager.getStateSnapshot().phase;
+  if (recPhase === "selecting" || recPhase === "arranging") {
+    await recordingManager.cancelSelection();
+  }
+  if (sessionState.phase === "preparing" || sessionState.phase === "selecting") {
+    cancelActiveCapture(false);
+  }
+
+  const started = captureDelayController.start(
+    delaySeconds,
+    safeMode,
+    safeInitialAction,
+    async (targetMode, targetAction) => {
+      const res = await startCapture(targetMode, targetAction);
+      if (!res.ok && res.error) {
+        appendRuntimeLog("warn", `[delay-capture] capture returned failure: ${res.error}`);
+      }
+    },
+  );
+  return started ? { ok: true } : { ok: false, error: "启动延时截屏失败" };
+}
+
+async function repeatLastCapture(): Promise<{
+  ok: boolean;
+  needsPermission?: boolean;
+  error?: string;
+}> {
+  if (recordingManager.isBlockingScreenshotHotkeys()) {
+    recordingManager.notifyScreenshotBlockedDuringRecording();
+    return { ok: false, error: "录屏进行中，已暂停截屏快捷键" };
+  }
+  if (repeatCaptureInFlight) {
+    return { ok: false, error: "正在执行重复截屏，请稍候" };
+  }
+  const selection = lastStillSelection;
+  if (!selection) {
+    return { ok: false, error: "尚无上次截屏选区，请先完成一次区域截屏" };
+  }
+
+  captureDelayController.cancel();
+  cancelActiveScrollCapture();
+  if (sessionState.phase === "exporting") {
+    return { ok: false, error: "正在处理上一次截屏，请稍候" };
+  }
+  if (sessionState.phase === "preparing" || sessionState.phase === "selecting") {
+    cancelActiveCapture(false);
+  }
+  const recPhase = recordingManager.getStateSnapshot().phase;
+  if (recPhase === "selecting" || recPhase === "arranging") {
+    await recordingManager.cancelSelection();
+  }
+
+  const perms = captureBackend.getPermissions(nativeBridge.isOcrAvailable());
+  if (process.platform === "darwin" && perms.screen !== "granted") {
+    permissionGuideManager.open("intro");
+    return {
+      ok: false,
+      needsPermission: true,
+      error: "需要 macOS「屏幕录制」权限才能捕获其他窗口画面",
+    };
+  }
+
+  const resolved = resolveDisplayAndClampedRect(selection.displayId, selection.rect);
+  if (!resolved) {
+    return { ok: false, error: "上次截屏所在的显示器当前不可用，请重新框选" };
+  }
+  if (resolved.localRect.width < 4 || resolved.localRect.height < 4) {
+    return { ok: false, error: "上次截屏选区已超出当前屏幕范围，请重新框选" };
+  }
+
+  repeatCaptureInFlight = true;
+  previewChipManager.dismiss();
+
+  let hidOwnWindow = false;
+  let restoreStudioAfterRepeat = false;
+  try {
+    if (permissionGuideManager.isOpen()) {
+      permissionGuideManager.close();
+      hidOwnWindow = true;
+    }
+    if (
+      studioWindow &&
+      !studioWindow.isDestroyed() &&
+      studioWindow.isVisible() &&
+      (studioWindow.isFocused() || studioWindowBoundsState.mode === "review")
+    ) {
+      if (studioWindowBoundsState.mode === "review") {
+        studioWindowBoundsState = deferStandardBoundsRestoreState(studioWindowBoundsState);
+        studioWindow.setAlwaysOnTop(false);
+        if (process.platform === "darwin") {
+          studioWindow.setVisibleOnAllWorkspaces(false);
+        }
+        notifyStudioWindowMode(studioWindow, "standard");
+      } else {
+        restoreStudioAfterRepeat = true;
+      }
+      studioShouldShow = false;
+      await hideStudioWindowSafely(studioWindow);
+      hidOwnWindow = true;
+    }
+    if (hidOwnWindow) {
+      await new Promise((resolve) => setTimeout(resolve, 90));
+    }
+
+    if (recordingManager.isBlockingScreenshotHotkeys() || sessionState.phase !== "idle") {
+      return { ok: false, error: "截屏已被其他操作中断" };
+    }
+
+    const captured = await captureBackend.captureRegion(resolved.display, resolved.localRect);
+    if (!captured) {
+      return { ok: false, error: "未能捕获上次选区画面" };
+    }
+    const image = nativeImage.createFromBuffer(captured.buffer);
+    if (image.isEmpty()) {
+      return { ok: false, error: "未能解码上次选区画面" };
+    }
+    const pngBuffer = captured.mimeType === "image/png" ? captured.buffer : image.toPNG();
+    if (pngBuffer.byteLength === 0) {
+      return { ok: false, error: "未能编码上次选区画面" };
+    }
+    const prefs = appPreferencesStore.get();
+    if (prefs.autoCopyOnCapture) {
+      await writePngToClipboard(pngBuffer);
+    }
+    const autoSavedPath = await autoSavePngIfEnabled(pngBuffer);
+    const item = await libraryStore.createItem({
+      pngBuffer,
+      width: resolved.localRect.width,
+      height: resolved.localRect.height,
+      scaleFactor: resolved.display.scaleFactor,
+      savedPath: autoSavedPath,
+      appName: selection.appName,
+      windowTitle: selection.windowTitle,
+      defaultFramePreset: prefs.defaultFramePreset,
+    });
+    notifyStudioCaptureCreated(item);
+    const repeatBadge =
+      autoSavedPath && prefs.autoCopyOnCapture
+        ? "重复截屏已复制并保存"
+        : autoSavedPath
+          ? "重复截屏已保存"
+          : prefs.autoCopyOnCapture
+            ? "重复截屏已复制"
+            : "已存入历史库";
+    maybeShowPreviewChip({
+      item,
+      badgeText: repeatBadge,
+      mediaKind: "image",
+    });
+    enqueueBackgroundOcr(item.id);
+    return { ok: true };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "重复截屏失败";
+    return { ok: false, error: message };
+  } finally {
+    repeatCaptureInFlight = false;
+    if (restoreStudioAfterRepeat && sessionState.phase === "idle") {
+      showStudioWindow();
+    } else if (
+      process.platform === "darwin" &&
+      sessionState.phase === "idle" &&
+      !hasAnyVisibleAppWindow()
+    ) {
+      app.hide();
+    }
+  }
+}
+
+async function startScrollCapture(
+  request: ScrollCaptureStartRequest,
+): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }> {
+  if (recordingManager.isBlockingScreenshotHotkeys()) {
+    recordingManager.notifyScreenshotBlockedDuringRecording();
+    return { ok: false, error: "录屏进行中，无法同时进行滚动长截图" };
+  }
+  if (repeatCaptureInFlight) {
+    return { ok: false, error: "正在执行重复截屏，请稍候" };
+  }
+
+  const perms = captureBackend.getPermissions(nativeBridge.isOcrAvailable());
+  if (process.platform === "darwin" && perms.screen !== "granted") {
+    permissionGuideManager.open("intro");
+    return {
+      ok: false,
+      needsPermission: true,
+      error: "需要 macOS「屏幕录制」权限才能进行滚动长截图",
+    };
+  }
+
+  const resolved = resolveDisplayAndClampedRect(request.displayId, request.rect);
+  if (!resolved) {
+    return { ok: false, error: "目标显示器或选区无效，请重新框选" };
+  }
+  if (resolved.localRect.width < 24 || resolved.localRect.height < 24) {
+    return { ok: false, error: "选区过小，请框选更大的滚动区域" };
+  }
+
+  captureDelayController.cancel();
+  cancelActiveScrollCapture();
+  const startGen = ++scrollStartGeneration;
+  previewChipManager.dismiss();
+
+  const shouldRestoreStudioOnFailure = restoreStudioAfterCapture;
+  let dismissedOverlay = false;
+  if (sessionState.phase !== "idle") {
+    restoreStudioAfterCapture = false;
+    cancelActiveCapture(false);
+    dismissedOverlay = true;
+  }
+
+  if (dismissedOverlay) {
+    await new Promise((resolve) => setTimeout(resolve, 70));
+  }
+
+  if (
+    startGen !== scrollStartGeneration ||
+    recordingManager.isBlockingScreenshotHotkeys() ||
+    sessionState.phase !== "idle"
+  ) {
+    return { ok: false, error: "滚动截屏已取消" };
+  }
+
+  const safeSessionId =
+    typeof request.sessionId === "string" && request.sessionId.trim().length > 0
+      ? request.sessionId.trim()
+      : undefined;
+  const safeAppName =
+    typeof request.appName === "string" && request.appName.length > 0 ? request.appName : undefined;
+  const safeWindowTitle =
+    typeof request.windowTitle === "string" && request.windowTitle.length > 0
+      ? request.windowTitle
+      : undefined;
+
+  const normalizedRequest: ScrollCaptureStartRequest = {
+    ...(safeSessionId ? { sessionId: safeSessionId } : {}),
+    displayId: resolved.display.id,
+    rect: resolved.localRect,
+    scaleFactor: resolved.display.scaleFactor,
+    ...(safeAppName ? { appName: safeAppName } : {}),
+    ...(safeWindowTitle ? { windowTitle: safeWindowTitle } : {}),
+  };
+
+  const result = await scrollCaptureController.start(normalizedRequest);
+
+  if (
+    startGen !== scrollStartGeneration ||
+    recordingManager.isBlockingScreenshotHotkeys() ||
+    sessionState.phase !== "idle"
+  ) {
+    if (result.ok && startGen === scrollStartGeneration) {
+      cancelActiveScrollCapture();
+    }
+    return { ok: false, error: "滚动截屏已取消" };
+  }
+
+  if (!result.ok) {
+    scrollCaptureHud.hide();
+    syncCaptureEscapeShortcut();
+    const failureMessage = result.error ?? "启动滚动长截图失败，请重试";
+    if (dismissedOverlay) {
+      notifyScrollCaptureFailure(failureMessage);
+      if (shouldRestoreStudioOnFailure) {
+        showStudioWindow();
+      }
+    }
+    return result;
+  }
+
+  setLastStillSelection({
+    displayId: resolved.display.id,
+    rect: resolved.localRect,
+    scaleFactor: resolved.display.scaleFactor,
+    ...(safeAppName ? { appName: safeAppName } : {}),
+    ...(safeWindowTitle ? { windowTitle: safeWindowTitle } : {}),
+  });
+
+  scrollCaptureHud.show(
+    resolved.globalRect,
+    scrollCaptureController.getState(),
+    resolved.display.workArea,
+  );
+  syncCaptureEscapeShortcut();
+  return { ok: true };
+}
+
+async function finishScrollCapture(action: ScrollCaptureCommitAction): Promise<{
+  ok: boolean;
+  item?: CaptureItemSummary;
+  savedPath?: string;
+  cancelled?: boolean;
+  error?: string;
+}> {
+  if (!VALID_SCROLL_FINISH_ACTIONS.has(action)) {
+    return { ok: false, error: "无效的长截图完成动作" };
+  }
+
+  const finishResult = await scrollCaptureController.finish();
+  if (
+    !finishResult.ok ||
+    !finishResult.pngBuffer ||
+    finishResult.pngBuffer.byteLength === 0 ||
+    !finishResult.width ||
+    !finishResult.height
+  ) {
+    const errorMsg = finishResult.error ?? "生成长截图失败";
+    notifyScrollCaptureFailure(errorMsg);
+    return { ok: false, error: errorMsg };
+  }
+
+  try {
+    const prefs = appPreferencesStore.get();
+    let item = await libraryStore.createItem({
+      pngBuffer: finishResult.pngBuffer,
+      width: finishResult.width,
+      height: finishResult.height,
+      scaleFactor: finishResult.scaleFactor ?? 1,
+      savedPath: null,
+      appName: finishResult.appName,
+      windowTitle: finishResult.windowTitle,
+      defaultFramePreset: prefs.defaultFramePreset,
+    });
+
+    let savedPath: string | undefined;
+    let cancelled = false;
+
+    if (action === "copy") {
+      if (prefs.autoCopyOnCapture) {
+        await writePngToClipboard(finishResult.pngBuffer);
+      }
+      const autoSavedPath = await autoSavePngIfEnabled(finishResult.pngBuffer);
+      if (autoSavedPath) {
+        savedPath = autoSavedPath;
+        item = (await libraryStore.updateSavedPath(item.id, autoSavedPath)) ?? item;
+      }
+      const scrollBadge =
+        autoSavedPath && prefs.autoCopyOnCapture
+          ? "长截图已复制并保存"
+          : autoSavedPath
+            ? "长截图已保存"
+            : prefs.autoCopyOnCapture
+              ? "长截图已复制"
+              : "长截图已存入历史库";
+      maybeShowPreviewChip({
+        item,
+        badgeText: scrollBadge,
+        mediaKind: "image",
+      });
+    } else if (action === "save") {
+      const saveResult = await savePngWithDialog(finishResult.pngBuffer);
+      cancelled = saveResult.cancelled;
+      if (!saveResult.cancelled && saveResult.savedPath) {
+        savedPath = saveResult.savedPath;
+        item = (await libraryStore.updateSavedPath(item.id, saveResult.savedPath)) ?? item;
+        maybeShowPreviewChip({
+          item,
+          badgeText: "长截图已保存",
+          mediaKind: "image",
+        });
+      }
+    } else if (action === "pin") {
+      await createPinForItem(item.id);
+    }
+
+    enqueueBackgroundOcr(item.id);
+    notifyStudioCaptureCreated(item);
+
+    if (action === "studio") {
+      openItemInStudio(item.id);
+    } else if (process.platform === "darwin" && action !== "pin" && !hasAnyVisibleAppWindow()) {
+      app.hide();
+    }
+
+    return {
+      ok: true,
+      item,
+      ...(savedPath ? { savedPath } : {}),
+      ...(action === "save" ? { cancelled } : {}),
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "保存长截图失败";
+    notifyScrollCaptureFailure(message);
+    return { ok: false, error: message };
+  }
+}
+
 function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.ping, () => `pong from ${WORKSPACE_NAME} main process`);
 
   ipcMain.handle(
     IPC_CHANNELS.captureStart,
-    (_event, mode: CaptureMode = "area", initialAction: "default" | "ocr" = "default") =>
-      startCapture(mode, initialAction),
+    (_event, mode: CaptureMode = "area", initialAction: CaptureInitialAction = "default") =>
+      startCapture(
+        isValidCaptureMode(mode) ? mode : "area",
+        isValidInitialAction(initialAction) ? initialAction : "default",
+      ),
   );
 
+  ipcMain.handle(
+    IPC_CHANNELS.captureStartDelayed,
+    (
+      _event,
+      delaySeconds: CaptureDelaySeconds,
+      mode: CaptureMode = "area",
+      initialAction: CaptureInitialAction = "default",
+    ) => startDelayedCapture(delaySeconds, mode, initialAction),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.captureCancelDelayed, () => {
+    captureDelayController.cancel();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.captureGetDelayState, () => captureDelayController.getState());
+
+  ipcMain.handle(IPC_CHANNELS.captureRepeatLast, () => repeatLastCapture());
+
+  ipcMain.handle(IPC_CHANNELS.captureGetLastSelection, () => lastStillSelection);
+
   ipcMain.handle(IPC_CHANNELS.captureCancel, async () => {
+    captureDelayController.cancel();
+    cancelActiveScrollCapture();
     const recPhase = recordingManager.getStateSnapshot().phase;
     if (recPhase === "selecting" || recPhase === "arranging" || recPhase === "countdown") {
       await recordingManager.cancelSelection();
@@ -1622,6 +2272,57 @@ function registerIpcHandlers(): void {
     if (sessionState.phase !== "idle") {
       cancelActiveCapture(true);
     }
+  });
+
+  // --- Scroll Capture IPC handlers ---
+  ipcMain.handle(IPC_CHANNELS.scrollCaptureStart, (_event, request: ScrollCaptureStartRequest) => {
+    if (
+      !isRecord(request) ||
+      !isRecord(request.rect) ||
+      typeof request.displayId !== "number" ||
+      !Number.isFinite(request.displayId) ||
+      typeof request.rect.x !== "number" ||
+      !Number.isFinite(request.rect.x) ||
+      typeof request.rect.y !== "number" ||
+      !Number.isFinite(request.rect.y) ||
+      typeof request.rect.width !== "number" ||
+      !Number.isFinite(request.rect.width) ||
+      typeof request.rect.height !== "number" ||
+      !Number.isFinite(request.rect.height)
+    ) {
+      return { ok: false, error: "无效的滚动截屏选区参数" };
+    }
+    return startScrollCapture(request);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.scrollCaptureStep, () => scrollCaptureController.captureStep());
+
+  ipcMain.handle(IPC_CHANNELS.scrollCaptureUndo, () => scrollCaptureController.undo());
+
+  ipcMain.handle(
+    IPC_CHANNELS.scrollCaptureFinish,
+    (_event, action: ScrollCaptureCommitAction = "copy") => finishScrollCapture(action),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.scrollCaptureCancel, () => {
+    cancelActiveScrollCapture();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.scrollCaptureGetState, () => scrollCaptureController.getState());
+
+  ipcMain.on(IPC_CHANNELS.scrollCaptureHudDragStart, (event) => {
+    if (!scrollCaptureHud.isHudWebContents(event.sender)) return;
+    scrollCaptureHud.startHudDrag();
+  });
+
+  ipcMain.on(IPC_CHANNELS.scrollCaptureHudDragMove, (event) => {
+    if (!scrollCaptureHud.isHudWebContents(event.sender)) return;
+    scrollCaptureHud.moveHudDrag();
+  });
+
+  ipcMain.on(IPC_CHANNELS.scrollCaptureHudDragEnd, (event) => {
+    if (!scrollCaptureHud.isHudWebContents(event.sender)) return;
+    scrollCaptureHud.endHudDrag();
   });
 
   ipcMain.handle(IPC_CHANNELS.captureGetPermissions, () =>
@@ -1816,9 +2517,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.recordingCancelArranging, () => recordingManager.cancelArranging());
 
-  ipcMain.handle(IPC_CHANNELS.recordingBegin, (_event, request: BeginRecordingRequest) =>
-    recordingManager.begin(request),
-  );
+  ipcMain.handle(IPC_CHANNELS.recordingBegin, (_event, request: BeginRecordingRequest) => {
+    captureDelayController.cancel();
+    cancelActiveScrollCapture();
+    return recordingManager.begin(request);
+  });
 
   ipcMain.handle(IPC_CHANNELS.recordingPause, () => recordingManager.pause("user"));
 
@@ -2683,9 +3386,11 @@ function registerIpcHandlers(): void {
     if (nextPaused === hotkeyCapturePaused) return;
     hotkeyCapturePaused = nextPaused;
     if (nextPaused) {
+      unregisterCaptureEscapeShortcut();
       unregisterGlobalShortcuts();
     } else {
       registerShortcuts();
+      syncCaptureEscapeShortcut();
       broadcastSettingsChanged();
     }
   });
@@ -2772,6 +3477,32 @@ function registerShortcuts(): void {
         showStudioWindow();
       },
     },
+    {
+      id: "scroll",
+      handler: () => {
+        if (recordingManager.isBlockingScreenshotHotkeys()) {
+          recordingManager.notifyScreenshotBlockedDuringRecording();
+          return;
+        }
+        void startCapture("area", "scroll");
+      },
+    },
+    {
+      id: "repeatLast",
+      handler: () => {
+        if (recordingManager.isBlockingScreenshotHotkeys()) {
+          recordingManager.notifyScreenshotBlockedDuringRecording();
+          return;
+        }
+        void repeatLastCapture();
+      },
+    },
+  ];
+
+  // Register user-customized (non-default) hotkeys first so Wave 2 defaults never hijack upgraded bindings
+  const prioritizedEntries = [
+    ...globalEntries.filter((entry) => hotkeys[entry.id] !== DEFAULT_APP_HOTKEYS[entry.id]),
+    ...globalEntries.filter((entry) => hotkeys[entry.id] === DEFAULT_APP_HOTKEYS[entry.id]),
   ];
 
   const seenAccelerators = new Set<string>();
@@ -2779,6 +3510,8 @@ function registerShortcuts(): void {
     area: false,
     fullscreen: false,
     ocr: false,
+    scroll: false,
+    repeatLast: false,
     record: false,
     togglePins: false,
     togglePinClickThrough: false,
@@ -2788,7 +3521,7 @@ function registerShortcuts(): void {
     discard: true,
   };
 
-  for (const entry of globalEntries) {
+  for (const entry of prioritizedEntries) {
     const acc = hotkeys[entry.id];
     if (seenAccelerators.has(acc)) {
       status[entry.id] = false;
@@ -2883,6 +3616,9 @@ function cleanupAllResources(): void {
   registeredGlobalShortcutSet.clear();
   globalShortcut.unregisterAll();
   backgroundOcrQueue.dispose();
+  captureDelayController.dispose();
+  scrollCaptureController.dispose();
+  scrollCaptureHud.destroy();
   recordingManager.dispose();
   recordingBorderWindow.destroy();
   recordingHudWindow.destroy();
@@ -2932,6 +3668,7 @@ void app.whenReady().then(async () => {
       sessionFrameStore.clearSession(clearedSessionId);
     },
     onActiveDisplayTopologyChanged: () => {
+      cancelActiveScrollCapture();
       if (sessionState.phase === "preparing" || sessionState.phase === "selecting") {
         cancelActiveCapture(false);
       }
@@ -2946,6 +3683,7 @@ void app.whenReady().then(async () => {
         void recordingManager.handleDisplayTopologyChanged();
       }
       recordingHudWindow.reclampToDisplays();
+      scrollCaptureHud.reclampToDisplays();
     },
   });
 
@@ -2988,6 +3726,11 @@ void app.whenReady().then(async () => {
   appTray = createAppTray(
     {
       onCapture: (mode, initialAction) => void startCapture(mode, initialAction),
+      onRepeatLast: () => void repeatLastCapture(),
+      onDelayedCapture: (delaySeconds) => void startDelayedCapture(delaySeconds, "area", "default"),
+      onCancelDelayedCapture: () => {
+        captureDelayController.cancel();
+      },
       onStartRecording: () => void recordingManager.handleRecordHotkey(),
       onStopRecording: () => void recordingManager.stop(),
       onTogglePauseRecording: () => {

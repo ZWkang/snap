@@ -16,10 +16,14 @@ import {
   type BeginRecordingRequest,
   type BridgeFromScreenshotRequest,
   type CaptureCommitRequest,
+  type CaptureDelaySeconds,
+  type CaptureDelayStateSnapshot,
+  type CaptureInitialAction,
   type CaptureItemSummary,
   type CapturePermissions,
   type DesktopApi,
   type ExtractVideoFrameOptions,
+  type LastStillSelection,
   type OverlayClearSelectionPayload,
   type OverlayPreparePayload,
   type PermissionGuideState,
@@ -32,6 +36,9 @@ import {
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
   type RecordingToastPayload,
+  type ScrollCaptureCommitAction,
+  type ScrollCaptureStartRequest,
+  type ScrollCaptureStateSnapshot,
   type SettingsStateSnapshot,
   type StartRecordingSelectionOptions,
   type StudioMediaDragVariant,
@@ -73,8 +80,21 @@ const desktopApi: DesktopApi = {
   recordingHotkeys: RECORDING_DYNAMIC_HOTKEYS,
   ping: () => ipcRenderer.invoke(IPC_CHANNELS.ping),
   capture: {
-    start: (mode: CaptureMode = "area", initialAction: "default" | "ocr" = "default") =>
+    start: (mode: CaptureMode = "area", initialAction: CaptureInitialAction = "default") =>
       ipcRenderer.invoke(IPC_CHANNELS.captureStart, mode, initialAction),
+    startDelayed: (
+      delaySeconds: CaptureDelaySeconds,
+      mode: CaptureMode = "area",
+      initialAction: CaptureInitialAction = "default",
+    ) => ipcRenderer.invoke(IPC_CHANNELS.captureStartDelayed, delaySeconds, mode, initialAction),
+    cancelDelayed: () => ipcRenderer.invoke(IPC_CHANNELS.captureCancelDelayed),
+    getDelayState: () => ipcRenderer.invoke(IPC_CHANNELS.captureGetDelayState),
+    repeatLast: () => ipcRenderer.invoke(IPC_CHANNELS.captureRepeatLast),
+    getLastSelection: () => ipcRenderer.invoke(IPC_CHANNELS.captureGetLastSelection),
+    onLastSelectionChanged: (listener: (selection: LastStillSelection | null) => void) =>
+      subscribeIpc(IPC_CHANNELS.captureLastSelectionChanged, listener),
+    onDelayStateChanged: (listener: (state: CaptureDelayStateSnapshot) => void) =>
+      subscribeIpc(IPC_CHANNELS.captureDelayStateChanged, listener),
     cancel: () => ipcRenderer.invoke(IPC_CHANNELS.captureCancel),
     getPermissions: () => ipcRenderer.invoke(IPC_CHANNELS.captureGetPermissions),
     openPermissionSettings: () => ipcRenderer.invoke(IPC_CHANNELS.captureOpenPermissionSettings),
@@ -324,6 +344,27 @@ const desktopApi: DesktopApi = {
       subscribeIpc(IPC_CHANNELS.settingsChanged, listener),
     onNavigate: (listener: (tab: SettingsTabId) => void) =>
       subscribeIpc(IPC_CHANNELS.settingsNavigate, listener),
+  },
+  scrollCapture: {
+    start: (request: ScrollCaptureStartRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.scrollCaptureStart, request),
+    step: () => ipcRenderer.invoke(IPC_CHANNELS.scrollCaptureStep),
+    undo: () => ipcRenderer.invoke(IPC_CHANNELS.scrollCaptureUndo),
+    finish: (action: ScrollCaptureCommitAction) =>
+      ipcRenderer.invoke(IPC_CHANNELS.scrollCaptureFinish, action),
+    cancel: () => ipcRenderer.invoke(IPC_CHANNELS.scrollCaptureCancel),
+    getState: () => ipcRenderer.invoke(IPC_CHANNELS.scrollCaptureGetState),
+    onStateChanged: (listener: (state: ScrollCaptureStateSnapshot) => void) =>
+      subscribeIpc(IPC_CHANNELS.scrollCaptureStateChanged, listener),
+    startHudDrag: () => {
+      ipcRenderer.send(IPC_CHANNELS.scrollCaptureHudDragStart);
+    },
+    moveHudDrag: () => {
+      ipcRenderer.send(IPC_CHANNELS.scrollCaptureHudDragMove);
+    },
+    endHudDrag: () => {
+      ipcRenderer.send(IPC_CHANNELS.scrollCaptureHudDragEnd);
+    },
   },
 };
 

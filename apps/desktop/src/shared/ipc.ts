@@ -1,27 +1,38 @@
-import type {
-  AppHotkeyId,
-  AppPreferences,
-  AppPreferencesPatch,
-  CaptureMode,
-  MediaKind,
-  RecordingAudioConfig,
-  RecordingCountdownSeconds,
-  RecordingFormat,
-  RecordingFps,
-  RecordingPreferences,
-  RecordingSessionState,
-  RecordingTarget,
-  Rect,
-  SettingsTabId,
-  SnapDocument,
-  VideoExportPreset,
-  VideoProjectDocument,
-  VideoTelemetryData,
+import {
+  DEFAULT_APP_HOTKEYS,
+  type AppHotkeyId,
+  type AppPreferences,
+  type AppPreferencesPatch,
+  type CaptureMode,
+  type MediaKind,
+  type RecordingAudioConfig,
+  type RecordingCountdownSeconds,
+  type RecordingFormat,
+  type RecordingFps,
+  type RecordingPreferences,
+  type RecordingSessionState,
+  type RecordingTarget,
+  type Rect,
+  type SettingsTabId,
+  type SnapDocument,
+  type VideoExportPreset,
+  type VideoProjectDocument,
+  type VideoTelemetryData,
+  type WindowSnapClickBehavior,
 } from "@snap/core";
+
+export type { WindowSnapClickBehavior };
 
 export const IPC_CHANNELS = {
   ping: "app:ping",
   captureStart: "capture:start",
+  captureStartDelayed: "capture:start-delayed",
+  captureCancelDelayed: "capture:cancel-delayed",
+  captureGetDelayState: "capture:get-delay-state",
+  captureRepeatLast: "capture:repeat-last",
+  captureGetLastSelection: "capture:get-last-selection",
+  captureLastSelectionChanged: "capture:last-selection-changed",
+  captureDelayStateChanged: "capture:delay-state-changed",
   captureCancel: "capture:cancel",
   captureGetPermissions: "capture:get-permissions",
   captureOpenPermissionSettings: "capture:open-permission-settings",
@@ -150,22 +161,34 @@ export const IPC_CHANNELS = {
   settingsSetHotkeyCapturePaused: "settings:set-hotkey-capture-paused",
   settingsChanged: "settings:changed",
   settingsNavigate: "settings:navigate",
+  scrollCaptureStart: "scroll-capture:start",
+  scrollCaptureStep: "scroll-capture:step",
+  scrollCaptureUndo: "scroll-capture:undo",
+  scrollCaptureFinish: "scroll-capture:finish",
+  scrollCaptureCancel: "scroll-capture:cancel",
+  scrollCaptureGetState: "scroll-capture:get-state",
+  scrollCaptureStateChanged: "scroll-capture:state-changed",
+  scrollCaptureHudDragStart: "scroll-capture:hud-drag-start",
+  scrollCaptureHudDragMove: "scroll-capture:hud-drag-move",
+  scrollCaptureHudDragEnd: "scroll-capture:hud-drag-end",
 } as const;
 
 export const DEFAULT_HOTKEYS = {
-  area: "Control+Shift+A",
-  fullscreen: "Control+Shift+F",
-  ocr: "Control+Shift+O",
-  record: "Control+Shift+V",
-  togglePins: "Control+Shift+H",
-  togglePinClickThrough: "Control+Shift+T",
-  openLibrary: "Control+Shift+L",
+  area: DEFAULT_APP_HOTKEYS.area,
+  fullscreen: DEFAULT_APP_HOTKEYS.fullscreen,
+  ocr: DEFAULT_APP_HOTKEYS.ocr,
+  scroll: DEFAULT_APP_HOTKEYS.scroll,
+  repeatLast: DEFAULT_APP_HOTKEYS.repeatLast,
+  record: DEFAULT_APP_HOTKEYS.record,
+  togglePins: DEFAULT_APP_HOTKEYS.togglePins,
+  togglePinClickThrough: DEFAULT_APP_HOTKEYS.togglePinClickThrough,
+  openLibrary: DEFAULT_APP_HOTKEYS.openLibrary,
 } as const;
 
 export const RECORDING_DYNAMIC_HOTKEYS = {
-  pauseResume: "Control+Shift+K",
-  discard: "Control+Shift+X",
-  markHighlight: "Control+Shift+M",
+  pauseResume: DEFAULT_APP_HOTKEYS.pauseResume,
+  discard: DEFAULT_APP_HOTKEYS.discard,
+  markHighlight: DEFAULT_APP_HOTKEYS.markHighlight,
 } as const;
 
 export interface AppVersions {
@@ -230,6 +253,58 @@ export interface OverlayClearSelectionPayload {
 }
 
 export type OverlayIntent = "still" | "motion";
+export type CaptureDelaySeconds = 3 | 5;
+export type CaptureInitialAction = "default" | "ocr" | "scroll";
+
+export interface LastStillSelection {
+  readonly displayId: number;
+  readonly rect: Rect;
+  readonly scaleFactor: number;
+  readonly appName?: string;
+  readonly windowTitle?: string;
+}
+
+export interface CaptureDelayStateSnapshot {
+  readonly active: boolean;
+  readonly remainingSeconds: number;
+  readonly totalSeconds: number;
+  readonly mode: CaptureMode;
+  readonly initialAction: CaptureInitialAction;
+}
+
+export type ScrollCapturePhase = "idle" | "capturing" | "finalizing";
+export type ScrollCaptureCommitAction = "copy" | "studio" | "pin" | "save";
+export type ScrollCaptureLastFrameStatus =
+  | "initialized"
+  | "appended"
+  | "duplicate-no-movement"
+  | "low-confidence-mismatch"
+  | "max-height-reached"
+  | "error";
+
+export interface ScrollCaptureStartRequest {
+  readonly sessionId?: string;
+  readonly displayId: number;
+  readonly rect: Rect;
+  readonly scaleFactor: number;
+  readonly appName?: string;
+  readonly windowTitle?: string;
+}
+
+export interface ScrollCaptureStateSnapshot {
+  readonly phase: ScrollCapturePhase;
+  readonly sessionId: string | null;
+  readonly frameCount: number;
+  readonly width: number;
+  readonly totalHeight: number;
+  readonly scaleFactor: number;
+  readonly canUndo: boolean;
+  readonly autoCapturing: boolean;
+  readonly lastStatus: ScrollCaptureLastFrameStatus | null;
+  readonly statusMessage: string;
+  readonly previewDataUrl: string | null;
+  readonly error?: string;
+}
 
 export interface OverlayPreparePayload {
   readonly sessionId: string;
@@ -245,8 +320,10 @@ export interface OverlayPreparePayload {
   readonly initialCursor: { readonly x: number; readonly y: number };
   readonly safeTopInset: number;
   readonly isFocusedDisplay: boolean;
-  readonly initialAction?: "default" | "ocr";
+  readonly initialAction?: CaptureInitialAction;
   readonly intent?: OverlayIntent;
+  readonly windowSnapClickBehavior?: WindowSnapClickBehavior;
+  readonly lastStillSelection?: LastStillSelection | null;
   readonly initialSelection?: Rect | null;
   readonly initialRecordingPrefs?: RecordingPreferences;
   readonly lastRecordingSelection?: RecordingTarget | null;
@@ -586,8 +663,19 @@ export interface DesktopApi {
   capture: {
     start(
       mode?: CaptureMode,
-      initialAction?: "default" | "ocr",
+      initialAction?: CaptureInitialAction,
     ): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }>;
+    startDelayed(
+      delaySeconds: CaptureDelaySeconds,
+      mode?: CaptureMode,
+      initialAction?: CaptureInitialAction,
+    ): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }>;
+    cancelDelayed(): Promise<void>;
+    getDelayState(): Promise<CaptureDelayStateSnapshot>;
+    repeatLast(): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }>;
+    getLastSelection(): Promise<LastStillSelection | null>;
+    onLastSelectionChanged(listener: (selection: LastStillSelection | null) => void): () => void;
+    onDelayStateChanged(listener: (state: CaptureDelayStateSnapshot) => void): () => void;
     cancel(): Promise<void>;
     getPermissions(): Promise<CapturePermissions>;
     openPermissionSettings(): Promise<void>;
@@ -808,5 +896,25 @@ export interface DesktopApi {
     setHotkeyCapturePaused(paused: boolean): Promise<void>;
     onChanged(listener: (snapshot: SettingsStateSnapshot) => void): () => void;
     onNavigate(listener: (tab: SettingsTabId) => void): () => void;
+  };
+  scrollCapture: {
+    start(
+      request: ScrollCaptureStartRequest,
+    ): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }>;
+    step(): Promise<{ ok: boolean; state?: ScrollCaptureStateSnapshot; error?: string }>;
+    undo(): Promise<{ ok: boolean; state?: ScrollCaptureStateSnapshot }>;
+    finish(action: ScrollCaptureCommitAction): Promise<{
+      ok: boolean;
+      item?: CaptureItemSummary;
+      savedPath?: string;
+      cancelled?: boolean;
+      error?: string;
+    }>;
+    cancel(): Promise<void>;
+    getState(): Promise<ScrollCaptureStateSnapshot>;
+    onStateChanged(listener: (state: ScrollCaptureStateSnapshot) => void): () => void;
+    startHudDrag(): void;
+    moveHudDrag(): void;
+    endHudDrag(): void;
   };
 }

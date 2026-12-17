@@ -39,6 +39,7 @@ export default defineConfig({
           settings: resolve("src/renderer/settings.html"),
           recordingBorder: resolve("src/renderer/recording-border.html"),
           recordingHud: resolve("src/renderer/recording-hud.html"),
+          scrollHud: resolve("src/renderer/scroll-hud.html"),
         },
       },
     },

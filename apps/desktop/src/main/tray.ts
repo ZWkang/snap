@@ -5,10 +5,14 @@ import {
   type RecordingPhase,
 } from "@snap/core";
 import { Menu, nativeTheme, Tray, type MenuItemConstructorOptions } from "electron";
+import type { CaptureDelaySeconds, CaptureInitialAction } from "../shared/ipc";
 import { createRecordingTrayIcon, createTrayIcon } from "./icons";
 
 export interface TrayCallbacks {
-  readonly onCapture: (mode: CaptureMode, initialAction?: "default" | "ocr") => void;
+  readonly onCapture: (mode: CaptureMode, initialAction?: CaptureInitialAction) => void;
+  readonly onRepeatLast: () => void;
+  readonly onDelayedCapture: (delaySeconds: CaptureDelaySeconds) => void;
+  readonly onCancelDelayedCapture: () => void;
   readonly onStartRecording: () => void;
   readonly onStopRecording: () => void;
   readonly onTogglePauseRecording: () => void;
@@ -33,6 +37,8 @@ export interface AppTrayController {
   readonly tray: Tray;
   updateRecordingStatus(status: TrayRecordingStatus): void;
   updateHotkeys(hotkeys: AppHotkeysConfig): void;
+  updateLastStillSelectionAvailable(available: boolean): void;
+  updateDelayCountdown(remainingSeconds: number): void;
   destroy(): void;
 }
 
@@ -57,6 +63,8 @@ export function createAppTray(
   tray.setToolTip("snap · Precision Capture Studio");
 
   let hotkeys: AppHotkeysConfig = initialHotkeys;
+  let hasLastStillSelection = false;
+  let delayRemainingSeconds = 0;
   let currentPhase: RecordingPhase = "idle";
   let lastRenderedSecond = -1;
   let lastElapsedMs = 0;
@@ -64,10 +72,43 @@ export function createAppTray(
 
   const buildIdleMenu = (): Menu =>
     Menu.buildFromTemplate([
+      ...(delayRemainingSeconds > 0
+        ? [
+            {
+              label: `延时截屏倒计时中（${delayRemainingSeconds}s）· 点击取消`,
+              click: () => callbacks.onCancelDelayedCapture(),
+            },
+            { type: "separator" as const },
+          ]
+        : []),
       {
         label: "区域 / 窗口捕获",
         accelerator: hotkeys.area,
         click: () => callbacks.onCapture("area", "default"),
+      },
+      {
+        label: "滚动长截图",
+        accelerator: hotkeys.scroll,
+        click: () => callbacks.onCapture("area", "scroll"),
+      },
+      {
+        label: "重复上次截屏区域",
+        accelerator: hotkeys.repeatLast,
+        enabled: hasLastStillSelection,
+        click: () => callbacks.onRepeatLast(),
+      },
+      {
+        label: "延时截屏",
+        submenu: [
+          {
+            label: "延时 3 秒截屏",
+            click: () => callbacks.onDelayedCapture(3),
+          },
+          {
+            label: "延时 5 秒截屏",
+            click: () => callbacks.onDelayedCapture(5),
+          },
+        ],
       },
       {
         label: process.platform === "darwin" ? "区域 / 窗口录屏" : "区域 / 全屏录屏",
@@ -263,7 +304,11 @@ export function createAppTray(
 
       // Strictly never call tray.setTitle() so menu bar never widens next to MacBook notch
       if (status.phase === "idle" || status.phase === "failed" || status.phase === "selecting") {
-        tray.setToolTip("snap · Precision Capture Studio");
+        tray.setToolTip(
+          delayRemainingSeconds > 0
+            ? `snap · 延时截屏倒计时 ${delayRemainingSeconds}s`
+            : "snap · Precision Capture Studio",
+        );
         tray.setContextMenu(buildIdleMenu());
         return;
       }
@@ -287,6 +332,25 @@ export function createAppTray(
         tray.setContextMenu(buildIdleMenu());
       } else {
         tray.setContextMenu(buildActiveMenu(currentPhase, lastElapsedMs));
+      }
+    },
+    updateLastStillSelectionAvailable(available: boolean): void {
+      if (tray.isDestroyed() || hasLastStillSelection === available) return;
+      hasLastStillSelection = available;
+      if (currentPhase === "idle" || currentPhase === "failed" || currentPhase === "selecting") {
+        tray.setContextMenu(buildIdleMenu());
+      }
+    },
+    updateDelayCountdown(remainingSeconds: number): void {
+      if (tray.isDestroyed()) return;
+      const next = Math.max(0, Math.floor(remainingSeconds));
+      if (delayRemainingSeconds === next) return;
+      delayRemainingSeconds = next;
+      if (currentPhase === "idle" || currentPhase === "failed" || currentPhase === "selecting") {
+        tray.setToolTip(
+          next > 0 ? `snap · 延时截屏倒计时 ${next}s` : "snap · Precision Capture Studio",
+        );
+        tray.setContextMenu(buildIdleMenu());
       }
     },
     destroy(): void {
