@@ -18,6 +18,7 @@ import {
   type HudToastEntry,
 } from "../../renderer/src/recording-hud/toast-queue";
 import { CaptureLibraryStore } from "../storage";
+import { SessionFrameStore } from "../protocol-core";
 import type { RecordingBackend, RecordingSessionHandle } from "./backend";
 import { RecordingManager, type RecordingHost } from "./manager";
 import { MemoryRecordingPreferencesStore } from "./preferences";
@@ -1716,5 +1717,226 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
       "Round-18 P2-8: Pruning final toast via pushState MUST NOT collapse active space-changed persistent banner",
     );
     hud.destroy();
+  });
+
+  it("preserves savedStillState and SessionFrameStore across bridgeToMotion, resumeFromArranging, and revertToStill prepare failures", async () => {
+    FakeBrowserWindow.instances = [];
+    const pool = new OverlayPool();
+    const frameStore = new SessionFrameStore();
+    let failMode: "none" | "motion-only" | "all" = "none";
+
+    pool.init({
+      onSavedStillCleared: (clearedSessionId) => {
+        frameStore.clearSession(clearedSessionId);
+      },
+    });
+    const slotWin = FakeBrowserWindow.instances.at(-1)!;
+    const origSend = slotWin.webContents.send.bind(slotWin.webContents);
+    slotWin.webContents.send = (channel: string, payload?: unknown) => {
+      origSend(channel, payload);
+      if (channel === IPC_CHANNELS.overlayPrepare && payload && typeof payload === "object") {
+        const p = payload as OverlayPreparePayload;
+        const shouldFail =
+          failMode === "all" || (failMode === "motion-only" && p.intent === "motion");
+        queueMicrotask(() => {
+          if (shouldFail) {
+            pool.notifyPrepareFailed(p.sessionId, p.displayId, "renderer prepare failed");
+          } else {
+            pool.notifyFrameReady(p.sessionId, p.displayId);
+          }
+        });
+      }
+    };
+    pool.notifyMounted(slotWin.webContents as unknown as Electron.WebContents);
+
+    const workDir = await mkdtemp(join(tmpdir(), "snap-overlay-pool-failure-"));
+    try {
+      const store = new CaptureLibraryStore({
+        baseDir: join(workDir, "lib"),
+        statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+      });
+      await store.init();
+
+      let stillPhase: "idle" | "selecting" = "idle";
+      let stillSessionId: string | null = null;
+      let manager!: RecordingManager;
+
+      const host: RecordingHost = {
+        getDisplays: () => [
+          {
+            id: 1,
+            bounds: fakeDisplay.bounds,
+            workArea: fakeDisplay.workArea,
+            scaleFactor: fakeDisplay.scaleFactor,
+            isFocused: true,
+          },
+        ],
+        getCursorScreenPoint: () => ({ x: 400, y: 300 }),
+        listWindows: async () => [],
+        getScreenPermission: () => "granted",
+        openScreenPermissionGuide: () => undefined,
+        requestMicrophoneAccess: async () => "granted",
+        showMotionOverlay: (payloads, focusedDisplayId) =>
+          pool.prepareAndShow(payloads, focusedDisplayId),
+        hideOverlay: (expectedSessionId?: string) => {
+          pool.hideMotionOverlay(expectedSessionId ?? manager.getStateSnapshot().sessionId);
+        },
+        bridgeOverlayFromScreenshot: (request, prefs, lastSelection, downgraded) =>
+          pool.bridgeToMotion(request, prefs, lastSelection, downgraded),
+        revertOverlayToScreenshot: () => pool.revertToStill(),
+        releaseBridgedScreenshotFrames: () => {
+          const bridgedId = pool.consumeSavedStillSessionId();
+          if (bridgedId) {
+            frameStore.clearSession(bridgedId);
+            if (pool.getActiveSessionId() === bridgedId) {
+              pool.hideAll();
+            }
+            if (stillPhase !== "idle" && stillSessionId === bridgedId) {
+              stillPhase = "idle";
+              stillSessionId = null;
+            }
+          }
+        },
+        showBorderWindow: () => undefined,
+        hideBorderWindow: () => undefined,
+        showHudForArranging: () => undefined,
+        showHudForRecording: () => undefined,
+        updateHudCollapsed: () => undefined,
+        moveHudBy: () => undefined,
+        hideHud: () => undefined,
+        showPreviewChip: () => undefined,
+        dismissPreviewChip: () => undefined,
+        notifyCaptureCreated: () => undefined,
+        notifyHistoryChanged: () => undefined,
+        openItemInStudio: () => undefined,
+        createPinForImageItem: async () => ({ ok: true }),
+        writePngToClipboard: async () => undefined,
+        showSaveVideoDialog: async () => null,
+        openQuickLook: async () => ({ ok: true }),
+        broadcastState: (snapshot) => {
+          if (snapshot.phase === "idle" || snapshot.phase === "failed") {
+            if (stillPhase === "idle" && pool.getActiveSessionId() === null) {
+              pool.consumeSavedStillSessionId();
+              frameStore.clearAllSessions();
+            }
+          }
+        },
+        broadcastMeter: () => undefined,
+        broadcastToast: () => undefined,
+        broadcastExportProgress: () => undefined,
+        collectExclusionWindowIds: () => [],
+        registerShortcut: () => true,
+        unregisterShortcut: () => undefined,
+      };
+
+      manager = new RecordingManager({
+        backend: createNoopBackend(),
+        libraryStore: store,
+        preferencesStore: new MemoryRecordingPreferencesStore(DEFAULT_RECORDING_PREFERENCES),
+        host,
+      });
+
+      // Case A1: bridgeToMotion fails on motion-only error -> preserves savedStillState & restores frozen still overlay
+      failMode = "none";
+      stillPhase = "selecting";
+      stillSessionId = "still-A1";
+      frameStore.registerSessionFrame("still-A1", 1, Buffer.from("FRAME_A1"), "image/png");
+      await pool.prepareAndShow([makeStillPayload("still-A1")], 1);
+
+      failMode = "motion-only";
+      const bridgeFailA1 = await manager.bridgeFromScreenshot({
+        sessionId: "still-A1",
+        displayId: 1,
+        selection: { x: 100, y: 100, width: 400, height: 300 },
+        scaleFactor: 2,
+      });
+      assert.equal(bridgeFailA1.ok, false);
+      assert.equal(pool.hasSavedStillState(), true);
+      assert.ok(frameStore.getSessionFrameByDisplay("still-A1", 1));
+      assert.equal(slotWin.isVisible(), true);
+      assert.equal(pool.getActiveSessionId(), "still-A1");
+      assert.equal(pool.getActiveIntent(), "still");
+
+      // Case A2: bridgeToMotion fails even when revertToStill also fails -> still preserves savedStillState & frameStore
+      failMode = "all";
+      const bridgeFailA2 = await manager.bridgeFromScreenshot({
+        sessionId: "still-A1",
+        displayId: 1,
+        selection: { x: 100, y: 100, width: 400, height: 300 },
+        scaleFactor: 2,
+      });
+      assert.equal(bridgeFailA2.ok, false);
+      assert.equal(pool.hasSavedStillState(), true);
+      assert.ok(frameStore.getSessionFrameByDisplay("still-A1", 1));
+
+      // Reset between cases
+      stillPhase = "idle";
+      stillSessionId = null;
+      pool.hideAll();
+      frameStore.clearAllSessions();
+
+      // Case B: bridgeToMotion -> enterArranging -> resumeFromArranging fails -> releaseBridgedScreenshotFrames cleans still session
+      failMode = "none";
+      stillPhase = "selecting";
+      stillSessionId = "still-B";
+      frameStore.registerSessionFrame("still-B", 1, Buffer.from("FRAME_B"), "image/png");
+      await pool.prepareAndShow([makeStillPayload("still-B")], 1);
+      assert.equal(
+        (
+          await manager.bridgeFromScreenshot({
+            sessionId: "still-B",
+            displayId: 1,
+            selection: { x: 100, y: 100, width: 400, height: 300 },
+            scaleFactor: 2,
+          })
+        ).ok,
+        true,
+      );
+      assert.equal((await manager.enterArranging()).ok, true);
+
+      failMode = "all";
+      const resumeFail = await manager.resumeFromArranging();
+      assert.equal(resumeFail.ok, false);
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(stillPhase, "idle");
+      assert.equal(stillSessionId, null);
+      assert.equal(pool.hasSavedStillState(), false);
+      assert.equal(frameStore.getSessionFrameByDisplay("still-B", 1), null);
+
+      // Case C: bridgeToMotion -> revertToScreenshot fails -> fallback cancelSelection cleans still session
+      failMode = "none";
+      stillPhase = "selecting";
+      stillSessionId = "still-C";
+      frameStore.registerSessionFrame("still-C", 1, Buffer.from("FRAME_C"), "image/png");
+      await pool.prepareAndShow([makeStillPayload("still-C")], 1);
+      assert.equal(
+        (
+          await manager.bridgeFromScreenshot({
+            sessionId: "still-C",
+            displayId: 1,
+            selection: { x: 100, y: 100, width: 400, height: 300 },
+            scaleFactor: 2,
+          })
+        ).ok,
+        true,
+      );
+
+      failMode = "all";
+      const revertFail = await manager.revertToScreenshot();
+      assert.equal(revertFail.ok, false);
+      assert.equal(pool.hasSavedStillState(), true);
+
+      await manager.cancelSelection();
+      assert.equal(manager.getStateSnapshot().phase, "idle");
+      assert.equal(stillPhase, "idle");
+      assert.equal(stillSessionId, null);
+      assert.equal(pool.hasSavedStillState(), false);
+      assert.equal(frameStore.getSessionFrameByDisplay("still-C", 1), null);
+
+      manager.dispose();
+    } finally {
+      pool.destroyAll();
+      await rm(workDir, { recursive: true, force: true });
+    }
   });
 });

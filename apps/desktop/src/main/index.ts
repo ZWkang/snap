@@ -68,6 +68,11 @@ import {
   resolveMacAppBundlePath,
 } from "./capture/backend";
 import { createAppDragIcon } from "./icons";
+import {
+  BackgroundOcrQueue,
+  isActiveRecordingPhase,
+  selectOcrBackfillCandidates,
+} from "./ocr-queue";
 import { OverlayPool } from "./overlay-pool";
 import {
   consumeOnboardingPending,
@@ -90,7 +95,7 @@ import {
   type RecordingHost,
 } from "./recording/manager";
 import { FileRecordingPreferencesStore } from "./recording/preferences";
-import { installRuntimeDiagnostics } from "./runtime-log";
+import { appendRuntimeLog, installRuntimeDiagnostics } from "./runtime-log";
 import { CaptureLibraryStore } from "./storage";
 import {
   canDecodeAsDragIconBuffer,
@@ -442,8 +447,13 @@ const recordingHost: RecordingHost = {
     }
   },
   broadcastState: (snapshot: RecordingStateSnapshot) => {
+    backgroundOcrQueue.setRecordingPhase(snapshot.phase);
     if (snapshot.phase === "idle" || snapshot.phase === "failed") {
       pinManager.setCaptureExcluded(false);
+      if (sessionState.phase === "idle" && overlayPool.getActiveSessionId() === null) {
+        overlayPool.consumeSavedStillSessionId();
+        sessionFrameStore.clearAllSessions();
+      }
     }
     recordingBorderWindow.pushState(snapshot);
     recordingHudWindow.pushState(snapshot);
@@ -518,6 +528,24 @@ const recordingManager = new RecordingManager({
   libraryStore,
   preferencesStore: recordingPreferencesStore,
   host: recordingHost,
+});
+
+const backgroundOcrQueue = new BackgroundOcrQueue({
+  recognize: (pngBuffer, mode) => nativeBridge.recognizeImageBuffer(pngBuffer, mode),
+  readPngBytes: async (itemId) =>
+    (await libraryStore.readImageBuffer(itemId, "raw")) ??
+    (await libraryStore.readImageBuffer(itemId, "rendered")),
+  onIndexed: async (itemId, fullText) => {
+    const updated = await libraryStore.updateOcrText(itemId, fullText);
+    if (updated) {
+      notifyStudioHistoryChanged();
+    }
+  },
+  isPaused: () => isActiveRecordingPhase(recordingManager.getStateSnapshot().phase),
+  logger: {
+    warn: (message) => appendRuntimeLog("warn", message),
+    error: (message) => appendRuntimeLog("error", message),
+  },
 });
 
 function getAppDragIcon(): Electron.NativeImage {
@@ -995,16 +1023,8 @@ async function savePngWithDialog(
   return { savedPath: result.filePath, cancelled: false };
 }
 
-async function runBackgroundOcr(itemId: string, pngBuffer: Buffer): Promise<void> {
-  try {
-    const result = await nativeBridge.recognizeImageBuffer(pngBuffer, "smart");
-    if (result.ok && result.fullText.trim()) {
-      await libraryStore.updateOcrText(itemId, result.fullText);
-      notifyStudioHistoryChanged();
-    }
-  } catch {
-    // Non-critical background indexing; ignore transient OCR errors
-  }
+function enqueueBackgroundOcr(itemId: string): void {
+  backgroundOcrQueue.enqueue(itemId);
 }
 
 async function createPinForItem(
@@ -1065,6 +1085,7 @@ function cancelActiveCapture(restoreFocusToPreviousApp: boolean): void {
   if (savedStillId && savedStillId !== prevSessionId) {
     sessionFrameStore.clearSession(savedStillId);
   }
+  sessionFrameStore.clearAllSessions();
   sessionState = transitionCaptureSession(sessionState, { type: "CANCEL" });
 
   if (restoreStudioAfterCapture) {
@@ -1195,7 +1216,7 @@ async function startCapture(
       sessionState = transitionCaptureSession(sessionState, { type: "COMPLETE" });
       notifyStudioCaptureCreated(item);
       previewChipManager.show({ item, badgeText: "全屏已复制", mediaKind: "image" });
-      void runBackgroundOcr(item.id, pngBuffer);
+      enqueueBackgroundOcr(item.id);
 
       if (restoreStudioAfterCapture) {
         restoreStudioAfterCapture = false;
@@ -1204,6 +1225,7 @@ async function startCapture(
       return { ok: true };
     }
 
+    sessionFrameStore.clearAllSessions();
     const payloads: OverlayPreparePayload[] = frames.map((frame) => {
       const imageUrl = sessionFrameStore.registerSessionFrame(
         sessionId,
@@ -1243,6 +1265,11 @@ async function startCapture(
 
     await overlayPool.prepareAndShow(payloads, focusedDisplay.id);
     if (sessionState.sessionId !== sessionId || sessionState.phase !== "selecting") {
+      if (overlayPool.getActiveSessionId() === sessionId) {
+        overlayPool.hideAll();
+      } else if (overlayPool.getSavedStillSessionId() === sessionId) {
+        overlayPool.consumeSavedStillSessionId();
+      }
       sessionFrameStore.clearSession(sessionId);
       return { ok: false, error: "已取消" };
     }
@@ -1253,11 +1280,14 @@ async function startCapture(
     if (sessionState.sessionId === sessionId) {
       unregisterCaptureEscapeShortcut();
       overlayPool.hideAll();
+      sessionFrameStore.clearAllSessions();
       sessionState = transitionCaptureSession(sessionState, { type: "FAIL", message });
       if (restoreStudioAfterCapture) {
         restoreStudioAfterCapture = false;
         showStudioWindow();
       }
+    } else if (overlayPool.getSavedStillSessionId() === sessionId) {
+      overlayPool.consumeSavedStillSessionId();
     }
     return { ok: false, error: message };
   }
@@ -1271,7 +1301,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
   sessionState = transitionCaptureSession(sessionState, { type: "BEGIN_EXPORT" });
   overlayPool.consumeSavedStillSessionId();
   overlayPool.hideAll();
-  sessionFrameStore.clearSession(request.sessionId);
+  sessionFrameStore.clearAllSessions();
 
   try {
     const pngBuffer = Buffer.from(request.pngBytes);
@@ -1293,7 +1323,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
     if (request.action === "copy") {
       await writePngToClipboard(pngBuffer);
       previewChipManager.show({ item, badgeText: "已复制", mediaKind: "image" });
-      void runBackgroundOcr(item.id, pngBuffer);
+      enqueueBackgroundOcr(item.id);
     } else if (request.action === "save") {
       const saveResult = await savePngWithDialog(pngBuffer);
       savedPath = saveResult.savedPath;
@@ -1302,7 +1332,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         item = (await libraryStore.updateSavedPath(item.id, savedPath)) ?? item;
         previewChipManager.show({ item, badgeText: "已保存", mediaKind: "image" });
       }
-      void runBackgroundOcr(item.id, pngBuffer);
+      enqueueBackgroundOcr(item.id);
     } else if (request.action === "pin") {
       const targetDisplay = screen.getAllDisplays().find((d) => d.id === request.displayId);
       const pinBounds: Rect | undefined = targetDisplay
@@ -1321,7 +1351,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         scaleFactor: item.scaleFactor,
         bounds: pinBounds,
       });
-      void runBackgroundOcr(item.id, pngBuffer);
+      enqueueBackgroundOcr(item.id);
     } else if (request.action === "ocr") {
       const ocrResult = await nativeBridge.recognizeImageBuffer(pngBuffer, "smart");
       if (ocrResult.ok && ocrResult.fullText.trim()) {
@@ -1349,7 +1379,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         });
       }
     } else if (request.action === "studio") {
-      void runBackgroundOcr(item.id, pngBuffer);
+      enqueueBackgroundOcr(item.id);
     }
 
     notifyStudioCaptureCreated(item);
@@ -1741,12 +1771,15 @@ function registerIpcHandlers(): void {
       if (typeof itemId !== "string" || !isByteArray(burnedPngBytes)) {
         return { ok: false };
       }
+      backgroundOcrQueue.cancel(itemId);
       const updated = await libraryStore.burnInRedactions(
         itemId,
         document,
         Buffer.from(burnedPngBytes),
       );
       if (!updated) return { ok: false };
+      backgroundOcrQueue.cancel(itemId);
+      backgroundOcrQueue.enqueue(itemId);
       const pinDims = resolvePinLogicalDimensions({
         fallbackWidth: updated.width,
         fallbackHeight: updated.height,
@@ -1905,6 +1938,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.studioDeleteItem, async (_event, itemId: string) => {
+    backgroundOcrQueue.cancel(itemId);
     recordingManager.invalidateTimelinePreview(itemId);
     const ok = await libraryStore.deleteItem(itemId);
     if (ok) {
@@ -2120,6 +2154,7 @@ function registerIpcHandlers(): void {
               return;
             }
             clipboard.writeText(result.fullText);
+            backgroundOcrQueue.cancel(state.itemId);
             await libraryStore.updateOcrText(state.itemId, result.fullText);
             notifyStudioHistoryChanged();
             pinManager.sendActionFeedback(pinId, { label: "OCR 已复制" });
@@ -2294,12 +2329,14 @@ function registerIpcHandlers(): void {
         const result = await nativeBridge.recognizeImageBuffer(buffer, "smart");
         if (result.ok && result.fullText.trim()) {
           await clipboard.writeText(result.fullText);
+          backgroundOcrQueue.cancel(itemId);
           await libraryStore.updateOcrText(itemId, result.fullText);
           notifyStudioHistoryChanged();
         }
         return;
       }
       if (action === "delete") {
+        backgroundOcrQueue.cancel(itemId);
         recordingManager.invalidateTimelinePreview(itemId);
         const removed = await libraryStore.deleteItem(itemId);
         if (removed) {
@@ -2340,6 +2377,7 @@ function registerIpcHandlers(): void {
       }
       const result = await nativeBridge.recognizeImageBuffer(buffer, mode);
       if (result.ok && result.fullText.trim()) {
+        backgroundOcrQueue.cancel(itemId);
         await libraryStore.updateOcrText(itemId, result.fullText);
         notifyStudioHistoryChanged();
       }
@@ -2416,6 +2454,7 @@ function registerShortcuts(): void {
 function cleanupAllResources(): void {
   captureEscapeRegistered = false;
   globalShortcut.unregisterAll();
+  backgroundOcrQueue.dispose();
   recordingManager.dispose();
   recordingBorderWindow.destroy();
   recordingHudWindow.destroy();
@@ -2457,8 +2496,11 @@ void app.whenReady().then(async () => {
   await Promise.all([libraryStore.init(), recordingManager.init()]);
   installMediaProtocol(sessionFrameStore, libraryStore);
   overlayPool.init({
+    onSavedStillCleared: (clearedSessionId) => {
+      sessionFrameStore.clearSession(clearedSessionId);
+    },
     onActiveDisplayTopologyChanged: () => {
-      if (sessionState.phase === "selecting") {
+      if (sessionState.phase === "preparing" || sessionState.phase === "selecting") {
         cancelActiveCapture(false);
       }
       const recPhase = recordingManager.getStateSnapshot().phase;
@@ -2501,6 +2543,14 @@ void app.whenReady().then(async () => {
     if (ready) {
       notifyStudioHistoryChanged();
     }
+  });
+
+  // Lazily backfill OCR search text for recent unindexed static screenshots after startup idle delay
+  backgroundOcrQueue.scheduleBackfill(() => {
+    if (!nativeBridge.isOcrAvailable()) {
+      return [];
+    }
+    return selectOcrBackfillCandidates(libraryStore.listItems());
   });
 
   appTray = createAppTray({

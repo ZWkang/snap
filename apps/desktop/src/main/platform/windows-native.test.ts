@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   WindowsNativeBridge,
+  computeWin32EnumSourceHash,
   convertPhysicalRectToDipFallback,
   copyWindowsFileToClipboard,
   encodePowerShellCommand,
+  resolveWin32EnumCacheDllPath,
   type PowerShellExecOptions,
 } from "./windows-native";
 
@@ -242,5 +244,65 @@ describe("WindowsNativeBridge", () => {
     // Cached once ready
     assert.equal(await bridge.ensureReady(), true);
     assert.equal(calls, 2);
+  });
+
+  it("hashes SnapWin32Enum source deterministically and passes cache DLL path via env with atomic compile and in-memory fallback", async () => {
+    const hashA = computeWin32EnumSourceHash();
+    const hashB = computeWin32EnumSourceHash();
+    assert.equal(hashA, hashB);
+    assert.match(hashA, /^[0-9a-f]{12}$/);
+    assert.notEqual(
+      computeWin32EnumSourceHash("class A {}"),
+      computeWin32EnumSourceHash("class B {}"),
+    );
+
+    const trickyTempDir = "C:\\Users\\Alice [Work] & 'Test'\\Temp";
+    const expectedDllPath = resolveWin32EnumCacheDllPath(trickyTempDir);
+    assert.equal(expectedDllPath, join(trickyTempDir, `snap-win32-enum-${hashA}.dll`));
+
+    const seen: { script: string; options: PowerShellExecOptions }[] = [];
+    const bridge = new WindowsNativeBridge({
+      platform: "win32",
+      tempDir: trickyTempDir,
+      runPowerShell: async (script, options) => {
+        seen.push({ script, options });
+        return JSON.stringify({ windows: [] });
+      },
+    });
+
+    await bridge.listWindows(1234);
+    await bridge.findWindowById(5678);
+
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0]?.options.env?.SNAP_ENUM_CACHE_DLL, expectedDllPath);
+    assert.equal(seen[1]?.options.env?.SNAP_ENUM_CACHE_DLL, expectedDllPath);
+
+    const script = seen[0]?.script ?? "";
+    assert.ok(script.includes("$ErrorActionPreference = 'Stop'"));
+    // Path must be passed through env var only, never interpolated into PS source
+    assert.equal(script.includes(trickyTempDir), false);
+    assert.ok(script.includes("$dllPath = $env:SNAP_ENUM_CACHE_DLL"));
+    // Fast load from cache when present (wildcard-safe on bracketed %TEMP% paths in PS 5.1 & PS 7)
+    assert.ok(script.includes("Test-Path -LiteralPath $dllPath -PathType Leaf"));
+    assert.equal(
+      script.match(/Test-Path\s+-LiteralPath\s+\$dllPath(?!\s+-PathType\s+Leaf)/g),
+      null,
+    );
+    assert.equal(script.match(/Add-Type\s+-Path\s+\$dllPath/g), null);
+    assert.equal(
+      script.match(/\[void\]\[System\.Reflection\.Assembly\]::LoadFrom\(\$dllPath\)/g)?.length,
+      2,
+    );
+    // Atomic temp compile + move + cleanup
+    assert.ok(script.includes("Add-Type -TypeDefinition $snapEnumSource -OutputAssembly $tmpDll"));
+    assert.ok(script.includes("Move-Item -LiteralPath $tmpDll -Destination $dllPath -Force"));
+    assert.ok(
+      script.includes("Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue"),
+    );
+    // Explicit in-memory compile fallback when cache path is unavailable/unwritable
+    const fallbackIndex = script.indexOf(
+      "if (-not $loaded) {\n  Add-Type -TypeDefinition $snapEnumSource\n}",
+    );
+    assert.ok(fallbackIndex > 0);
   });
 });

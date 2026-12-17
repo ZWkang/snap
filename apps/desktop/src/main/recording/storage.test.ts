@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { addCutSegment, setVideoMuted, setVideoTrim } from "@snap/core";
+import { BackgroundOcrQueue } from "../ocr-queue";
 import { CaptureLibraryStore, isValidVideoProjectDocument, probeDiscardMarker } from "../storage";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1328,6 +1329,108 @@ describe("CaptureLibraryStore v2 (videos, refCount locks, independent LRU, stagi
           true,
           "Round-19 P1-8: unreadable-io MUST NOT delete staging media",
         );
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("purges pre-redaction ocrText on burnInRedactions and cleanly re-indexes redacted bytes without stale OCR writeback", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-burnin-ocr-"));
+    try {
+      const store = new CaptureLibraryStore({ baseDir: workDir });
+      await store.init();
+
+      const item = await store.createItem({
+        pngBuffer: Buffer.from("PNG_WITH_SECRET_PASSWORD_12345"),
+        width: 800,
+        height: 600,
+        scaleFactor: 2,
+        savedPath: null,
+        ocrText: "SECRET_PASSWORD_12345",
+      });
+      assert.equal(store.listItems("SECRET_PASSWORD_12345").length, 1);
+
+      let releaseInFlight: (() => void) | null = null;
+      let notifyInFlightStarted: (() => void) | null = null;
+      const inFlightStarted = new Promise<void>((resolve) => {
+        notifyInFlightStarted = resolve;
+      });
+      let recognizeCalls = 0;
+      const queue = new BackgroundOcrQueue({
+        itemDelayMs: 0,
+        readPngBytes: async (itemId) =>
+          (await store.readImageBuffer(itemId, "raw")) ??
+          (await store.readImageBuffer(itemId, "rendered")),
+        recognize: async (pngBuffer) => {
+          recognizeCalls += 1;
+          const call = recognizeCalls;
+          if (call === 1) {
+            await new Promise<void>((resolve) => {
+              releaseInFlight = resolve;
+              notifyInFlightStarted?.();
+            });
+          }
+          const body = pngBuffer.toString("utf8");
+          return {
+            ok: true,
+            engine: "macos-vision",
+            fullText: body.includes("SECRET_PASSWORD_12345")
+              ? "SECRET_PASSWORD_12345"
+              : "PUBLIC_HEADER_ONLY",
+            lines: [],
+          };
+        },
+        onIndexed: async (itemId, fullText) => {
+          await store.updateOcrText(itemId, fullText);
+        },
+      });
+
+      try {
+        // Start an in-flight OCR job reading the pre-redaction PNG
+        queue.enqueue(item.id);
+        await inFlightStarted;
+
+        // Mirror IPC_CHANNELS.studioBurnInRedactions: cancel -> burnInRedactions -> cancel -> enqueue
+        queue.cancel(item.id);
+        const doc = (await store.getDocument(item.id))!.document;
+        const burned = await store.burnInRedactions(
+          item.id,
+          doc,
+          Buffer.from("PNG_REDACTED_PUBLIC_HEADER_ONLY"),
+        );
+        assert.ok(burned);
+        assert.equal(burned.burnedInRedactions, true);
+        assert.equal(burned.ocrText, undefined);
+        assert.equal(store.getItem(item.id)?.ocrText, undefined);
+        assert.deepEqual(store.listItems("SECRET_PASSWORD_12345"), []);
+
+        // Reloading from disk MUST NOT resurrect purged ocrText
+        const reloadedBeforeReindex = new CaptureLibraryStore({ baseDir: workDir });
+        await reloadedBeforeReindex.init();
+        assert.equal(reloadedBeforeReindex.getItem(item.id)?.ocrText, undefined);
+
+        queue.cancel(item.id);
+        assert.equal(queue.enqueue(item.id), true);
+
+        // Settle the cancelled pre-redaction OCR job and wait for clean re-index of redacted PNG
+        (releaseInFlight as (() => void) | null)?.();
+        const deadline = Date.now() + 1_000;
+        while (store.getItem(item.id)?.ocrText !== "PUBLIC_HEADER_ONLY") {
+          if (Date.now() > deadline) {
+            throw new Error("Timed out waiting for post-burn-in OCR re-index");
+          }
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.equal(recognizeCalls, 2);
+        assert.deepEqual(store.listItems("SECRET_PASSWORD_12345"), []);
+        assert.deepEqual(
+          store.listItems("PUBLIC_HEADER_ONLY").map((i) => i.id),
+          [item.id],
+        );
+      } finally {
+        queue.dispose();
       }
     } finally {
       await rm(workDir, { recursive: true, force: true });

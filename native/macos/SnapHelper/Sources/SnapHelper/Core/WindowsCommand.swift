@@ -2,18 +2,74 @@ import CoreGraphics
 import Foundation
 
 public enum WindowsCommand {
-  public static func listWindows(excludePid: Int32? = nil) -> [WindowTargetPayload] {
-    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-    guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+  /// System shell / overlay owners that never represent real user content windows for auto-snap.
+  /// Includes both canonical English process names and macOS localized display names.
+  static let excludedShellOwners: Set<String> = [
+    "window server",
+    "wallpaper",
+    "墙纸",
+    "牆紙",
+    "dock",
+    "程序坞",
+    "windowmanager",
+    "control center",
+    "控制中心",
+    "notification center",
+    "通知中心",
+    "systemuiserver",
+    "spotlight",
+    "聚焦",
+    "loginwindow",
+  ]
+
+  static let finderOwnerNames: Set<String> = [
+    "finder",
+    "访达",
+    "訪達",
+  ]
+
+  public static func activeDisplayBounds() -> [CGRect] {
+    var displayCount: UInt32 = 0
+    guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
       return []
     }
+    var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+    guard CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success else {
+      return []
+    }
+    return displays.prefix(Int(displayCount)).map { CGDisplayBounds($0) }
+  }
 
+  private static func matchesFullDesktopBounds(_ rect: CGRect, displayBounds: [CGRect]) -> Bool {
+    guard !displayBounds.isEmpty else {
+      return false
+    }
+    let tolerance: CGFloat = 2.0
+    for display in displayBounds {
+      if rect.minX <= display.minX + tolerance &&
+        rect.minY <= display.minY + tolerance &&
+        rect.maxX >= display.maxX - tolerance &&
+        rect.maxY >= display.maxY - tolerance {
+        return true
+      }
+    }
+    return false
+  }
+
+  public static func filterWindowList(
+    rawList: [[String: Any]],
+    excludePid: Int32? = nil,
+    displayBounds: [CGRect] = activeDisplayBounds()
+  ) -> [WindowTargetPayload] {
     var results: [WindowTargetPayload] = []
     results.reserveCapacity(rawList.count)
 
     for info in rawList {
       let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
       if layer != 0 {
+        continue
+      }
+      guard (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true else {
         continue
       }
       let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
@@ -38,6 +94,16 @@ public enum WindowsCommand {
       let appName = (info[kCGWindowOwnerName as String] as? String) ?? ""
       let title = (info[kCGWindowName as String] as? String) ?? ""
 
+      let normalizedOwner = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if excludedShellOwners.contains(normalizedOwner) {
+        continue
+      }
+      if finderOwnerNames.contains(normalizedOwner),
+         title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+         matchesFullDesktopBounds(rect, displayBounds: displayBounds) {
+        continue
+      }
+
       results.append(
         WindowTargetPayload(
           windowId: windowId,
@@ -54,6 +120,14 @@ public enum WindowsCommand {
     }
 
     return results
+  }
+
+  public static func listWindows(excludePid: Int32? = nil) -> [WindowTargetPayload] {
+    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+      return []
+    }
+    return filterWindowList(rawList: rawList, excludePid: excludePid, displayBounds: activeDisplayBounds())
   }
 
   /// Probes a single window by CGWindowID across all Spaces (not restricted to on-screen only),

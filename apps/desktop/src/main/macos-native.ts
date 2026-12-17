@@ -78,9 +78,62 @@ func emitJson<T: Encodable>(_ value: T) {
   }
 }
 
+let excludedShellOwners: Set<String> = [
+  "window server",
+  "wallpaper",
+  "墙纸",
+  "牆紙",
+  "dock",
+  "程序坞",
+  "windowmanager",
+  "control center",
+  "控制中心",
+  "notification center",
+  "通知中心",
+  "systemuiserver",
+  "spotlight",
+  "聚焦",
+  "loginwindow",
+]
+
+let finderOwnerNames: Set<String> = [
+  "finder",
+  "访达",
+  "訪達",
+]
+
+func activeDisplayBounds() -> [CGRect] {
+  var displayCount: UInt32 = 0
+  guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
+    return []
+  }
+  var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+  guard CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success else {
+    return []
+  }
+  return displays.prefix(Int(displayCount)).map { CGDisplayBounds($0) }
+}
+
+func matchesFullDesktopBounds(_ rect: CGRect, displayBounds: [CGRect]) -> Bool {
+  guard !displayBounds.isEmpty else {
+    return false
+  }
+  let tolerance: CGFloat = 2.0
+  for display in displayBounds {
+    if rect.minX <= display.minX + tolerance &&
+      rect.minY <= display.minY + tolerance &&
+      rect.maxX >= display.maxX - tolerance &&
+      rect.maxY >= display.maxY - tolerance {
+      return true
+    }
+  }
+  return false
+}
+
 func handleWindows(args: [String]) {
   var excludePid: Int32? = nil
   var targetWindowId: UInt32? = nil
+  var hasWindowIdFlag = false
   var idx = 0
   while idx < args.count {
     if args[idx] == "--exclude-pid", idx + 1 < args.count {
@@ -88,17 +141,23 @@ func handleWindows(args: [String]) {
       idx += 2
       continue
     }
-    if args[idx] == "--window-id", idx + 1 < args.count {
-      targetWindowId = UInt32(args[idx + 1])
-      idx += 2
-      continue
+    if args[idx] == "--window-id" {
+      hasWindowIdFlag = true
+      if idx + 1 < args.count {
+        targetWindowId = UInt32(args[idx + 1])
+        idx += 2
+        continue
+      }
     }
     idx += 1
   }
 
-  if let wid = targetWindowId {
-    guard wid > 0,
-          let rawList = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(wid)) as? [[String: Any]],
+  if hasWindowIdFlag {
+    guard let wid = targetWindowId, wid > 0 else {
+      writeStderr("Invalid --window-id argument")
+      exit(1)
+    }
+    guard let rawList = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(wid)) as? [[String: Any]],
           let info = rawList.first
     else {
       emitJson([WindowTargetPayload]())
@@ -139,10 +198,15 @@ func handleWindows(args: [String]) {
     return
   }
 
+  let displayBounds = activeDisplayBounds()
   var results: [WindowTargetPayload] = []
+  results.reserveCapacity(rawList.count)
   for info in rawList {
     let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
     if layer != 0 {
+      continue
+    }
+    guard (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true else {
       continue
     }
     let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
@@ -166,6 +230,16 @@ func handleWindows(args: [String]) {
     let windowId = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0
     let appName = (info[kCGWindowOwnerName as String] as? String) ?? ""
     let title = (info[kCGWindowName as String] as? String) ?? ""
+
+    let normalizedOwner = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if excludedShellOwners.contains(normalizedOwner) {
+      continue
+    }
+    if finderOwnerNames.contains(normalizedOwner),
+       title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+       matchesFullDesktopBounds(rect, displayBounds: displayBounds) {
+      continue
+    }
 
     results.append(
       WindowTargetPayload(

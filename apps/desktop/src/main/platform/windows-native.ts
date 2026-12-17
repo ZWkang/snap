@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,13 +110,7 @@ export function convertPhysicalRectToDipFallback(
   };
 }
 
-const WINDOWS_ENUM_SCRIPT = String.raw`
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$OutputEncoding = [System.Text.Encoding]::UTF8
-
-Add-Type -TypeDefinition @"
-using System;
+const SNAP_WIN32_ENUM_CSHARP_SOURCE = String.raw`using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -259,34 +253,101 @@ public static class SnapWin32Enum {
     }, IntPtr.Zero);
     return results;
   }
-}
-"@
+}`;
 
-$excludePid = 0
-if ($env:SNAP_EXCLUDE_PID) { [void][int]::TryParse($env:SNAP_EXCLUDE_PID, [ref]$excludePid) }
-$targetId = 0L
-if ($env:SNAP_WINDOW_ID) { [void][long]::TryParse($env:SNAP_WINDOW_ID, [ref]$targetId) }
-
-$items = [SnapWin32Enum]::List($excludePid, $targetId)
-$payload = @{
-  windows = @(
-    foreach ($w in $items) {
-      @{
-        windowId = $w.windowId
-        appName = $w.appName
-        title = $w.title
-        bounds = @{
-          x = $w.x
-          y = $w.y
-          width = $w.width
-          height = $w.height
-        }
-      }
-    }
-  )
+export function computeWin32EnumSourceHash(source: string = SNAP_WIN32_ENUM_CSHARP_SOURCE): string {
+  return createHash("sha256").update(source).digest("hex").slice(0, 12);
 }
-$payload | ConvertTo-Json -Compress -Depth 6
-`;
+
+export function resolveWin32EnumCacheDllPath(
+  tempDir: string,
+  source: string = SNAP_WIN32_ENUM_CSHARP_SOURCE,
+): string {
+  return join(tempDir, `snap-win32-enum-${computeWin32EnumSourceHash(source)}.dll`);
+}
+
+const WINDOWS_ENUM_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+  "$OutputEncoding = [System.Text.Encoding]::UTF8",
+  "",
+  "$snapEnumSource = @'",
+  SNAP_WIN32_ENUM_CSHARP_SOURCE,
+  "'@",
+  "",
+  "$dllPath = $env:SNAP_ENUM_CACHE_DLL",
+  "$loaded = $false",
+  "if ($dllPath -and (Test-Path -LiteralPath $dllPath -PathType Leaf)) {",
+  "  try {",
+  "    [void][System.Reflection.Assembly]::LoadFrom($dllPath)",
+  "    if ($null -ne ('SnapWin32Enum' -as [type])) {",
+  "      $loaded = $true",
+  "    }",
+  "  } catch {",
+  "    $loaded = $false",
+  "  }",
+  "}",
+  "",
+  "if (-not $loaded -and $dllPath) {",
+  "  $tmpDll = $null",
+  "  try {",
+  "    $cacheDir = [System.IO.Path]::GetDirectoryName($dllPath)",
+  "    if ($cacheDir) {",
+  "      if (-not (Test-Path -LiteralPath $cacheDir)) {",
+  "        [void][System.IO.Directory]::CreateDirectory($cacheDir)",
+  "      }",
+  "      $tmpDll = Join-Path $cacheDir ('snap-win32-enum-' + [Guid]::NewGuid().ToString('N') + '.tmp.dll')",
+  "      Add-Type -TypeDefinition $snapEnumSource -OutputAssembly $tmpDll",
+  "      try {",
+  "        Move-Item -LiteralPath $tmpDll -Destination $dllPath -Force",
+  "      } catch {",
+  "        # Another process may have raced or locked $dllPath; try loading $dllPath below",
+  "      }",
+  "      if (Test-Path -LiteralPath $dllPath -PathType Leaf) {",
+  "        [void][System.Reflection.Assembly]::LoadFrom($dllPath)",
+  "        if ($null -ne ('SnapWin32Enum' -as [type])) {",
+  "          $loaded = $true",
+  "        }",
+  "      }",
+  "    }",
+  "  } catch {",
+  "    $loaded = $false",
+  "  } finally {",
+  "    if ($tmpDll -and (Test-Path -LiteralPath $tmpDll -PathType Leaf)) {",
+  "      Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue",
+  "    }",
+  "  }",
+  "}",
+  "",
+  "if (-not $loaded) {",
+  "  Add-Type -TypeDefinition $snapEnumSource",
+  "}",
+  "",
+  "$excludePid = 0",
+  "if ($env:SNAP_EXCLUDE_PID) { [void][int]::TryParse($env:SNAP_EXCLUDE_PID, [ref]$excludePid) }",
+  "$targetId = 0L",
+  "if ($env:SNAP_WINDOW_ID) { [void][long]::TryParse($env:SNAP_WINDOW_ID, [ref]$targetId) }",
+  "",
+  "$items = [SnapWin32Enum]::List($excludePid, $targetId)",
+  "$payload = @{",
+  "  windows = @(",
+  "    foreach ($w in $items) {",
+  "      @{",
+  "        windowId = $w.windowId",
+  "        appName = $w.appName",
+  "        title = $w.title",
+  "        bounds = @{",
+  "          x = $w.x",
+  "          y = $w.y",
+  "          width = $w.width",
+  "          height = $w.height",
+  "        }",
+  "      }",
+  "    }",
+  "  )",
+  "}",
+  "$payload | ConvertTo-Json -Compress -Depth 6",
+].join("\n");
 
 const WINDOWS_OCR_PROBE_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -488,6 +549,7 @@ export class WindowsNativeBridge implements PlatformNativeBridge {
   private readonly runPowerShell: PowerShellRunner;
   private readonly convertPhysicalRectToDip: PhysicalRectToDipConverter;
   private readonly tempDir: string;
+  private readonly enumCacheDllPath: string;
   private ocrAvailable: boolean | null = null;
   private lastError: string | null = null;
   private probePromise: Promise<boolean> | null = null;
@@ -498,6 +560,7 @@ export class WindowsNativeBridge implements PlatformNativeBridge {
     this.convertPhysicalRectToDip =
       options.convertPhysicalRectToDip ?? defaultConvertPhysicalRectToDip;
     this.tempDir = options.tempDir ?? tmpdir();
+    this.enumCacheDllPath = resolveWin32EnumCacheDllPath(this.tempDir);
   }
 
   isOcrAvailable(): boolean {
@@ -570,6 +633,7 @@ export class WindowsNativeBridge implements PlatformNativeBridge {
         env: {
           SNAP_EXCLUDE_PID: String(Math.max(0, Math.round(excludePid))),
           SNAP_WINDOW_ID: "0",
+          SNAP_ENUM_CACHE_DLL: this.enumCacheDllPath,
         },
       });
       const trimmed = stdout.trim();
@@ -597,6 +661,7 @@ export class WindowsNativeBridge implements PlatformNativeBridge {
         env: {
           SNAP_EXCLUDE_PID: "0",
           SNAP_WINDOW_ID: String(Math.round(windowId)),
+          SNAP_ENUM_CACHE_DLL: this.enumCacheDllPath,
         },
       });
       const trimmed = stdout.trim();

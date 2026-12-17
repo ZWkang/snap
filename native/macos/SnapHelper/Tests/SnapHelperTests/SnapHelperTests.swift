@@ -1567,6 +1567,144 @@ final class SnapHelperTests: XCTestCase {
     XCTAssertNil(WindowsCommand.parseWindowId(args: ["--window-id", "not-a-number"]))
   }
 
+  func testWindowsCommandFiltersGhostShellOffscreenAndFinderDesktopWindows() {
+    func makeWindowInfo(
+      id: Int,
+      owner: String,
+      title: String = "",
+      rect: CGRect = CGRect(x: 100, y: 100, width: 800, height: 600),
+      layer: Int = 0,
+      pid: Int32 = 500,
+      alpha: Double = 1.0,
+      isOnscreen: Bool? = true
+    ) -> [String: Any] {
+      var dict: [String: Any] = [
+        kCGWindowNumber as String: NSNumber(value: id),
+        kCGWindowOwnerName as String: owner,
+        kCGWindowName as String: title,
+        kCGWindowBounds as String: rect.dictionaryRepresentation as NSDictionary,
+        kCGWindowLayer as String: NSNumber(value: layer),
+        kCGWindowOwnerPID as String: NSNumber(value: pid),
+        kCGWindowAlpha as String: NSNumber(value: alpha),
+      ]
+      if let isOnscreen {
+        dict[kCGWindowIsOnscreen as String] = NSNumber(value: isOnscreen)
+      }
+      return dict
+    }
+
+    let displays = [
+      CGRect(x: 0, y: 0, width: 1440, height: 900),
+      CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+    ]
+
+    let rawList: [[String: Any]] = [
+      // Real user windows (should be kept — on-screen windows have kCGWindowIsOnscreen == true)
+      makeWindowInfo(id: 101, owner: "Safari", title: "GitHub"),
+      makeWindowInfo(id: 102, owner: "Code", title: "snap", isOnscreen: true),
+      makeWindowInfo(id: 103, owner: "Finder", title: "Documents"),
+      makeWindowInfo(
+        id: 104,
+        owner: "Finder",
+        title: "Desktop",
+        rect: CGRect(x: 0, y: 0, width: 1440, height: 900)
+      ),
+      makeWindowInfo(
+        id: 105,
+        owner: "访达",
+        title: "",
+        rect: CGRect(x: 200, y: 120, width: 920, height: 480)
+      ),
+
+      // Off-screen windows (must be filtered — both explicit false and absent key per CGWindow.h)
+      makeWindowInfo(id: 201, owner: "Safari", title: "Hidden Tab", isOnscreen: false),
+      makeWindowInfo(id: 202, owner: "Code", title: "Other Space", isOnscreen: nil),
+
+      // System shell / overlay owners (must be filtered)
+      makeWindowInfo(id: 301, owner: "Window Server", title: ""),
+      makeWindowInfo(id: 302, owner: "Wallpaper", title: "Wallpaper-Image"),
+      makeWindowInfo(id: 303, owner: "Dock", title: ""),
+      makeWindowInfo(id: 304, owner: "WindowManager", title: ""),
+      makeWindowInfo(id: 305, owner: "Control Center", title: ""),
+      makeWindowInfo(id: 306, owner: "Notification Center", title: ""),
+      makeWindowInfo(id: 307, owner: "SystemUIServer", title: ""),
+      makeWindowInfo(id: 308, owner: "Spotlight", title: ""),
+      makeWindowInfo(id: 309, owner: "loginwindow", title: ""),
+      makeWindowInfo(id: 310, owner: "程序坞", title: ""),
+      makeWindowInfo(id: 311, owner: "控制中心", title: ""),
+      makeWindowInfo(id: 312, owner: "通知中心", title: ""),
+      makeWindowInfo(id: 313, owner: "墙纸", title: ""),
+      makeWindowInfo(id: 314, owner: "聚焦", title: ""),
+
+      // Untitled full-desktop Finder wallpaper windows (must be filtered)
+      makeWindowInfo(
+        id: 401,
+        owner: "Finder",
+        title: "",
+        rect: CGRect(x: 0, y: 0, width: 1440, height: 900)
+      ),
+      makeWindowInfo(
+        id: 402,
+        owner: "访达",
+        title: "   ",
+        rect: CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+      ),
+      makeWindowInfo(
+        id: 403,
+        owner: "Finder",
+        title: "",
+        rect: CGRect(x: 0, y: 0, width: 3360, height: 1080)
+      ),
+
+      // Existing baseline filters (must stay filtered)
+      makeWindowInfo(id: 501, owner: "Safari", title: "Excluded PID", pid: 999),
+      makeWindowInfo(id: 502, owner: "Safari", title: "Non-zero layer", layer: 25),
+      makeWindowInfo(id: 503, owner: "Safari", title: "Transparent", alpha: 0.005),
+      makeWindowInfo(
+        id: 504,
+        owner: "Safari",
+        title: "Tiny",
+        rect: CGRect(x: 10, y: 10, width: 32, height: 32)
+      ),
+    ]
+
+    let filtered = WindowsCommand.filterWindowList(
+      rawList: rawList,
+      excludePid: 999,
+      displayBounds: displays
+    )
+    XCTAssertEqual(filtered.map(\.windowId), [101, 102, 103, 104, 105])
+  }
+
+  func testWindowsCommandFiltersAbsentIsOnscreenKey() {
+    let rect = CGRect(x: 100, y: 100, width: 800, height: 600)
+    let onscreenWindow: [String: Any] = [
+      kCGWindowNumber as String: NSNumber(value: 1),
+      kCGWindowOwnerName as String: "Safari",
+      kCGWindowName as String: "Visible",
+      kCGWindowBounds as String: rect.dictionaryRepresentation as NSDictionary,
+      kCGWindowLayer as String: NSNumber(value: 0),
+      kCGWindowOwnerPID as String: NSNumber(value: 500),
+      kCGWindowAlpha as String: NSNumber(value: 1.0),
+      kCGWindowIsOnscreen as String: NSNumber(value: true),
+    ]
+    let absentKeyWindow: [String: Any] = [
+      kCGWindowNumber as String: NSNumber(value: 2),
+      kCGWindowOwnerName as String: "Safari",
+      kCGWindowName as String: "Offscreen Absent Key",
+      kCGWindowBounds as String: rect.dictionaryRepresentation as NSDictionary,
+      kCGWindowLayer as String: NSNumber(value: 0),
+      kCGWindowOwnerPID as String: NSNumber(value: 500),
+      kCGWindowAlpha as String: NSNumber(value: 1.0),
+    ]
+
+    let filtered = WindowsCommand.filterWindowList(
+      rawList: [onscreenWindow, absentKeyWindow],
+      displayBounds: [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+    )
+    XCTAssertEqual(filtered.map(\.windowId), [1])
+  }
+
   // MARK: - 8. Telemetry Pause/Resume Clock Sync, Cross-Language Math Parity & Metal Compositor E2E
 
   func testTelemetryRecorderPauseResumeClockSyncAndMarkPersistence() throws {

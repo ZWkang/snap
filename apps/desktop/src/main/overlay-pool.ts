@@ -42,10 +42,15 @@ export class OverlayPool {
   private savedStillState: SavedStillOverlayState | null = null;
   private lastDisplayTopologySignature = "";
   private onActiveDisplayTopologyChanged: (() => void) | null = null;
+  private onSavedStillCleared: ((sessionId: string) => void) | null = null;
   private disposed = false;
 
-  init(options?: { readonly onActiveDisplayTopologyChanged?: () => void }): void {
+  init(options?: {
+    readonly onActiveDisplayTopologyChanged?: () => void;
+    readonly onSavedStillCleared?: (sessionId: string) => void;
+  }): void {
     this.onActiveDisplayTopologyChanged = options?.onActiveDisplayTopologyChanged ?? null;
+    this.onSavedStillCleared = options?.onSavedStillCleared ?? null;
     this.syncDisplays();
     this.lastDisplayTopologySignature = this.computeDisplayTopologySignature();
     screen.on("display-added", this.handleDisplayChange);
@@ -143,7 +148,7 @@ export class OverlayPool {
     ) {
       return false;
     }
-    this.hideAll();
+    this.hideAll({ preserveSavedStill: true });
     return true;
   }
 
@@ -182,10 +187,21 @@ export class OverlayPool {
     return this.savedStillState !== null;
   }
 
-  consumeSavedStillSessionId(): string | null {
+  getSavedStillSessionId(): string | null {
+    return this.savedStillState?.sessionId ?? null;
+  }
+
+  private clearSavedStillState(): string | null {
     const sessionId = this.savedStillState?.sessionId ?? null;
     this.savedStillState = null;
+    if (sessionId) {
+      this.onSavedStillCleared?.(sessionId);
+    }
     return sessionId;
+  }
+
+  consumeSavedStillSessionId(): string | null {
+    return this.clearSavedStillState();
   }
 
   async bridgeToMotion(
@@ -217,6 +233,9 @@ export class OverlayPool {
       await this.prepareAndShowInternal(motionPayloads, request.displayId, false);
       return this.activeSessionId === request.sessionId && this.activeIntent === "motion";
     } catch {
+      if (!this.disposed && this.savedStillState === saved && this.activeSessionId === null) {
+        await this.revertToStill();
+      }
       return false;
     }
   }
@@ -417,6 +436,15 @@ export class OverlayPool {
     this.flushPendingReady("已切换选区");
     const sessionId = payloads[0]?.sessionId ?? null;
     const isMotion = payloads[0]?.intent === "motion";
+    if (updateSavedStill) {
+      if (!isMotion) {
+        if (this.savedStillState && this.savedStillState.sessionId !== sessionId) {
+          this.clearSavedStillState();
+        }
+      } else if (!payloads[0]?.bridgedFromFrozenStill) {
+        this.clearSavedStillState();
+      }
+    }
     this.activeSessionId = sessionId;
     this.activeIntent = sessionId ? (isMotion ? "motion" : "still") : null;
     const readyTimeoutMs = isMotion ? MOTION_READY_TIMEOUT_MS : STILL_READY_TIMEOUT_MS;
@@ -486,19 +514,24 @@ export class OverlayPool {
       Array.from(outcomes.values()).find((outcome) => !outcome.ok && outcome.error)?.error;
 
     if (readyPayloads.length === 0 || (focusedPayloadExists && focusedOutcome?.ok !== true)) {
-      this.hideAll();
+      const preserveSavedStill =
+        !updateSavedStill || Boolean(isMotion && payloads[0]?.bridgedFromFrozenStill);
+      this.hideAll({ preserveSavedStill });
       throw new Error(firstError ?? "初始化选区覆盖层失败");
     }
 
     if (updateSavedStill) {
       if (!isMotion && sessionId) {
+        if (this.savedStillState && this.savedStillState.sessionId !== sessionId) {
+          this.clearSavedStillState();
+        }
         this.savedStillState = {
           sessionId,
           payloads,
           focusedDisplayId,
         };
       } else if (!payloads[0]?.bridgedFromFrozenStill) {
-        this.savedStillState = null;
+        this.clearSavedStillState();
       }
     }
 
@@ -534,10 +567,13 @@ export class OverlayPool {
     }
   }
 
-  hideAll(): void {
+  hideAll(options?: { readonly preserveSavedStill?: boolean }): void {
     this.prepareGeneration += 1;
     this.activeSessionId = null;
     this.activeIntent = null;
+    if (!options?.preserveSavedStill) {
+      this.clearSavedStillState();
+    }
     this.flushPendingReady("已取消");
     for (const slot of this.slots.values()) {
       if (slot.window.isDestroyed()) continue;
@@ -552,7 +588,8 @@ export class OverlayPool {
     this.prepareGeneration += 1;
     this.activeSessionId = null;
     this.activeIntent = null;
-    this.savedStillState = null;
+    this.clearSavedStillState();
+    this.onSavedStillCleared = null;
     this.flushPendingReady("已销毁");
     screen.removeListener("display-added", this.handleDisplayChange);
     screen.removeListener("display-removed", this.handleDisplayChange);

@@ -1846,9 +1846,10 @@ export class CaptureLibraryStore implements MediaFileResolver {
       };
 
       const updatedAt = nextTimestamp(this.now(), existing.updatedAt);
+      const { ocrText: _clearedOcrText, ...existingWithoutOcr } = existing;
       const updated = applyItemUrls(
         {
-          ...existing,
+          ...existingWithoutOcr,
           byteSize: burnedPngBytes.byteLength,
           hasAnnotations: computeHasAnnotations(nextDocument),
           burnedInRedactions: true,
