@@ -1,4 +1,4 @@
-import { Separator, cn, useTheme } from "@snap/design";
+import { Separator, cn } from "@snap/design";
 import { CheckIcon, CopyIcon, LockIcon, LockOpenIcon, PencilIcon, XIcon } from "lucide-react";
 import {
   useCallback,
@@ -15,6 +15,8 @@ import {
   PIN_MIN_ZOOM,
   type PinWindowState,
 } from "../../../shared/ipc";
+
+import { useAppTheme } from "../lib/use-app-theme";
 
 interface DragSession {
   readonly pointerId: number;
@@ -73,7 +75,7 @@ function stepPinOpacity(current: number, direction: 1 | -1): number {
 }
 
 export function PinApp() {
-  useTheme("system");
+  useAppTheme();
 
   const [pinState, setPinState] = useState<PinWindowState | null>(null);
   const [hovered, setHovered] = useState(false);
@@ -83,6 +85,7 @@ export function PinApp() {
   const [pulsing, setPulsing] = useState(false);
   const [readoutText, setReadoutText] = useState<string | null>(null);
   const [windowWidth, setWindowWidth] = useState<number>(() => window.innerWidth);
+  const pinWheelModeRef = useRef<"zoom" | "opacity">("zoom");
 
   const pinStateRef = useRef<PinWindowState | null>(null);
   const dragRef = useRef<DragSession | null>(null);
@@ -158,7 +161,7 @@ export function PinApp() {
     const current = pinStateRef.current;
     if (!current || !window.desktop) return;
     flashReadout("识别中…");
-    const result = await window.desktop.ocr.recognizeItem(current.itemId, "smart");
+    const result = await window.desktop.ocr.recognizeItem(current.itemId);
     if (!result.ok) {
       flashReadout("OCR 不可用");
       return;
@@ -345,14 +348,38 @@ export function PinApp() {
     };
   }, []);
 
-  // Wheel interactions: Scroll -> Zoom (0.25..4.0), Alt/Option + Scroll -> Opacity (0.20..1.00)
+  // Sync pinWheelMode preference from main process settings
+  useEffect(() => {
+    const desktop = window.desktop;
+    if (!desktop) return;
+    let cancelled = false;
+    void desktop.settings
+      .getState()
+      .then((snap) => {
+        if (!cancelled && snap) {
+          pinWheelModeRef.current = snap.preferences.pinWheelMode;
+        }
+      })
+      .catch(() => undefined);
+    const unsub = desktop.settings.onChanged((snap) => {
+      pinWheelModeRef.current = snap.preferences.pinWheelMode;
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, []);
+
+  // Wheel interactions: default Scroll -> Zoom (or Opacity if preferred), Alt flips mode
   useEffect(() => {
     const handleWheel = (event: WheelEvent) => {
       const current = pinStateRef.current;
       if (!current || current.clickThrough) return;
       event.preventDefault();
 
-      if (event.altKey) {
+      const adjustOpacity = pinWheelModeRef.current === "opacity" ? !event.altKey : event.altKey;
+
+      if (adjustOpacity) {
         opacityWheelAccumRef.current += event.deltaY;
         if (Math.abs(opacityWheelAccumRef.current) < OPACITY_WHEEL_THRESHOLD) {
           return;

@@ -26,7 +26,9 @@ import {
   migrateVideoDocumentToV2,
   normalizeMediaKind,
   parseVideoTelemetryJsonl,
+  setDocumentBackdrop,
   type AnnotationNode,
+  type FramePresetId,
   type MediaKind,
   type RecordingTarget,
   type Rect,
@@ -91,6 +93,7 @@ export interface CreateCaptureItemInput {
   readonly appName?: string;
   readonly windowTitle?: string;
   readonly ocrText?: string;
+  readonly defaultFramePreset?: FramePresetId;
 }
 
 export interface CreateVideoItemInput {
@@ -1154,7 +1157,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
       ...(input.appName ? { appName: input.appName } : {}),
       ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
     };
-    const initialDoc = createSnapDocument(id, source, nowIso);
+    const baseDoc = createSnapDocument(id, source, nowIso);
+    const initialDoc =
+      input.defaultFramePreset && input.defaultFramePreset !== "none"
+        ? setDocumentBackdrop(baseDoc, input.defaultFramePreset)
+        : baseDoc;
 
     await Promise.all([
       writeFileAtomic(join(itemDir, "raw.png"), input.pngBuffer),

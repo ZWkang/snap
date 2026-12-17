@@ -1,6 +1,7 @@
-import { MotionProvider, PermissionCompanionCard, useTheme } from "@snap/design";
+import { MotionProvider, PermissionCompanionCard } from "@snap/design";
 import { useCallback, useEffect, useState } from "react";
 import type { PermissionGuideState } from "../../../shared/ipc";
+import { useAppTheme } from "../lib/use-app-theme";
 
 const FALLBACK_STATE: PermissionGuideState = {
   phase: "intro",
@@ -16,7 +17,7 @@ const FALLBACK_STATE: PermissionGuideState = {
 };
 
 export function GuideApp() {
-  useTheme("system");
+  useAppTheme();
   const [guideState, setGuideState] = useState<PermissionGuideState>(FALLBACK_STATE);
 
   useEffect(() => {

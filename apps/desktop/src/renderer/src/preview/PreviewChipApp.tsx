@@ -9,7 +9,6 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
-  useTheme,
 } from "@snap/design";
 import {
   CheckIcon,
@@ -34,6 +33,7 @@ import {
 } from "react";
 import type { PreviewChipAction, PreviewChipPayload } from "../../../shared/ipc";
 import { formatByteSizeCompact, formatDurationClock } from "../lib/format-media";
+import { useAppTheme } from "../lib/use-app-theme";
 
 const IMAGE_AUTO_DISMISS_MS = 4000;
 const VIDEO_AUTO_DISMISS_MS = RECORDING_LIMITS.previewChipDurationMs;
@@ -51,7 +51,7 @@ function resolveVideoBadgeText(rawBadgeText: string): string {
 }
 
 export function PreviewChipApp() {
-  useTheme("system");
+  useAppTheme();
 
   const [payload, setPayload] = useState<PreviewChipPayload | null>(null);
   const [showRevision, setShowRevision] = useState(0);

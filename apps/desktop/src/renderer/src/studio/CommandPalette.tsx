@@ -3,6 +3,7 @@ import {
   type FramePresetId,
   type MediaKind,
   type RecordingDefaultEffectsPreset,
+  type SettingsTabId,
   type VideoExportPreset,
 } from "@snap/core";
 import {
@@ -34,6 +35,7 @@ import {
   FolderOpenIcon,
   FrameIcon,
   HardDriveIcon,
+  KeyboardIcon,
   LayersIcon,
   Link2Icon,
   Maximize2Icon,
@@ -44,6 +46,7 @@ import {
   RotateCcwIcon,
   ScanTextIcon,
   ScissorsIcon,
+  SettingsIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   SkipBackIcon,
@@ -95,6 +98,7 @@ export type StudioCommandAction =
   | { readonly type: "prune-recordings" }
   | { readonly type: "toggle-pins" }
   | { readonly type: "open-permission-guide" }
+  | { readonly type: "open-settings"; readonly tab?: SettingsTabId }
   | { readonly type: "toggle-theme" };
 
 export interface CommandPaletteProps {
@@ -610,6 +614,30 @@ export function CommandPalette({
             <CommandShortcut>
               <Kbd>⌃⇧H</Kbd>
             </CommandShortcut>
+          </CommandItem>
+          <CommandItem
+            value="workspace-settings 打开偏好设置 preferences settings 通用 外观 权限"
+            onSelect={() => runAction({ type: "open-settings", tab: "general" })}
+          >
+            <SettingsIcon />
+            <CommandLabel title="打开偏好设置" hint="外观、权限与启动" />
+            <CommandShortcut>
+              <Kbd>⌘,</Kbd>
+            </CommandShortcut>
+          </CommandItem>
+          <CommandItem
+            value="workspace-settings-shortcuts 管理全局快捷键 hotkeys keybindings 冲突"
+            onSelect={() => runAction({ type: "open-settings", tab: "shortcuts" })}
+          >
+            <KeyboardIcon />
+            <CommandLabel title="管理全局快捷键" hint="自定义录制与冲突检测" />
+          </CommandItem>
+          <CommandItem
+            value="workspace-settings-recording 录屏与音频测试 recording audio mic effects"
+            onSelect={() => runAction({ type: "open-settings", tab: "recording" })}
+          >
+            <VideoIcon />
+            <CommandLabel title="录屏与音频测试" hint="帧率、麦克风电平与特效" />
           </CommandItem>
           <CommandItem
             value="workspace-permission 权限引导 录屏权限 permission guide onboarding macos screen recording"

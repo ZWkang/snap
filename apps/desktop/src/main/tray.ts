@@ -1,6 +1,10 @@
-import type { CaptureMode, RecordingPhase } from "@snap/core";
+import {
+  DEFAULT_APP_HOTKEYS,
+  type AppHotkeysConfig,
+  type CaptureMode,
+  type RecordingPhase,
+} from "@snap/core";
 import { Menu, nativeTheme, Tray, type MenuItemConstructorOptions } from "electron";
-import { DEFAULT_HOTKEYS, RECORDING_DYNAMIC_HOTKEYS } from "../shared/ipc";
 import { createRecordingTrayIcon, createTrayIcon } from "./icons";
 
 export interface TrayCallbacks {
@@ -16,6 +20,7 @@ export interface TrayCallbacks {
   readonly onTogglePinClickThrough: () => void;
   readonly onUnlockAllPinClickThrough: () => void;
   readonly onOpenStudio: () => void;
+  readonly onOpenSettings: () => void;
   readonly onQuit: () => void;
 }
 
@@ -27,6 +32,7 @@ export interface TrayRecordingStatus {
 export interface AppTrayController {
   readonly tray: Tray;
   updateRecordingStatus(status: TrayRecordingStatus): void;
+  updateHotkeys(hotkeys: AppHotkeysConfig): void;
   destroy(): void;
 }
 
@@ -43,40 +49,45 @@ function formatDurationClock(elapsedMs: number): string {
   return `${mm}:${ss}`;
 }
 
-export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
+export function createAppTray(
+  callbacks: TrayCallbacks,
+  initialHotkeys: AppHotkeysConfig = DEFAULT_APP_HOTKEYS,
+): AppTrayController {
   const tray = new Tray(createTrayIcon());
   tray.setToolTip("snap · Precision Capture Studio");
 
+  let hotkeys: AppHotkeysConfig = initialHotkeys;
   let currentPhase: RecordingPhase = "idle";
   let lastRenderedSecond = -1;
+  let lastElapsedMs = 0;
   let lastIconVariant: "idle" | "recording" | "paused" = "idle";
 
   const buildIdleMenu = (): Menu =>
     Menu.buildFromTemplate([
       {
         label: "区域 / 窗口捕获",
-        accelerator: DEFAULT_HOTKEYS.area,
+        accelerator: hotkeys.area,
         click: () => callbacks.onCapture("area", "default"),
       },
       {
         label: "区域 / 窗口录屏",
-        accelerator: DEFAULT_HOTKEYS.record,
+        accelerator: hotkeys.record,
         click: () => callbacks.onStartRecording(),
       },
       {
         label: "全屏直复剪贴板",
-        accelerator: DEFAULT_HOTKEYS.fullscreen,
+        accelerator: hotkeys.fullscreen,
         click: () => callbacks.onCapture("fullscreen", "default"),
       },
       {
         label: "框选 OCR 识字",
-        accelerator: DEFAULT_HOTKEYS.ocr,
+        accelerator: hotkeys.ocr,
         click: () => callbacks.onCapture("area", "ocr"),
       },
       { type: "separator" },
       {
         label: "显隐所有悬浮贴图",
-        accelerator: DEFAULT_HOTKEYS.togglePins,
+        accelerator: hotkeys.togglePins,
         click: () => callbacks.onTogglePins(),
       },
       {
@@ -85,7 +96,7 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
       },
       {
         label: "切换当前贴图鼠标穿透",
-        accelerator: DEFAULT_HOTKEYS.togglePinClickThrough,
+        accelerator: hotkeys.togglePinClickThrough,
         click: () => callbacks.onTogglePinClickThrough(),
       },
       {
@@ -95,8 +106,13 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
       { type: "separator" },
       {
         label: "打开 snap Studio 与历史库",
-        accelerator: DEFAULT_HOTKEYS.openLibrary,
+        accelerator: hotkeys.openLibrary,
         click: () => callbacks.onOpenStudio(),
+      },
+      {
+        label: "偏好设置…",
+        accelerator: "CommandOrControl+,",
+        click: () => callbacks.onOpenSettings(),
       },
       { type: "separator" },
       {
@@ -118,17 +134,17 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         },
         {
           label: "停止并保存录屏",
-          accelerator: DEFAULT_HOTKEYS.record,
+          accelerator: hotkeys.record,
           click: () => callbacks.onStopRecording(),
         },
         {
           label: phase === "paused" ? "继续录屏" : "暂停录屏",
-          accelerator: RECORDING_DYNAMIC_HOTKEYS.pauseResume,
+          accelerator: hotkeys.pauseResume,
           click: () => callbacks.onTogglePauseRecording(),
         },
         {
           label: "放弃本次录屏",
-          accelerator: RECORDING_DYNAMIC_HOTKEYS.discard,
+          accelerator: hotkeys.discard,
           click: () => callbacks.onDiscardRecording(),
         },
       );
@@ -137,7 +153,7 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         { label: "正在整理底窗…", enabled: false },
         {
           label: "继续录屏选区",
-          accelerator: DEFAULT_HOTKEYS.record,
+          accelerator: hotkeys.record,
           click: () => callbacks.onResumeArranging(),
         },
         {
@@ -152,7 +168,7 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         { label: "录屏倒计时中…", enabled: false },
         {
           label: "跳过倒计时立即开录",
-          accelerator: DEFAULT_HOTKEYS.record,
+          accelerator: hotkeys.record,
           click: () => callbacks.onStartRecording(),
         },
       );
@@ -163,7 +179,7 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
       { type: "separator" },
       {
         label: "显隐所有悬浮贴图",
-        accelerator: DEFAULT_HOTKEYS.togglePins,
+        accelerator: hotkeys.togglePins,
         click: () => callbacks.onTogglePins(),
       },
       {
@@ -176,8 +192,13 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
       },
       {
         label: "打开 snap Studio 与历史库",
-        accelerator: DEFAULT_HOTKEYS.openLibrary,
+        accelerator: hotkeys.openLibrary,
         click: () => callbacks.onOpenStudio(),
+      },
+      {
+        label: "偏好设置…",
+        accelerator: "CommandOrControl+,",
+        click: () => callbacks.onOpenSettings(),
       },
       { type: "separator" },
       {
@@ -232,6 +253,7 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
 
       currentPhase = status.phase;
       lastRenderedSecond = wholeSecond;
+      lastElapsedMs = status.elapsedMs;
       applyIcon(status.phase);
 
       // Strictly never call tray.setTitle() so menu bar never widens next to MacBook notch
@@ -252,6 +274,15 @@ export function createAppTray(callbacks: TrayCallbacks): AppTrayController {
         tray.setToolTip("snap · 录屏准备中");
       }
       tray.setContextMenu(buildActiveMenu(status.phase, status.elapsedMs));
+    },
+    updateHotkeys(nextHotkeys: AppHotkeysConfig): void {
+      if (tray.isDestroyed()) return;
+      hotkeys = nextHotkeys;
+      if (currentPhase === "idle" || currentPhase === "failed" || currentPhase === "selecting") {
+        tray.setContextMenu(buildIdleMenu());
+      } else {
+        tray.setContextMenu(buildActiveMenu(currentPhase, lastElapsedMs));
+      }
     },
     destroy(): void {
       nativeTheme.removeListener("updated", handleThemeUpdated);

@@ -6,7 +6,6 @@ import {
   Separator,
   Spinner,
   cn,
-  useTheme,
 } from "@snap/design";
 import {
   AlertTriangleIcon,
@@ -35,6 +34,7 @@ import type {
   RecordingToastPayload,
 } from "../../../shared/ipc";
 import { formatDurationClock } from "../lib/format-media";
+import { useAppTheme } from "../lib/use-app-theme";
 
 const DRAG_MOVE_THRESHOLD_PX = 3;
 const DEFAULT_TOAST_DURATION_MS = 3500;
@@ -51,7 +51,7 @@ interface ActiveToast extends RecordingToastPayload {
 }
 
 export function RecordingHudApp() {
-  useTheme("system");
+  useAppTheme();
 
   const [snapshot, setSnapshot] = useState<RecordingStateSnapshot | null>(null);
   const [meter, setMeter] = useState<RecordingMeterPayload | null>(null);

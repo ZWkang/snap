@@ -210,6 +210,27 @@ export {
 } from "./video-render-eval";
 
 export {
+  ALL_SENSITIVE_CATEGORIES,
+  DEFAULT_APP_HOTKEYS,
+  DEFAULT_APP_PREFERENCES,
+  DEFAULT_ENABLED_PRIVACY_CATEGORIES,
+  formatAcceleratorMac,
+  formatCaptureFileName,
+  normalizeAccelerator,
+  normalizeAppHotkeys,
+  normalizeAppPreferences,
+  type AppHotkeyId,
+  type AppHotkeysConfig,
+  type AppPreferences,
+  type AppPreferencesPatch,
+  type AppThemePreference,
+  type OcrMode,
+  type PinWheelMode,
+  type RedactStyle,
+  type SettingsTabId,
+} from "./app-preferences";
+
+export {
   DEFAULT_RECORDING_AUDIO,
   DEFAULT_RECORDING_EFFECTS,
   DEFAULT_RECORDING_PREFERENCES,
