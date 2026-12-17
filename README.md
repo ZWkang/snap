@@ -4,12 +4,12 @@ A local-first desktop screenshot, annotation, screen recording, and video studio
 
 ## Features
 
-- **Capture & Offline OCR**: Multi-display region, window-snap, and fullscreen capture; floating quick-preview chip; offline OCR (macOS Vision / Windows WinRT `Windows.Media.Ocr`); automatic sensitive-data detection (API keys, JWTs, private keys, env secrets, emails, phones, IPv4) for fast redaction.
-- **Image Studio & Floating Pins**: Non-destructive vector annotations (rectangles, ellipses, lines, curved arrows, freehand/highlighter, inline WYSIWYG text, step counters, spotlight, and solid/mosaic/blur redaction with permanent burn-in), framing presets, local capture library, and always-on-top pin windows with opacity and click-through controls.
+- **Capture & Offline OCR**: Multi-display region, hover-to-act window-snap (with Z-order cycling and magnetic guides), fullscreen, delayed countdown, repeat-last-selection, and scrolling long-screenshot capture (with external HUD tail preview); floating quick-preview chip; offline OCR (macOS Vision + QR/barcode detection / Windows WinRT `Windows.Media.Ocr`); automatic sensitive-data detection (API keys, JWTs, private keys, env secrets, emails, phones, IPv4) for fast redaction.
+- **Image Studio, Library & Floating Pins**: Non-destructive vector annotations (rectangles, ellipses, lines, curved arrows, freehand/highlighter, inline WYSIWYG text with editable backgrounds, step counters, spotlight, Loupe magnifier, Cutout strip removal, Image Overlay stickers, and solid/mosaic/blur redaction with permanent burn-in), framing presets, configurable PNG/JPEG format and export scale (`Original` / `1x` / `AI 1568px`), local capture library with retention policy and batch delete/export, standalone Settings Center, and always-on-top pin windows (including clipboard pin) with OCR, save, opacity, and click-through controls.
 - **Screen Recording**:
-  - **macOS**: Native `ScreenCaptureKit` MP4 / GIF recording (30 or 60 fps) with system audio & microphone mixing, highlight markers, and crash recovery.
+  - **macOS**: Native `ScreenCaptureKit` MP4 / GIF recording (30 or 60 fps) with system audio & microphone mixing, optional `CGEventTap` shortcut/keystroke overlay, highlight markers, and crash recovery.
   - **Windows**: `ffmpeg` (`gdigrab` + DirectShow audio) region & fullscreen fragmented MP4 / GIF recording, pause/resume segment concat, native cursor capture, highlight markers, and crash recovery (degrades gracefully if `ffmpeg` / `ffprobe` is not installed).
-- **Video Studio**: Multi-clip timeline (split, `0.5x`–`4x` playback speed, per-clip mute and fade-in), timed redactions, backdrop framing, still-frame extraction, and export presets (`mp4-original`, `mp4-pr-10mb`, `gif-compact`); macOS additionally supports GPU-composited cursor smoothing, click ripples, auto/manual zoom blocks, and vector callouts.
+- **Video Studio**: Multi-clip timeline (split, `0.5x`–`4x` playback speed, per-clip mute and fade-in), timed redactions, backdrop framing, still-frame extraction, and export presets (`mp4-original`, `mp4-pr-10mb`, `gif-compact`); macOS additionally supports GPU-composited cursor smoothing, click ripples, auto/manual zoom blocks, vector callouts, and keystroke overlays.
 
 ## Requirements
 
@@ -52,7 +52,10 @@ bun run design:dev
 | `Control+Shift+A` | Area / window screenshot                   |
 | `Control+Shift+F` | Fullscreen screenshot to clipboard         |
 | `Control+Shift+O` | Area OCR                                   |
+| `Control+Shift+S` | Scrolling long screenshot                  |
+| `Control+Shift+R` | Repeat last capture region                 |
 | `Control+Shift+V` | Start / stop screen recording              |
+| `Control+Shift+P` | Pin image from clipboard                   |
 | `Control+Shift+K` | Pause / resume recording (while recording) |
 | `Control+Shift+M` | Mark highlight (while recording)           |
 | `Control+Shift+X` | Discard recording (while recording)        |
