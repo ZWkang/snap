@@ -12,6 +12,7 @@ import {
   type Rect,
   type RectAnnotationNode,
   type RedactAnnotationNode,
+  type SceneRenderLayers,
   type SnapDocument,
   type SpotlightAnnotationNode,
   type StepCounterAnnotationNode,
@@ -52,6 +53,17 @@ const AI_MAX_LONGEST_EDGE = 1568;
 function clampNumber(value: number, min: number, max: number): number {
   if (max < min) return min;
   return Math.min(Math.max(value, min), max);
+}
+
+function normalizeRect(rect: Rect): Rect {
+  const x = rect.width < 0 ? rect.x + rect.width : rect.x;
+  const y = rect.height < 0 ? rect.y + rect.height : rect.y;
+  return {
+    x,
+    y,
+    width: Math.abs(rect.width),
+    height: Math.abs(rect.height),
+  };
 }
 
 function hexToRgba(hex: string, alpha: number): string {
@@ -442,13 +454,19 @@ function drawLineNode(ctx: CanvasRenderingContext2D, node: LineAnnotationNode): 
   ctx.restore();
 }
 
-function drawArrowNode(ctx: CanvasRenderingContext2D, node: ArrowAnnotationNode): void {
+function computeArrowHeadGeometry(node: ArrowAnnotationNode): {
+  readonly hasCurve: boolean;
+  readonly ctrl: Point;
+  readonly tip: Point;
+  readonly leftWing: Point;
+  readonly rightWing: Point;
+  readonly shaftEnd: Point;
+} | null {
   const dx = node.end.x - node.start.x;
   const dy = node.end.y - node.start.y;
   const dist = Math.hypot(dx, dy);
-  if (dist < 2) return;
+  if (dist < 2) return null;
 
-  const ink = getInkSpec(node.ink);
   const curveOffset = node.curveOffset ?? 0;
   const hasCurve = Math.abs(curveOffset) > 0.5;
   const ctrl = hasCurve ? computeArrowControlPoint(node.start, node.end, curveOffset) : node.start;
@@ -476,6 +494,16 @@ function drawArrowNode(ctx: CanvasRenderingContext2D, node: ArrowAnnotationNode)
     x: tip.x - shaftPullback * Math.cos(angle),
     y: tip.y - shaftPullback * Math.sin(angle),
   };
+
+  return { hasCurve, ctrl, tip, leftWing, rightWing, shaftEnd };
+}
+
+function drawArrowNode(ctx: CanvasRenderingContext2D, node: ArrowAnnotationNode): void {
+  const geometry = computeArrowHeadGeometry(node);
+  if (!geometry) return;
+
+  const ink = getInkSpec(node.ink);
+  const { hasCurve, ctrl, tip, leftWing, rightWing, shaftEnd } = geometry;
 
   const traceShaft = () => {
     ctx.beginPath();
@@ -709,7 +737,10 @@ export function renderDocumentToCanvas(
   image: HTMLImageElement | ImageBitmap,
   doc: SnapDocument,
   targetScale: number,
-  options?: { readonly includeBackdrop?: boolean },
+  options?: {
+    readonly includeBackdrop?: boolean;
+    readonly layers?: SceneRenderLayers;
+  },
 ): void {
   const includeBackdrop = options?.includeBackdrop ?? true;
   const scale = targetScale > 0 ? targetScale : 1;
@@ -794,7 +825,8 @@ export function renderDocumentToCanvas(
     crop.height,
   );
 
-  const { preSpotlightNodes, spotlightNodes, postSpotlightNodes } = partitionSceneRenderLayers(doc);
+  const { preSpotlightNodes, spotlightNodes, postSpotlightNodes } =
+    options?.layers ?? partitionSceneRenderLayers(doc);
 
   // 2a. Leading redactions directly over pixels (dimmed cleanly by spotlights if present)
   for (const node of preSpotlightNodes) {
@@ -861,10 +893,10 @@ function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   });
 }
 
-export async function exportDocumentToPngBytes(
+function renderDocumentToPngBytes(
   image: HTMLImageElement,
   doc: SnapDocument,
-  options: ExportOptions,
+  options: ExportOptions & { readonly layers?: SceneRenderLayers },
 ): Promise<Uint8Array> {
   const layout = computeBackdropLayout(doc, options.includeBackdrop);
   const targetScale = resolveExportScale(doc, options);
@@ -879,42 +911,46 @@ export async function exportDocumentToPngBytes(
 
   renderDocumentToCanvas(ctx, image, doc, targetScale, {
     includeBackdrop: options.includeBackdrop,
+    layers: options.layers,
   });
 
   return canvasToPngBytes(canvas);
 }
 
+export async function exportDocumentToPngBytes(
+  image: HTMLImageElement,
+  doc: SnapDocument,
+  options: ExportOptions,
+): Promise<Uint8Array> {
+  return renderDocumentToPngBytes(image, doc, options);
+}
+
 /**
- * Renders the raw uncropped image with all redact nodes (plus any earlier annotations
- * visually covered by those redactions) irreversibly applied in draw order, so the main
- * process can permanently overwrite the underlying raw image pixels without flipping layers.
+ * Renders the raw uncropped image with all redact nodes (plus any earlier covered annotations
+ * and spotlights required to preserve layer order) irreversibly applied in exact visual order.
  */
 export async function exportBurnedRawPngBytes(
   image: HTMLImageElement,
   doc: SnapDocument,
   burnedIds: ReadonlySet<string> = collectBurnInNodeIds(doc, getAnnotationNodeBounds),
 ): Promise<Uint8Array> {
-  const burnedNodes: Record<string, AnnotationNode> = {};
-  const burnedOrder: string[] = [];
-  for (const id of doc.nodeOrder) {
-    const node = doc.nodes[id];
-    if (node && burnedIds.has(id)) {
-      burnedNodes[id] = node;
-      burnedOrder.push(id);
-    }
-  }
+  const { preSpotlightNodes, spotlightNodes, postSpotlightNodes } = partitionSceneRenderLayers(doc);
+  const burnedLayers: SceneRenderLayers = {
+    preSpotlightNodes: preSpotlightNodes.filter((node) => burnedIds.has(node.id)),
+    spotlightNodes: spotlightNodes.filter((node) => burnedIds.has(node.id)),
+    postSpotlightNodes: postSpotlightNodes.filter((node) => burnedIds.has(node.id)),
+  };
 
   const rawOnlyDoc: SnapDocument = {
     ...doc,
     cropRect: { x: 0, y: 0, width: doc.source.width, height: doc.source.height },
     backdrop: FRAME_PRESETS.none,
-    nodes: burnedNodes,
-    nodeOrder: burnedOrder,
   };
 
-  return exportDocumentToPngBytes(image, rawOnlyDoc, {
+  return renderDocumentToPngBytes(image, rawOnlyDoc, {
     scale: "original",
     includeBackdrop: false,
+    layers: burnedLayers,
   });
 }
 
@@ -944,14 +980,61 @@ function measureTextLineWidth(line: string, node: TextAnnotationNode): number {
 export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
   switch (node.type) {
     case "rect":
-    case "ellipse":
+    case "ellipse": {
+      const base = normalizeRect(node.rect);
+      const pad = (Math.max(0, node.strokeWidth) + (node.halo ? 2 : 0)) / 2;
+      return {
+        x: base.x - pad,
+        y: base.y - pad,
+        width: base.width + pad * 2,
+        height: base.height + pad * 2,
+      };
+    }
     case "redact":
     case "spotlight":
-      return node.rect;
-    case "line":
-      return computeArrowBounds(node.start, node.end, 0, 6);
-    case "arrow":
-      return computeArrowBounds(node.start, node.end, node.curveOffset ?? 0, 6);
+      return normalizeRect(node.rect);
+    case "line": {
+      const pad = Math.max(6, (Math.max(0, node.strokeWidth) + (node.halo ? 2 : 0)) / 2);
+      return computeArrowBounds(node.start, node.end, 0, pad);
+    }
+    case "arrow": {
+      const shaftPad = Math.max(6, (Math.max(0, node.strokeWidth) + (node.halo ? 2 : 0)) / 2);
+      const shaftBounds = computeArrowBounds(node.start, node.end, node.curveOffset ?? 0, shaftPad);
+      const head = computeArrowHeadGeometry(node);
+      if (!head) return shaftBounds;
+
+      const headPad = node.halo ? 1.25 : 0;
+      const minX = Math.min(
+        shaftBounds.x,
+        head.tip.x - headPad,
+        head.leftWing.x - headPad,
+        head.rightWing.x - headPad,
+      );
+      const minY = Math.min(
+        shaftBounds.y,
+        head.tip.y - headPad,
+        head.leftWing.y - headPad,
+        head.rightWing.y - headPad,
+      );
+      const maxX = Math.max(
+        shaftBounds.x + shaftBounds.width,
+        head.tip.x + headPad,
+        head.leftWing.x + headPad,
+        head.rightWing.x + headPad,
+      );
+      const maxY = Math.max(
+        shaftBounds.y + shaftBounds.height,
+        head.tip.y + headPad,
+        head.leftWing.y + headPad,
+        head.rightWing.y + headPad,
+      );
+      return {
+        x: minX,
+        y: minY,
+        width: maxX - minX,
+        height: maxY - minY,
+      };
+    }
     case "freehand": {
       if (node.points.length === 0) return { x: 0, y: 0, width: 0, height: 0 };
       let minX = Number.POSITIVE_INFINITY;
@@ -964,7 +1047,8 @@ export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
         if (pt.x > maxX) maxX = pt.x;
         if (pt.y > maxY) maxY = pt.y;
       }
-      const pad = node.highlighter ? Math.max(8, node.strokeWidth * 2.25) : node.strokeWidth + 4;
+      const stroke = Math.max(0, node.strokeWidth);
+      const pad = node.highlighter ? Math.max(8, stroke * 2.25) : stroke + 4;
       return {
         x: minX - pad,
         y: minY - pad,
@@ -972,13 +1056,15 @@ export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
         height: Math.max(12, maxY - minY + pad * 2),
       };
     }
-    case "step":
+    case "step": {
+      const r = STEP_RADIUS + (node.halo ? 2 : 0);
       return {
-        x: node.position.x - STEP_RADIUS - 2,
-        y: node.position.y - STEP_RADIUS - 2,
-        width: (STEP_RADIUS + 2) * 2,
-        height: (STEP_RADIUS + 2) * 2,
+        x: node.position.x - r,
+        y: node.position.y - r,
+        width: r * 2,
+        height: r * 2,
       };
+    }
     case "text": {
       const hasPill = resolveTextBackground(node.ink, node.withPill, node.background) !== "none";
       return computeTextVisualBounds({

@@ -386,4 +386,55 @@ describe("tool-style-memory", () => {
     expect(loadToolStyleMemory(null)).toEqual(DEFAULT_TOOL_STYLE_PROFILES);
     expect(saveToolStyleMemory(null, createDefaultToolStyleMemory())).toBe(false);
   });
+
+  test("prevents colliding text ink and pill background across updates and storage loads", () => {
+    const defaults = createDefaultToolStyleMemory();
+
+    // Updating ink to match current obsidian pill background flips textBackground to chalk
+    const obsidianInk = updateStyleForTool(defaults, "text", { ink: "obsidian" });
+    expect(obsidianInk.text.ink).toBe("obsidian");
+    expect(obsidianInk.text.textBackground).toBe("chalk");
+
+    // Updating textBackground to match current crimson ink flips ink to chalk
+    const crimsonBg = updateStyleForTool(defaults, "text", { textBackground: "crimson" });
+    expect(crimsonBg.text.textBackground).toBe("crimson");
+    expect(crimsonBg.text.ink).toBe("chalk");
+
+    // Transparent background ("none") never collides with any ink and stays untouched
+    const transparentText = updateStyleForTool(defaults, "text", { textBackground: "none" });
+    const transparentObsidian = updateStyleForTool(transparentText, "text", { ink: "obsidian" });
+    expect(transparentObsidian.text.ink).toBe("obsidian");
+    expect(transparentObsidian.text.textBackground).toBe("none");
+
+    // Loading colliding localStorage payload resolves contrast cleanly
+    const collidingStorage = createMemoryStorage({
+      [TOOL_STYLE_STORAGE_KEY]: JSON.stringify({
+        text: { ink: "obsidian", strokeWidth: 3.5, halo: true, textBackground: "obsidian" },
+      }),
+    });
+    const loadedColliding = loadToolStyleMemory(collidingStorage);
+    expect(loadedColliding.text.ink).toBe("obsidian");
+    expect(loadedColliding.text.textBackground).toBe("chalk");
+
+    // Loading partial payload where only textBackground collides with default ink preserves stored background
+    const partialBgStorage = createMemoryStorage({
+      [TOOL_STYLE_STORAGE_KEY]: JSON.stringify({
+        text: { textBackground: "crimson" },
+      }),
+    });
+    const loadedPartialBg = loadToolStyleMemory(partialBgStorage);
+    expect(loadedPartialBg.text.textBackground).toBe("crimson");
+    expect(loadedPartialBg.text.ink).toBe("chalk");
+
+    // Saving a tampered colliding profile sanitizes before persisting
+    const saveStorage = createMemoryStorage();
+    const tampered = {
+      ...defaults,
+      text: { ...defaults.text, ink: "cobalt" as const, textBackground: "cobalt" as const },
+    };
+    expect(saveToolStyleMemory(saveStorage, tampered)).toBe(true);
+    const reloaded = loadToolStyleMemory(saveStorage);
+    expect(reloaded.text.ink).toBe("cobalt");
+    expect(reloaded.text.textBackground).toBe("obsidian");
+  });
 });

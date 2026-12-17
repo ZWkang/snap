@@ -128,7 +128,7 @@ export function getTextSurfaceSpec(
   background?: TextBackgroundTokenId,
 ): TextSurfaceSpec {
   const inkSpec = getInkSpec(ink);
-  const resolvedBg = resolveTextBackground(ink, withPill, background);
+  const resolvedBg = resolveTextBackground(inkSpec.id, withPill, background);
   if (resolvedBg === "none") {
     return {
       textColor: inkSpec.hex,
@@ -138,21 +138,21 @@ export function getTextSurfaceSpec(
   }
   if (resolvedBg === "obsidian") {
     return {
-      textColor: ink === "obsidian" ? "#ffffff" : inkSpec.hex,
+      textColor: inkSpec.id === "obsidian" ? "#ffffff" : inkSpec.hex,
       backgroundColor: "#0a0a0a",
       borderColor: "rgba(255, 255, 255, 0.16)",
     };
   }
   if (resolvedBg === "chalk") {
     return {
-      textColor: ink === "chalk" ? "#171717" : inkSpec.hex,
+      textColor: inkSpec.id === "chalk" ? "#171717" : inkSpec.hex,
       backgroundColor: "#fafafa",
       borderColor: "rgba(23, 23, 23, 0.16)",
     };
   }
   const bgSpec = getInkSpec(resolvedBg);
   return {
-    textColor: ink === resolvedBg ? bgSpec.fg : inkSpec.hex,
+    textColor: inkSpec.id === resolvedBg ? bgSpec.fg : inkSpec.hex,
     backgroundColor: bgSpec.hex,
     borderColor: resolvedBg === "amber" ? "rgba(23, 23, 23, 0.16)" : "rgba(255, 255, 255, 0.18)",
   };
@@ -162,12 +162,13 @@ export function getTextSurfaceSpec(
  * Fallback character-width estimator when Canvas 2D is unavailable (e.g., Node tests).
  */
 export function estimateTextLineWidthFallback(line: string, fontSize: number): number {
+  const safeFontSize = Math.max(10, Number.isFinite(fontSize) ? fontSize : 14);
   let units = 0;
   for (const ch of line) {
     const cp = ch.codePointAt(0) ?? 0;
     units += cp > 0x2e7f ? 1.0 : 0.62;
   }
-  return units * Math.max(10, fontSize);
+  return units * safeFontSize;
 }
 
 /**

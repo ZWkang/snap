@@ -16,6 +16,7 @@ import {
   stripBurnedNodes,
   undoDocument,
   updateAnnotationNode,
+  type AnnotationNode,
   type DocumentHistory,
   type FramePresetId,
   type InkTokenId,
@@ -88,7 +89,12 @@ import {
 import { createPortal } from "react-dom";
 import type { CaptureItemSummary } from "../../../shared/ipc";
 import { formatKey } from "../lib/platform";
-import { AnnotationCanvas, type PrivacyCandidate, type StudioTool } from "./AnnotationCanvas";
+import {
+  AnnotationCanvas,
+  type InlineTextStyleDraft,
+  type PrivacyCandidate,
+  type StudioTool,
+} from "./AnnotationCanvas";
 import {
   computeFitZoomPercent,
   computeSteppedZoomPercent,
@@ -112,6 +118,7 @@ import {
 import {
   getStyleForTool,
   getStyleToolForAnnotationNode,
+  isStyleableStudioTool,
   loadToolStyleMemory,
   saveToolStyleMemory,
   updateStyleForTool,
@@ -421,6 +428,35 @@ const EMPTY_OVERFLOW_STATE: ViewportOverflowState = {
   canScrollBottom: false,
 };
 
+interface ActiveInlineTextDraft extends InlineTextStyleDraft {
+  readonly touchedInk?: boolean;
+  readonly touchedBackground?: boolean;
+  readonly touchedHalo?: boolean;
+}
+
+function nodeSupportsInk(node: AnnotationNode): boolean {
+  return node.type !== "redact" && node.type !== "spotlight";
+}
+
+function nodeSupportsStrokeWidth(node: AnnotationNode): boolean {
+  return (
+    node.type !== "redact" &&
+    node.type !== "spotlight" &&
+    node.type !== "text" &&
+    node.type !== "step"
+  );
+}
+
+function toolSupportsInk(tool: StudioTool): boolean {
+  return (
+    isStyleableStudioTool(tool) && tool !== "blur" && tool !== "redact" && tool !== "spotlight"
+  );
+}
+
+function toolSupportsStrokeWidth(tool: StudioTool): boolean {
+  return toolSupportsInk(tool) && tool !== "text" && tool !== "step";
+}
+
 function isSameOverflowState(a: ViewportOverflowState, b: ViewportOverflowState): boolean {
   return (
     a.overflowX === b.overflowX &&
@@ -462,6 +498,7 @@ function ImageStudioEditor({
     item.scaleFactor >= 2 ? "2x" : "1x",
   );
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [inlineTextDraft, setInlineTextDraft] = useState<ActiveInlineTextDraft | null>(null);
   const [framePickerOpen, setFramePickerOpen] = useState<boolean>(false);
   const [privacyInspectorOpen, setPrivacyInspectorOpen] = useState<boolean>(false);
   const [lastFramePreset, setLastFramePreset] = useState<FramePresetId>(
@@ -488,6 +525,8 @@ function ImageStudioEditor({
   historyRef.current = history;
   const toolStylesRef = useRef(toolStyles);
   toolStylesRef.current = toolStyles;
+  const inlineTextDraftRef = useRef<ActiveInlineTextDraft | null>(inlineTextDraft);
+  inlineTextDraftRef.current = inlineTextDraft;
   const pendingSaveRef = useRef<{
     readonly itemId: string;
     readonly doc: SnapDocument;
@@ -519,6 +558,8 @@ function ImageStudioEditor({
 
   const doc = history.present;
   const selectedNode = selectedNodeId ? (doc.nodes[selectedNodeId] ?? null) : null;
+  const activeInlineTextDraft =
+    inlineTextDraft && inlineTextDraft.nodeId === selectedNodeId ? inlineTextDraft : null;
   const activeToolStyle = getStyleForTool(toolStyles, activeTool);
   const activeInk = activeToolStyle.ink;
   const activeStrokeWidth = activeToolStyle.strokeWidth;
@@ -531,13 +572,22 @@ function ImageStudioEditor({
         : (toolStyles.blur.redactMode ?? "mosaic");
   const activeTextBackground: TextBackgroundTokenId = toolStyles.text.textBackground ?? "obsidian";
 
-  const effectiveInk = selectedNode ? selectedNode.ink : activeInk;
+  const effectiveInk = activeInlineTextDraft
+    ? activeInlineTextDraft.ink
+    : selectedNode
+      ? selectedNode.ink
+      : activeInk;
   const effectiveStrokeWidth = selectedNode ? selectedNode.strokeWidth : activeStrokeWidth;
-  const effectiveHalo = selectedNode ? selectedNode.halo : activeHalo;
+  const effectiveHalo = activeInlineTextDraft
+    ? activeInlineTextDraft.halo
+    : selectedNode
+      ? selectedNode.halo
+      : activeHalo;
   const effectiveRedactMode =
     selectedNode?.type === "redact" ? selectedNode.mode : activeRedactMode;
-  const effectiveTextBackground: TextBackgroundTokenId =
-    selectedNode?.type === "text"
+  const effectiveTextBackground: TextBackgroundTokenId = activeInlineTextDraft
+    ? activeInlineTextDraft.background
+    : selectedNode?.type === "text"
       ? resolveTextBackground(selectedNode.ink, selectedNode.withPill, selectedNode.background)
       : activeTextBackground;
 
@@ -581,6 +631,8 @@ function ImageStudioEditor({
     lastSavedTickRef.current = 0;
     setHistory(createDocumentHistory(initialDocument));
     setSelectedNodeId(null);
+    inlineTextDraftRef.current = null;
+    setInlineTextDraft(null);
     setPrivacyCandidates([]);
     setFramePickerOpen(false);
     setPrivacyInspectorOpen(false);
@@ -674,17 +726,20 @@ function ImageStudioEditor({
           if (saveSeqRef.current !== seq && loadedItemIdRef.current === payload.itemId) return;
           const res = await desktop.studio.saveDocument(payload.itemId, payload.doc, renderedBytes);
           if (res.ok) {
-            if (loadedItemIdRef.current === payload.itemId) {
+            if (loadedItemIdRef.current === payload.itemId && saveSeqRef.current === seq) {
               lastSavedTickRef.current = Math.max(lastSavedTickRef.current, payload.tick);
             }
-            if (res.item) {
+            if (
+              res.item &&
+              (loadedItemIdRef.current !== payload.itemId || saveSeqRef.current === seq)
+            ) {
               onDocumentSaved?.(res.item);
             }
-          } else if (loadedItemIdRef.current === payload.itemId) {
+          } else if (loadedItemIdRef.current === payload.itemId && saveSeqRef.current === seq) {
             toast.error(`自动保存失败，请使用 ${formatKey("CommandOrControl+S")} 手动保存`);
           }
         } catch {
-          if (loadedItemIdRef.current === payload.itemId) {
+          if (loadedItemIdRef.current === payload.itemId && saveSeqRef.current === seq) {
             toast.error(`自动保存失败，请使用 ${formatKey("CommandOrControl+S")} 手动保存`);
           }
         } finally {
@@ -732,7 +787,9 @@ function ImageStudioEditor({
     pendingSaveRef.current = payload;
 
     const timer = window.setTimeout(() => {
-      flushPendingSave(payload);
+      if (pendingSaveRef.current === payload) {
+        flushPendingSave(payload);
+      }
     }, AUTOSAVE_DEBOUNCE_MS);
 
     return () => window.clearTimeout(timer);
@@ -779,10 +836,50 @@ function ImageStudioEditor({
     }
   }, []);
 
+  const handleInlineTextEditStart = useCallback((draft: InlineTextStyleDraft) => {
+    const next: ActiveInlineTextDraft = { ...draft };
+    inlineTextDraftRef.current = next;
+    setInlineTextDraft(next);
+  }, []);
+
+  const handleInlineTextEditEnd = useCallback(
+    (committed: boolean) => {
+      const draft = inlineTextDraftRef.current;
+      inlineTextDraftRef.current = null;
+      setInlineTextDraft(null);
+      if (!committed || !draft) return;
+      const patch: ToolStylePatch = {
+        ...(draft.touchedInk ? { ink: draft.ink } : {}),
+        ...(draft.touchedBackground ? { textBackground: draft.background } : {}),
+        ...(draft.touchedHalo ? { halo: draft.halo } : {}),
+      };
+      if (Object.keys(patch).length > 0) {
+        updateToolStyle("text", patch);
+      }
+    },
+    [updateToolStyle],
+  );
+
   const handleSelectInk = useCallback(
     (ink: InkTokenId) => {
+      if (activeInlineTextDraft) {
+        const nextBg: TextBackgroundTokenId =
+          activeInlineTextDraft.background === ink
+            ? getContrastingBackgroundForInk(ink)
+            : activeInlineTextDraft.background;
+        const next: ActiveInlineTextDraft = {
+          ...activeInlineTextDraft,
+          ink,
+          background: nextBg,
+          touchedInk: true,
+        };
+        inlineTextDraftRef.current = next;
+        setInlineTextDraft(next);
+        return;
+      }
       if (selectedNodeId && doc.nodes[selectedNodeId]) {
         const existing = doc.nodes[selectedNodeId];
+        if (!nodeSupportsInk(existing)) return;
         if (existing.type === "text") {
           const currentBg = resolveTextBackground(
             existing.ink,
@@ -791,14 +888,7 @@ function ImageStudioEditor({
           );
           const nextBg: TextBackgroundTokenId =
             currentBg === ink ? getContrastingBackgroundForInk(ink) : currentBg;
-          const storedTextBg = toolStylesRef.current.text.textBackground ?? "obsidian";
-          const nextStoredBg: TextBackgroundTokenId =
-            nextBg !== currentBg
-              ? nextBg
-              : storedTextBg === ink
-                ? getContrastingBackgroundForInk(ink)
-                : storedTextBg;
-          updateToolStyle("text", { ink, textBackground: nextStoredBg });
+          updateToolStyle("text", { ink });
           commitDocument(
             updateAnnotationNode(doc, selectedNodeId, (node) =>
               node.type === "text"
@@ -816,20 +906,29 @@ function ImageStudioEditor({
         );
         return;
       }
-      if (activeTool === "text") {
-        const currentBg = toolStylesRef.current.text.textBackground ?? "obsidian";
-        const nextBg: TextBackgroundTokenId =
-          currentBg === ink ? getContrastingBackgroundForInk(ink) : currentBg;
-        updateToolStyle("text", { ink, textBackground: nextBg });
-        return;
-      }
+      if (!toolSupportsInk(activeTool)) return;
       updateToolStyle(activeTool, { ink });
     },
-    [activeTool, commitDocument, doc, selectedNodeId, updateToolStyle],
+    [activeInlineTextDraft, activeTool, commitDocument, doc, selectedNodeId, updateToolStyle],
   );
 
   const handleSelectTextBackground = useCallback(
     (background: TextBackgroundTokenId) => {
+      if (activeInlineTextDraft) {
+        const nextInk: InkTokenId =
+          background !== "none" && activeInlineTextDraft.ink === background
+            ? getContrastingInkForBackground(background)
+            : activeInlineTextDraft.ink;
+        const next: ActiveInlineTextDraft = {
+          ...activeInlineTextDraft,
+          ink: nextInk,
+          background,
+          touchedBackground: true,
+        };
+        inlineTextDraftRef.current = next;
+        setInlineTextDraft(next);
+        return;
+      }
       if (selectedNodeId && doc.nodes[selectedNodeId]?.type === "text") {
         const existing = doc.nodes[selectedNodeId];
         if (existing?.type !== "text") return;
@@ -837,14 +936,7 @@ function ImageStudioEditor({
           background !== "none" && existing.ink === background
             ? getContrastingInkForBackground(background)
             : existing.ink;
-        const storedTextInk = toolStylesRef.current.text.ink;
-        const nextStoredInk: InkTokenId =
-          nextInk !== existing.ink
-            ? nextInk
-            : background !== "none" && storedTextInk === background
-              ? getContrastingInkForBackground(background)
-              : storedTextInk;
-        updateToolStyle("text", { ink: nextStoredInk, textBackground: background });
+        updateToolStyle("text", { textBackground: background });
         commitDocument(
           updateAnnotationNode(doc, selectedNodeId, (node) =>
             node.type === "text"
@@ -855,20 +947,16 @@ function ImageStudioEditor({
         );
         return;
       }
-      const storedTextInk = toolStylesRef.current.text.ink;
-      const nextInk =
-        background !== "none" && storedTextInk === background
-          ? getContrastingInkForBackground(background)
-          : storedTextInk;
-      updateToolStyle("text", { ink: nextInk, textBackground: background });
+      updateToolStyle("text", { textBackground: background });
     },
-    [commitDocument, doc, selectedNodeId, updateToolStyle],
+    [activeInlineTextDraft, commitDocument, doc, selectedNodeId, updateToolStyle],
   );
 
   const handleSelectStrokeWidth = useCallback(
     (width: number) => {
       if (selectedNodeId && doc.nodes[selectedNodeId]) {
         const existing = doc.nodes[selectedNodeId];
+        if (!nodeSupportsStrokeWidth(existing)) return;
         updateToolStyle(getStyleToolForAnnotationNode(existing), { strokeWidth: width });
         commitDocument(
           updateAnnotationNode(doc, selectedNodeId, (node) => ({ ...node, strokeWidth: width })),
@@ -876,14 +964,26 @@ function ImageStudioEditor({
         );
         return;
       }
+      if (!toolSupportsStrokeWidth(activeTool)) return;
       updateToolStyle(activeTool, { strokeWidth: width });
     },
     [activeTool, commitDocument, doc, selectedNodeId, updateToolStyle],
   );
 
   const handleToggleHalo = useCallback(() => {
+    if (activeInlineTextDraft) {
+      const next: ActiveInlineTextDraft = {
+        ...activeInlineTextDraft,
+        halo: !activeInlineTextDraft.halo,
+        touchedHalo: true,
+      };
+      inlineTextDraftRef.current = next;
+      setInlineTextDraft(next);
+      return;
+    }
     if (selectedNodeId && doc.nodes[selectedNodeId]) {
       const existing = doc.nodes[selectedNodeId];
+      if (!nodeSupportsInk(existing)) return;
       const next = !existing.halo;
       updateToolStyle(getStyleToolForAnnotationNode(existing), { halo: next });
       commitDocument(
@@ -892,9 +992,10 @@ function ImageStudioEditor({
       );
       return;
     }
+    if (!toolSupportsInk(activeTool)) return;
     const next = !getStyleForTool(toolStylesRef.current, activeTool).halo;
     updateToolStyle(activeTool, { halo: next });
-  }, [activeTool, commitDocument, doc, selectedNodeId, updateToolStyle]);
+  }, [activeInlineTextDraft, activeTool, commitDocument, doc, selectedNodeId, updateToolStyle]);
 
   const handleSelectRedactMode = useCallback(
     (mode: RedactMode) => {
@@ -1030,6 +1131,9 @@ function ImageStudioEditor({
   const handleBurnInRedactions = useCallback(async () => {
     if (!window.desktop || !loadedImage || !hasPendingRedactions || burningIn) return;
     setBurningIn(true);
+    pendingSaveRef.current = null;
+    saveSeqRef.current += 1;
+    setSaving(false);
     try {
       const burnedIds = collectBurnInNodeIds(doc, getAnnotationNodeBounds);
       const burnedRawBytes = await exportBurnedRawPngBytes(loadedImage, doc, burnedIds);
@@ -1040,6 +1144,9 @@ function ImageStudioEditor({
         return;
       }
 
+      pendingSaveRef.current = null;
+      inlineTextDraftRef.current = null;
+      setInlineTextDraft(null);
       setHistory(createDocumentHistory(burnedDoc));
       setSelectedNodeId(null);
       setPrivacyCandidates([]);
@@ -2301,9 +2408,12 @@ function ImageStudioEditor({
                   redactMode={activeRedactMode}
                   zoom={effectiveZoom}
                   selectedNodeId={selectedNodeId}
+                  inlineTextStyle={activeInlineTextDraft}
                   privacyCandidates={privacyCandidates}
                   onSelectNode={setSelectedNodeId}
                   onCommitDocument={commitDocument}
+                  onInlineTextEditStart={handleInlineTextEditStart}
+                  onInlineTextEditEnd={handleInlineTextEditEnd}
                   onDismissCandidate={handleDismissCandidate}
                   onApplyCandidate={handleApplyCandidate}
                 />

@@ -5,6 +5,10 @@ import {
   type TextBackgroundTokenId,
 } from "@snap/core";
 import type { StudioTool } from "./AnnotationCanvas";
+import {
+  getContrastingBackgroundForInk,
+  getContrastingInkForBackground,
+} from "./text-annotation-layout";
 
 export type RedactMode = "solid" | "mosaic" | "blur";
 
@@ -87,13 +91,29 @@ function isValidStrokeWidth(value: unknown): value is number {
   );
 }
 
+function resolveTextContrast(
+  ink: InkTokenId,
+  textBackground: TextBackgroundTokenId,
+  preferBackground: boolean,
+): { readonly ink: InkTokenId; readonly textBackground: TextBackgroundTokenId } {
+  if (textBackground === "none" || ink !== textBackground) {
+    return { ink, textBackground };
+  }
+  if (preferBackground) {
+    return { ink: getContrastingInkForBackground(textBackground), textBackground };
+  }
+  return { ink, textBackground: getContrastingBackgroundForInk(ink) };
+}
+
 function sanitizeProfile(
   tool: StyleableStudioTool,
   candidate: unknown,
   fallback: ToolStyleProfile,
+  preferBackground?: boolean,
 ): ToolStyleProfile {
   const raw = isPlainRecord(candidate) ? candidate : {};
-  const ink = isValidInkToken(raw.ink) ? raw.ink : fallback.ink;
+  const rawInk = isValidInkToken(raw.ink) ? raw.ink : null;
+  const ink: InkTokenId = rawInk ?? fallback.ink;
   const strokeWidth = isValidStrokeWidth(raw.strokeWidth) ? raw.strokeWidth : fallback.strokeWidth;
   const halo = typeof raw.halo === "boolean" ? raw.halo : fallback.halo;
 
@@ -110,11 +130,14 @@ function sanitizeProfile(
   }
 
   if (tool === "text") {
+    const rawBg = isValidTextBackground(raw.textBackground) ? raw.textBackground : null;
     const fallbackBg = fallback.textBackground ?? "obsidian";
-    const textBackground = isValidTextBackground(raw.textBackground)
-      ? raw.textBackground
-      : fallbackBg;
-    return { ink, strokeWidth, halo, textBackground };
+    const resolved = resolveTextContrast(
+      ink,
+      rawBg ?? fallbackBg,
+      preferBackground ?? (rawBg !== null && rawInk === null),
+    );
+    return { ink: resolved.ink, strokeWidth, halo, textBackground: resolved.textBackground };
   }
 
   return { ink, strokeWidth, halo };
@@ -200,7 +223,9 @@ export function updateStyleForTool(
     return memory;
   }
   const current = memory[tool] ?? DEFAULT_TOOL_STYLE_PROFILES[tool];
-  const nextProfile = sanitizeProfile(tool, { ...current, ...patch }, current);
+  const preferBackground =
+    tool === "text" && isValidTextBackground(patch.textBackground) && !isValidInkToken(patch.ink);
+  const nextProfile = sanitizeProfile(tool, { ...current, ...patch }, current, preferBackground);
   if (isSameProfile(current, nextProfile)) {
     return memory;
   }

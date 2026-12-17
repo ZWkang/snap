@@ -93,6 +93,13 @@ export interface PrivacyCandidate {
   readonly rect: Rect;
 }
 
+export interface InlineTextStyleDraft {
+  readonly nodeId: string;
+  readonly ink: InkTokenId;
+  readonly background: TextBackgroundTokenId;
+  readonly halo: boolean;
+}
+
 export interface AnnotationCanvasProps {
   readonly image: HTMLImageElement | null;
   readonly document: SnapDocument;
@@ -104,9 +111,12 @@ export interface AnnotationCanvasProps {
   readonly redactMode: "solid" | "mosaic" | "blur";
   readonly zoom: number;
   readonly selectedNodeId: string | null;
+  readonly inlineTextStyle?: InlineTextStyleDraft | null;
   readonly privacyCandidates: readonly PrivacyCandidate[];
   readonly onSelectNode: (id: string | null) => void;
   readonly onCommitDocument: (next: SnapDocument, coalesceKey?: string) => void;
+  readonly onInlineTextEditStart?: (draft: InlineTextStyleDraft) => void;
+  readonly onInlineTextEditEnd?: (committed: boolean) => void;
   readonly onDismissCandidate: (id: string) => void;
   readonly onApplyCandidate: (id: string) => void;
 }
@@ -413,9 +423,12 @@ export function AnnotationCanvas({
   redactMode,
   zoom,
   selectedNodeId,
+  inlineTextStyle,
   privacyCandidates,
   onSelectNode,
   onCommitDocument,
+  onInlineTextEditStart,
+  onInlineTextEditEnd,
   onDismissCandidate,
   onApplyCandidate,
 }: AnnotationCanvasProps) {
@@ -461,6 +474,20 @@ export function AnnotationCanvas({
       setHandleReadout(null);
     }
   }, [selectedNodeId]);
+
+  const effectiveTextEditor = useMemo<TextEditorState | null>(() => {
+    if (!textEditor) return null;
+    if (textEditor.nodeId && inlineTextStyle && inlineTextStyle.nodeId === textEditor.nodeId) {
+      return {
+        ...textEditor,
+        ink: inlineTextStyle.ink,
+        background: inlineTextStyle.background,
+        withPill: inlineTextStyle.background !== "none",
+        halo: inlineTextStyle.halo,
+      };
+    }
+    return textEditor;
+  }, [inlineTextStyle, textEditor]);
 
   const previewDoc = useMemo(() => {
     let baseDoc = textEditor?.nodeId ? removeAnnotationNode(doc, textEditor.nodeId) : doc;
@@ -608,6 +635,7 @@ export function AnnotationCanvas({
       setTextEditor(null);
       if (!trimmed) {
         if (editor.nodeId) {
+          onInlineTextEditEnd?.(false);
           onCommitDocument(removeAnnotationNode(doc, editor.nodeId));
           onSelectNode(null);
         }
@@ -628,6 +656,7 @@ export function AnnotationCanvas({
           ) === editor.background &&
           existingNode.halo === editor.halo
         ) {
+          onInlineTextEditEnd?.(false);
           onSelectNode(editor.nodeId);
           return;
         }
@@ -643,6 +672,7 @@ export function AnnotationCanvas({
               }
             : existing,
         );
+        onInlineTextEditEnd?.(true);
         onCommitDocument(nextDoc);
         onSelectNode(editor.nodeId);
         return;
@@ -664,14 +694,14 @@ export function AnnotationCanvas({
       onCommitDocument(addAnnotationNode(doc, newNode));
       onSelectNode(newNode.id);
     },
-    [doc, onCommitDocument, onSelectNode, strokeWidth],
+    [doc, onCommitDocument, onInlineTextEditEnd, onSelectNode, strokeWidth],
   );
 
   const handlePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLCanvasElement>) => {
       if (event.button !== 0 || !image) return;
-      if (textEditor) {
-        commitTextEditor(textEditor);
+      if (effectiveTextEditor) {
+        commitTextEditor(effectiveTextEditor);
         return;
       }
 
@@ -770,7 +800,7 @@ export function AnnotationCanvas({
       onSelectNode,
       strokeWidth,
       textBackground,
-      textEditor,
+      effectiveTextEditor,
       toDocPoint,
     ],
   );
@@ -877,6 +907,12 @@ export function AnnotationCanvas({
         textCancelledRef.current = false;
         const resolvedBg = resolveTextBackground(hit.ink, hit.withPill, hit.background);
         onSelectNode(hit.id);
+        onInlineTextEditStart?.({
+          nodeId: hit.id,
+          ink: hit.ink,
+          background: resolvedBg,
+          halo: hit.halo,
+        });
         setTextEditor({
           nodeId: hit.id,
           position: hit.position,
@@ -890,16 +926,20 @@ export function AnnotationCanvas({
         });
       }
     },
-    [activeTool, doc, onSelectNode, toDocPoint],
+    [activeTool, doc, onInlineTextEditStart, onSelectNode, toDocPoint],
   );
 
   const handleTextKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLInputElement>) => {
-      if (!textEditor) return;
+      if (!effectiveTextEditor) return;
       if (event.key === "Escape") {
         event.preventDefault();
         textCancelledRef.current = true;
+        const editingNodeId = effectiveTextEditor.nodeId;
         setTextEditor(null);
+        if (editingNodeId) {
+          onInlineTextEditEnd?.(false);
+        }
         return;
       }
       if (
@@ -909,10 +949,10 @@ export function AnnotationCanvas({
         event.keyCode !== 229
       ) {
         event.preventDefault();
-        commitTextEditor(textEditor);
+        commitTextEditor(effectiveTextEditor);
       }
     },
-    [commitTextEditor, textEditor],
+    [commitTextEditor, effectiveTextEditor, onInlineTextEditEnd],
   );
 
   const handleVectorHandlePointerDown = useCallback(
@@ -1116,7 +1156,7 @@ export function AnnotationCanvas({
       event.stopPropagation();
 
       const startDocPt = toDocPoint(event.clientX, event.clientY);
-      const originBounds = getAnnotationNodeBounds(node);
+      const originBounds = node.type === "freehand" ? getAnnotationNodeBounds(node) : node.rect;
       const handlePt = computeResizeHandlePoint(originBounds, handle);
 
       boxResizeSessionRef.current = {
@@ -1321,22 +1361,26 @@ export function AnnotationCanvas({
         ? "cursor-text"
         : "cursor-crosshair";
 
-  const textEditorTypography = textEditor
-    ? getTextTypographySpec(textEditor.fontFamily, textEditor.fontSize)
+  const textEditorTypography = effectiveTextEditor
+    ? getTextTypographySpec(effectiveTextEditor.fontFamily, effectiveTextEditor.fontSize)
     : null;
-  const textEditorSurface = textEditor
-    ? getTextSurfaceSpec(textEditor.ink, textEditor.withPill, textEditor.background)
+  const textEditorSurface = effectiveTextEditor
+    ? getTextSurfaceSpec(
+        effectiveTextEditor.ink,
+        effectiveTextEditor.withPill,
+        effectiveTextEditor.background,
+      )
     : null;
-  const textEditorBox = textEditor
+  const textEditorBox = effectiveTextEditor
     ? computeInlineTextEditorGeometry({
-        position: textEditor.position,
+        position: effectiveTextEditor.position,
         cropOrigin: { x: crop.x, y: crop.y },
         imageOffset: { x: layout.imageOffsetX, y: layout.imageOffsetY },
         scale,
         displayWidth,
-        fontFamily: textEditor.fontFamily,
-        fontSize: textEditor.fontSize,
-        withPill: textEditor.withPill,
+        fontFamily: effectiveTextEditor.fontFamily,
+        fontSize: effectiveTextEditor.fontSize,
+        withPill: effectiveTextEditor.withPill,
       })
     : null;
 
@@ -1727,7 +1771,7 @@ export function AnnotationCanvas({
       })}
 
       {/* Native WYSIWYG Inline Text Input (Auto-sized to match rendered text + full Chinese IME support) */}
-      {textEditor && textEditorBox && textEditorTypography && textEditorSurface ? (
+      {effectiveTextEditor && textEditorBox && textEditorTypography && textEditorSurface ? (
         <div
           onPointerDown={(e) => e.stopPropagation()}
           className="absolute z-30 inline-flex items-center overflow-hidden"
@@ -1738,7 +1782,7 @@ export function AnnotationCanvas({
             maxWidth: textEditorBox.maxWidth,
             backgroundColor: textEditorSurface.backgroundColor,
             borderRadius: `${textEditorBox.borderRadius}px`,
-            boxShadow: textEditor.withPill
+            boxShadow: effectiveTextEditor.withPill
               ? `inset 0 0 0 ${textEditorBox.borderWidth}px ${textEditorSurface.borderColor}, 0 0 0 1.5px var(--ring)`
               : "0 0 0 1.5px var(--ring)",
           }}
@@ -1757,14 +1801,16 @@ export function AnnotationCanvas({
               minWidth: `${textEditorBox.minWidth}px`,
             }}
           >
-            {textEditor.value.length > 0 ? textEditor.value : TEXT_EDITOR_PLACEHOLDER}
+            {effectiveTextEditor.value.length > 0
+              ? effectiveTextEditor.value
+              : TEXT_EDITOR_PLACEHOLDER}
           </span>
           <input
             ref={textInputRef}
             type="text"
             size={1}
             aria-label="文字标注内容"
-            value={textEditor.value}
+            value={effectiveTextEditor.value}
             placeholder={TEXT_EDITOR_PLACEHOLDER}
             onChange={(e) =>
               setTextEditor((prev) => (prev ? { ...prev, value: e.target.value } : null))
@@ -1777,8 +1823,8 @@ export function AnnotationCanvas({
             }}
             onKeyDown={handleTextKeyDown}
             onBlur={() => {
-              if (!textCancelledRef.current && textEditor) {
-                commitTextEditor(textEditor);
+              if (!textCancelledRef.current && effectiveTextEditor) {
+                commitTextEditor(effectiveTextEditor);
               }
             }}
             className="absolute inset-0 size-full border-0 bg-transparent p-0 outline-none placeholder:text-current/45"
@@ -1795,8 +1841,8 @@ export function AnnotationCanvas({
               color: textEditorSurface.textColor,
               caretColor: textEditorSurface.textColor,
               textShadow:
-                !textEditor.withPill && textEditor.halo
-                  ? `0 0 2px ${getInkSpec(textEditor.ink).halo}`
+                !effectiveTextEditor.withPill && effectiveTextEditor.halo
+                  ? `0 0 2px ${getInkSpec(effectiveTextEditor.ink).halo}`
                   : undefined,
             }}
           />
