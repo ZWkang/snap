@@ -84,6 +84,7 @@ export interface RecordingPreferences {
   readonly excludePins: boolean;
   readonly autoPauseOnSpaceChange: boolean;
   readonly hudCollapsedByDefault: boolean;
+  readonly keystrokeOverlay: boolean;
   readonly defaultEffects: RecordingDefaultEffectsConfig;
 }
 
@@ -97,6 +98,7 @@ export const DEFAULT_RECORDING_PREFERENCES: RecordingPreferences = {
   excludePins: true,
   autoPauseOnSpaceChange: true,
   hudCollapsedByDefault: false,
+  keystrokeOverlay: false,
   defaultEffects: DEFAULT_RECORDING_EFFECTS,
 };
 

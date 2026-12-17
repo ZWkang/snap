@@ -2,19 +2,25 @@ import { describe, expect, test } from "bun:test";
 import {
   FRAME_PRESETS,
   addAnnotationNode,
+  addCutoutStrip,
   canRedo,
   canUndo,
+  clearCutoutStrips,
   collectBurnInNodeIds,
+  computeCutoutLayout,
   createDocumentHistory,
   createSnapDocument,
   detectSensitiveInText,
   findSensitiveRectsInOcrLines,
   getHitTestOrder,
+  mapCutoutCoordToSource,
+  mapSourceCoordToCutout,
   nextStepNumber,
   partitionSceneRenderLayers,
   pushDocumentState,
   redoDocument,
   removeAnnotationNode,
+  removeCutoutStrip,
   resetDocumentHistory,
   setDocumentBackdrop,
   setDocumentCrop,
@@ -696,5 +702,53 @@ describe("@snap/core privacy detector", () => {
         500,
       ),
     ).toEqual([]);
+  });
+
+  test("computeCutoutLayout merges strips, preserves minimum extent, and maps coordinates bidirectionally", () => {
+    let doc = makeDoc("cutout-doc");
+    doc = addCutoutStrip(doc, {
+      id: "c-1",
+      axis: "horizontal",
+      start: 200,
+      end: 350,
+      seamStyle: "torn",
+    });
+    doc = addCutoutStrip(doc, {
+      id: "c-2",
+      axis: "horizontal",
+      start: 320,
+      end: 500,
+      seamStyle: "line",
+    });
+    doc = addCutoutStrip(doc, {
+      id: "c-3",
+      axis: "vertical",
+      start: 400,
+      end: 600,
+      seamStyle: "clean",
+    });
+
+    const layout = computeCutoutLayout({ x: 0, y: 0, width: 1000, height: 900 }, doc.cutouts);
+    expect(layout.effectiveWidth).toBe(800);
+    expect(layout.effectiveHeight).toBe(600);
+    expect(layout.seamsY).toEqual([{ position: 200, style: "line" }]);
+    expect(layout.seamsX).toEqual([{ position: 400, style: "clean" }]);
+
+    // Source -> Cutout -> Source round-trips outside cut bands
+    expect(mapSourceCoordToCutout(150, layout.slicesY)).toBe(150);
+    expect(mapSourceCoordToCutout(650, layout.slicesY)).toBe(350);
+    expect(mapSourceCoordToCutout(300, layout.slicesY)).toBe(200); // snapped inside band
+    expect(mapCutoutCoordToSource(350, layout.slicesY)).toBe(650);
+
+    // Extreme cutout never collapses below 16px remaining
+    const clamped = computeCutoutLayout({ x: 0, y: 0, width: 200, height: 200 }, [
+      { id: "huge", axis: "horizontal", start: 0, end: 200, seamStyle: "clean" },
+    ]);
+    expect(clamped.effectiveHeight).toBe(16);
+
+    doc = removeCutoutStrip(doc, "c-3");
+    expect(doc.cutouts).toHaveLength(2);
+    doc = clearCutoutStrips(doc);
+    expect(doc.cutouts).toBeUndefined();
   });
 });

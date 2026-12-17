@@ -14,8 +14,10 @@ import {
 import {
   EMPTY_VIDEO_TELEMETRY,
   buildSmoothedCursorTrack,
+  evaluateActiveKeystrokes,
   sampleCursorAtSourceMs,
   type EvaluatedCursorState,
+  type EvaluatedKeystrokePill,
   type SmoothedCursorSample,
   type VideoTelemetryData,
 } from "./video-telemetry";
@@ -59,6 +61,7 @@ export interface EvaluatedVideoFrame {
   readonly spotlights: readonly EvaluatedSpotlightLayer[];
   readonly callouts: readonly EvaluatedCalloutLayer[];
   readonly cursor: EvaluatedCursorState;
+  readonly keystrokes?: readonly EvaluatedKeystrokePill[];
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -374,6 +377,12 @@ export function evaluateVideoFrame(
   }
 
   const camera = evaluateCameraZoom(activeZoom, sourceTimeMs, clip.speed, followCursorPos);
+  const keystrokeCfg = doc.globalEffects.keystrokes;
+  const keystrokes = keystrokeCfg?.enabled
+    ? evaluateActiveKeystrokes(telemetry.keystrokes, sourceTimeMs, {
+        scope: keystrokeCfg.scope,
+      })
+    : [];
 
   return {
     timelineMs: Math.max(0, timelineMs),
@@ -387,5 +396,6 @@ export function evaluateVideoFrame(
     spotlights,
     callouts,
     cursor,
+    ...(keystrokes.length > 0 ? { keystrokes } : {}),
   };
 }

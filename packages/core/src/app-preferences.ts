@@ -8,10 +8,16 @@ export type RedactStyle = "solid" | "mosaic" | "blur";
 export type PinWheelMode = "zoom" | "opacity";
 export type WindowSnapClickBehavior = "select" | "instant-copy";
 export type ImageExportFormat = "png" | "jpeg";
+export type ImageExportScale = "original" | "1x" | "ai-1568";
 
 export const ALLOWED_IMAGE_RETENTION_DAYS = [7, 30, 90, 0] as const;
 export const ALLOWED_IMAGE_RETENTION_MAX_ITEMS = [100, 300, 500, 1000] as const;
 export const ALLOWED_EXPORT_QUALITIES = [75, 85, 92] as const;
+export const ALLOWED_EXPORT_SCALES: readonly ImageExportScale[] = [
+  "original",
+  "1x",
+  "ai-1568",
+] as const;
 export const DEFAULT_EXPORT_QUALITY = 92;
 
 export const ALL_SENSITIVE_CATEGORIES: readonly SensitiveCategory[] = [
@@ -40,6 +46,7 @@ export const DEFAULT_APP_HOTKEYS = {
   scroll: "Control+Shift+S",
   repeatLast: "Control+Shift+R",
   record: "Control+Shift+V",
+  pinClipboard: "Control+Shift+P",
   togglePins: "Control+Shift+H",
   togglePinClickThrough: "Control+Shift+T",
   openLibrary: "Control+Shift+L",
@@ -67,6 +74,7 @@ export interface AppPreferences {
   readonly fileNameTemplate: string;
   readonly exportFormat: ImageExportFormat;
   readonly exportQuality: number;
+  readonly exportScale: ImageExportScale;
   readonly imageRetentionDays: number;
   readonly imageRetentionMaxItems: number;
   readonly defaultFramePreset: FramePresetId;
@@ -95,6 +103,7 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   fileNameTemplate: "snap-{yyyyMMdd}-{HHmmss}",
   exportFormat: "png",
   exportQuality: DEFAULT_EXPORT_QUALITY,
+  exportScale: "original",
   imageRetentionDays: 30,
   imageRetentionMaxItems: 500,
   defaultFramePreset: "none",
@@ -324,6 +333,10 @@ function normalizeImageExportFormat(
   return value === "png" || value === "jpeg" ? value : fallback;
 }
 
+function normalizeImageExportScale(value: unknown, fallback: ImageExportScale): ImageExportScale {
+  return value === "original" || value === "1x" || value === "ai-1568" ? value : fallback;
+}
+
 function normalizeExportQuality(value: unknown, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.min(100, Math.max(60, Math.round(value)));
@@ -370,10 +383,23 @@ function normalizeSaveDirectory(value: unknown, fallback: string | null): string
   return fallback;
 }
 
+function stripControlChars(input: string): string {
+  let out = "";
+  for (const ch of input) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0x20 && code !== 0x7f) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function normalizeFileNameTemplate(value: unknown, fallback: string): string {
   if (typeof value !== "string") return fallback;
-  const cleaned = value.trim().replace(/[/\\:*?"<>|]/g, "-");
-  return cleaned.length > 0 ? cleaned.slice(0, 80) : fallback;
+  const cleaned = stripControlChars(value)
+    .trim()
+    .replace(/[/\\:*?"<>|]/g, "-");
+  return cleaned.length > 0 ? Array.from(cleaned).slice(0, 80).join("") : fallback;
 }
 
 function normalizePrivacyCategories(
@@ -425,6 +451,7 @@ export function normalizeAppPreferences(
     fileNameTemplate: normalizeFileNameTemplate(raw.fileNameTemplate, base.fileNameTemplate),
     exportFormat: normalizeImageExportFormat(raw.exportFormat, base.exportFormat),
     exportQuality: normalizeExportQuality(raw.exportQuality, base.exportQuality),
+    exportScale: normalizeImageExportScale(raw.exportScale, base.exportScale),
     imageRetentionDays: normalizeImageRetentionDays(
       raw.imageRetentionDays,
       base.imageRetentionDays,
@@ -460,12 +487,15 @@ export interface FormatCaptureFileNameOptions {
 
 function sanitizeAppNameToken(appName: string | null | undefined): string {
   if (typeof appName !== "string") return "";
-  return appName
+  const sanitized = stripControlChars(appName)
     .trim()
     .replace(/[/\\:*?"<>|\s]+/g, "-")
     .replace(/-+/g, "-")
-    .replace(/^[-._]+|[-._]+$/g, "")
-    .slice(0, 32);
+    .replace(/^[-._]+|[-._]+$/g, "");
+  return Array.from(sanitized)
+    .slice(0, 32)
+    .join("")
+    .replace(/^[-._]+|[-._]+$/g, "");
 }
 
 /**
@@ -501,7 +531,7 @@ export function formatCaptureFileName(
     .replaceAll("{ss}", ss);
 
   if (appSlug) {
-    expanded = expanded.replaceAll("{app}", appSlug);
+    expanded = expanded.replaceAll("{app}", () => appSlug);
   } else {
     // Collapse dangling separators around an empty `{app}` token so `snap-{app}-{yyyyMMdd}` -> `snap-20261217`
     expanded = expanded

@@ -12,6 +12,7 @@ import {
   createVideoProjectDocument,
   deleteVideoClip,
   estimateVideoExportBytes,
+  evaluateActiveKeystrokes,
   evaluateVideoFrame,
   generateAutoZoomBlocks,
   hasUnexportedPrivacyProtections,
@@ -438,5 +439,36 @@ describe("@snap/core video effects v2, telemetry & render evaluation", () => {
     expect(evaluateVideoFrame(doubleSplitDoc, undefined, 2_500).spotlights[0]?.opacity).toBe(1);
     expect(evaluateVideoFrame(doubleSplitDoc, undefined, 2_950).spotlights[0]?.opacity).toBe(1);
     expect(evaluateVideoFrame(doubleSplitDoc, undefined, 3_000).spotlights[0]?.opacity).toBe(1);
+  });
+
+  test("parses, serializes, and evaluates telemetry keystrokes across shortcuts-only and all scopes", () => {
+    const raw = [
+      JSON.stringify({ t: 500, k: "key", label: "⌘K", s: true }),
+      JSON.stringify({ t: 900, k: "key", label: "A", s: false }),
+      JSON.stringify({ t: 1200, k: "key", label: "⌘C", s: true }),
+    ].join("\n");
+    const parsed = parseVideoTelemetryJsonl(raw);
+    expect(parsed.keystrokes).toHaveLength(3);
+
+    const roundTrip = parseVideoTelemetryJsonl(serializeVideoTelemetryJsonl(parsed));
+    expect(roundTrip.keystrokes).toEqual(parsed.keystrokes);
+
+    const shortcutsOnly = evaluateActiveKeystrokes(parsed.keystrokes, 1_400, {
+      scope: "shortcuts-only",
+    });
+    expect(shortcutsOnly.map((p) => p.label)).toEqual(["⌘K", "⌘C"]);
+
+    const allKeys = evaluateActiveKeystrokes(parsed.keystrokes, 1_400, { scope: "all" });
+    expect(allKeys.map((p) => p.label)).toEqual(["⌘K", "A", "⌘C"]);
+
+    // Keystrokes trigger composite export and populate EvaluatedVideoFrame.keystrokes when enabled
+    let doc = createVideoProjectDocument(SAMPLE_SOURCE);
+    doc = setVideoGlobalEffects(doc, {
+      ...doc.globalEffects,
+      keystrokes: { enabled: true, scope: "shortcuts-only", position: "bottom-center" },
+    });
+    expect(needsVideoCompositeExport(doc)).toBe(true);
+    const frame = evaluateVideoFrame(doc, parsed, 1_400);
+    expect(frame.keystrokes?.map((p) => p.label)).toEqual(["⌘K", "⌘C"]);
   });
 });

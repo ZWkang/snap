@@ -24,11 +24,29 @@ export interface VideoTelemetryMark {
   readonly y: number;
 }
 
+export interface VideoTelemetryKeystroke {
+  readonly tMs: number;
+  readonly label: string;
+  readonly isShortcut: boolean;
+}
+
+export interface EvaluatedKeystrokePill {
+  readonly label: string;
+  readonly isShortcut: boolean;
+  readonly alpha: number;
+  readonly ageMs: number;
+}
+
+export const KEYSTROKE_DISPLAY_DURATION_MS = 1500;
+export const KEYSTROKE_FADE_OUT_MS = 320;
+export const MAX_VISIBLE_KEYSTROKE_PILLS = 3;
+
 export interface VideoTelemetryData {
   readonly version: 1;
   readonly cursorSamples: readonly VideoTelemetryCursorSample[];
   readonly clicks: readonly VideoTelemetryClick[];
   readonly marks: readonly VideoTelemetryMark[];
+  readonly keystrokes?: readonly VideoTelemetryKeystroke[];
 }
 
 export const EMPTY_VIDEO_TELEMETRY: VideoTelemetryData = {
@@ -36,6 +54,7 @@ export const EMPTY_VIDEO_TELEMETRY: VideoTelemetryData = {
   cursorSamples: [],
   clicks: [],
   marks: [],
+  keystrokes: [],
 };
 
 export const CURSOR_SPRING_OMEGA: Readonly<Record<VideoCursorSmoothing, number>> = {
@@ -130,6 +149,7 @@ export function parseVideoTelemetryJsonl(
   const cursorSamples: VideoTelemetryCursorSample[] = [];
   const clicks: VideoTelemetryClick[] = [];
   const marks: VideoTelemetryMark[] = [];
+  const keystrokes: VideoTelemetryKeystroke[] = [];
 
   const lines = jsonl.split(/\r?\n/);
   for (const rawLine of lines) {
@@ -149,6 +169,16 @@ export function parseVideoTelemetryJsonl(
     if (maxMs !== null && tMs > maxMs) continue;
 
     const kind = rec.k ?? rec.kind;
+    if (kind === "key" || kind === "keystroke") {
+      const rawLabel = rec.label ?? rec.l;
+      if (typeof rawLabel !== "string") continue;
+      const label = rawLabel.trim().slice(0, 24);
+      if (!label) continue;
+      const isShortcut = typeof rec.s === "boolean" ? rec.s : Boolean(rec.isShortcut);
+      keystrokes.push({ tMs, label, isShortcut });
+      continue;
+    }
+
     if (!isFiniteNumber(rec.x) || !isFiniteNumber(rec.y)) continue;
     const x = clamp(rec.x, -0.25, 1.25);
     const y = clamp(rec.y, -0.25, 1.25);
@@ -181,12 +211,14 @@ export function parseVideoTelemetryJsonl(
   cursorSamples.sort((a, b) => a.tMs - b.tMs);
   clicks.sort((a, b) => a.tMs - b.tMs);
   marks.sort((a, b) => a.tMs - b.tMs);
+  keystrokes.sort((a, b) => a.tMs - b.tMs);
 
   return {
     version: 1,
     cursorSamples,
     clicks,
     marks,
+    ...(keystrokes.length > 0 ? { keystrokes } : {}),
   };
 }
 
@@ -233,6 +265,18 @@ export function serializeVideoTelemetryJsonl(data: VideoTelemetryData): string {
     });
   }
 
+  for (const key of data.keystrokes ?? []) {
+    rows.push({
+      t: key.tMs,
+      line: JSON.stringify({
+        t: Math.round(key.tMs),
+        k: "key",
+        label: key.label,
+        s: key.isShortcut,
+      }),
+    });
+  }
+
   rows.sort((a, b) => a.t - b.t);
   return rows.length > 0 ? `${rows.map((r) => r.line).join("\n")}\n` : "";
 }
@@ -242,12 +286,62 @@ export function truncateVideoTelemetry(
   maxDurationMs: number,
 ): VideoTelemetryData {
   const maxMs = Math.max(0, Math.round(maxDurationMs));
+  const keystrokes = (data.keystrokes ?? []).filter((k) => k.tMs >= 0 && k.tMs <= maxMs);
   return {
     version: 1,
     cursorSamples: data.cursorSamples.filter((s) => s.tMs >= 0 && s.tMs <= maxMs),
     clicks: data.clicks.filter((c) => c.tMs >= 0 && c.tMs <= maxMs),
     marks: data.marks.filter((m) => m.tMs >= 0 && m.tMs <= maxMs),
+    ...(keystrokes.length > 0 ? { keystrokes } : {}),
   };
+}
+
+/**
+ * Evaluates visible keystroke pills at `sourceTimeMs` for both live preview and Video Studio playback.
+ */
+export function evaluateActiveKeystrokes(
+  keystrokes: readonly VideoTelemetryKeystroke[] | undefined,
+  sourceTimeMs: number,
+  options?: {
+    readonly scope?: "shortcuts-only" | "all";
+    readonly holdMs?: number;
+    readonly fadeOutMs?: number;
+    readonly maxVisible?: number;
+  },
+): readonly EvaluatedKeystrokePill[] {
+  if (!keystrokes || keystrokes.length === 0 || !Number.isFinite(sourceTimeMs)) {
+    return [];
+  }
+  const scope = options?.scope ?? "shortcuts-only";
+  const holdMs = Math.max(200, options?.holdMs ?? KEYSTROKE_DISPLAY_DURATION_MS);
+  const fadeOutMs = Math.min(holdMs, Math.max(80, options?.fadeOutMs ?? KEYSTROKE_FADE_OUT_MS));
+  const maxVisible = Math.max(1, options?.maxVisible ?? MAX_VISIBLE_KEYSTROKE_PILLS);
+  const minT = sourceTimeMs - holdMs;
+
+  const active: EvaluatedKeystrokePill[] = [];
+  for (let i = keystrokes.length - 1; i >= 0; i -= 1) {
+    const item = keystrokes[i]!;
+    if (item.tMs > sourceTimeMs) continue;
+    if (item.tMs < minT) break;
+    if (scope === "shortcuts-only" && !item.isShortcut) continue;
+    const ageMs = sourceTimeMs - item.tMs;
+    const remainingMs = holdMs - ageMs;
+    const alpha =
+      ageMs < 90
+        ? clamp(ageMs / 90, 0.25, 1)
+        : remainingMs < fadeOutMs
+          ? clamp(remainingMs / fadeOutMs, 0, 1)
+          : 1;
+    if (alpha <= 0.02) continue;
+    active.push({
+      label: item.label,
+      isShortcut: item.isShortcut,
+      alpha,
+      ageMs,
+    });
+    if (active.length >= maxVisible) break;
+  }
+  return active.toReversed();
 }
 
 function stepCriticallyDampedSpring(

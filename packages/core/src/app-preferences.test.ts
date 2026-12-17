@@ -185,5 +185,30 @@ describe("app-preferences", () => {
         format: "png",
       }),
     ).toBe("shot.png");
+    // Prevents JS replacement-pattern injection ($&, $') and strips control chars & post-slice trailing separators
+    expect(
+      formatCaptureFileName("snap-{app}-{yyyyMMdd}", fixedDate, {
+        appName: "A$&B\u0000$'",
+        format: "png",
+      }),
+    ).toBe("snap-A$&B$'-20261217.png");
+    expect(
+      formatCaptureFileName("snap-{app}", fixedDate, {
+        appName: `${"a".repeat(31)}-tail`,
+        format: "png",
+      }),
+    ).toBe(`snap-${"a".repeat(31)}.png`);
+
+    // Wave 4: exportScale & pinClipboard hotkey normalization
+    expect(DEFAULT_APP_PREFERENCES.exportScale).toBe("original");
+    expect(DEFAULT_APP_HOTKEYS.pinClipboard).toBe("Control+Shift+P");
+    const wave4 = normalizeAppPreferences({
+      exportScale: "1x",
+      hotkeys: { pinClipboard: "CommandOrControl+Alt+P" },
+    });
+    expect(wave4.exportScale).toBe("1x");
+    expect(wave4.hotkeys.pinClipboard).toBe("Alt+CommandOrControl+P");
+    const wave4Invalid = normalizeAppPreferences({ exportScale: "4x" });
+    expect(wave4Invalid.exportScale).toBe("original");
   });
 });

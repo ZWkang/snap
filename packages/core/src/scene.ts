@@ -167,6 +167,59 @@ export interface SpotlightAnnotationNode extends BaseNode {
   readonly radius: number;
 }
 
+export type LoupeShape = "circle" | "rounded";
+
+export interface LoupeAnnotationNode extends BaseNode {
+  readonly type: "loupe";
+  readonly rect: Rect;
+  /** Zoom magnification factor inside the lens (1.5 ~ 4.0) */
+  readonly magnification: number;
+  readonly shape: LoupeShape;
+}
+
+export interface ImageOverlayAnnotationNode extends BaseNode {
+  readonly type: "image";
+  readonly rect: Rect;
+  readonly dataUrl: string;
+  readonly borderRadius: number;
+  readonly opacity: number;
+  readonly shadow: boolean;
+}
+
+export type CutoutAxis = "horizontal" | "vertical";
+export type CutoutSeamStyle = "clean" | "line" | "torn";
+
+export interface CutoutStrip {
+  readonly id: string;
+  readonly axis: CutoutAxis;
+  /** Inclusive source-image start coordinate (y for horizontal, x for vertical) */
+  readonly start: number;
+  /** Exclusive source-image end coordinate (> start) */
+  readonly end: number;
+  readonly seamStyle: CutoutSeamStyle;
+}
+
+export interface CutoutSlice1D {
+  readonly srcStart: number;
+  readonly srcEnd: number;
+  readonly dstStart: number;
+  readonly dstEnd: number;
+}
+
+export interface CutoutSeam {
+  readonly position: number;
+  readonly style: CutoutSeamStyle;
+}
+
+export interface CutoutLayout {
+  readonly effectiveWidth: number;
+  readonly effectiveHeight: number;
+  readonly slicesX: readonly CutoutSlice1D[];
+  readonly slicesY: readonly CutoutSlice1D[];
+  readonly seamsX: readonly CutoutSeam[];
+  readonly seamsY: readonly CutoutSeam[];
+}
+
 export type AnnotationNode =
   | RectAnnotationNode
   | EllipseAnnotationNode
@@ -176,7 +229,9 @@ export type AnnotationNode =
   | TextAnnotationNode
   | StepCounterAnnotationNode
   | RedactAnnotationNode
-  | SpotlightAnnotationNode;
+  | SpotlightAnnotationNode
+  | LoupeAnnotationNode
+  | ImageOverlayAnnotationNode;
 
 export interface SnapDocumentSource {
   readonly width: number;
@@ -196,6 +251,7 @@ export interface SnapDocument {
   readonly backdrop: BackdropSpec;
   readonly nodes: Readonly<Record<string, AnnotationNode>>;
   readonly nodeOrder: readonly string[];
+  readonly cutouts?: readonly CutoutStrip[];
   readonly burnedInRedactions?: boolean;
 }
 
@@ -277,6 +333,216 @@ export function setDocumentCrop(doc: SnapDocument, cropRect: Rect): SnapDocument
     ...doc,
     cropRect,
   };
+}
+
+export function addCutoutStrip(doc: SnapDocument, strip: CutoutStrip): SnapDocument {
+  const start = Math.min(strip.start, strip.end);
+  const end = Math.max(strip.start, strip.end);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end - start < 4) {
+    return doc;
+  }
+  const existing = doc.cutouts ?? [];
+  return {
+    ...doc,
+    cutouts: [...existing, { ...strip, start: Math.round(start), end: Math.round(end) }],
+  };
+}
+
+export function removeCutoutStrip(doc: SnapDocument, id: string): SnapDocument {
+  const existing = doc.cutouts;
+  if (!existing || existing.length === 0) return doc;
+  const next = existing.filter((s) => s.id !== id);
+  if (next.length === existing.length) return doc;
+  return {
+    ...doc,
+    cutouts: next.length > 0 ? next : undefined,
+  };
+}
+
+export function clearCutoutStrips(doc: SnapDocument): SnapDocument {
+  if (!doc.cutouts || doc.cutouts.length === 0) return doc;
+  return {
+    ...doc,
+    cutouts: undefined,
+  };
+}
+
+const MIN_POST_CUTOUT_EXTENT_PX = 16;
+
+function computeAxisCutoutSlices(
+  axisStart: number,
+  axisExtent: number,
+  strips: readonly CutoutStrip[],
+): {
+  readonly effectiveExtent: number;
+  readonly slices: readonly CutoutSlice1D[];
+  readonly seams: readonly CutoutSeam[];
+} {
+  const safeExtent = Math.max(1, Math.round(axisExtent));
+  const axisEnd = axisStart + safeExtent;
+  if (strips.length === 0 || safeExtent <= MIN_POST_CUTOUT_EXTENT_PX) {
+    return {
+      effectiveExtent: safeExtent,
+      slices: [{ srcStart: axisStart, srcEnd: axisEnd, dstStart: 0, dstEnd: safeExtent }],
+      seams: [],
+    };
+  }
+
+  const clamped: { start: number; end: number; style: CutoutSeamStyle }[] = [];
+  for (const strip of strips) {
+    if (!Number.isFinite(strip.start) || !Number.isFinite(strip.end)) continue;
+    const s = Math.max(axisStart, Math.min(axisEnd, Math.round(Math.min(strip.start, strip.end))));
+    const e = Math.max(axisStart, Math.min(axisEnd, Math.round(Math.max(strip.start, strip.end))));
+    if (e - s >= 2) {
+      clamped.push({ start: s, end: e, style: strip.seamStyle });
+    }
+  }
+  if (clamped.length === 0) {
+    return {
+      effectiveExtent: safeExtent,
+      slices: [{ srcStart: axisStart, srcEnd: axisEnd, dstStart: 0, dstEnd: safeExtent }],
+      seams: [],
+    };
+  }
+
+  clamped.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: { start: number; end: number; style: CutoutSeamStyle }[] = [];
+  for (const item of clamped) {
+    const prev = merged[merged.length - 1];
+    if (prev && item.start <= prev.end) {
+      prev.end = Math.max(prev.end, item.end);
+      if (item.style !== "clean") {
+        prev.style = item.style;
+      }
+    } else {
+      merged.push({ ...item });
+    }
+  }
+
+  // Ensure total removed extent leaves at least MIN_POST_CUTOUT_EXTENT_PX remaining
+  const maxRemovable = Math.max(0, safeExtent - MIN_POST_CUTOUT_EXTENT_PX);
+  let removedSoFar = 0;
+  const accepted: { start: number; end: number; style: CutoutSeamStyle }[] = [];
+  for (const band of merged) {
+    const bandLen = band.end - band.start;
+    if (removedSoFar >= maxRemovable) break;
+    if (removedSoFar + bandLen <= maxRemovable) {
+      accepted.push(band);
+      removedSoFar += bandLen;
+    } else {
+      const allowed = maxRemovable - removedSoFar;
+      if (allowed >= 2) {
+        accepted.push({ start: band.start, end: band.start + allowed, style: band.style });
+        removedSoFar += allowed;
+      }
+      break;
+    }
+  }
+
+  const slices: CutoutSlice1D[] = [];
+  const seams: CutoutSeam[] = [];
+  let cursor = axisStart;
+  let dstCursor = 0;
+
+  for (const band of accepted) {
+    if (band.start > cursor) {
+      const len = band.start - cursor;
+      slices.push({
+        srcStart: cursor,
+        srcEnd: band.start,
+        dstStart: dstCursor,
+        dstEnd: dstCursor + len,
+      });
+      dstCursor += len;
+    }
+    // Emit a seam only between two kept slices (skip leading/trailing edge crops)
+    if (band.start > axisStart && band.end < axisEnd) {
+      seams.push({ position: dstCursor, style: band.style });
+    }
+    cursor = band.end;
+  }
+
+  if (cursor < axisEnd) {
+    const len = axisEnd - cursor;
+    slices.push({
+      srcStart: cursor,
+      srcEnd: axisEnd,
+      dstStart: dstCursor,
+      dstEnd: dstCursor + len,
+    });
+    dstCursor += len;
+  }
+
+  return {
+    effectiveExtent: Math.max(1, dstCursor),
+    slices,
+    seams,
+  };
+}
+
+/**
+ * Computes kept source->destination slices and seam positions for non-destructive horizontal
+ * and vertical cut-out strips inside `cropRect`.
+ */
+export function computeCutoutLayout(
+  cropRect: Rect,
+  cutouts?: readonly CutoutStrip[],
+): CutoutLayout {
+  const safeX = Math.round(cropRect.x);
+  const safeY = Math.round(cropRect.y);
+  const safeW = Math.max(1, Math.round(cropRect.width));
+  const safeH = Math.max(1, Math.round(cropRect.height));
+  const list = cutouts ?? [];
+  const verticalStrips = list.filter((s) => s.axis === "vertical");
+  const horizontalStrips = list.filter((s) => s.axis === "horizontal");
+
+  const xRes = computeAxisCutoutSlices(safeX, safeW, verticalStrips);
+  const yRes = computeAxisCutoutSlices(safeY, safeH, horizontalStrips);
+
+  return {
+    effectiveWidth: xRes.effectiveExtent,
+    effectiveHeight: yRes.effectiveExtent,
+    slicesX: xRes.slices,
+    slicesY: yRes.slices,
+    seamsX: xRes.seams,
+    seamsY: yRes.seams,
+  };
+}
+
+export function mapSourceCoordToCutout(coord: number, slices: readonly CutoutSlice1D[]): number {
+  if (slices.length === 0) return coord;
+  const first = slices[0]!;
+  if (coord <= first.srcStart) {
+    return first.dstStart - (first.srcStart - coord);
+  }
+  for (let i = 0; i < slices.length; i += 1) {
+    const s = slices[i]!;
+    if (coord >= s.srcStart && coord <= s.srcEnd) {
+      return s.dstStart + (coord - s.srcStart);
+    }
+    const next = slices[i + 1];
+    if (next && coord > s.srcEnd && coord < next.srcStart) {
+      // Inside a cut-out band -> snap to the seam boundary
+      return s.dstEnd;
+    }
+  }
+  const last = slices[slices.length - 1]!;
+  return last.dstEnd + (coord - last.srcEnd);
+}
+
+export function mapCutoutCoordToSource(coord: number, slices: readonly CutoutSlice1D[]): number {
+  if (slices.length === 0) return coord;
+  const first = slices[0]!;
+  if (coord <= first.dstStart) {
+    return first.srcStart - (first.dstStart - coord);
+  }
+  for (const s of slices) {
+    if (coord >= s.dstStart && coord <= s.dstEnd) {
+      return s.srcStart + (coord - s.dstStart);
+    }
+  }
+  const last = slices[slices.length - 1]!;
+  return last.srcEnd + (coord - last.dstEnd);
 }
 
 export interface SceneRenderLayers {

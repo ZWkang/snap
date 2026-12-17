@@ -9,6 +9,8 @@ import {
   type AnnotationNode,
   type BackdropSpec,
   type FramePresetId,
+  type ImageOverlayAnnotationNode,
+  type LoupeAnnotationNode,
   type RedactAnnotationNode,
   type SpotlightAnnotationNode,
 } from "./scene";
@@ -132,7 +134,7 @@ export interface SpotlightEffectBlock extends BaseEffectBlock {
 
 export type CalloutAnnotationNode = Exclude<
   AnnotationNode,
-  RedactAnnotationNode | SpotlightAnnotationNode
+  RedactAnnotationNode | SpotlightAnnotationNode | LoupeAnnotationNode | ImageOverlayAnnotationNode
 >;
 
 export interface CalloutEffectBlock extends BaseEffectBlock {
@@ -669,12 +671,13 @@ export function synthesizeInitialVideoDocument(
     options?.telemetryRef ||
     telemetry.cursorSamples.length > 0 ||
     telemetry.clicks.length > 0 ||
-    telemetry.marks.length > 0,
+    telemetry.marks.length > 0 ||
+    (telemetry.keystrokes?.length ?? 0) > 0,
   );
   const telemetryRef = options?.telemetryRef ?? (hasTelemetry ? "telemetry.jsonl" : undefined);
 
   const preset = defaultEffects.preset;
-  const globalEffects = createVideoGlobalEffectsForPreset(preset, {
+  const baseGlobalEffects = createVideoGlobalEffectsForPreset(preset, {
     backdropPreset: preset === "raw" ? "none" : defaultEffects.backdropPreset,
     hasTelemetry: hasTelemetry || Boolean(source.cursorHiddenInRaw),
     ...(source.cursorHiddenInRaw === false && telemetry.cursorSamples.length === 0
@@ -683,6 +686,13 @@ export function synthesizeInitialVideoDocument(
     cursorEnhanced: preset === "raw" ? false : defaultEffects.cursorEnhanced,
     clickRipple: preset === "raw" ? false : defaultEffects.clickRipple,
   });
+  const globalEffects: VideoGlobalEffects =
+    (telemetry.keystrokes?.length ?? 0) > 0
+      ? {
+          ...baseGlobalEffects,
+          keystrokes: { enabled: true, scope: "shortcuts-only", position: "bottom-center" },
+        }
+      : baseGlobalEffects;
 
   const clips: VideoClip[] =
     durationMs > 0
@@ -1311,6 +1321,7 @@ export function setVideoGlobalEffects(
       ...(patch.preset ? { preset: patch.preset } : {}),
       ...(patch.backdrop ? { backdrop: patch.backdrop } : {}),
       ...(patch.aspectRatio ? { aspectRatio: patch.aspectRatio } : {}),
+      ...(patch.keystrokes !== undefined ? { keystrokes: patch.keystrokes } : {}),
       cursor: nextCursor,
     },
   };
@@ -1711,6 +1722,7 @@ export function hasVisualEffects(doc: VideoProjectDocument): boolean {
   if (doc.globalEffects.backdrop.preset !== "none") return true;
   if (doc.globalEffects.aspectRatio !== "auto") return true;
   if (doc.globalEffects.cursor.mode !== "hidden") return true;
+  if (doc.globalEffects.keystrokes?.enabled) return true;
   if (doc.effects.some((effect) => effect.enabled)) return true;
   return false;
 }
