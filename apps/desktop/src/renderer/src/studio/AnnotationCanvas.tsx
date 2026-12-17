@@ -1,6 +1,7 @@
 import {
   addAnnotationNode,
   clampRectToBounds,
+  getHitTestOrder,
   getInkSpec,
   nextStepNumber,
   normalizeRect,
@@ -21,6 +22,7 @@ import {
   type SpotlightAnnotationNode,
   type StepCounterAnnotationNode,
   type TextAnnotationNode,
+  type TextBackgroundTokenId,
 } from "@snap/core";
 import { cn } from "@snap/design";
 import { RotateCwIcon, ShieldAlertIcon, XIcon } from "lucide-react";
@@ -66,6 +68,7 @@ import {
   computeTextHitBounds,
   getTextSurfaceSpec,
   getTextTypographySpec,
+  resolveTextBackground,
 } from "./text-annotation-layout";
 
 export type StudioTool =
@@ -95,6 +98,7 @@ export interface AnnotationCanvasProps {
   readonly document: SnapDocument;
   readonly activeTool: StudioTool;
   readonly activeInk: InkTokenId;
+  readonly textBackground: TextBackgroundTokenId;
   readonly strokeWidth: number;
   readonly haloEnabled: boolean;
   readonly redactMode: "solid" | "mosaic" | "blur";
@@ -115,6 +119,7 @@ interface TextEditorState {
   readonly fontSize: number;
   readonly fontFamily: "sans" | "mono";
   readonly withPill: boolean;
+  readonly background: TextBackgroundTokenId;
   readonly halo: boolean;
 }
 
@@ -261,11 +266,7 @@ function hitTestNode(node: AnnotationNode, pt: Point): boolean {
 }
 
 function findTopmostNodeAt(doc: SnapDocument, pt: Point): AnnotationNode | null {
-  for (let i = doc.nodeOrder.length - 1; i >= 0; i -= 1) {
-    const id = doc.nodeOrder[i];
-    if (!id) continue;
-    const node = doc.nodes[id];
-    if (!node) continue;
+  for (const node of getHitTestOrder(doc)) {
     if (hitTestNode(node, pt)) return node;
   }
   return null;
@@ -406,6 +407,7 @@ export function AnnotationCanvas({
   document: doc,
   activeTool,
   activeInk,
+  textBackground,
   strokeWidth,
   haloEnabled,
   redactMode,
@@ -482,6 +484,50 @@ export function AnnotationCanvas({
     });
     return () => window.cancelAnimationFrame(frame);
   }, [textEditor?.position.x, textEditor?.position.y, textEditor?.nodeId]);
+
+  // Keep open inline text editor live-synced when top-bar ink / background / halo changes
+  useEffect(() => {
+    setTextEditor((prev) => {
+      if (!prev) return prev;
+      if (prev.nodeId) {
+        const current = doc.nodes[prev.nodeId];
+        if (current?.type !== "text") return prev;
+        const nextBg = resolveTextBackground(current.ink, current.withPill, current.background);
+        const nextWithPill = nextBg !== "none";
+        if (
+          prev.ink === current.ink &&
+          prev.background === nextBg &&
+          prev.withPill === nextWithPill &&
+          prev.halo === current.halo
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          ink: current.ink,
+          background: nextBg,
+          withPill: nextWithPill,
+          halo: current.halo,
+        };
+      }
+      const nextWithPill = textBackground !== "none";
+      if (
+        prev.ink === activeInk &&
+        prev.background === textBackground &&
+        prev.withPill === nextWithPill &&
+        prev.halo === haloEnabled
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        ink: activeInk,
+        background: textBackground,
+        withPill: nextWithPill,
+        halo: haloEnabled,
+      };
+    });
+  }, [activeInk, doc.nodes, haloEnabled, textBackground]);
 
   // Render scene to high-DPI canvas whenever document, draft, image, or zoom changes
   useEffect(() => {
@@ -570,12 +616,32 @@ export function AnnotationCanvas({
 
       if (editor.nodeId && doc.nodes[editor.nodeId]) {
         const existingNode = doc.nodes[editor.nodeId];
-        if (existingNode?.type === "text" && existingNode.text === trimmed) {
+        if (
+          existingNode?.type === "text" &&
+          existingNode.text === trimmed &&
+          existingNode.ink === editor.ink &&
+          existingNode.withPill === editor.withPill &&
+          resolveTextBackground(
+            existingNode.ink,
+            existingNode.withPill,
+            existingNode.background,
+          ) === editor.background &&
+          existingNode.halo === editor.halo
+        ) {
           onSelectNode(editor.nodeId);
           return;
         }
         const nextDoc = updateAnnotationNode(doc, editor.nodeId, (existing) =>
-          existing.type === "text" ? { ...existing, text: trimmed } : existing,
+          existing.type === "text"
+            ? {
+                ...existing,
+                text: trimmed,
+                ink: editor.ink,
+                withPill: editor.withPill,
+                background: editor.background,
+                halo: editor.halo,
+              }
+            : existing,
         );
         onCommitDocument(nextDoc);
         onSelectNode(editor.nodeId);
@@ -593,6 +659,7 @@ export function AnnotationCanvas({
         fontSize: editor.fontSize,
         fontFamily: editor.fontFamily,
         withPill: editor.withPill,
+        background: editor.background,
       };
       onCommitDocument(addAnnotationNode(doc, newNode));
       onSelectNode(newNode.id);
@@ -649,6 +716,7 @@ export function AnnotationCanvas({
       if (activeTool === "text") {
         textCommittedRef.current = false;
         textCancelledRef.current = false;
+        onSelectNode(null);
         setTextEditor({
           nodeId: null,
           position: { x: Math.round(pt.x), y: Math.round(pt.y) },
@@ -656,7 +724,8 @@ export function AnnotationCanvas({
           ink: activeInk,
           fontSize: 14,
           fontFamily: "sans",
-          withPill: true,
+          withPill: textBackground !== "none",
+          background: textBackground,
           halo: haloEnabled,
         });
         return;
@@ -700,6 +769,7 @@ export function AnnotationCanvas({
       onCommitDocument,
       onSelectNode,
       strokeWidth,
+      textBackground,
       textEditor,
       toDocPoint,
     ],
@@ -805,6 +875,8 @@ export function AnnotationCanvas({
       if (hit?.type === "text") {
         textCommittedRef.current = false;
         textCancelledRef.current = false;
+        const resolvedBg = resolveTextBackground(hit.ink, hit.withPill, hit.background);
+        onSelectNode(hit.id);
         setTextEditor({
           nodeId: hit.id,
           position: hit.position,
@@ -812,12 +884,13 @@ export function AnnotationCanvas({
           ink: hit.ink,
           fontSize: hit.fontSize,
           fontFamily: hit.fontFamily,
-          withPill: hit.withPill,
+          withPill: resolvedBg !== "none",
+          background: resolvedBg,
           halo: hit.halo,
         });
       }
     },
-    [activeTool, doc, toDocPoint],
+    [activeTool, doc, onSelectNode, toDocPoint],
   );
 
   const handleTextKeyDown = useCallback(
@@ -1252,7 +1325,7 @@ export function AnnotationCanvas({
     ? getTextTypographySpec(textEditor.fontFamily, textEditor.fontSize)
     : null;
   const textEditorSurface = textEditor
-    ? getTextSurfaceSpec(textEditor.ink, textEditor.withPill)
+    ? getTextSurfaceSpec(textEditor.ink, textEditor.withPill, textEditor.background)
     : null;
   const textEditorBox = textEditor
     ? computeInlineTextEditorGeometry({

@@ -1,4 +1,10 @@
-import { getInkSpec, type InkTokenId, type Point, type Rect } from "@snap/core";
+import {
+  getInkSpec,
+  type InkTokenId,
+  type Point,
+  type Rect,
+  type TextBackgroundTokenId,
+} from "@snap/core";
 
 export const TEXT_SANS_FONT_STACK =
   '"Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif';
@@ -85,20 +91,70 @@ export function getTextTypographySpec(
   };
 }
 
-export function getTextSurfaceSpec(ink: InkTokenId, withPill: boolean): TextSurfaceSpec {
+const VALID_TEXT_BACKGROUNDS: ReadonlySet<string> = new Set<TextBackgroundTokenId>([
+  "none",
+  "crimson",
+  "amber",
+  "emerald",
+  "cobalt",
+  "violet",
+  "obsidian",
+  "chalk",
+]);
+
+export function resolveTextBackground(
+  ink: InkTokenId,
+  withPill: boolean,
+  background?: TextBackgroundTokenId,
+): TextBackgroundTokenId {
+  if (background && VALID_TEXT_BACKGROUNDS.has(background)) {
+    return background;
+  }
+  if (!withPill) return "none";
+  return ink === "obsidian" ? "chalk" : "obsidian";
+}
+
+export function getContrastingInkForBackground(background: InkTokenId): InkTokenId {
+  return background === "chalk" || background === "amber" ? "obsidian" : "chalk";
+}
+
+export function getContrastingBackgroundForInk(ink: InkTokenId): InkTokenId {
+  return ink === "obsidian" ? "chalk" : "obsidian";
+}
+
+export function getTextSurfaceSpec(
+  ink: InkTokenId,
+  withPill: boolean,
+  background?: TextBackgroundTokenId,
+): TextSurfaceSpec {
   const inkSpec = getInkSpec(ink);
-  if (!withPill) {
+  const resolvedBg = resolveTextBackground(ink, withPill, background);
+  if (resolvedBg === "none") {
     return {
       textColor: inkSpec.hex,
       backgroundColor: "transparent",
       borderColor: "transparent",
     };
   }
-  const isLightPill = ink === "obsidian";
+  if (resolvedBg === "obsidian") {
+    return {
+      textColor: ink === "obsidian" ? "#ffffff" : inkSpec.hex,
+      backgroundColor: "#0a0a0a",
+      borderColor: "rgba(255, 255, 255, 0.16)",
+    };
+  }
+  if (resolvedBg === "chalk") {
+    return {
+      textColor: ink === "chalk" ? "#171717" : inkSpec.hex,
+      backgroundColor: "#fafafa",
+      borderColor: "rgba(23, 23, 23, 0.16)",
+    };
+  }
+  const bgSpec = getInkSpec(resolvedBg);
   return {
-    textColor: isLightPill ? "#171717" : inkSpec.hex,
-    backgroundColor: isLightPill ? "#fafafa" : "#0a0a0a",
-    borderColor: isLightPill ? "rgba(23, 23, 23, 0.16)" : "rgba(255, 255, 255, 0.16)",
+    textColor: ink === resolvedBg ? bgSpec.fg : inkSpec.hex,
+    backgroundColor: bgSpec.hex,
+    borderColor: resolvedBg === "amber" ? "rgba(23, 23, 23, 0.16)" : "rgba(255, 255, 255, 0.18)",
   };
 }
 

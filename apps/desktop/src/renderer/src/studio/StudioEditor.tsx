@@ -3,6 +3,7 @@ import {
   addAnnotationNode,
   canRedo,
   canUndo,
+  collectBurnInNodeIds,
   createDocumentHistory,
   createVideoProjectDocument,
   findSensitiveRectsInOcrLines,
@@ -12,15 +13,16 @@ import {
   removeAnnotationNode,
   setDocumentBackdrop,
   setDocumentCrop,
+  stripBurnedNodes,
   undoDocument,
   updateAnnotationNode,
-  type AnnotationNode,
   type DocumentHistory,
   type FramePresetId,
   type InkTokenId,
   type Rect,
   type RedactAnnotationNode,
   type SnapDocument,
+  type TextBackgroundTokenId,
   type VideoExportPreset,
   type VideoProjectDocument,
   type VideoTelemetryData,
@@ -97,10 +99,27 @@ import {
   computeBackdropLayout,
   exportBurnedRawPngBytes,
   exportDocumentToPngBytes,
+  getAnnotationNodeBounds,
   getEffectiveCropRect,
   resolveExportScale,
   type ExportOptions,
 } from "./render-scene";
+import {
+  getContrastingBackgroundForInk,
+  getContrastingInkForBackground,
+  resolveTextBackground,
+} from "./text-annotation-layout";
+import {
+  getStyleForTool,
+  getStyleToolForAnnotationNode,
+  loadToolStyleMemory,
+  saveToolStyleMemory,
+  updateStyleForTool,
+  type RedactMode,
+  type StyleableStudioTool,
+  type ToolStyleMemory,
+  type ToolStylePatch,
+} from "./tool-style-memory";
 import {
   VideoStudioWorkspace,
   type VideoStudioHandle,
@@ -151,7 +170,6 @@ export interface StudioEditorProps {
 }
 
 type ExportScaleOption = "1x" | "2x" | "ai-1568";
-type RedactMode = "solid" | "mosaic" | "blur";
 
 const STROKE_WIDTH_PRESETS: readonly { readonly value: number; readonly label: string }[] = [
   { value: 2, label: "细" },
@@ -218,6 +236,20 @@ const INK_CSS_VAR: Readonly<Record<InkTokenId, string>> = {
   chalk: "var(--ink-chalk)",
 };
 
+const TEXT_BACKGROUND_OPTIONS: readonly {
+  readonly id: TextBackgroundTokenId;
+  readonly label: string;
+}[] = [
+  { id: "none", label: "无底色（透明）" },
+  { id: "obsidian", label: "深黑底" },
+  { id: "chalk", label: "纯白底" },
+  { id: "crimson", label: "绯红底" },
+  { id: "amber", label: "琥珀底" },
+  { id: "emerald", label: "翠绿底" },
+  { id: "cobalt", label: "钴蓝底" },
+  { id: "violet", label: "紫罗兰底" },
+] as const;
+
 const AUTOSAVE_DEBOUNCE_MS = 500;
 
 function formatBytes(bytes: number): string {
@@ -274,23 +306,6 @@ function buildAutoRedactNode(candidate: PrivacyCandidate): RedactAnnotationNode 
     blockSize: 12,
     source: "auto-privacy",
     label: candidate.label,
-  };
-}
-
-function stripRedactNodes(doc: SnapDocument): SnapDocument {
-  const nextNodes: Record<string, AnnotationNode> = {};
-  const nextOrder: string[] = [];
-  for (const id of doc.nodeOrder) {
-    const node = doc.nodes[id];
-    if (!node || node.type === "redact") continue;
-    nextNodes[id] = node;
-    nextOrder.push(id);
-  }
-  return {
-    ...doc,
-    nodes: nextNodes,
-    nodeOrder: nextOrder,
-    burnedInRedactions: true,
   };
 }
 
@@ -433,10 +448,7 @@ function ImageStudioEditor({
     createDocumentHistory(initialDocument),
   );
   const [activeTool, setActiveTool] = useState<StudioTool>("arrow");
-  const [activeInk, setActiveInk] = useState<InkTokenId>("crimson");
-  const [strokeWidth, setStrokeWidth] = useState<number>(3.5);
-  const [haloEnabled, setHaloEnabled] = useState<boolean>(true);
-  const [redactMode, setRedactMode] = useState<RedactMode>("mosaic");
+  const [toolStyles, setToolStyles] = useState<ToolStyleMemory>(() => loadToolStyleMemory());
   const [zoomMode, setZoomMode] = useState<ImageZoomMode>("fit");
   const [manualZoom, setManualZoom] = useState<number>(100);
   const [viewportSize, setViewportSize] = useState<{
@@ -474,8 +486,8 @@ function ImageStudioEditor({
   const saveSeqRef = useRef<number>(0);
   const historyRef = useRef(history);
   historyRef.current = history;
-  const haloEnabledRef = useRef(haloEnabled);
-  haloEnabledRef.current = haloEnabled;
+  const toolStylesRef = useRef(toolStyles);
+  toolStylesRef.current = toolStyles;
   const pendingSaveRef = useRef<{
     readonly itemId: string;
     readonly doc: SnapDocument;
@@ -507,6 +519,28 @@ function ImageStudioEditor({
 
   const doc = history.present;
   const selectedNode = selectedNodeId ? (doc.nodes[selectedNodeId] ?? null) : null;
+  const activeToolStyle = getStyleForTool(toolStyles, activeTool);
+  const activeInk = activeToolStyle.ink;
+  const activeStrokeWidth = activeToolStyle.strokeWidth;
+  const activeHalo = activeToolStyle.halo;
+  const activeRedactMode: RedactMode =
+    activeTool === "redact"
+      ? (activeToolStyle.redactMode ?? "solid")
+      : activeTool === "blur"
+        ? (activeToolStyle.redactMode ?? "mosaic")
+        : (toolStyles.blur.redactMode ?? "mosaic");
+  const activeTextBackground: TextBackgroundTokenId = toolStyles.text.textBackground ?? "obsidian";
+
+  const effectiveInk = selectedNode ? selectedNode.ink : activeInk;
+  const effectiveStrokeWidth = selectedNode ? selectedNode.strokeWidth : activeStrokeWidth;
+  const effectiveHalo = selectedNode ? selectedNode.halo : activeHalo;
+  const effectiveRedactMode =
+    selectedNode?.type === "redact" ? selectedNode.mode : activeRedactMode;
+  const effectiveTextBackground: TextBackgroundTokenId =
+    selectedNode?.type === "text"
+      ? resolveTextBackground(selectedNode.ink, selectedNode.withPill, selectedNode.background)
+      : activeTextBackground;
+
   const isFramed = doc.backdrop.preset !== "none";
   const canvasLayout = useMemo(() => computeBackdropLayout(doc, true), [doc]);
   const fitZoom = useMemo(
@@ -727,70 +761,164 @@ function ImageStudioEditor({
     setSaveTick((n) => n + 1);
   }, []);
 
+  const updateToolStyle = useCallback((tool: StudioTool, patch: ToolStylePatch) => {
+    const prev = toolStylesRef.current;
+    const next = updateStyleForTool(prev, tool, patch);
+    if (next === prev) return;
+    toolStylesRef.current = next;
+    setToolStyles(next);
+    saveToolStyleMemory(undefined, next);
+  }, []);
+
   const handleSelectTool = useCallback((tool: StudioTool) => {
     setActiveTool(tool);
     setFramePickerOpen(false);
     setPrivacyInspectorOpen(false);
     if (tool !== "select") {
       setSelectedNodeId(null);
-      if (tool === "redact") {
-        setRedactMode("solid");
-      } else if (tool === "blur") {
-        setRedactMode((prev) => (prev === "solid" ? "mosaic" : prev));
-      }
     }
   }, []);
 
   const handleSelectInk = useCallback(
     (ink: InkTokenId) => {
-      setActiveInk(ink);
       if (selectedNodeId && doc.nodes[selectedNodeId]) {
+        const existing = doc.nodes[selectedNodeId];
+        if (existing.type === "text") {
+          const currentBg = resolveTextBackground(
+            existing.ink,
+            existing.withPill,
+            existing.background,
+          );
+          const nextBg: TextBackgroundTokenId =
+            currentBg === ink ? getContrastingBackgroundForInk(ink) : currentBg;
+          const storedTextBg = toolStylesRef.current.text.textBackground ?? "obsidian";
+          const nextStoredBg: TextBackgroundTokenId =
+            nextBg !== currentBg
+              ? nextBg
+              : storedTextBg === ink
+                ? getContrastingBackgroundForInk(ink)
+                : storedTextBg;
+          updateToolStyle("text", { ink, textBackground: nextStoredBg });
+          commitDocument(
+            updateAnnotationNode(doc, selectedNodeId, (node) =>
+              node.type === "text"
+                ? { ...node, ink, withPill: nextBg !== "none", background: nextBg }
+                : node,
+            ),
+            `ink-${selectedNodeId}`,
+          );
+          return;
+        }
+        updateToolStyle(getStyleToolForAnnotationNode(existing), { ink });
         commitDocument(
           updateAnnotationNode(doc, selectedNodeId, (node) => ({ ...node, ink })),
           `ink-${selectedNodeId}`,
         );
+        return;
       }
+      if (activeTool === "text") {
+        const currentBg = toolStylesRef.current.text.textBackground ?? "obsidian";
+        const nextBg: TextBackgroundTokenId =
+          currentBg === ink ? getContrastingBackgroundForInk(ink) : currentBg;
+        updateToolStyle("text", { ink, textBackground: nextBg });
+        return;
+      }
+      updateToolStyle(activeTool, { ink });
     },
-    [commitDocument, doc, selectedNodeId],
+    [activeTool, commitDocument, doc, selectedNodeId, updateToolStyle],
+  );
+
+  const handleSelectTextBackground = useCallback(
+    (background: TextBackgroundTokenId) => {
+      if (selectedNodeId && doc.nodes[selectedNodeId]?.type === "text") {
+        const existing = doc.nodes[selectedNodeId];
+        if (existing?.type !== "text") return;
+        const nextInk =
+          background !== "none" && existing.ink === background
+            ? getContrastingInkForBackground(background)
+            : existing.ink;
+        const storedTextInk = toolStylesRef.current.text.ink;
+        const nextStoredInk: InkTokenId =
+          nextInk !== existing.ink
+            ? nextInk
+            : background !== "none" && storedTextInk === background
+              ? getContrastingInkForBackground(background)
+              : storedTextInk;
+        updateToolStyle("text", { ink: nextStoredInk, textBackground: background });
+        commitDocument(
+          updateAnnotationNode(doc, selectedNodeId, (node) =>
+            node.type === "text"
+              ? { ...node, ink: nextInk, withPill: background !== "none", background }
+              : node,
+          ),
+          `text-bg-${selectedNodeId}`,
+        );
+        return;
+      }
+      const storedTextInk = toolStylesRef.current.text.ink;
+      const nextInk =
+        background !== "none" && storedTextInk === background
+          ? getContrastingInkForBackground(background)
+          : storedTextInk;
+      updateToolStyle("text", { ink: nextInk, textBackground: background });
+    },
+    [commitDocument, doc, selectedNodeId, updateToolStyle],
   );
 
   const handleSelectStrokeWidth = useCallback(
     (width: number) => {
-      setStrokeWidth(width);
       if (selectedNodeId && doc.nodes[selectedNodeId]) {
+        const existing = doc.nodes[selectedNodeId];
+        updateToolStyle(getStyleToolForAnnotationNode(existing), { strokeWidth: width });
         commitDocument(
           updateAnnotationNode(doc, selectedNodeId, (node) => ({ ...node, strokeWidth: width })),
           `stroke-${selectedNodeId}`,
         );
+        return;
       }
+      updateToolStyle(activeTool, { strokeWidth: width });
     },
-    [commitDocument, doc, selectedNodeId],
+    [activeTool, commitDocument, doc, selectedNodeId, updateToolStyle],
   );
 
   const handleToggleHalo = useCallback(() => {
-    const next = !haloEnabledRef.current;
-    setHaloEnabled(next);
     if (selectedNodeId && doc.nodes[selectedNodeId]) {
+      const existing = doc.nodes[selectedNodeId];
+      const next = !existing.halo;
+      updateToolStyle(getStyleToolForAnnotationNode(existing), { halo: next });
       commitDocument(
         updateAnnotationNode(doc, selectedNodeId, (node) => ({ ...node, halo: next })),
         `halo-${selectedNodeId}`,
       );
+      return;
     }
-  }, [commitDocument, doc, selectedNodeId]);
+    const next = !getStyleForTool(toolStylesRef.current, activeTool).halo;
+    updateToolStyle(activeTool, { halo: next });
+  }, [activeTool, commitDocument, doc, selectedNodeId, updateToolStyle]);
 
   const handleSelectRedactMode = useCallback(
     (mode: RedactMode) => {
-      setRedactMode(mode);
       if (selectedNodeId && doc.nodes[selectedNodeId]?.type === "redact") {
+        updateToolStyle(mode === "solid" ? "redact" : "blur", { redactMode: mode });
         commitDocument(
           updateAnnotationNode(doc, selectedNodeId, (node) =>
             node.type === "redact" ? { ...node, mode } : node,
           ),
           `redact-mode-${selectedNodeId}`,
         );
+        return;
+      }
+      const targetTool: StyleableStudioTool = mode === "solid" ? "redact" : "blur";
+      updateToolStyle(targetTool, { redactMode: mode });
+      setPrivacyInspectorOpen(false);
+      if (selectedNodeId !== null) {
+        setSelectedNodeId(null);
+      }
+      if (activeTool !== targetTool) {
+        setActiveTool(targetTool);
       }
     },
-    [commitDocument, doc, selectedNodeId],
+    [activeTool, commitDocument, doc, selectedNodeId, updateToolStyle],
   );
 
   const handleSetFramePreset = useCallback(
@@ -903,8 +1031,9 @@ function ImageStudioEditor({
     if (!window.desktop || !loadedImage || !hasPendingRedactions || burningIn) return;
     setBurningIn(true);
     try {
-      const burnedRawBytes = await exportBurnedRawPngBytes(loadedImage, doc);
-      const burnedDoc = stripRedactNodes(doc);
+      const burnedIds = collectBurnInNodeIds(doc, getAnnotationNodeBounds);
+      const burnedRawBytes = await exportBurnedRawPngBytes(loadedImage, doc, burnedIds);
+      const burnedDoc = stripBurnedNodes(doc, burnedIds);
       const res = await window.desktop.studio.burnInRedactions(item.id, burnedDoc, burnedRawBytes);
       if (!res.ok) {
         toast.error("烧录脱敏像素失败");
@@ -1404,15 +1533,19 @@ function ImageStudioEditor({
           handleToggleFrame();
           return;
         case "[": {
-          const idx = STROKE_WIDTH_PRESETS.findIndex((p) => p.value === strokeWidth);
-          const nextPreset = STROKE_WIDTH_PRESETS[Math.max(0, idx - 1)];
+          const idx = STROKE_WIDTH_PRESETS.findIndex((p) => p.value === effectiveStrokeWidth);
+          const nextPreset = STROKE_WIDTH_PRESETS[idx === -1 ? 0 : Math.max(0, idx - 1)];
           if (nextPreset) handleSelectStrokeWidth(nextPreset.value);
           return;
         }
         case "]": {
-          const idx = STROKE_WIDTH_PRESETS.findIndex((p) => p.value === strokeWidth);
+          const idx = STROKE_WIDTH_PRESETS.findIndex((p) => p.value === effectiveStrokeWidth);
           const nextPreset =
-            STROKE_WIDTH_PRESETS[Math.min(STROKE_WIDTH_PRESETS.length - 1, idx + 1)];
+            STROKE_WIDTH_PRESETS[
+              idx === -1
+                ? STROKE_WIDTH_PRESETS.length - 1
+                : Math.min(STROKE_WIDTH_PRESETS.length - 1, idx + 1)
+            ];
           if (nextPreset) handleSelectStrokeWidth(nextPreset.value);
           return;
         }
@@ -1428,6 +1561,7 @@ function ImageStudioEditor({
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [
+    effectiveStrokeWidth,
     framePickerOpen,
     handleCopyImage,
     handleCopyMarkdownPath,
@@ -1446,7 +1580,6 @@ function ImageStudioEditor({
     handleZoomOut,
     onOpenCommandPalette,
     selectedNodeId,
-    strokeWidth,
   ]);
 
   // Derived display dimensions for Bottom Status Rail
@@ -1458,11 +1591,6 @@ function ImageStudioEditor({
     return { width, height, scaleLabel };
   }, [canvasLayout.canvasHeight, canvasLayout.canvasWidth, doc, exportScale]);
 
-  const effectiveInk = selectedNode ? selectedNode.ink : activeInk;
-  const effectiveStrokeWidth = selectedNode ? selectedNode.strokeWidth : strokeWidth;
-  const effectiveHalo = selectedNode ? selectedNode.halo : haloEnabled;
-  const effectiveRedactMode = selectedNode?.type === "redact" ? selectedNode.mode : redactMode;
-
   const showPrivacyContext =
     !framePickerOpen &&
     (activeTool === "blur" ||
@@ -1472,6 +1600,12 @@ function ImageStudioEditor({
   const showCropContext = !framePickerOpen && !showPrivacyContext && activeTool === "crop";
   const showSelectIdleContext =
     !framePickerOpen && !showPrivacyContext && activeTool === "select" && selectedNode === null;
+  const showTextContext =
+    !framePickerOpen &&
+    !showPrivacyContext &&
+    !showCropContext &&
+    !showSelectIdleContext &&
+    (selectedNode ? selectedNode.type === "text" : activeTool === "text");
 
   const undoPortalContent = (
     <>
@@ -1714,10 +1848,13 @@ function ImageStudioEditor({
       ) : (
         <>
           {/* 7 Domain B --ink-* Swatches (1-7 keys) */}
+          {showTextContext ? (
+            <span className="text-[10.5px] text-muted-foreground">字色</span>
+          ) : null}
           <div
             className="flex shrink-0 items-center gap-1.5"
             role="radiogroup"
-            aria-label="标注墨水色板"
+            aria-label={showTextContext ? "文字颜色色板" : "标注墨水色板"}
           >
             {ANNOTATION_INKS.map((swatch, index) => {
               const selected = swatch.id === effectiveInk;
@@ -1730,6 +1867,7 @@ function ImageStudioEditor({
                         role="radio"
                         aria-checked={selected}
                         aria-label={`${swatch.label} (${index + 1})`}
+                        onMouseDown={showTextContext ? (e) => e.preventDefault() : undefined}
                         onClick={() => handleSelectInk(swatch.id)}
                         className={cn(
                           "size-3.5 shrink-0 rounded-full transition-transform outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-95",
@@ -1742,7 +1880,7 @@ function ImageStudioEditor({
                       />
                     }
                   />
-                  <TooltipContent>
+                  <TooltipContent side="bottom" sideOffset={6}>
                     <span>{swatch.label}</span>
                     <Kbd>{index + 1}</Kbd>
                   </TooltipContent>
@@ -1753,42 +1891,121 @@ function ImageStudioEditor({
 
           <Separator orientation="vertical" className="h-3.5 shrink-0" />
 
-          {/* 3 Stroke Width Presets ([ / ]) */}
-          <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
-            {STROKE_WIDTH_PRESETS.map((preset) => (
+          {showTextContext ? (
+            <>
+              <span className="text-[10.5px] text-muted-foreground">底色</span>
+              <div
+                className="flex shrink-0 items-center gap-1.5"
+                role="radiogroup"
+                aria-label="文字底色色板"
+              >
+                {TEXT_BACKGROUND_OPTIONS.map((opt) => {
+                  const selected = opt.id === effectiveTextBackground;
+                  return (
+                    <Tooltip key={opt.id}>
+                      <TooltipTrigger
+                        render={
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            aria-label={opt.label}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => handleSelectTextBackground(opt.id)}
+                            className={cn(
+                              "size-3.5 shrink-0 rounded-full transition-transform outline-none focus-visible:ring-2 focus-visible:ring-ring active:scale-95",
+                              selected &&
+                                "ring-2 ring-foreground ring-offset-1 ring-offset-background",
+                            )}
+                            style={
+                              opt.id === "none"
+                                ? {
+                                    backgroundColor: "var(--card)",
+                                    backgroundImage:
+                                      "linear-gradient(135deg, transparent 43%, var(--destructive) 44%, var(--destructive) 56%, transparent 57%)",
+                                    boxShadow: "inset 0 0 0 1px rgba(128, 128, 128, 0.45)",
+                                  }
+                                : {
+                                    backgroundColor:
+                                      opt.id === "obsidian"
+                                        ? "#0a0a0a"
+                                        : opt.id === "chalk"
+                                          ? "#fafafa"
+                                          : INK_CSS_VAR[opt.id],
+                                    boxShadow: "inset 0 0 0 1px rgba(128, 128, 128, 0.35)",
+                                  }
+                            }
+                          />
+                        }
+                      />
+                      <TooltipContent side="bottom" sideOffset={6}>
+                        {opt.label}
+                      </TooltipContent>
+                    </Tooltip>
+                  );
+                })}
+              </div>
+
+              {effectiveTextBackground === "none" ? (
+                <>
+                  <Separator orientation="vertical" className="h-3.5 shrink-0" />
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handleToggleHalo}
+                    className={cn(
+                      "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors",
+                      effectiveHalo
+                        ? "bg-signal-soft text-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <CheckIcon className="size-3 shrink-0" />
+                    <span>护边</span>
+                  </button>
+                </>
+              ) : null}
+            </>
+          ) : (
+            <>
+              {/* 3 Stroke Width Presets ([ / ]) */}
+              <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
+                {STROKE_WIDTH_PRESETS.map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    aria-label={`线宽 ${preset.label} (${preset.value}px)`}
+                    onClick={() => handleSelectStrokeWidth(preset.value)}
+                    className={cn(
+                      "h-5.5 shrink-0 rounded-sm px-1.5 text-[11px] font-medium transition-colors",
+                      effectiveStrokeWidth === preset.value
+                        ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <Separator orientation="vertical" className="h-3.5 shrink-0" />
+
+              {/* Auto-Halo Toggle */}
               <button
-                key={preset.value}
                 type="button"
-                aria-label={`线宽 ${preset.label} (${preset.value}px)`}
-                onClick={() => handleSelectStrokeWidth(preset.value)}
+                onClick={handleToggleHalo}
                 className={cn(
-                  "h-5.5 shrink-0 rounded-sm px-1.5 text-[11px] font-medium transition-colors",
-                  effectiveStrokeWidth === preset.value
-                    ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                  "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors",
+                  effectiveHalo
+                    ? "bg-signal-soft text-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                {preset.label}
+                <CheckIcon className="size-3 shrink-0" />
+                <span>护边</span>
               </button>
-            ))}
-          </div>
-
-          <Separator orientation="vertical" className="h-3.5 shrink-0" />
-
-          {/* Auto-Halo Toggle */}
-          <button
-            type="button"
-            onClick={handleToggleHalo}
-            className={cn(
-              "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors",
-              effectiveHalo
-                ? "bg-signal-soft text-foreground"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <CheckIcon className="size-3 shrink-0" />
-            <span>护边</span>
-          </button>
+            </>
+          )}
 
           {selectedNode ? (
             <>
@@ -2078,9 +2295,10 @@ function ImageStudioEditor({
                   document={doc}
                   activeTool={activeTool}
                   activeInk={activeInk}
-                  strokeWidth={strokeWidth}
-                  haloEnabled={haloEnabled}
-                  redactMode={redactMode}
+                  textBackground={activeTextBackground}
+                  strokeWidth={activeStrokeWidth}
+                  haloEnabled={activeHalo}
+                  redactMode={activeRedactMode}
                   zoom={effectiveZoom}
                   selectedNodeId={selectedNodeId}
                   privacyCandidates={privacyCandidates}
