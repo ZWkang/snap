@@ -1,13 +1,19 @@
 import {
   FRAME_PRESETS,
   collectBurnInNodeIds,
+  computeCutoutLayout,
   getInkSpec,
+  mapCutoutCoordToSource,
+  mapSourceCoordToCutout,
   partitionSceneRenderLayers,
   type AnnotationNode,
   type ArrowAnnotationNode,
+  type CutoutLayout,
   type EllipseAnnotationNode,
   type FreehandAnnotationNode,
+  type ImageOverlayAnnotationNode,
   type LineAnnotationNode,
+  type LoupeAnnotationNode,
   type Point,
   type Rect,
   type RectAnnotationNode,
@@ -49,6 +55,116 @@ export interface BackdropLayout {
 
 const STEP_RADIUS = 12;
 const AI_MAX_LONGEST_EDGE = 1568;
+const MAX_OVERLAY_IMAGE_CACHE = 64;
+
+const overlayImageCache = new Map<string, HTMLImageElement>();
+const overlayImagePending = new Map<string, Promise<HTMLImageElement | null>>();
+const overlayImageListeners = new Map<string, Set<() => void>>();
+
+function isAllowedOverlayDataUrl(url: string): boolean {
+  return typeof url === "string" && url.startsWith("data:image/");
+}
+
+function loadOverlayImageAsync(dataUrl: string): Promise<HTMLImageElement | null> {
+  if (!isAllowedOverlayDataUrl(dataUrl) || typeof Image === "undefined") {
+    return Promise.resolve(null);
+  }
+  const existing = overlayImageCache.get(dataUrl);
+  if (existing && existing.complete && existing.naturalWidth > 0) {
+    overlayImageCache.delete(dataUrl);
+    overlayImageCache.set(dataUrl, existing);
+    return Promise.resolve(existing);
+  }
+  const pending = overlayImagePending.get(dataUrl);
+  if (pending) {
+    return pending;
+  }
+
+  const promise = new Promise<HTMLImageElement | null>((resolve) => {
+    const img = new Image();
+    img.addEventListener(
+      "load",
+      () => {
+        overlayImagePending.delete(dataUrl);
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          if (overlayImageCache.size >= MAX_OVERLAY_IMAGE_CACHE) {
+            const oldest = overlayImageCache.keys().next().value;
+            if (oldest !== undefined) overlayImageCache.delete(oldest);
+          }
+          overlayImageCache.set(dataUrl, img);
+          const listeners = overlayImageListeners.get(dataUrl);
+          if (listeners) {
+            overlayImageListeners.delete(dataUrl);
+            for (const listener of listeners) {
+              try {
+                listener();
+              } catch {
+                // Ignore listener callback error
+              }
+            }
+          }
+          resolve(img);
+        } else {
+          overlayImageListeners.delete(dataUrl);
+          resolve(null);
+        }
+      },
+      { once: true },
+    );
+    img.addEventListener(
+      "error",
+      () => {
+        overlayImagePending.delete(dataUrl);
+        overlayImageListeners.delete(dataUrl);
+        resolve(null);
+      },
+      { once: true },
+    );
+    img.src = dataUrl;
+  });
+
+  overlayImagePending.set(dataUrl, promise);
+  return promise;
+}
+
+export function getCachedOverlayImage(
+  dataUrl: string,
+  onLoad?: () => void,
+): HTMLImageElement | null {
+  if (!isAllowedOverlayDataUrl(dataUrl)) return null;
+  const cached = overlayImageCache.get(dataUrl);
+  if (cached && cached.complete && cached.naturalWidth > 0) {
+    overlayImageCache.delete(dataUrl);
+    overlayImageCache.set(dataUrl, cached);
+    return cached;
+  }
+  if (onLoad) {
+    let set = overlayImageListeners.get(dataUrl);
+    if (!set) {
+      set = new Set();
+      overlayImageListeners.set(dataUrl, set);
+    }
+    set.add(onLoad);
+  }
+  void loadOverlayImageAsync(dataUrl);
+  return null;
+}
+
+export async function preloadDocumentOverlayImages(doc: SnapDocument): Promise<void> {
+  const urls = new Set<string>();
+  for (const id of doc.nodeOrder) {
+    const node = doc.nodes[id];
+    if (node?.type === "image" && isAllowedOverlayDataUrl(node.dataUrl)) {
+      urls.add(node.dataUrl);
+    }
+  }
+  if (urls.size === 0) return;
+  await Promise.all(Array.from(urls).map((url) => loadOverlayImageAsync(url)));
+}
+
+function rectsOverlap(a: Rect, b: Rect): boolean {
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
 
 function clampNumber(value: number, min: number, max: number): number {
   if (max < min) return min;
@@ -75,7 +191,7 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-function getSourceImageDimensions(image: HTMLImageElement | ImageBitmap): {
+function getSourceImageDimensions(image: HTMLImageElement | ImageBitmap | HTMLCanvasElement): {
   readonly width: number;
   readonly height: number;
 } {
@@ -139,20 +255,23 @@ export function getEffectiveCropRect(doc: SnapDocument): Rect {
 
 export function computeBackdropLayout(doc: SnapDocument, includeBackdrop = true): BackdropLayout {
   const crop = getEffectiveCropRect(doc);
+  const cutout = computeCutoutLayout(crop, doc.cutouts);
+  const contentWidth = cutout.effectiveWidth;
+  const contentHeight = cutout.effectiveHeight;
   if (!includeBackdrop || doc.backdrop.preset === "none") {
     return {
-      canvasWidth: crop.width,
-      canvasHeight: crop.height,
+      canvasWidth: contentWidth,
+      canvasHeight: contentHeight,
       imageOffsetX: 0,
       imageOffsetY: 0,
-      cropWidth: crop.width,
-      cropHeight: crop.height,
+      cropWidth: contentWidth,
+      cropHeight: contentHeight,
     };
   }
 
   const padding = Math.max(0, doc.backdrop.padding);
-  let canvasWidth = crop.width + padding * 2;
-  let canvasHeight = crop.height + padding * 2;
+  let canvasWidth = contentWidth + padding * 2;
+  let canvasHeight = contentHeight + padding * 2;
 
   if (doc.backdrop.preset === "presentation-16-9") {
     const targetRatio = 16 / 9;
@@ -167,16 +286,157 @@ export function computeBackdropLayout(doc: SnapDocument, includeBackdrop = true)
   return {
     canvasWidth,
     canvasHeight,
-    imageOffsetX: Math.round((canvasWidth - crop.width) / 2),
-    imageOffsetY: Math.round((canvasHeight - crop.height) / 2),
-    cropWidth: crop.width,
-    cropHeight: crop.height,
+    imageOffsetX: Math.round((canvasWidth - contentWidth) / 2),
+    imageOffsetY: Math.round((canvasHeight - contentHeight) / 2),
+    cropWidth: contentWidth,
+    cropHeight: contentHeight,
   };
+}
+
+export function hasActiveCutouts(doc: SnapDocument): boolean {
+  if (!doc.cutouts || doc.cutouts.length === 0) return false;
+  const crop = getEffectiveCropRect(doc);
+  const cutout = computeCutoutLayout(crop, doc.cutouts);
+  return (
+    cutout.effectiveWidth !== crop.width ||
+    cutout.effectiveHeight !== crop.height ||
+    cutout.seamsX.length > 0 ||
+    cutout.seamsY.length > 0
+  );
+}
+
+export function mapNodeToCutoutSpace(node: AnnotationNode, cutout: CutoutLayout): AnnotationNode {
+  const mapX = (x: number) => mapSourceCoordToCutout(x, cutout.slicesX);
+  const mapY = (y: number) => mapSourceCoordToCutout(y, cutout.slicesY);
+  switch (node.type) {
+    case "rect":
+    case "ellipse":
+    case "redact":
+    case "spotlight": {
+      const r = normalizeRect(node.rect);
+      const x0 = mapX(r.x);
+      const y0 = mapY(r.y);
+      const x1 = mapX(r.x + r.width);
+      const y1 = mapY(r.y + r.height);
+      return {
+        ...node,
+        rect: {
+          x: x0,
+          y: y0,
+          width: Math.max(0, x1 - x0),
+          height: Math.max(0, y1 - y0),
+        },
+      };
+    }
+    case "loupe":
+    case "image": {
+      const r = normalizeRect(node.rect);
+      const cx = mapX(r.x + r.width / 2);
+      const cy = mapY(r.y + r.height / 2);
+      return {
+        ...node,
+        rect: {
+          x: cx - r.width / 2,
+          y: cy - r.height / 2,
+          width: r.width,
+          height: r.height,
+        },
+      };
+    }
+    case "line":
+    case "arrow":
+      return {
+        ...node,
+        start: { x: mapX(node.start.x), y: mapY(node.start.y) },
+        end: { x: mapX(node.end.x), y: mapY(node.end.y) },
+      };
+    case "freehand":
+      return {
+        ...node,
+        points: node.points.map((pt) => ({ x: mapX(pt.x), y: mapY(pt.y) })),
+      };
+    case "step":
+    case "text":
+      return {
+        ...node,
+        position: { x: mapX(node.position.x), y: mapY(node.position.y) },
+      };
+  }
+}
+
+export function translateNodeInCutoutSpace(
+  node: AnnotationNode,
+  dxDst: number,
+  dyDst: number,
+  cutout: CutoutLayout,
+): AnnotationNode {
+  const shiftX = (srcX: number) =>
+    Math.round(
+      mapCutoutCoordToSource(mapSourceCoordToCutout(srcX, cutout.slicesX) + dxDst, cutout.slicesX),
+    );
+  const shiftY = (srcY: number) =>
+    Math.round(
+      mapCutoutCoordToSource(mapSourceCoordToCutout(srcY, cutout.slicesY) + dyDst, cutout.slicesY),
+    );
+  switch (node.type) {
+    case "loupe":
+    case "image": {
+      const r = normalizeRect(node.rect);
+      const newCx = shiftX(r.x + r.width / 2);
+      const newCy = shiftY(r.y + r.height / 2);
+      return {
+        ...node,
+        rect: {
+          x: Math.round(newCx - r.width / 2),
+          y: Math.round(newCy - r.height / 2),
+          width: r.width,
+          height: r.height,
+        },
+      };
+    }
+    case "rect":
+    case "ellipse":
+    case "redact":
+    case "spotlight": {
+      const r = normalizeRect(node.rect);
+      const x0 = shiftX(r.x);
+      const y0 = shiftY(r.y);
+      const x1 = shiftX(r.x + r.width);
+      const y1 = shiftY(r.y + r.height);
+      return {
+        ...node,
+        rect: {
+          x: x0,
+          y: y0,
+          width: Math.max(1, x1 - x0),
+          height: Math.max(1, y1 - y0),
+        },
+      };
+    }
+    case "line":
+    case "arrow":
+      return {
+        ...node,
+        start: { x: shiftX(node.start.x), y: shiftY(node.start.y) },
+        end: { x: shiftX(node.end.x), y: shiftY(node.end.y) },
+      };
+    case "freehand":
+      return {
+        ...node,
+        points: node.points.map((pt) => ({ x: shiftX(pt.x), y: shiftY(pt.y) })),
+      };
+    case "step":
+    case "text":
+      return {
+        ...node,
+        position: { x: shiftX(node.position.x), y: shiftY(node.position.y) },
+      };
+  }
 }
 
 function drawRedactNode(
   ctx: CanvasRenderingContext2D,
-  image: HTMLImageElement | ImageBitmap,
+  image: HTMLImageElement | ImageBitmap | HTMLCanvasElement,
   doc: SnapDocument,
   node: RedactAnnotationNode,
   targetScale: number,
@@ -695,16 +955,350 @@ function drawTextNode(ctx: CanvasRenderingContext2D, node: TextAnnotationNode): 
   ctx.restore();
 }
 
+function drawCutoutSeams(ctx: CanvasRenderingContext2D, cutout: CutoutLayout): void {
+  const { effectiveWidth, effectiveHeight, seamsX, seamsY } = cutout;
+  if (seamsX.length === 0 && seamsY.length === 0) return;
+
+  for (const seam of seamsY) {
+    if (seam.style === "clean") continue;
+    const y = seam.position;
+    ctx.save();
+    if (seam.style === "line") {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(effectiveWidth, y);
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.32)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.setLineDash([5, 4]);
+      ctx.moveTo(0, y);
+      ctx.lineTo(effectiveWidth, y);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.8)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    } else {
+      const step = 12;
+      const amp = 3;
+      const traceZigzag = () => {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        let dir = 1;
+        for (let x = step / 2; x < effectiveWidth; x += step) {
+          ctx.lineTo(x, y + amp * dir);
+          ctx.lineTo(Math.min(effectiveWidth, x + step / 2), y);
+          dir *= -1;
+        }
+        ctx.lineTo(effectiveWidth, y);
+      };
+      ctx.shadowColor = "rgba(0, 0, 0, 0.28)";
+      ctx.shadowBlur = 3;
+      ctx.shadowOffsetY = 1;
+      traceZigzag();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+      ctx.lineWidth = 1.6;
+      ctx.lineJoin = "round";
+      ctx.stroke();
+
+      ctx.shadowColor = "transparent";
+      traceZigzag();
+      ctx.strokeStyle = "rgba(23, 23, 23, 0.28)";
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  for (const seam of seamsX) {
+    if (seam.style === "clean") continue;
+    const x = seam.position;
+    ctx.save();
+    if (seam.style === "line") {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, effectiveHeight);
+      ctx.strokeStyle = "rgba(0, 0, 0, 0.32)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.setLineDash([5, 4]);
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, effectiveHeight);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.8)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    } else {
+      const step = 12;
+      const amp = 3;
+      const traceZigzag = () => {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        let dir = 1;
+        for (let y = step / 2; y < effectiveHeight; y += step) {
+          ctx.lineTo(x + amp * dir, y);
+          ctx.lineTo(x, Math.min(effectiveHeight, y + step / 2));
+          dir *= -1;
+        }
+        ctx.lineTo(x, effectiveHeight);
+      };
+      ctx.shadowColor = "rgba(0, 0, 0, 0.28)";
+      ctx.shadowBlur = 3;
+      ctx.shadowOffsetX = 1;
+      traceZigzag();
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+      ctx.lineWidth = 1.6;
+      ctx.lineJoin = "round";
+      ctx.stroke();
+
+      ctx.shadowColor = "transparent";
+      traceZigzag();
+      ctx.strokeStyle = "rgba(23, 23, 23, 0.28)";
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+function traceLoupePath(
+  ctx: CanvasRenderingContext2D,
+  rect: Rect,
+  shape: LoupeAnnotationNode["shape"],
+): void {
+  if (shape === "circle") {
+    ctx.beginPath();
+    ctx.ellipse(
+      rect.x + rect.width / 2,
+      rect.y + rect.height / 2,
+      Math.max(1, rect.width / 2),
+      Math.max(1, rect.height / 2),
+      0,
+      0,
+      Math.PI * 2,
+    );
+    ctx.closePath();
+    return;
+  }
+  const radius = Math.min(16, rect.width * 0.18, rect.height * 0.18);
+  traceRoundedRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
+}
+
+function drawLoupeNode(
+  ctx: CanvasRenderingContext2D,
+  sourceImage: HTMLImageElement | ImageBitmap | HTMLCanvasElement,
+  doc: SnapDocument,
+  node: LoupeAnnotationNode,
+  scale: number,
+  renderMeta: {
+    readonly imageOffsetX: number;
+    readonly imageOffsetY: number;
+    readonly originX: number;
+    readonly originY: number;
+    readonly priorRedactRects: readonly Rect[];
+  },
+): void {
+  const rect = normalizeRect(node.rect);
+  if (rect.width < 8 || rect.height < 8) return;
+
+  const mag = clampNumber(node.magnification || 2, 1.5, 4);
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  const sampleW = rect.width / mag;
+  const sampleH = rect.height / mag;
+  const sampleX = cx - sampleW / 2;
+  const sampleY = cy - sampleH / 2;
+  const sampleRect: Rect = { x: sampleX, y: sampleY, width: sampleW, height: sampleH };
+
+  const ink = getInkSpec(node.ink);
+  const borderWidth = Math.max(2, node.strokeWidth);
+
+  // 1. Subtle drop shadow under lens
+  ctx.save();
+  ctx.shadowColor = "rgba(0, 0, 0, 0.36)";
+  ctx.shadowBlur = 16;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 6;
+  traceLoupePath(ctx, rect, node.shape);
+  ctx.fillStyle = "#111113";
+  ctx.fill();
+  ctx.restore();
+
+  // 2. Clipped magnified content (respect prior redactions so secrets can never leak through a loupe)
+  ctx.save();
+  traceLoupePath(ctx, rect, node.shape);
+  ctx.clip();
+  ctx.fillStyle = "#111113";
+  ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
+
+  const intersectsRedact =
+    renderMeta.priorRedactRects.length > 0 &&
+    renderMeta.priorRedactRects.some((r) => rectsOverlap(r, sampleRect));
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+
+  if (intersectsRedact && typeof document !== "undefined") {
+    // Snapshot from already-rendered canvas (which already has redactions applied)
+    const canvasPxX = (sampleX - renderMeta.originX + renderMeta.imageOffsetX) * scale;
+    const canvasPxY = (sampleY - renderMeta.originY + renderMeta.imageOffsetY) * scale;
+    const canvasPxW = sampleW * scale;
+    const canvasPxH = sampleH * scale;
+    const cSx0 = clampNumber(canvasPxX, 0, ctx.canvas.width);
+    const cSy0 = clampNumber(canvasPxY, 0, ctx.canvas.height);
+    const cSx1 = clampNumber(canvasPxX + canvasPxW, cSx0, ctx.canvas.width);
+    const cSy1 = clampNumber(canvasPxY + canvasPxH, cSy0, ctx.canvas.height);
+    const cSw = cSx1 - cSx0;
+    const cSh = cSy1 - cSy0;
+    if (cSw >= 1 && cSh >= 1) {
+      const snapCanvas = document.createElement("canvas");
+      snapCanvas.width = Math.max(1, Math.ceil(cSw));
+      snapCanvas.height = Math.max(1, Math.ceil(cSh));
+      const snapCtx = snapCanvas.getContext("2d");
+      if (snapCtx) {
+        snapCtx.drawImage(
+          ctx.canvas,
+          cSx0,
+          cSy0,
+          cSw,
+          cSh,
+          0,
+          0,
+          snapCanvas.width,
+          snapCanvas.height,
+        );
+        const dstX = rect.x + ((cSx0 - canvasPxX) / Math.max(1e-6, scale)) * mag;
+        const dstY = rect.y + ((cSy0 - canvasPxY) / Math.max(1e-6, scale)) * mag;
+        const dstW = (cSw / Math.max(1e-6, scale)) * mag;
+        const dstH = (cSh / Math.max(1e-6, scale)) * mag;
+        ctx.drawImage(
+          snapCanvas,
+          0,
+          0,
+          snapCanvas.width,
+          snapCanvas.height,
+          dstX,
+          dstY,
+          dstW,
+          dstH,
+        );
+      }
+    }
+  } else {
+    const imgDim = getSourceImageDimensions(sourceImage);
+    const ratioX = imgDim.width / Math.max(1, doc.source.width);
+    const ratioY = imgDim.height / Math.max(1, doc.source.height);
+    const sx0 = clampNumber(sampleX, 0, doc.source.width);
+    const sy0 = clampNumber(sampleY, 0, doc.source.height);
+    const sx1 = clampNumber(sampleX + sampleW, sx0, doc.source.width);
+    const sy1 = clampNumber(sampleY + sampleH, sy0, doc.source.height);
+    const sw = sx1 - sx0;
+    const sh = sy1 - sy0;
+    if (sw >= 0.5 && sh >= 0.5) {
+      const dstX = rect.x + (sx0 - sampleX) * mag;
+      const dstY = rect.y + (sy0 - sampleY) * mag;
+      const dstW = sw * mag;
+      const dstH = sh * mag;
+      ctx.drawImage(
+        sourceImage,
+        sx0 * ratioX,
+        sy0 * ratioY,
+        Math.max(1, sw * ratioX),
+        Math.max(1, sh * ratioY),
+        dstX,
+        dstY,
+        dstW,
+        dstH,
+      );
+    }
+  }
+  ctx.restore();
+
+  // 3. Outer rim (with optional auto-halo contrast ring)
+  ctx.save();
+  if (node.halo) {
+    traceLoupePath(ctx, rect, node.shape);
+    ctx.strokeStyle = ink.halo;
+    ctx.lineWidth = borderWidth + 2.5;
+    ctx.stroke();
+  }
+  traceLoupePath(ctx, rect, node.shape);
+  ctx.strokeStyle = ink.hex;
+  ctx.lineWidth = borderWidth;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawImageOverlayNode(
+  ctx: CanvasRenderingContext2D,
+  node: ImageOverlayAnnotationNode,
+  onOverlayImageLoad?: () => void,
+): void {
+  const rect = normalizeRect(node.rect);
+  if (rect.width < 2 || rect.height < 2) return;
+
+  const img = getCachedOverlayImage(node.dataUrl, onOverlayImageLoad);
+  const opacity = clampNumber(node.opacity ?? 1, 0.05, 1);
+  const radius = Math.max(0, node.borderRadius || 0);
+
+  ctx.save();
+  ctx.globalAlpha = opacity;
+
+  if (!img) {
+    traceRoundedRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
+    ctx.fillStyle = "rgba(128, 128, 136, 0.16)";
+    ctx.fill();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = "rgba(128, 128, 136, 0.5)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  if (node.shadow) {
+    ctx.save();
+    ctx.shadowColor = "rgba(0, 0, 0, 0.28)";
+    ctx.shadowBlur = 16;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 6;
+    traceRoundedRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.restore();
+  }
+
+  ctx.save();
+  traceRoundedRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
+  ctx.clip();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(img, rect.x, rect.y, rect.width, rect.height);
+  ctx.restore();
+
+  ctx.restore();
+}
+
 function drawSceneNode(
   ctx: CanvasRenderingContext2D,
-  image: HTMLImageElement | ImageBitmap,
+  image: HTMLImageElement | ImageBitmap | HTMLCanvasElement,
   doc: SnapDocument,
   node: AnnotationNode,
   scale: number,
+  renderMeta: {
+    readonly imageOffsetX: number;
+    readonly imageOffsetY: number;
+    readonly originX: number;
+    readonly originY: number;
+    readonly priorRedactRects: Rect[];
+    readonly onOverlayImageLoad?: () => void;
+  },
 ): void {
   switch (node.type) {
     case "redact":
       drawRedactNode(ctx, image, doc, node, scale);
+      renderMeta.priorRedactRects.push(normalizeRect(node.rect));
       break;
     case "rect":
       drawRectNode(ctx, node);
@@ -727,6 +1321,12 @@ function drawSceneNode(
     case "text":
       drawTextNode(ctx, node);
       break;
+    case "loupe":
+      drawLoupeNode(ctx, image, doc, node, scale, renderMeta);
+      break;
+    case "image":
+      drawImageOverlayNode(ctx, node, renderMeta.onOverlayImageLoad);
+      break;
     default:
       break;
   }
@@ -740,11 +1340,19 @@ export function renderDocumentToCanvas(
   options?: {
     readonly includeBackdrop?: boolean;
     readonly layers?: SceneRenderLayers;
+    readonly onOverlayImageLoad?: () => void;
   },
 ): void {
   const includeBackdrop = options?.includeBackdrop ?? true;
   const scale = targetScale > 0 ? targetScale : 1;
   const crop = getEffectiveCropRect(doc);
+  const cutoutLayout = computeCutoutLayout(crop, doc.cutouts);
+  const cutoutsActive =
+    (doc.cutouts?.length ?? 0) > 0 &&
+    (cutoutLayout.effectiveWidth !== crop.width ||
+      cutoutLayout.effectiveHeight !== crop.height ||
+      cutoutLayout.seamsX.length > 0 ||
+      cutoutLayout.seamsY.length > 0);
   const layout = computeBackdropLayout(doc, includeBackdrop);
   const isFramed = includeBackdrop && doc.backdrop.preset !== "none";
   const isLightBackdrop = doc.backdrop.preset === "light-card";
@@ -804,41 +1412,175 @@ export function renderDocumentToCanvas(
   }
   ctx.clip();
 
-  // Translate into source logical coordinate space
-  ctx.translate(layout.imageOffsetX - crop.x, layout.imageOffsetY - crop.y);
-
-  // Draw cropped source image at full targetScale resolution
   const imgDim = getSourceImageDimensions(image);
   const ratioX = imgDim.width / Math.max(1, doc.source.width);
   const ratioY = imgDim.height / Math.max(1, doc.source.height);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(
-    image,
-    crop.x * ratioX,
-    crop.y * ratioY,
-    Math.max(1, crop.width * ratioX),
-    Math.max(1, crop.height * ratioY),
-    crop.x,
-    crop.y,
-    crop.width,
-    crop.height,
-  );
+  const rawLayers = options?.layers ?? partitionSceneRenderLayers(doc);
 
-  const { preSpotlightNodes, spotlightNodes, postSpotlightNodes } =
-    options?.layers ?? partitionSceneRenderLayers(doc);
+  if (cutoutsActive) {
+    ctx.translate(layout.imageOffsetX, layout.imageOffsetY);
+    const maxEdge = Math.max(1, cutoutLayout.effectiveWidth, cutoutLayout.effectiveHeight);
+    const idealScale = Math.max(scale, ratioX, ratioY);
+    const stitchScale = Math.min(4, idealScale, 8192 / maxEdge);
+    let drawSource: HTMLImageElement | ImageBitmap | HTMLCanvasElement = image;
 
-  // 2a. Leading redactions directly over pixels (dimmed cleanly by spotlights if present)
-  for (const node of preSpotlightNodes) {
-    drawSceneNode(ctx, image, doc, node, scale);
-  }
+    if (typeof document !== "undefined") {
+      const stitchedCanvas = document.createElement("canvas");
+      stitchedCanvas.width = Math.max(1, Math.round(cutoutLayout.effectiveWidth * stitchScale));
+      stitchedCanvas.height = Math.max(1, Math.round(cutoutLayout.effectiveHeight * stitchScale));
+      const stitchCtx = stitchedCanvas.getContext("2d");
+      if (stitchCtx) {
+        stitchCtx.imageSmoothingEnabled = true;
+        stitchCtx.imageSmoothingQuality = "high";
+        for (const sx of cutoutLayout.slicesX) {
+          for (const sy of cutoutLayout.slicesY) {
+            const srcW = sx.srcEnd - sx.srcStart;
+            const srcH = sy.srcEnd - sy.srcStart;
+            const dstW = sx.dstEnd - sx.dstStart;
+            const dstH = sy.dstEnd - sy.dstStart;
+            if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) continue;
+            stitchCtx.drawImage(
+              image,
+              sx.srcStart * ratioX,
+              sy.srcStart * ratioY,
+              Math.max(1, srcW * ratioX),
+              Math.max(1, srcH * ratioY),
+              sx.dstStart * stitchScale,
+              sy.dstStart * stitchScale,
+              dstW * stitchScale,
+              dstH * stitchScale,
+            );
+          }
+        }
+        drawSource = stitchedCanvas;
+      }
+    }
 
-  // 2b. Spotlight dim scrim with unioned cutouts
-  drawSpotlights(ctx, crop, spotlightNodes);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    if (drawSource !== image) {
+      ctx.drawImage(
+        drawSource,
+        0,
+        0,
+        drawSource.width,
+        drawSource.height,
+        0,
+        0,
+        cutoutLayout.effectiveWidth,
+        cutoutLayout.effectiveHeight,
+      );
+    } else {
+      for (const sx of cutoutLayout.slicesX) {
+        for (const sy of cutoutLayout.slicesY) {
+          const srcW = sx.srcEnd - sx.srcStart;
+          const srcH = sy.srcEnd - sy.srcStart;
+          if (srcW <= 0 || srcH <= 0) continue;
+          ctx.drawImage(
+            image,
+            sx.srcStart * ratioX,
+            sy.srcStart * ratioY,
+            Math.max(1, srcW * ratioX),
+            Math.max(1, srcH * ratioY),
+            sx.dstStart,
+            sy.dstStart,
+            sx.dstEnd - sx.dstStart,
+            sy.dstEnd - sy.dstStart,
+          );
+        }
+      }
+    }
 
-  // 2c. Foreground annotations and subsequent redactions strictly in document draw order
-  for (const node of postSpotlightNodes) {
-    drawSceneNode(ctx, image, doc, node, scale);
+    drawCutoutSeams(ctx, cutoutLayout);
+
+    const effectiveCrop: Rect = {
+      x: 0,
+      y: 0,
+      width: cutoutLayout.effectiveWidth,
+      height: cutoutLayout.effectiveHeight,
+    };
+    const effectiveDoc: SnapDocument = {
+      ...doc,
+      source: {
+        ...doc.source,
+        width: cutoutLayout.effectiveWidth,
+        height: cutoutLayout.effectiveHeight,
+      },
+      cropRect: effectiveCrop,
+    };
+    const renderMeta = {
+      imageOffsetX: layout.imageOffsetX,
+      imageOffsetY: layout.imageOffsetY,
+      originX: 0,
+      originY: 0,
+      priorRedactRects: [] as Rect[],
+      onOverlayImageLoad: options?.onOverlayImageLoad,
+    };
+
+    for (const node of rawLayers.preSpotlightNodes) {
+      drawSceneNode(
+        ctx,
+        drawSource,
+        effectiveDoc,
+        mapNodeToCutoutSpace(node, cutoutLayout),
+        scale,
+        renderMeta,
+      );
+    }
+    const mappedSpotlights = rawLayers.spotlightNodes.map(
+      (node) => mapNodeToCutoutSpace(node, cutoutLayout) as SpotlightAnnotationNode,
+    );
+    drawSpotlights(ctx, effectiveCrop, mappedSpotlights);
+    for (const node of rawLayers.postSpotlightNodes) {
+      drawSceneNode(
+        ctx,
+        drawSource,
+        effectiveDoc,
+        mapNodeToCutoutSpace(node, cutoutLayout),
+        scale,
+        renderMeta,
+      );
+    }
+  } else {
+    // Translate into source logical coordinate space
+    ctx.translate(layout.imageOffsetX - crop.x, layout.imageOffsetY - crop.y);
+
+    // Draw cropped source image at full targetScale resolution
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(
+      image,
+      crop.x * ratioX,
+      crop.y * ratioY,
+      Math.max(1, crop.width * ratioX),
+      Math.max(1, crop.height * ratioY),
+      crop.x,
+      crop.y,
+      crop.width,
+      crop.height,
+    );
+
+    const renderMeta = {
+      imageOffsetX: layout.imageOffsetX,
+      imageOffsetY: layout.imageOffsetY,
+      originX: crop.x,
+      originY: crop.y,
+      priorRedactRects: [] as Rect[],
+      onOverlayImageLoad: options?.onOverlayImageLoad,
+    };
+
+    // 2a. Leading redactions directly over pixels (dimmed cleanly by spotlights if present)
+    for (const node of rawLayers.preSpotlightNodes) {
+      drawSceneNode(ctx, image, doc, node, scale, renderMeta);
+    }
+
+    // 2b. Spotlight dim scrim with unioned cutouts
+    drawSpotlights(ctx, crop, rawLayers.spotlightNodes);
+
+    // 2c. Foreground annotations and subsequent redactions strictly in document draw order
+    for (const node of rawLayers.postSpotlightNodes) {
+      drawSceneNode(ctx, image, doc, node, scale, renderMeta);
+    }
   }
 
   ctx.restore();
@@ -922,6 +1664,7 @@ export async function exportDocumentToPngBytes(
   doc: SnapDocument,
   options: ExportOptions,
 ): Promise<Uint8Array> {
+  await preloadDocumentOverlayImages(doc);
   return renderDocumentToPngBytes(image, doc, options);
 }
 
@@ -934,6 +1677,7 @@ export async function exportBurnedRawPngBytes(
   doc: SnapDocument,
   burnedIds: ReadonlySet<string> = collectBurnInNodeIds(doc, getAnnotationNodeBounds),
 ): Promise<Uint8Array> {
+  await preloadDocumentOverlayImages(doc);
   const { preSpotlightNodes, spotlightNodes, postSpotlightNodes } = partitionSceneRenderLayers(doc);
   const burnedLayers: SceneRenderLayers = {
     preSpotlightNodes: preSpotlightNodes.filter((node) => burnedIds.has(node.id)),
@@ -945,6 +1689,7 @@ export async function exportBurnedRawPngBytes(
     ...doc,
     cropRect: { x: 0, y: 0, width: doc.source.width, height: doc.source.height },
     backdrop: FRAME_PRESETS.none,
+    cutouts: [],
   };
 
   return renderDocumentToPngBytes(image, rawOnlyDoc, {
@@ -980,7 +1725,8 @@ function measureTextLineWidth(line: string, node: TextAnnotationNode): number {
 export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
   switch (node.type) {
     case "rect":
-    case "ellipse": {
+    case "ellipse":
+    case "loupe": {
       const base = normalizeRect(node.rect);
       const pad = (Math.max(0, node.strokeWidth) + (node.halo ? 2 : 0)) / 2;
       return {
@@ -992,6 +1738,7 @@ export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
     }
     case "redact":
     case "spotlight":
+    case "image":
       return normalizeRect(node.rect);
     case "line": {
       const pad = Math.max(6, (Math.max(0, node.strokeWidth) + (node.halo ? 2 : 0)) / 2);
@@ -1089,6 +1836,8 @@ export function translateAnnotationNode(
     case "ellipse":
     case "redact":
     case "spotlight":
+    case "loupe":
+    case "image":
       return {
         ...node,
         rect: {

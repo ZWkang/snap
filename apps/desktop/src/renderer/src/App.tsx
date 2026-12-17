@@ -49,12 +49,15 @@ import {
   CameraIcon,
   ChevronDownIcon,
   ChevronsDownIcon,
+  ClipboardPasteIcon,
   ClockIcon,
   CrosshairIcon,
+  ImagePlusIcon,
   Loader2Icon,
   Maximize2Icon,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
+  PinIcon,
   PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
@@ -508,17 +511,51 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [commandOpen, permissionGuideOpen, videoMeta.hasCutAnchor, windowMode]);
 
-  // Global ⌘, opens independent Settings window from anywhere inside Studio
+  // Global ⌘, opens independent Settings window; ⌘⇧T reopens last closed pin; ⌘V imports clipboard image on empty welcome screen
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key === ",") {
+      const mod = event.metaKey || event.ctrlKey;
+      if (!mod) return;
+      const key = event.key.toLowerCase();
+      if (key === ",") {
         event.preventDefault();
         void window.desktop?.settings.open();
+        return;
+      }
+      const target = event.target;
+      const editable =
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+      if (editable || hasOpenMenuOrDialog()) return;
+      if (key === "t" && event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        void window.desktop?.pin.reopenLast().then((res) => {
+          if (res?.ok) {
+            toast.success("已恢复最近关闭的贴图");
+          } else if (res?.error) {
+            toast(res.error);
+          }
+        });
+        return;
+      }
+      if (key === "v" && !event.shiftKey && !event.altKey && !activeWorkspaceRef.current) {
+        event.preventDefault();
+        void window.desktop?.studio.importClipboardImage().then((res) => {
+          if (res?.ok && res.item) {
+            const imported = res.item;
+            setItems((prev) => [imported, ...prev.filter((entry) => entry.id !== imported.id)]);
+            setActiveId(imported.id);
+            void refreshStorageAndRecovery();
+            toast.success("已从剪贴板导入图片");
+          } else if (res?.error) {
+            toast.error(res.error);
+          }
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [refreshStorageAndRecovery]);
 
   // Global ⌘K shortcut when no StudioEditor is currently mounted
   useEffect(() => {
@@ -677,6 +714,91 @@ export function App() {
     [refreshStorageAndRecovery],
   );
 
+  const handleBatchDelete = useCallback(
+    async (itemIds: readonly string[]) => {
+      if (!window.desktop || itemIds.length === 0) return;
+      const res = await window.desktop.studio.batchDelete(itemIds);
+      if (res.ok && res.deletedCount > 0) {
+        const deletedSet = new Set(itemIds);
+        const remaining = itemsRef.current.filter((entry) => !deletedSet.has(entry.id));
+        setItems((prev) => prev.filter((entry) => !deletedSet.has(entry.id)));
+        setActiveId((curr) => (curr && deletedSet.has(curr) ? (remaining[0]?.id ?? null) : curr));
+        setExtractedFrameOrigin((prev) =>
+          prev && (deletedSet.has(prev.imageItemId) || deletedSet.has(prev.videoItemId))
+            ? null
+            : prev,
+        );
+        void refreshStorageAndRecovery();
+        toast.success(`已批量删除 ${res.deletedCount} 条素材`);
+      } else {
+        toast.error("批量删除失败");
+      }
+    },
+    [refreshStorageAndRecovery],
+  );
+
+  const handleBatchExport = useCallback(async (itemIds: readonly string[]) => {
+    if (!window.desktop || itemIds.length === 0) return;
+    const res = await window.desktop.studio.batchExport(itemIds);
+    if (res.cancelled) return;
+    if (res.ok && res.exportedCount > 0) {
+      const targetDir = res.directory;
+      if (targetDir) {
+        toast.success(`已批量导出 ${res.exportedCount} 个文件`, {
+          action: {
+            label: "打开目录",
+            onClick: () => void window.desktop?.studio.revealPath(targetDir),
+          },
+        });
+      } else {
+        toast.success(`已批量导出 ${res.exportedCount} 个文件`);
+      }
+    } else {
+      toast.error(res.error ?? "批量导出失败");
+    }
+  }, []);
+
+  const handleImportClipboardImage = useCallback(async () => {
+    if (!window.desktop) {
+      toast.error("请在 Electron 桌面端中导入剪贴板图片");
+      return;
+    }
+    const res = await window.desktop.studio.importClipboardImage();
+    if (res.ok && res.item) {
+      const imported = res.item;
+      setItems((prev) => [imported, ...prev.filter((entry) => entry.id !== imported.id)]);
+      setActiveId(imported.id);
+      void refreshStorageAndRecovery();
+      toast.success("已从剪贴板导入图片");
+    } else {
+      toast.error(res.error ?? "剪贴板中没有可用图片");
+    }
+  }, [refreshStorageAndRecovery]);
+
+  const handlePinClipboardImage = useCallback(async () => {
+    if (!window.desktop) {
+      toast.error("请在 Electron 桌面端中贴图剪贴板图片");
+      return;
+    }
+    const res = await window.desktop.pin.pinClipboardImage();
+    if (res.ok) {
+      toast.success("已将剪贴板图片钉为置顶贴图");
+      void refreshLibrary();
+    } else {
+      toast.error(res.error ?? "剪贴板中没有可用图片");
+    }
+  }, [refreshLibrary]);
+
+  const handleReopenLastClosedPin = useCallback(async () => {
+    if (!window.desktop) return;
+    const res = await window.desktop.pin.reopenLast();
+    if (res.ok) {
+      toast.success("已恢复最近关闭的贴图");
+    } else {
+      toast(res.error ?? "暂无可恢复的已关闭贴图");
+    }
+  }, []);
+
   const handlePruneRecordings = useCallback(async () => {
     if (!window.desktop || pruningRecordings) return;
     setPruningRecordings(true);
@@ -820,6 +942,12 @@ export function App() {
         case "capture-delayed":
           void handleStartDelayedCapture(action.delaySeconds);
           break;
+        case "pin-clipboard":
+          void handlePinClipboardImage();
+          break;
+        case "import-clipboard":
+          void handleImportClipboardImage();
+          break;
         case "record":
           void handleStartRecording(action.format);
           break;
@@ -905,6 +1033,9 @@ export function App() {
         case "toggle-pins":
           void window.desktop?.pin.toggleAll();
           break;
+        case "reopen-last-pin":
+          void handleReopenLastClosedPin();
+          break;
         case "open-permission-guide":
           handleOpenPermissionGuide();
           break;
@@ -919,9 +1050,12 @@ export function App() {
     [
       handleDismissReview,
       handleExpandStandard,
+      handleImportClipboardImage,
       handleOpenPermissionGuide,
       handleOpenSettings,
+      handlePinClipboardImage,
       handlePruneRecordings,
+      handleReopenLastClosedPin,
       handleRepeatLastCapture,
       handleRetakeLastRecording,
       handleStartCapture,
@@ -1267,6 +1401,26 @@ export function App() {
                             <span>延时 5 秒截屏</span>
                           </DropdownMenuItem>
                         </DropdownMenuGroup>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuGroup>
+                          <DropdownMenuLabel>剪贴板与贴图</DropdownMenuLabel>
+                          <DropdownMenuItem onClick={() => void handlePinClipboardImage()}>
+                            <ClipboardPasteIcon className="size-3.5" />
+                            <span>贴图剪贴板图像</span>
+                            <Kbd className="ml-auto">
+                              {formatKey(appPreferences.hotkeys.pinClipboard)}
+                            </Kbd>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => void handleImportClipboardImage()}>
+                            <ImagePlusIcon className="size-3.5" />
+                            <span>从剪贴板导入图片</span>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => void handleReopenLastClosedPin()}>
+                            <PinIcon className="size-3.5" />
+                            <span>恢复上次关闭的贴图</span>
+                            <Kbd className="ml-auto">{formatKey("CommandOrControl+Shift+T")}</Kbd>
+                          </DropdownMenuItem>
+                        </DropdownMenuGroup>
                       </DropdownMenuContent>
                     </DropdownMenu>
                   </div>
@@ -1469,6 +1623,8 @@ export function App() {
                 onSelectItem={setActiveId}
                 onToggleStar={(id) => void handleToggleStar(id)}
                 onDeleteItem={(id) => void handleDeleteItem(id)}
+                onBatchDelete={handleBatchDelete}
+                onBatchExport={handleBatchExport}
                 onPruneRecordings={() => void handlePruneRecordings()}
                 onRecoverRecording={(id) => void handleRecoverRecording(id)}
                 onDiscardRecoverable={(id) => void handleDiscardRecoverable(id)}

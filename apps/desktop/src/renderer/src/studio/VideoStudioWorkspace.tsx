@@ -1465,6 +1465,21 @@ export function VideoStudioWorkspace({
       ) => {
         commitDoc((prev) => setVideoGlobalEffects(prev, { cursor: patch }));
       }}
+      onUpdateKeystrokes={(patch) => {
+        commitDoc((prev) => {
+          const current = prev.globalEffects.keystrokes ?? {
+            enabled: false,
+            scope: "shortcuts-only" as const,
+            position: "bottom-center" as const,
+          };
+          return setVideoGlobalEffects(prev, {
+            keystrokes: {
+              ...current,
+              ...patch,
+            },
+          });
+        });
+      }}
       onRegenerateAutoZoom={() => {
         commitDoc((prev) => applyVideoEffectPreset(prev, "demo-pro", telemetry));
         toast.success("已按录制点击轨迹重算缩放镜头");

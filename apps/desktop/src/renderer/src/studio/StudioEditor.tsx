@@ -4,6 +4,7 @@ import {
   addAnnotationNode,
   canRedo,
   canUndo,
+  clearCutoutStrips,
   collectBurnInNodeIds,
   createDocumentHistory,
   createVideoProjectDocument,
@@ -19,9 +20,14 @@ import {
   updateAnnotationNode,
   type AnnotationNode,
   type AppPreferences,
+  type CutoutAxis,
+  type CutoutSeamStyle,
   type DocumentHistory,
   type FramePresetId,
+  type ImageExportScale,
+  type ImageOverlayAnnotationNode,
   type InkTokenId,
+  type LoupeShape,
   type Rect,
   type RedactAnnotationNode,
   type SnapDocument,
@@ -52,6 +58,7 @@ import {
   CopyIcon,
   CropIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   EyeOffIcon,
   FlameIcon,
   FocusIcon,
@@ -59,6 +66,7 @@ import {
   Grid2x2Icon,
   HandIcon,
   HighlighterIcon,
+  ImagePlusIcon,
   ListOrderedIcon,
   Loader2Icon,
   Maximize2Icon,
@@ -66,15 +74,19 @@ import {
   MousePointer2Icon,
   PinIcon,
   PlusIcon,
+  QrCodeIcon,
   Redo2Icon,
   RotateCcwIcon,
   ScanTextIcon,
+  ScissorsIcon,
+  SearchIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   SquareIcon,
   Trash2Icon,
   TypeIcon,
   Undo2Icon,
+  XIcon,
 } from "lucide-react";
 import {
   useCallback,
@@ -88,8 +100,9 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
+import type { ChangeEvent as ReactChangeEvent } from "react";
 import { createPortal } from "react-dom";
-import type { CaptureItemSummary } from "../../../shared/ipc";
+import type { CaptureItemSummary, QrCodeDetection } from "../../../shared/ipc";
 import { formatKey } from "../lib/platform";
 import {
   AnnotationCanvas,
@@ -198,6 +211,7 @@ const STUDIO_TOOL_GROUPS: readonly (readonly StudioToolDef[])[] = [
   [
     { id: "select", label: "选择对象", keycap: "V", icon: MousePointer2Icon },
     { id: "crop", label: "非破坏性裁切", keycap: "C", icon: CropIcon },
+    { id: "cutout", label: "折叠裁除", keycap: "K", icon: ScissorsIcon },
   ],
   [
     { id: "arrow", label: "精准箭头", keycap: "A", icon: ArrowUpRightIcon },
@@ -209,12 +223,52 @@ const STUDIO_TOOL_GROUPS: readonly (readonly StudioToolDef[])[] = [
     { id: "highlight", label: "荧光高亮笔", keycap: "H", icon: HighlighterIcon },
     { id: "step", label: "步骤序号", keycap: "N", icon: ListOrderedIcon },
     { id: "spotlight", label: "聚光灯聚焦", keycap: "S", icon: FocusIcon },
+    { id: "loupe", label: "放大镜", keycap: "G", icon: SearchIcon },
   ],
   [
     { id: "blur", label: "马赛克 / 模糊", keycap: "B", icon: Grid2x2Icon },
     { id: "redact", label: "纯黑脱敏", keycap: "X", icon: EyeOffIcon },
   ],
 ] as const;
+
+const LOUPE_MAG_OPTIONS: readonly number[] = [1.5, 2, 3] as const;
+
+const LOUPE_SHAPE_OPTIONS: readonly { readonly id: LoupeShape; readonly label: string }[] = [
+  { id: "circle", label: "圆形" },
+  { id: "rounded", label: "圆角" },
+] as const;
+
+const CUTOUT_AXIS_OPTIONS: readonly { readonly id: CutoutAxis; readonly label: string }[] = [
+  { id: "horizontal", label: "横向裁除" },
+  { id: "vertical", label: "纵向裁除" },
+] as const;
+
+const CUTOUT_SEAM_OPTIONS: readonly { readonly id: CutoutSeamStyle; readonly label: string }[] = [
+  { id: "torn", label: "锯齿" },
+  { id: "line", label: "虚线" },
+  { id: "clean", label: "无痕" },
+] as const;
+
+const IMAGE_OPACITY_OPTIONS: readonly { readonly value: number; readonly label: string }[] = [
+  { value: 1, label: "100%" },
+  { value: 0.8, label: "80%" },
+  { value: 0.5, label: "50%" },
+] as const;
+
+const IMAGE_RADIUS_OPTIONS: readonly { readonly value: number; readonly label: string }[] = [
+  { value: 0, label: "直角" },
+  { value: 10, label: "圆角" },
+  { value: 20, label: "大圆角" },
+] as const;
+
+function resolveInitialExportScale(
+  prefScale: ImageExportScale,
+  itemScaleFactor: number,
+): ExportScaleOption {
+  if (prefScale === "ai-1568") return "ai-1568";
+  if (prefScale === "1x") return "1x";
+  return itemScaleFactor >= 2 ? "2x" : "1x";
+}
 
 const FRAME_QUICK_OPTIONS: readonly { readonly id: FramePresetId; readonly label: string }[] = [
   { id: "pr-compact", label: "PR Compact" },
@@ -438,7 +492,7 @@ interface ActiveInlineTextDraft extends InlineTextStyleDraft {
 }
 
 function nodeSupportsInk(node: AnnotationNode): boolean {
-  return node.type !== "redact" && node.type !== "spotlight";
+  return node.type !== "redact" && node.type !== "spotlight" && node.type !== "image";
 }
 
 function nodeSupportsStrokeWidth(node: AnnotationNode): boolean {
@@ -446,7 +500,8 @@ function nodeSupportsStrokeWidth(node: AnnotationNode): boolean {
     node.type !== "redact" &&
     node.type !== "spotlight" &&
     node.type !== "text" &&
-    node.type !== "step"
+    node.type !== "step" &&
+    node.type !== "image"
   );
 }
 
@@ -511,8 +566,20 @@ function ImageStudioEditor({
   const [spaceHeld, setSpaceHeld] = useState<boolean>(false);
   const [isPanning, setIsPanning] = useState<boolean>(false);
   const [exportScale, setExportScale] = useState<ExportScaleOption>(() =>
-    item.scaleFactor >= 2 ? "2x" : "1x",
+    resolveInitialExportScale(appPreferences.exportScale, item.scaleFactor),
   );
+  const prevExportScalePrefRef = useRef(appPreferences.exportScale);
+  useEffect(() => {
+    if (prevExportScalePrefRef.current === appPreferences.exportScale) return;
+    prevExportScalePrefRef.current = appPreferences.exportScale;
+    setExportScale(resolveInitialExportScale(appPreferences.exportScale, item.scaleFactor));
+  }, [appPreferences.exportScale, item.scaleFactor]);
+  const [loupeMagnification, setLoupeMagnification] = useState<number>(2);
+  const [loupeShape, setLoupeShape] = useState<LoupeShape>("circle");
+  const [cutoutAxis, setCutoutAxis] = useState<CutoutAxis>("horizontal");
+  const [cutoutSeamStyle, setCutoutSeamStyle] = useState<CutoutSeamStyle>("torn");
+  const [ocrQrCodes, setOcrQrCodes] = useState<readonly QrCodeDetection[]>([]);
+  const overlayFileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [inlineTextDraft, setInlineTextDraft] = useState<ActiveInlineTextDraft | null>(null);
   const [framePickerOpen, setFramePickerOpen] = useState<boolean>(false);
@@ -654,6 +721,7 @@ function ImageStudioEditor({
     inlineTextDraftRef.current = null;
     setInlineTextDraft(null);
     setPrivacyCandidates([]);
+    setOcrQrCodes([]);
     setFramePickerOpen(false);
     setPrivacyInspectorOpen(false);
     setRunningOcr(false);
@@ -665,11 +733,11 @@ function ImageStudioEditor({
     setIsPanning(false);
     panSessionRef.current = null;
     viewportRef.current?.scrollTo({ left: 0, top: 0 });
-    setExportScale(item.scaleFactor >= 2 ? "2x" : "1x");
+    setExportScale(resolveInitialExportScale(appPreferences.exportScale, item.scaleFactor));
     if (initialDocument.backdrop.preset !== "none") {
       setLastFramePreset(initialDocument.backdrop.preset);
     }
-  }, [item.id, initialDocument, item.scaleFactor]);
+  }, [appPreferences.exportScale, item.id, initialDocument, item.scaleFactor]);
 
   // Report live document meta up to parent (for CommandPalette badges)
   useEffect(() => {
@@ -1078,6 +1146,169 @@ function ImageStudioEditor({
     );
   }, [commitDocument, doc]);
 
+  const handleClearCutouts = useCallback(() => {
+    if (!doc.cutouts || doc.cutouts.length === 0) return;
+    commitDocument(clearCutoutStrips(doc));
+  }, [commitDocument, doc]);
+
+  const handleSelectLoupeMagnification = useCallback(
+    (mag: number) => {
+      setLoupeMagnification(mag);
+      if (selectedNodeId && doc.nodes[selectedNodeId]?.type === "loupe") {
+        commitDocument(
+          updateAnnotationNode(doc, selectedNodeId, (node) =>
+            node.type === "loupe" ? { ...node, magnification: mag } : node,
+          ),
+          `loupe-mag-${selectedNodeId}`,
+        );
+      }
+    },
+    [commitDocument, doc, selectedNodeId],
+  );
+
+  const handleSelectLoupeShape = useCallback(
+    (shape: LoupeShape) => {
+      setLoupeShape(shape);
+      if (selectedNodeId && doc.nodes[selectedNodeId]?.type === "loupe") {
+        commitDocument(
+          updateAnnotationNode(doc, selectedNodeId, (node) =>
+            node.type === "loupe" ? { ...node, shape } : node,
+          ),
+          `loupe-shape-${selectedNodeId}`,
+        );
+      }
+    },
+    [commitDocument, doc, selectedNodeId],
+  );
+
+  const handleUpdateSelectedImageNode = useCallback(
+    (
+      patch: Partial<Pick<ImageOverlayAnnotationNode, "opacity" | "borderRadius" | "shadow">>,
+      coalescePrefix: string,
+    ) => {
+      if (!selectedNodeId || doc.nodes[selectedNodeId]?.type !== "image") return;
+      commitDocument(
+        updateAnnotationNode(doc, selectedNodeId, (node) =>
+          node.type === "image" ? { ...node, ...patch } : node,
+        ),
+        `${coalescePrefix}-${selectedNodeId}`,
+      );
+    },
+    [commitDocument, doc, selectedNodeId],
+  );
+
+  const insertImageOverlay = useCallback(
+    (dataUrl: string, naturalWidth: number, naturalHeight: number) => {
+      const crop = getEffectiveCropRect(doc);
+      const maxW = Math.max(64, crop.width * 0.48);
+      const maxH = Math.max(64, crop.height * 0.48);
+      const aspect = Math.max(0.1, naturalWidth / Math.max(1, naturalHeight));
+      let width = Math.min(naturalWidth, maxW);
+      let height = width / aspect;
+      if (height > maxH) {
+        height = maxH;
+        width = height * aspect;
+      }
+      width = Math.max(48, Math.round(width));
+      height = Math.max(48, Math.round(height));
+      const suffix =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID().slice(0, 8)
+          : Math.random().toString(36).slice(2, 8);
+      const node: ImageOverlayAnnotationNode = {
+        id: `image-${suffix}`,
+        type: "image",
+        ink: "obsidian",
+        strokeWidth: 2,
+        halo: false,
+        rect: {
+          x: Math.round(crop.x + (crop.width - width) / 2),
+          y: Math.round(crop.y + (crop.height - height) / 2),
+          width,
+          height,
+        },
+        dataUrl,
+        borderRadius: 10,
+        opacity: 1,
+        shadow: true,
+      };
+      commitDocument(addAnnotationNode(doc, node));
+      setSelectedNodeId(node.id);
+      setActiveTool("select");
+      setFramePickerOpen(false);
+      setPrivacyInspectorOpen(false);
+    },
+    [commitDocument, doc],
+  );
+
+  const handlePasteImageOverlay = useCallback(async () => {
+    if (!window.desktop) {
+      toast.error("请在 Electron 桌面端中粘贴剪贴板图片");
+      return;
+    }
+    const res = await window.desktop.studio.readClipboardImageDataUrl();
+    if (!res.ok || !res.dataUrl || !res.width || !res.height) {
+      toast(res.error ?? "剪贴板中没有可粘贴的图片");
+      return;
+    }
+    insertImageOverlay(res.dataUrl, res.width, res.height);
+    toast.success("已粘贴图片贴纸，可拖拽调整位置和大小");
+  }, [insertImageOverlay]);
+
+  const handleOverlayFileChange = useCallback(
+    (event: ReactChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file) return;
+      if (!file.type.startsWith("image/")) {
+        toast.error("仅支持插入 PNG、JPEG、WebP 或 GIF 图片");
+        return;
+      }
+      if (file.size > 12 * 1024 * 1024) {
+        toast.error("单张图片贴纸不能超过 12 MB");
+        return;
+      }
+      const reader = new FileReader();
+      reader.addEventListener(
+        "load",
+        () => {
+          const dataUrl = typeof reader.result === "string" ? reader.result : null;
+          if (!dataUrl || !dataUrl.startsWith("data:image/")) {
+            toast.error("读取图片文件失败");
+            return;
+          }
+          const img = new Image();
+          img.addEventListener(
+            "load",
+            () => {
+              insertImageOverlay(dataUrl, img.naturalWidth || 240, img.naturalHeight || 240);
+              toast.success("已插入图片贴纸");
+            },
+            { once: true },
+          );
+          img.addEventListener(
+            "error",
+            () => {
+              toast.error("图片格式无法解析");
+            },
+            { once: true },
+          );
+          img.src = dataUrl;
+        },
+        { once: true },
+      );
+      reader.addEventListener(
+        "error",
+        () => {
+          toast.error("读取图片文件失败");
+        },
+        { once: true },
+      );
+      reader.readAsDataURL(file);
+    },
+    [insertImageOverlay],
+  );
+
   const handleApplyCandidate = useCallback(
     (candidateId: string) => {
       const candidate = privacyCandidates.find((c) => c.id === candidateId);
@@ -1188,6 +1419,7 @@ function ImageStudioEditor({
       const needsCompositeRerender =
         burnedDoc.nodeOrder.length > 0 ||
         burnedDoc.backdrop.preset !== "none" ||
+        (burnedDoc.cutouts?.length ?? 0) > 0 ||
         burnedDoc.cropRect.x > 0 ||
         burnedDoc.cropRect.y > 0 ||
         burnedDoc.cropRect.width < burnedDoc.source.width ||
@@ -1276,19 +1508,30 @@ function ImageStudioEditor({
     if (!window.desktop) return;
     const bytes = await renderForAction(exportScale);
     if (!bytes) return;
-    const res = await window.desktop.studio.saveBytes(bytes, undefined, item.appName);
-    if (res.ok && !res.cancelled && res.savedPath) {
-      const lower = res.savedPath.toLowerCase();
-      const formatLabel = lower.endsWith(".jpg") || lower.endsWith(".jpeg") ? "JPEG" : "PNG";
-      toast.success(`已导出 ${formatLabel} 文件`);
-      if (hasPendingRedactions && appPreferences.remindBurnInRedactions) {
-        toast.warning("原图仍含未烧录脱敏层，建议永久烧录以防历史工程泄漏", {
-          action: {
-            label: "永久烧录",
-            onClick: () => void handleBurnInRedactions(),
-          },
-        });
+    try {
+      const res = await window.desktop.studio.saveBytes(bytes, undefined, item.appName);
+      if (res.ok && !res.cancelled && res.savedPath) {
+        const formatLabel =
+          res.format === "jpeg" ||
+          (!res.format &&
+            (res.savedPath.toLowerCase().endsWith(".jpg") ||
+              res.savedPath.toLowerCase().endsWith(".jpeg")))
+            ? "JPEG"
+            : "PNG";
+        toast.success(`已导出 ${formatLabel} 文件`);
+        if (hasPendingRedactions && appPreferences.remindBurnInRedactions) {
+          toast.warning("原图仍含未烧录脱敏层，建议永久烧录以防历史工程泄漏", {
+            action: {
+              label: "永久烧录",
+              onClick: () => void handleBurnInRedactions(),
+            },
+          });
+        }
+      } else if (!res.ok && !res.cancelled) {
+        toast.error(res.error ?? "导出图像失败");
       }
+    } catch {
+      toast.error("导出图像失败");
     }
   }, [
     appPreferences.remindBurnInRedactions,
@@ -1330,12 +1573,26 @@ function ImageStudioEditor({
           toast.error(res.error ?? "OCR 识别失败");
           return;
         }
-        if (!res.fullText.trim()) {
-          toast("画面中未识别到可复制文字");
+        const qrCodes = res.qrCodes ?? [];
+        setOcrQrCodes(qrCodes);
+        const hasText = res.fullText.trim().length > 0;
+        if (!hasText && qrCodes.length === 0) {
+          toast("画面中未识别到文字或二维码");
           return;
         }
-        await window.desktop.clipboard.writeText(res.fullText);
-        toast.success(mode === "code" ? "已提取代码块文字并复制" : "已提取 OCR 文字并复制");
+        if (hasText) {
+          await window.desktop.clipboard.writeText(res.fullText);
+          toast.success(
+            qrCodes.length > 0
+              ? `已复制识别文字，另发现 ${qrCodes.length} 个二维码`
+              : mode === "code"
+                ? "已提取代码块文字并复制"
+                : "已提取 OCR 文字并复制",
+          );
+        } else if (qrCodes[0]) {
+          await window.desktop.clipboard.writeText(qrCodes[0].payload);
+          toast.success("已识别二维码内容并复制到剪贴板");
+        }
       } finally {
         setRunningOcr(false);
       }
@@ -1610,6 +1867,11 @@ function ImageStudioEditor({
           void handleCopyImage("standard");
           return;
         }
+        if (key === "v" && !event.shiftKey && !event.altKey) {
+          event.preventDefault();
+          void handlePasteImageOverlay();
+          return;
+        }
         if (key === "s") {
           event.preventDefault();
           void handleSavePng();
@@ -1702,6 +1964,15 @@ function ImageStudioEditor({
         case "s":
           handleSelectTool("spotlight");
           return;
+        case "g":
+          handleSelectTool("loupe");
+          return;
+        case "k":
+          handleSelectTool("cutout");
+          return;
+        case "i":
+          overlayFileInputRef.current?.click();
+          return;
         case "f":
           handleToggleFrame();
           return;
@@ -1739,6 +2010,7 @@ function ImageStudioEditor({
     handleCopyImage,
     handleCopyMarkdownPath,
     handleFitToWindow,
+    handlePasteImageOverlay,
     handlePinCurrent,
     handleRedo,
     handleRunAutoRedact,
@@ -1771,14 +2043,39 @@ function ImageStudioEditor({
       selectedNode?.type === "redact" ||
       privacyInspectorOpen);
   const showCropContext = !framePickerOpen && !showPrivacyContext && activeTool === "crop";
+  const showCutoutContext = !framePickerOpen && !showPrivacyContext && activeTool === "cutout";
+  const showImageContext =
+    !framePickerOpen &&
+    !showPrivacyContext &&
+    !showCropContext &&
+    !showCutoutContext &&
+    selectedNode?.type === "image";
+  const showLoupeContext =
+    !framePickerOpen &&
+    !showPrivacyContext &&
+    !showCropContext &&
+    !showCutoutContext &&
+    !showImageContext &&
+    (selectedNode ? selectedNode.type === "loupe" : activeTool === "loupe");
   const showSelectIdleContext =
-    !framePickerOpen && !showPrivacyContext && activeTool === "select" && selectedNode === null;
+    !framePickerOpen &&
+    !showPrivacyContext &&
+    !showCutoutContext &&
+    activeTool === "select" &&
+    selectedNode === null;
   const showTextContext =
     !framePickerOpen &&
     !showPrivacyContext &&
     !showCropContext &&
+    !showCutoutContext &&
+    !showImageContext &&
+    !showLoupeContext &&
     !showSelectIdleContext &&
     (selectedNode ? selectedNode.type === "text" : activeTool === "text");
+  const effectiveLoupeMag =
+    selectedNode?.type === "loupe" ? selectedNode.magnification : loupeMagnification;
+  const effectiveLoupeShape = selectedNode?.type === "loupe" ? selectedNode.shape : loupeShape;
+  const cutoutCount = doc.cutouts?.length ?? 0;
 
   const undoPortalContent = (
     <>
@@ -1975,6 +2272,140 @@ function ImageStudioEditor({
             重置裁切
           </Button>
         </>
+      ) : showCutoutContext ? (
+        <>
+          <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
+            {CUTOUT_AXIS_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setCutoutAxis(opt.id)}
+                className={cn(
+                  "h-5.5 shrink-0 rounded-sm px-2 text-[11px] font-medium whitespace-nowrap transition-colors",
+                  cutoutAxis === opt.id
+                    ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <Separator orientation="vertical" className="h-3.5 shrink-0" />
+          <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
+            {CUTOUT_SEAM_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setCutoutSeamStyle(opt.id)}
+                className={cn(
+                  "h-5.5 shrink-0 rounded-sm px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors",
+                  cutoutSeamStyle === opt.id
+                    ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          {cutoutCount > 0 ? (
+            <>
+              <Separator orientation="vertical" className="h-3.5 shrink-0" />
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={handleClearCutouts}
+                className="h-5.5 px-2 text-[11px]"
+              >
+                <RotateCcwIcon data-icon="inline-start" className="size-3" />
+                清除裁除 ({cutoutCount})
+              </Button>
+            </>
+          ) : null}
+        </>
+      ) : showImageContext && selectedNode?.type === "image" ? (
+        <>
+          <span className="text-[10.5px] text-muted-foreground">透明度</span>
+          <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
+            {IMAGE_OPACITY_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() =>
+                  handleUpdateSelectedImageNode({ opacity: opt.value }, "image-opacity")
+                }
+                className={cn(
+                  "h-5.5 shrink-0 rounded-sm px-1.5 font-mono text-[11px] font-medium transition-colors",
+                  Math.abs(selectedNode.opacity - opt.value) < 0.05
+                    ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <Separator orientation="vertical" className="h-3.5 shrink-0" />
+          <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
+            {IMAGE_RADIUS_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() =>
+                  handleUpdateSelectedImageNode({ borderRadius: opt.value }, "image-radius")
+                }
+                className={cn(
+                  "h-5.5 shrink-0 rounded-sm px-1.5 text-[11px] font-medium transition-colors",
+                  selectedNode.borderRadius === opt.value
+                    ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <Separator orientation="vertical" className="h-3.5 shrink-0" />
+          <button
+            type="button"
+            onClick={() =>
+              handleUpdateSelectedImageNode({ shadow: !selectedNode.shadow }, "image-shadow")
+            }
+            className={cn(
+              "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-sm px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors",
+              selectedNode.shadow
+                ? "bg-signal-soft text-foreground"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <CheckIcon className="size-3 shrink-0" />
+            <span>阴影</span>
+          </button>
+          <Separator orientation="vertical" className="h-3.5 shrink-0" />
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  className="size-5.5 text-muted-foreground hover:text-destructive"
+                  aria-label="删除选中贴纸"
+                  onClick={() => {
+                    commitDocument(removeAnnotationNode(doc, selectedNode.id));
+                    setSelectedNodeId(null);
+                  }}
+                >
+                  <Trash2Icon className="size-3.5" />
+                </Button>
+              }
+            />
+            <TooltipContent>
+              <span>删除选中</span>
+              <Kbd>⌫</Kbd>
+            </TooltipContent>
+          </Tooltip>
+        </>
       ) : showSelectIdleContext ? (
         <>
           <span className="max-w-44 truncate text-xs font-medium text-foreground">
@@ -2021,6 +2452,47 @@ function ImageStudioEditor({
       ) : (
         <>
           {/* 7 Domain B --ink-* Swatches (1-7 keys) */}
+          {showLoupeContext ? (
+            <>
+              <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
+                {LOUPE_MAG_OPTIONS.map((mag) => (
+                  <button
+                    key={mag}
+                    type="button"
+                    onClick={() => handleSelectLoupeMagnification(mag)}
+                    className={cn(
+                      "h-5.5 shrink-0 rounded-sm px-1.5 font-mono text-[11px] font-medium transition-colors",
+                      Math.abs(effectiveLoupeMag - mag) < 0.05
+                        ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {mag}x
+                  </button>
+                ))}
+              </div>
+              <Separator orientation="vertical" className="h-3.5 shrink-0" />
+              <div className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted p-0.5">
+                {LOUPE_SHAPE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleSelectLoupeShape(opt.id)}
+                    className={cn(
+                      "h-5.5 shrink-0 rounded-sm px-1.5 text-[11px] font-medium transition-colors",
+                      effectiveLoupeShape === opt.id
+                        ? "bg-card text-foreground shadow-[var(--shadow-btn-secondary)]"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <Separator orientation="vertical" className="h-3.5 shrink-0" />
+            </>
+          ) : null}
+
           {showTextContext ? (
             <span className="text-[10.5px] text-muted-foreground">字色</span>
           ) : null}
@@ -2408,7 +2880,36 @@ function ImageStudioEditor({
 
           <span className="my-1 h-px w-5 shrink-0 bg-border" />
 
-          {/* Group 5: Backdrop Frame Preset Toggle */}
+          {/* Group 5: Insert Image Overlay & Backdrop Frame Preset Toggle */}
+          <input
+            ref={overlayFileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            className="hidden"
+            onChange={handleOverlayFileChange}
+          />
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label="插入图片贴纸 (I，或 ⌘V 粘贴)"
+                  onClick={() => overlayFileInputRef.current?.click()}
+                  className="relative inline-flex h-7 w-7.5 shrink-0 items-center justify-center rounded-md border border-transparent text-muted-foreground transition-colors outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <ImagePlusIcon className="size-3.5 shrink-0" />
+                  <span className="pointer-events-none absolute right-0.5 bottom-0 font-mono text-[7.5px] leading-none font-medium text-muted-foreground/75">
+                    I
+                  </span>
+                </button>
+              }
+            />
+            <TooltipContent side="right">
+              <span>插入图片贴纸（也支持 {formatKey("CommandOrControl+V")} 粘贴）</span>
+              <Kbd>I</Kbd>
+            </TooltipContent>
+          </Tooltip>
+
           <Tooltip>
             <TooltipTrigger
               render={
@@ -2472,6 +2973,10 @@ function ImageStudioEditor({
                   strokeWidth={activeStrokeWidth}
                   haloEnabled={activeHalo}
                   redactMode={activeRedactMode}
+                  loupeMagnification={loupeMagnification}
+                  loupeShape={loupeShape}
+                  cutoutAxis={cutoutAxis}
+                  cutoutSeamStyle={cutoutSeamStyle}
                   zoom={effectiveZoom}
                   selectedNodeId={selectedNodeId}
                   inlineTextStyle={activeInlineTextDraft}
@@ -2531,6 +3036,72 @@ function ImageStudioEditor({
               <span className="inline-flex size-4.5 items-center justify-center rounded-full border border-border/60 bg-background/80 text-muted-foreground shadow-xs backdrop-blur-[2px]">
                 <ChevronDownIcon className="size-3" />
               </span>
+            </div>
+          ) : null}
+
+          {/* On-Demand Vision QR / Barcode Result Bar */}
+          {ocrQrCodes.length > 0 ? (
+            <div className="absolute right-4 bottom-3 left-4 z-20 flex justify-center pointer-events-none">
+              <div className="pointer-events-auto flex max-w-xl flex-col gap-1.5 rounded-xl border border-border bg-card/95 px-3 py-2 shadow-[var(--shadow-overlay)] backdrop-blur-md">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                    <QrCodeIcon className="size-3.5 text-primary" />
+                    <span>识别到 {ocrQrCodes.length} 个二维码 / 条码</span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="关闭二维码识别结果"
+                    onClick={() => setOcrQrCodes([])}
+                    className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <XIcon className="size-3.5" />
+                  </button>
+                </div>
+                <div className="flex flex-col gap-1">
+                  {ocrQrCodes.slice(0, 3).map((qr, idx) => (
+                    <div
+                      key={`${qr.symbology}-${idx}-${qr.payload.slice(0, 24)}`}
+                      className="flex items-center gap-2 rounded-lg border border-border/70 bg-background px-2 py-1"
+                    >
+                      <span
+                        className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground"
+                        title={qr.payload}
+                      >
+                        {qr.payload}
+                      </span>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-2 text-[11px]"
+                        onClick={() => {
+                          void window.desktop?.clipboard.writeText(qr.payload);
+                          toast.success("已复制二维码内容");
+                        }}
+                      >
+                        <CopyIcon data-icon="inline-start" className="size-3" />
+                        复制
+                      </Button>
+                      {qr.isUrl ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          className="h-6 shrink-0 px-2 text-[11px]"
+                          onClick={() => {
+                            void window.desktop?.ocr.openQrUrl(qr.payload).then((res) => {
+                              if (res && !res.ok) {
+                                toast.error(res.error ?? "无法打开该链接");
+                              }
+                            });
+                          }}
+                        >
+                          <ExternalLinkIcon data-icon="inline-start" className="size-3" />
+                          打开链接
+                        </Button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
           ) : null}
         </div>

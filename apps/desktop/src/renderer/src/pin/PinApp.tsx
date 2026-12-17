@@ -5,6 +5,7 @@ import {
   Loader2Icon,
   LockIcon,
   LockOpenIcon,
+  MoveUpRightIcon,
   PencilIcon,
   ScanTextIcon,
   XIcon,
@@ -102,6 +103,9 @@ export function PinApp() {
   const pinWheelModeRef = useRef<"zoom" | "opacity">("zoom");
 
   const pinStateRef = useRef<PinWindowState | null>(null);
+  const mountedRef = useRef(true);
+  const ocrBusyRef = useRef(false);
+  const saveBusyRef = useRef(false);
   const dragRef = useRef<DragSession | null>(null);
   const justDraggedUntilRef = useRef(0);
   const zoomWheelAccumRef = useRef(0);
@@ -173,31 +177,61 @@ export function PinApp() {
 
   const handleOcr = useCallback(async () => {
     const current = pinStateRef.current;
-    if (!current || !window.desktop || ocrBusy) return;
+    if (!current || !window.desktop || ocrBusyRef.current) return;
+    ocrBusyRef.current = true;
     setOcrBusy(true);
     flashReadout("识别中…");
     try {
-      const result = await window.desktop.ocr.recognizeItem(current.itemId);
+      const result = await window.desktop.ocr.recognizeItem(current.itemId, undefined, "rendered");
+      if (!mountedRef.current) return;
       if (!result.ok) {
         flashReadout("OCR 不可用");
         return;
       }
       if (!result.fullText.trim()) {
+        const firstQr = result.qrCodes?.[0];
+        if (firstQr) {
+          await window.desktop.clipboard.writeText(firstQr.payload);
+          if (!mountedRef.current) return;
+          flashReadout("二维码已复制");
+          return;
+        }
         flashReadout("未识别到文字");
         return;
       }
       await window.desktop.clipboard.writeText(result.fullText);
+      if (!mountedRef.current) return;
       flashReadout("OCR 已复制");
+    } catch {
+      if (mountedRef.current) {
+        flashReadout("OCR 失败");
+      }
     } finally {
-      setOcrBusy(false);
+      ocrBusyRef.current = false;
+      if (mountedRef.current) {
+        setOcrBusy(false);
+      }
     }
-  }, [flashReadout, ocrBusy]);
+  }, [flashReadout]);
 
   const handleSave = useCallback(async () => {
     const current = pinStateRef.current;
-    if (!current || !window.desktop) return;
-    await window.desktop.pin.saveItem(current.pinId);
-  }, []);
+    if (!current || !window.desktop || saveBusyRef.current) return;
+    saveBusyRef.current = true;
+    try {
+      const res = await window.desktop.pin.saveItem(current.pinId);
+      if (!mountedRef.current) return;
+      if (!res.ok && !res.cancelled) {
+        flashReadout("保存失败");
+      }
+    } catch {
+      if (mountedRef.current) {
+        flashReadout("保存失败");
+      }
+    } finally {
+      saveBusyRef.current = false;
+    }
+  }, [flashReadout]);
 
   const handleResetZoom = useCallback(() => {
     const current = pinStateRef.current;
@@ -293,6 +327,7 @@ export function PinApp() {
 
     return () => {
       cancelled = true;
+      mountedRef.current = false;
       unsubInit();
       unsubState();
       unsubFeedback();
@@ -303,6 +338,14 @@ export function PinApp() {
       if (pulseTimerRef.current !== null) {
         window.clearTimeout(pulseTimerRef.current);
         pulseTimerRef.current = null;
+      }
+      if (readoutTimerRef.current !== null) {
+        window.clearTimeout(readoutTimerRef.current);
+        readoutTimerRef.current = null;
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
       }
     };
   }, [flashReadout, triggerCopiedFlash, triggerPulseHighlight]);
@@ -441,13 +484,15 @@ export function PinApp() {
   // Keyboard shortcuts: Esc close, Cmd/Ctrl+C copy, O OCR, E edit in Studio, 0 reset zoom
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      const current = pinStateRef.current;
+      if (current?.clickThrough) return;
+
       if (event.key === "Escape") {
         event.preventDefault();
         handleClose();
         return;
       }
 
-      const current = pinStateRef.current;
       if (!current) return;
 
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "c") {
@@ -456,13 +501,26 @@ export function PinApp() {
         return;
       }
 
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "t") {
+        if (event.repeat) return;
+        event.preventDefault();
+        void window.desktop?.pin.reopenLast().then((res) => {
+          if (mountedRef.current && res && !res.ok) {
+            flashReadout("无最近关闭贴图");
+          }
+        });
+        return;
+      }
+
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        if (event.repeat) return;
         event.preventDefault();
         void handleSave();
         return;
       }
 
       if (!event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === "o") {
+        if (event.repeat) return;
         event.preventDefault();
         void handleOcr();
         return;
@@ -589,6 +647,21 @@ export function PinApp() {
               ) : (
                 <ScanTextIcon className="size-3.5" />
               )}
+            </button>
+
+            <button
+              type="button"
+              draggable
+              title="按住拖出直接发送到聊天窗或编辑器"
+              aria-label="拖出发送文件"
+              onDragStart={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                window.desktop?.pin.startFileDrag(pinState.pinId);
+              }}
+              className="inline-flex size-6 shrink-0 cursor-grab items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing"
+            >
+              <MoveUpRightIcon className="size-3.5" />
             </button>
 
             <button

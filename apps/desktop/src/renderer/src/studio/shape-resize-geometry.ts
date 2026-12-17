@@ -2,6 +2,8 @@ import type {
   AnnotationNode,
   EllipseAnnotationNode,
   FreehandAnnotationNode,
+  ImageOverlayAnnotationNode,
+  LoupeAnnotationNode,
   Point,
   Rect,
   RectAnnotationNode,
@@ -18,6 +20,8 @@ export type ResizableBoxNode =
   | EllipseAnnotationNode
   | RedactAnnotationNode
   | SpotlightAnnotationNode
+  | LoupeAnnotationNode
+  | ImageOverlayAnnotationNode
   | FreehandAnnotationNode;
 
 export function isResizableBoxNode(node: AnnotationNode | null): node is ResizableBoxNode {
@@ -27,6 +31,8 @@ export function isResizableBoxNode(node: AnnotationNode | null): node is Resizab
       node.type === "ellipse" ||
       node.type === "redact" ||
       node.type === "spotlight" ||
+      node.type === "loupe" ||
+      node.type === "image" ||
       node.type === "freehand")
   );
 }
@@ -170,10 +176,15 @@ export function computeHandleResizedNode<T extends ResizableBoxNode>(
   options?: { readonly preserveAspect?: boolean },
 ): T {
   if (originNode.type !== "freehand") {
+    const minSize = originNode.type === "loupe" ? 48 : originNode.type === "image" ? 24 : 12;
+    const forceCircleSquare =
+      originNode.type === "loupe" &&
+      originNode.shape === "circle" &&
+      Math.abs(originNode.rect.width - originNode.rect.height) <= 2;
     const nextRect = computeResizedRect(originNode.rect, handle, cursor, {
-      minWidth: 12,
-      minHeight: 12,
-      preserveAspect: options?.preserveAspect,
+      minWidth: minSize,
+      minHeight: minSize,
+      preserveAspect: options?.preserveAspect || forceCircleSquare,
     });
     return {
       ...originNode,

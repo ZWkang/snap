@@ -222,6 +222,13 @@ export interface VideoHeaderCenterControlsProps {
       readonly autoHideIdleMs: number;
     }>,
   ) => void;
+  readonly onUpdateKeystrokes?: (
+    patch: Partial<{
+      readonly enabled: boolean;
+      readonly scope: "shortcuts-only" | "all";
+      readonly position: "bottom-center" | "bottom-left" | "bottom-right";
+    }>,
+  ) => void;
   readonly onRegenerateAutoZoom: () => void;
   readonly onToggleGlobalMute: () => void;
   readonly extractingFrame?: boolean;
@@ -237,6 +244,7 @@ export function VideoHeaderCenterControls({
   onChangeBackdrop,
   onChangeAspectRatio,
   onUpdateCursor,
+  onUpdateKeystrokes,
   onRegenerateAutoZoom,
   onToggleGlobalMute,
   extractingFrame = false,
@@ -487,6 +495,59 @@ export function VideoHeaderCenterControls({
                 </span>
               </button>
             </>
+          ) : null}
+
+          {onUpdateKeystrokes && (telemetry.keystrokes?.length ?? 0) > 0 ? (
+            <div className="flex flex-col gap-2 border-t border-border pt-2.5">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(doc.globalEffects.keystrokes?.enabled)}
+                onClick={() =>
+                  onUpdateKeystrokes({
+                    enabled: !doc.globalEffects.keystrokes?.enabled,
+                  })
+                }
+                className="flex items-center justify-between rounded-md border border-border bg-background/40 px-2 py-1.5 text-[11px] hover:bg-muted"
+              >
+                <span className="font-medium text-foreground">
+                  按键浮层（{telemetry.keystrokes?.length ?? 0} 条）
+                </span>
+                <span
+                  className={cn(
+                    "inline-flex size-4 items-center justify-center rounded border",
+                    doc.globalEffects.keystrokes?.enabled
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-border bg-muted text-transparent",
+                  )}
+                >
+                  <CheckIcon className="size-3" />
+                </span>
+              </button>
+              {doc.globalEffects.keystrokes?.enabled ? (
+                <>
+                  <SegmentedRow
+                    ariaLabel="按键展示范围"
+                    options={[
+                      { id: "shortcuts-only", label: "仅快捷键" },
+                      { id: "all", label: "全部按键" },
+                    ]}
+                    value={doc.globalEffects.keystrokes.scope}
+                    onChange={(scope) => onUpdateKeystrokes({ scope })}
+                  />
+                  <SegmentedRow
+                    ariaLabel="按键浮层位置"
+                    options={[
+                      { id: "bottom-left", label: "左下" },
+                      { id: "bottom-center", label: "底部居中" },
+                      { id: "bottom-right", label: "右下" },
+                    ]}
+                    value={doc.globalEffects.keystrokes.position}
+                    onChange={(position) => onUpdateKeystrokes({ position })}
+                  />
+                </>
+              ) : null}
+            </div>
           ) : null}
         </PopoverContent>
       </Popover>

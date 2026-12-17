@@ -22,6 +22,7 @@ export const STYLEABLE_STUDIO_TOOLS = [
   "highlight",
   "step",
   "spotlight",
+  "loupe",
   "blur",
   "redact",
 ] as const;
@@ -62,6 +63,7 @@ export const DEFAULT_TOOL_STYLE_PROFILES: ToolStyleMemory = {
   highlight: { ink: "amber", strokeWidth: 5, halo: false },
   step: { ink: "crimson", strokeWidth: 3.5, halo: true },
   spotlight: { ink: "obsidian", strokeWidth: 2, halo: false },
+  loupe: { ink: "cobalt", strokeWidth: 3.5, halo: true },
   blur: { ink: "obsidian", strokeWidth: 2, halo: false, redactMode: "mosaic" },
   redact: { ink: "obsidian", strokeWidth: 2, halo: false, redactMode: "solid" },
 };
@@ -179,6 +181,7 @@ export function createDefaultToolStyleMemory(): ToolStyleMemory {
     highlight: { ...DEFAULT_TOOL_STYLE_PROFILES.highlight },
     step: { ...DEFAULT_TOOL_STYLE_PROFILES.step },
     spotlight: { ...DEFAULT_TOOL_STYLE_PROFILES.spotlight },
+    loupe: { ...DEFAULT_TOOL_STYLE_PROFILES.loupe },
     blur: { ...DEFAULT_TOOL_STYLE_PROFILES.blur },
     redact: { ...DEFAULT_TOOL_STYLE_PROFILES.redact },
   };
@@ -209,6 +212,10 @@ export function getStyleToolForAnnotationNode(node: AnnotationNode): StyleableSt
       return "step";
     case "spotlight":
       return "spotlight";
+    case "loupe":
+      return "loupe";
+    case "image":
+      return "rect";
     case "redact":
       return node.mode === "solid" ? "redact" : "blur";
   }

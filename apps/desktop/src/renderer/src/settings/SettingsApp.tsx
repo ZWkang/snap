@@ -11,6 +11,7 @@ import {
   type AppPreferencesPatch,
   type FramePresetId,
   type ImageExportFormat,
+  type ImageExportScale,
   type OcrMode,
   type PinWheelMode,
   type RecordingCountdownSeconds,
@@ -119,7 +120,7 @@ const NAV_ITEMS: readonly NavItemDef[] = [
     subtitle: "窗口吸附、导出格式、保存目录、画框、贴图、OCR 与 7 类脱敏",
     icon: CameraIcon,
     keywords:
-      "捕获 截屏 png jpeg jpg 格式 format 质量 quality 压缩 剪贴板 窗口吸附 单击 直接复制 window snap click select direct instant-copy 保存 目录 save 命名 模板 template {app} 画框 frame 悬浮贴图 pin 透明度 opacity 滚轮 OCR code smart 脱敏 redact 隐私 API Key JWT 私钥 邮箱 手机 IPv4 烧录 burn-in",
+      "捕获 截屏 png jpeg jpg 格式 format 质量 quality 压缩 尺寸 倍率 1x 2x retina ai 1568 剪贴板 窗口吸附 单击 直接复制 window snap click select direct instant-copy 保存 目录 save 命名 模板 template {app} 画框 frame 悬浮贴图 pin 透明度 opacity 滚轮 OCR code smart 二维码 qr 脱敏 redact 隐私 API Key JWT 私钥 邮箱 手机 IPv4 烧录 burn-in",
   },
   {
     id: "recording",
@@ -127,7 +128,7 @@ const NAV_ITEMS: readonly NavItemDef[] = [
     subtitle: "ScreenCaptureKit 参数、麦克风电平测试与默认特效",
     icon: VideoIcon,
     keywords:
-      "录屏 mp4 gif 帧率 fps 30 60 倒计时 countdown 系统音频 麦克风 mic 设备 电平 测试 meter 回声 特效 演示增强 光标 自动缩放 贴图 空间 HUD",
+      "录屏 mp4 gif 帧率 fps 30 60 倒计时 countdown 系统音频 麦克风 mic 设备 电平 测试 meter 回声 特效 演示增强 光标 自动缩放 按键 快捷键 浮层 keystroke 输入监控 贴图 空间 HUD",
   },
   {
     id: "storage",
@@ -182,6 +183,12 @@ const SHORTCUT_DEFS: readonly ShortcutMetaDef[] = [
     group: "global",
     label: "开始 / 停止屏幕录制",
     description: "拉起 ScreenCaptureKit 选区或结束当前录制",
+  },
+  {
+    id: "pinClipboard",
+    group: "global",
+    label: "贴图剪贴板图片",
+    description: "将当前剪贴板中的图片直接置顶为悬浮贴图",
   },
   {
     id: "togglePins",
@@ -263,6 +270,7 @@ const DEFAULT_HOTKEY_STATUS: HotkeyRegistrationMap = {
   scroll: true,
   repeatLast: true,
   record: true,
+  pinClipboard: true,
   togglePins: true,
   togglePinClickThrough: true,
   openLibrary: true,
@@ -350,13 +358,18 @@ export function SettingsApp() {
     }
   }, [setPreference]);
 
+  const mountedRef = useRef(true);
+  const storageRefreshSeqRef = useRef(0);
+
   const refreshStorage = useCallback(async () => {
     const desktop = window.desktop;
     if (!desktop) return;
+    const seq = ++storageRefreshSeqRef.current;
     const [statsRes, recRes] = await Promise.allSettled([
       desktop.studio.getStorageStats(),
       desktop.studio.listRecoverableRecordings(),
     ]);
+    if (!mountedRef.current || seq !== storageRefreshSeqRef.current) return;
     if (statsRes.status === "fulfilled") setStorageStats(statsRes.value);
     if (recRes.status === "fulfilled") setRecoverable(recRes.value);
   }, []);
@@ -426,6 +439,7 @@ export function SettingsApp() {
 
     return () => {
       cancelled = true;
+      mountedRef.current = false;
       unsubChanged();
       unsubNav();
       unsubRecPrefs();
@@ -1085,6 +1099,28 @@ export function SettingsApp() {
             }
           />
           <SettingsRow
+            label="默认输出尺寸"
+            description={
+              prefs.exportScale === "1x"
+                ? "在 Retina 屏自动降为 1x 逻辑像素，贴到聊天工具或文档不会显得过大（历史库仍保留无损原图）"
+                : prefs.exportScale === "ai-1568"
+                  ? "长边上限 1568px，兼顾阅读清晰度与对话/文档上传体积（历史库仍保留无损原图）"
+                  : "保持显示器原始物理分辨率（Retina 2x）输出，保留最高清晰度"
+            }
+            control={
+              <SegmentedControl<ImageExportScale>
+                ariaLabel="默认输出尺寸"
+                value={prefs.exportScale}
+                options={[
+                  { value: "original", label: "原图" },
+                  { value: "1x", label: "1x 标准" },
+                  { value: "ai-1568", label: "AI 1568px" },
+                ]}
+                onValueChange={(val) => void updateAppPrefs({ exportScale: val })}
+              />
+            }
+          />
+          <SettingsRow
             label="默认导出格式"
             description={
               prefs.exportFormat === "jpeg"
@@ -1621,6 +1657,32 @@ export function SettingsApp() {
             }
           />
           <SettingsRow
+            label="录屏按键可视化浮层"
+            description="录屏时在画面底部实时显示快捷键（密码输入自动屏蔽）；需授予 macOS「输入监控」权限"
+            control={
+              <div className="flex items-center gap-2">
+                {recordingPrefs.keystrokeOverlay && window.desktop?.platform === "darwin" ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() =>
+                      void window.desktop?.settings.openSystemPrivacy("input-monitoring")
+                    }
+                  >
+                    输入监控权限
+                  </Button>
+                ) : null}
+                <Switch
+                  checked={recordingPrefs.keystrokeOverlay}
+                  aria-label="录屏按键可视化浮层"
+                  onCheckedChange={(checked) =>
+                    void updateRecordingPrefs({ keystrokeOverlay: checked })
+                  }
+                />
+              </div>
+            }
+          />
+          <SettingsRow
             label="录屏 HUD 默认收起为紧凑状态条"
             description="最小化遮挡画面，悬停时自动展开暂停与高光标记按钮"
             control={
@@ -1749,9 +1811,13 @@ export function SettingsApp() {
                   { value: 0, label: "永久" },
                 ]}
                 onValueChange={(val) =>
-                  void updateAppPrefs({ imageRetentionDays: val }).then(() => {
-                    void refreshStorage();
-                  })
+                  void updateAppPrefs({ imageRetentionDays: val })
+                    .then(() => {
+                      void refreshStorage();
+                    })
+                    .catch(() => {
+                      toast.error("更新保留周期失败");
+                    })
                 }
               />
             }
@@ -1770,9 +1836,13 @@ export function SettingsApp() {
                   { value: 1000, label: "1000 条" },
                 ]}
                 onValueChange={(val) =>
-                  void updateAppPrefs({ imageRetentionMaxItems: val }).then(() => {
-                    void refreshStorage();
-                  })
+                  void updateAppPrefs({ imageRetentionMaxItems: val })
+                    .then(() => {
+                      void refreshStorage();
+                    })
+                    .catch(() => {
+                      toast.error("更新保留上限失败");
+                    })
                 }
               />
             }

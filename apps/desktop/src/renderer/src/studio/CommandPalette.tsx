@@ -26,6 +26,7 @@ import {
   CameraIcon,
   CheckIcon,
   ChevronsDownIcon,
+  ClipboardPasteIcon,
   ClockIcon,
   Code2Icon,
   CopyIcon,
@@ -39,6 +40,7 @@ import {
   FolderOpenIcon,
   FrameIcon,
   HardDriveIcon,
+  ImagePlusIcon,
   KeyboardIcon,
   LayersIcon,
   Link2Icon,
@@ -70,6 +72,8 @@ export type StudioCommandAction =
   | { readonly type: "capture"; readonly mode: "area" | "fullscreen" | "ocr" | "scroll" }
   | { readonly type: "capture-repeat-last" }
   | { readonly type: "capture-delayed"; readonly delaySeconds: 3 | 5 }
+  | { readonly type: "pin-clipboard" }
+  | { readonly type: "import-clipboard" }
   | { readonly type: "record"; readonly format: "mp4" | "gif" }
   | { readonly type: "record-retake-last" }
   | { readonly type: "auto-redact" }
@@ -104,6 +108,7 @@ export type StudioCommandAction =
   | { readonly type: "window-dismiss-review" }
   | { readonly type: "prune-recordings" }
   | { readonly type: "toggle-pins" }
+  | { readonly type: "reopen-last-pin" }
   | { readonly type: "open-permission-guide" }
   | { readonly type: "open-settings"; readonly tab?: SettingsTabId }
   | { readonly type: "toggle-theme" };
@@ -285,10 +290,27 @@ export function CommandPalette({
             onSelect={() => runAction({ type: "capture", mode: "ocr" })}
           >
             <ScanTextIcon />
-            <CommandLabel title="框选屏幕识字" hint="OCR" />
+            <CommandLabel title="框选屏幕识字" hint="OCR / 二维码" />
             <CommandShortcut>
               <Kbd>{formatKey(hotkeys.ocr)}</Kbd>
             </CommandShortcut>
+          </CommandItem>
+          <CommandItem
+            value="capture-pin-clipboard 贴图剪贴板图片 置顶剪贴板 pin clipboard image"
+            onSelect={() => runAction({ type: "pin-clipboard" })}
+          >
+            <ClipboardPasteIcon />
+            <CommandLabel title="贴图剪贴板图像" hint="直接置顶到屏幕" />
+            <CommandShortcut>
+              <Kbd>{formatKey(hotkeys.pinClipboard)}</Kbd>
+            </CommandShortcut>
+          </CommandItem>
+          <CommandItem
+            value="capture-import-clipboard 从剪贴板导入图片 import clipboard image studio"
+            onSelect={() => runAction({ type: "import-clipboard" })}
+          >
+            <ImagePlusIcon />
+            <CommandLabel title="从剪贴板导入图片" hint="导入历史库并编辑" />
           </CommandItem>
         </CommandGroup>
 
@@ -665,6 +687,16 @@ export function CommandPalette({
             <CommandLabel title="切换全部贴图显隐" />
             <CommandShortcut>
               <Kbd>{formatKey(hotkeys.togglePins)}</Kbd>
+            </CommandShortcut>
+          </CommandItem>
+          <CommandItem
+            value="workspace-reopen-pin 恢复上次关闭的贴图 重新打开贴图 reopen last closed pin"
+            onSelect={() => runAction({ type: "reopen-last-pin" })}
+          >
+            <RotateCcwIcon />
+            <CommandLabel title="恢复上次关闭的贴图" hint="最近 10 个" />
+            <CommandShortcut>
+              <Kbd>{formatKey("CommandOrControl+Shift+T")}</Kbd>
             </CommandShortcut>
           </CommandItem>
           <CommandItem

@@ -16,6 +16,9 @@ import {
 } from "@snap/design";
 import {
   AlertTriangleIcon,
+  CheckIcon,
+  CheckSquareIcon,
+  DownloadIcon,
   HardDriveIcon,
   ImagesIcon,
   LayersIcon,
@@ -28,7 +31,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   CaptureItemSummary,
   RecoverableRecordingInfo,
@@ -51,6 +54,8 @@ export interface LibrarySidebarProps {
   readonly onSelectItem: (itemId: string) => void;
   readonly onToggleStar: (itemId: string) => void;
   readonly onDeleteItem: (itemId: string) => void;
+  readonly onBatchDelete?: (itemIds: readonly string[]) => Promise<void> | void;
+  readonly onBatchExport?: (itemIds: readonly string[]) => Promise<void> | void;
   readonly onPruneRecordings?: () => void;
   readonly onRecoverRecording?: (recoverableId: string) => void;
   readonly onDiscardRecoverable?: (recoverableId: string) => void;
@@ -113,12 +118,57 @@ export function LibrarySidebar({
   onSelectItem,
   onToggleStar,
   onDeleteItem,
+  onBatchDelete,
+  onBatchExport,
   onPruneRecordings,
   onRecoverRecording,
   onDiscardRecoverable,
 }: LibrarySidebarProps) {
   const [filter, setFilter] = useState<FilterMode>("all");
+  const [appFilter, setAppFilter] = useState<string>("all");
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const distinctApps = useMemo(() => {
+    const countsByApp = new Map<string, number>();
+    for (const item of items) {
+      const name = item.appName?.trim();
+      if (!name) continue;
+      countsByApp.set(name, (countsByApp.get(name) ?? 0) + 1);
+    }
+    return Array.from(countsByApp.entries())
+      .toSorted((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 12);
+  }, [items]);
+
+  // Reset appFilter cleanly if selected app no longer exists in library
+  useEffect(() => {
+    if (appFilter !== "all" && !distinctApps.some(([name]) => name === appFilter)) {
+      setAppFilter("all");
+    }
+  }, [appFilter, distinctApps]);
+
+  // Prune stale selected IDs when items change
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+    const validSet = new Set(items.map((item) => item.id));
+    let changed = false;
+    const next = new Set<string>();
+    for (const id of selectedIds) {
+      if (validSet.has(id)) {
+        next.add(id);
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) {
+      setSelectedIds(next);
+      setConfirmBatchDelete(false);
+    }
+  }, [items, selectedIds]);
 
   const counts = useMemo(() => {
     let image = 0;
@@ -158,6 +208,7 @@ export function LibrarySidebar({
       if (filter === "image" && video) return false;
       if (filter === "video" && !video) return false;
       if (filter === "starred" && !item.starred) return false;
+      if (appFilter !== "all" && (item.appName?.trim() ?? "") !== appFilter) return false;
       if (!q) return true;
       const gif = isGifAsset(item);
       const formatTokens = gif
@@ -178,7 +229,68 @@ export function LibrarySidebar({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [items, filter, searchQuery]);
+  }, [items, filter, appFilter, searchQuery]);
+
+  const toggleSelectMode = () => {
+    setSelectMode((prev) => {
+      if (prev) {
+        setSelectedIds(new Set());
+        setConfirmBatchDelete(false);
+      }
+      return !prev;
+    });
+  };
+
+  const toggleItemSelected = (id: string) => {
+    setConfirmBatchDelete(false);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleSelectAllVisible = () => {
+    setConfirmBatchDelete(false);
+    const allVisibleSelected =
+      visibleItems.length > 0 && visibleItems.every((item) => selectedIds.has(item.id));
+    if (allVisibleSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(visibleItems.map((item) => item.id)));
+    }
+  };
+
+  const handleRunBatchExport = async () => {
+    if (!onBatchExport || selectedIds.size === 0 || batchBusy) return;
+    setBatchBusy(true);
+    try {
+      await onBatchExport(Array.from(selectedIds));
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleRunBatchDelete = async () => {
+    if (!onBatchDelete || selectedIds.size === 0 || batchBusy) return;
+    if (!confirmBatchDelete) {
+      setConfirmBatchDelete(true);
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      await onBatchDelete(Array.from(selectedIds));
+      setSelectedIds(new Set());
+      setConfirmBatchDelete(false);
+      setSelectMode(false);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
 
   const firstRecoverable = recoverableRecordings[0] ?? null;
   const quotaRatio =
@@ -234,46 +346,75 @@ export function LibrarySidebar({
         </div>
       ) : null}
 
-      {/* Search + 4 Equal-Width Segmented Filters */}
+      {/* Search + Multi-Select Toggle + 4 Equal-Width Segmented Filters + Source App Chips */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-sidebar-border p-2.5">
-        <div className="group/search relative flex min-w-0 items-center">
-          <SearchIcon
-            strokeWidth={1.85}
-            className="pointer-events-none absolute left-2.5 size-3 shrink-0 text-muted-foreground/75 transition-colors group-focus-within/search:text-foreground"
-          />
-          <Input
-            ref={searchInputRef}
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key !== "Escape") return;
-              e.preventDefault();
-              e.stopPropagation();
-              if (searchQuery) {
-                onSearchChange("");
-              } else {
-                e.currentTarget.blur();
-              }
-            }}
-            placeholder="搜索应用、文字或格式"
-            aria-label="搜索捕获库"
-            className={cn(
-              "h-7 rounded-[7px] border-black/[0.08] bg-card pl-7 text-xs text-foreground shadow-[0_1px_1.5px_rgba(0,0,0,0.03)] transition-[background-color,border-color,box-shadow] placeholder:text-muted-foreground hover:border-black/[0.14] focus-visible:border-black/[0.24] focus-visible:ring-2 focus-visible:ring-ring/15 dark:border-white/[0.09] dark:bg-white/[0.045] dark:shadow-[inset_0_1px_1px_rgba(0,0,0,0.4)] dark:hover:border-white/[0.16] dark:hover:bg-white/[0.06] dark:focus-visible:border-white/[0.24] dark:focus-visible:bg-white/[0.07] dark:focus-visible:ring-white/[0.08]",
-              searchQuery ? "pr-7" : "pr-2.5",
-            )}
-          />
-          {searchQuery ? (
-            <button
-              type="button"
-              aria-label="清除搜索"
-              onClick={() => {
-                onSearchChange("");
-                searchInputRef.current?.focus();
+        <div className="flex min-w-0 items-center gap-1.5">
+          <div className="group/search relative flex min-w-0 flex-1 items-center">
+            <SearchIcon
+              strokeWidth={1.85}
+              className="pointer-events-none absolute left-2.5 size-3 shrink-0 text-muted-foreground/75 transition-colors group-focus-within/search:text-foreground"
+            />
+            <Input
+              ref={searchInputRef}
+              value={searchQuery}
+              onChange={(e) => onSearchChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== "Escape") return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (searchQuery) {
+                  onSearchChange("");
+                } else {
+                  e.currentTarget.blur();
+                }
               }}
-              className="absolute right-1.5 inline-flex size-4 items-center justify-center rounded-[4px] text-muted-foreground/80 transition-colors hover:bg-muted hover:text-foreground active:scale-95"
-            >
-              <XIcon className="size-3" strokeWidth={2} />
-            </button>
+              placeholder="搜索应用、文字或格式"
+              aria-label="搜索捕获库"
+              className={cn(
+                "h-7 rounded-[7px] border-black/[0.08] bg-card pl-7 text-xs text-foreground shadow-[0_1px_1.5px_rgba(0,0,0,0.03)] transition-[background-color,border-color,box-shadow] placeholder:text-muted-foreground hover:border-black/[0.14] focus-visible:border-black/[0.24] focus-visible:ring-2 focus-visible:ring-ring/15 dark:border-white/[0.09] dark:bg-white/[0.045] dark:shadow-[inset_0_1px_1px_rgba(0,0,0,0.4)] dark:hover:border-white/[0.16] dark:hover:bg-white/[0.06] dark:focus-visible:border-white/[0.24] dark:focus-visible:bg-white/[0.07] dark:focus-visible:ring-white/[0.08]",
+                searchQuery ? "pr-7" : "pr-2.5",
+              )}
+            />
+            {searchQuery ? (
+              <button
+                type="button"
+                aria-label="清除搜索"
+                onClick={() => {
+                  onSearchChange("");
+                  searchInputRef.current?.focus();
+                }}
+                className="absolute right-1.5 inline-flex size-4 items-center justify-center rounded-[4px] text-muted-foreground/80 transition-colors hover:bg-muted hover:text-foreground active:scale-95"
+              >
+                <XIcon className="size-3" strokeWidth={2} />
+              </button>
+            ) : null}
+          </div>
+
+          {(onBatchDelete || onBatchExport) && items.length > 0 ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label={selectMode ? "退出批量多选" : "批量多选管理"}
+                    aria-pressed={selectMode}
+                    onClick={toggleSelectMode}
+                    className={cn(
+                      "inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-[7px] border px-2 text-[11px] font-medium transition-colors",
+                      selectMode
+                        ? "border-foreground bg-foreground text-background"
+                        : "border-black/[0.08] bg-card text-muted-foreground hover:text-foreground dark:border-white/[0.09] dark:bg-white/[0.045]",
+                    )}
+                  >
+                    <CheckSquareIcon className="size-3 shrink-0" />
+                    <span>{selectMode ? "完成" : "多选"}</span>
+                  </button>
+                }
+              />
+              <TooltipContent side="bottom">
+                {selectMode ? "退出批量选择模式" : "多选批量导出或删除素材"}
+              </TooltipContent>
+            </Tooltip>
           ) : null}
         </div>
 
@@ -285,6 +426,50 @@ export function LibrarySidebar({
           aria-label="素材类型筛选"
           items={filterTabItems}
         />
+
+        {distinctApps.length >= 2 ? (
+          <div
+            role="tablist"
+            aria-label="按来源应用筛选"
+            className="flex items-center gap-1 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={appFilter === "all"}
+              onClick={() => setAppFilter("all")}
+              className={cn(
+                "h-5.5 shrink-0 rounded-md px-2 text-[10.5px] font-medium whitespace-nowrap transition-colors",
+                appFilter === "all"
+                  ? "bg-foreground text-background"
+                  : "bg-muted/70 text-muted-foreground hover:text-foreground",
+              )}
+            >
+              全部应用
+            </button>
+            {distinctApps.map(([appName, count]) => {
+              const active = appFilter === appName;
+              return (
+                <button
+                  key={appName}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setAppFilter(active ? "all" : appName)}
+                  className={cn(
+                    "inline-flex h-5.5 max-w-28 shrink-0 items-center gap-1 rounded-md px-2 text-[10.5px] font-medium whitespace-nowrap transition-colors",
+                    active
+                      ? "bg-foreground text-background"
+                      : "bg-muted/70 text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <span className="truncate">{appName}</span>
+                  <span className="font-mono text-[9.5px] opacity-70 tabular-nums">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
       </div>
 
       {/* Capture Cards List */}
@@ -315,7 +500,7 @@ export function LibrarySidebar({
           </Empty>
         ) : (
           visibleItems.map((item) => {
-            const selected = item.id === activeId;
+            const selected = selectMode ? selectedIds.has(item.id) : item.id === activeId;
             const video = isVideoAsset(item);
             const gif = isGifAsset(item);
             const ocrSnippet = extractOcrHitSnippet(item.ocrText, searchQuery);
@@ -333,11 +518,24 @@ export function LibrarySidebar({
               >
                 <button
                   type="button"
-                  onClick={() => onSelectItem(item.id)}
+                  onClick={() => (selectMode ? toggleItemSelected(item.id) : onSelectItem(item.id))}
                   className="flex w-full min-w-0 flex-col gap-1.5 p-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   {/* Non-cropped Thumbnail */}
                   <div className="relative flex h-20 w-full items-center justify-center overflow-hidden rounded-sm border bg-muted/40">
+                    {selectMode ? (
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "pointer-events-none absolute top-1.5 right-1.5 z-10 inline-flex size-4 items-center justify-center rounded border transition-colors",
+                          selected
+                            ? "border-foreground bg-foreground text-background"
+                            : "border-border bg-popover/90 text-transparent",
+                        )}
+                      >
+                        <CheckIcon className="size-2.5" strokeWidth={2.5} />
+                      </span>
+                    ) : null}
                     <img
                       src={thumbSrc}
                       alt={`Capture ${item.width}x${item.height}`}
@@ -419,63 +617,109 @@ export function LibrarySidebar({
                   ) : null}
                 </button>
 
-                {/* Hover Star & Delete Actions (sibling to select button to avoid nested buttons) */}
-                <div
-                  className={cn(
-                    "absolute top-2.5 right-2.5 flex items-center gap-0.5 rounded-md border bg-popover p-0.5 shadow-[var(--shadow-card)] transition-opacity",
-                    item.starred
-                      ? "opacity-100"
-                      : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100",
-                  )}
-                >
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={item.starred ? "取消星标" : "设为星标"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onToggleStar(item.id);
-                          }}
-                          className={cn(
-                            "size-5",
-                            item.starred ? "text-warning" : "text-muted-foreground",
-                          )}
-                        >
-                          <StarIcon className={cn("size-3", item.starred && "fill-current")} />
-                        </Button>
-                      }
-                    />
-                    <TooltipContent>{item.starred ? "取消星标" : "星标收藏"}</TooltipContent>
-                  </Tooltip>
+                {/* Hover Star & Delete Actions (hidden in multi-select mode) */}
+                {!selectMode ? (
+                  <div
+                    className={cn(
+                      "absolute top-2.5 right-2.5 flex items-center gap-0.5 rounded-md border bg-popover p-0.5 shadow-[var(--shadow-card)] transition-opacity",
+                      item.starred
+                        ? "opacity-100"
+                        : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100",
+                    )}
+                  >
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={item.starred ? "取消星标" : "设为星标"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleStar(item.id);
+                            }}
+                            className={cn(
+                              "size-5",
+                              item.starred ? "text-warning" : "text-muted-foreground",
+                            )}
+                          >
+                            <StarIcon className={cn("size-3", item.starred && "fill-current")} />
+                          </Button>
+                        }
+                      />
+                      <TooltipContent>{item.starred ? "取消星标" : "星标收藏"}</TooltipContent>
+                    </Tooltip>
 
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={video ? "删除录屏" : "删除截图"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteItem(item.id);
-                          }}
-                          className="size-5 text-muted-foreground hover:text-destructive"
-                        >
-                          <Trash2Icon className="size-3" />
-                        </Button>
-                      }
-                    />
-                    <TooltipContent>删除</TooltipContent>
-                  </Tooltip>
-                </div>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={video ? "删除录屏" : "删除截图"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteItem(item.id);
+                            }}
+                            className="size-5 text-muted-foreground hover:text-destructive"
+                          >
+                            <Trash2Icon className="size-3" />
+                          </Button>
+                        }
+                      />
+                      <TooltipContent>删除</TooltipContent>
+                    </Tooltip>
+                  </div>
+                ) : null}
               </div>
             );
           })
         )}
       </div>
+
+      {/* Batch Multi-Select Action Bar */}
+      {selectMode ? (
+        <div className="flex shrink-0 items-center justify-between gap-1.5 border-t border-sidebar-border bg-card px-2.5 py-2 text-[11px]">
+          <button
+            type="button"
+            onClick={handleToggleSelectAllVisible}
+            className="text-muted-foreground transition-colors hover:text-foreground"
+          >
+            {visibleItems.length > 0 && visibleItems.every((item) => selectedIds.has(item.id))
+              ? "取消全选"
+              : `全选 (${visibleItems.length})`}
+          </button>
+          <div className="flex items-center gap-1">
+            {onBatchExport ? (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={selectedIds.size === 0 || batchBusy}
+                onClick={() => void handleRunBatchExport()}
+                className="h-6 px-2 text-[11px]"
+              >
+                <DownloadIcon className="mr-1 size-3" />
+                导出{selectedIds.size > 0 ? ` (${selectedIds.size})` : ""}
+              </Button>
+            ) : null}
+            {onBatchDelete ? (
+              <Button
+                size="xs"
+                variant={confirmBatchDelete ? "destructive" : "ghost"}
+                disabled={selectedIds.size === 0 || batchBusy}
+                onClick={() => void handleRunBatchDelete()}
+                className={cn(
+                  "h-6 px-2 text-[11px]",
+                  !confirmBatchDelete && "text-destructive hover:bg-destructive/10",
+                )}
+              >
+                <Trash2Icon className="mr-1 size-3" />
+                {confirmBatchDelete ? `确认删 ${selectedIds.size} 项` : "删除"}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {/* Bottom 28px Recording Disk Quota Bar */}
       <div className="flex h-7 shrink-0 items-center justify-between gap-1.5 border-t border-sidebar-border bg-sidebar px-2.5">

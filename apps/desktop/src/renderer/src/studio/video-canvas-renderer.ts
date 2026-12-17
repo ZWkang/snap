@@ -543,6 +543,51 @@ export class VideoCanvasStageRenderer {
       }
     }
 
+    // Layer 7: Keystroke Overlay Pills (matches Swift VideoEffectsCompositor parity)
+    if (frame.keystrokes && frame.keystrokes.length > 0) {
+      const unit = clamp(vr.width / 1280, 0.75, 2.0);
+      const fontSize = Math.round(14 * unit);
+      const padX = 11 * unit;
+      const pillH = 28 * unit;
+      const gap = 7 * unit;
+      const margin = 18 * unit;
+      ctx.save();
+      ctx.font = `700 ${fontSize}px ${MONO_FONT_STACK}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const widths = frame.keystrokes.map((k) =>
+        Math.max(pillH, ctx.measureText(k.label).width + padX * 2),
+      );
+      const totalW =
+        widths.reduce((sum, w) => sum + w, 0) + gap * Math.max(0, frame.keystrokes.length - 1);
+      const pos = globalEffects.keystrokes?.position ?? "bottom-center";
+      let curX =
+        pos === "bottom-left"
+          ? vr.x + margin
+          : pos === "bottom-right"
+            ? vr.x + vr.width - margin - totalW
+            : vr.x + (vr.width - totalW) / 2;
+      const pillY = vr.y + vr.height - margin - pillH;
+
+      for (let i = 0; i < frame.keystrokes.length; i += 1) {
+        const ks = frame.keystrokes[i]!;
+        const pillW = widths[i] ?? pillH;
+        ctx.save();
+        ctx.globalAlpha = clamp(ks.alpha, 0, 1);
+        traceRoundedRect(ctx, curX, pillY, pillW, pillH, 7.5 * unit);
+        ctx.fillStyle = "rgba(15, 15, 18, 0.88)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+        ctx.lineWidth = 1 * unit;
+        ctx.stroke();
+        ctx.fillStyle = "rgba(250, 250, 252, 1)";
+        ctx.fillText(ks.label, curX + pillW / 2, pillY + pillH / 2 + 0.5);
+        ctx.restore();
+        curX += pillW + gap;
+      }
+      ctx.restore();
+    }
+
     // Editor-only interactive selection overlay (never exported)
     if (selectedEffect && frame.clip && selectedEffect.clipId === frame.clip.id) {
       const isInTime =
