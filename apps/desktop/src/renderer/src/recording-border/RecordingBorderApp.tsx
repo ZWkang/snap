@@ -22,6 +22,7 @@ export function RecordingBorderApp() {
   const [snapshot, setSnapshot] = useState<RecordingStateSnapshot | null>(null);
   const [keystrokes, setKeystrokes] = useState<readonly LiveKeystrokeChip[]>([]);
   const nextIdRef = useRef(1);
+  const phaseRef = useRef<RecordingStateSnapshot["phase"] | undefined>(undefined);
 
   useEffect(() => {
     const desktop = window.desktop;
@@ -32,6 +33,7 @@ export function RecordingBorderApp() {
       .getState()
       .then((initial) => {
         if (!cancelled) {
+          phaseRef.current = initial.phase;
           setSnapshot(initial);
         }
       })
@@ -40,6 +42,7 @@ export function RecordingBorderApp() {
       });
 
     const unsub = desktop.recording.onStateChanged((next) => {
+      phaseRef.current = next.phase;
       setSnapshot(next);
       if (next.phase !== "recording") {
         setKeystrokes([]);
@@ -47,6 +50,7 @@ export function RecordingBorderApp() {
     });
 
     const unsubKey = desktop.recording.onKeystroke?.((payload: RecordingKeystrokePayload) => {
+      if (phaseRef.current !== "recording" || !payload.isShortcut) return;
       const now = Date.now();
       const chip: LiveKeystrokeChip = {
         id: nextIdRef.current++,
@@ -117,7 +121,7 @@ export function RecordingBorderApp() {
           {keystrokes.map((chip) => (
             <div
               key={chip.id}
-              className="inline-flex h-7 min-w-7 items-center justify-center rounded-lg px-2.5 font-mono text-xs font-semibold tracking-tight whitespace-nowrap text-white"
+              className="inline-flex h-7 min-w-7 items-center justify-center rounded-lg px-2.5 font-mono text-xs font-semibold tracking-tight whitespace-nowrap text-optical-pill-foreground"
               style={{
                 backgroundColor: "rgba(15, 15, 18, 0.88)",
                 boxShadow: "0 0 0 1px rgba(255, 255, 255, 0.22), 0 6px 18px rgba(0, 0, 0, 0.4)",

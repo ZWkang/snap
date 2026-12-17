@@ -163,7 +163,16 @@ export async function preloadDocumentOverlayImages(doc: SnapDocument): Promise<v
 }
 
 function rectsOverlap(a: Rect, b: Rect): boolean {
-  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+  return (
+    a.width > 0 &&
+    a.height > 0 &&
+    b.width > 0 &&
+    b.height > 0 &&
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
 }
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -362,6 +371,18 @@ export function mapNodeToCutoutSpace(node: AnnotationNode, cutout: CutoutLayout)
         position: { x: mapX(node.position.x), y: mapY(node.position.y) },
       };
   }
+}
+
+export function mapCutoutCenteredRectToSource(rect: Rect, cutout: CutoutLayout): Rect {
+  const r = normalizeRect(rect);
+  const srcCx = mapCutoutCoordToSource(r.x + r.width / 2, cutout.slicesX);
+  const srcCy = mapCutoutCoordToSource(r.y + r.height / 2, cutout.slicesY);
+  return {
+    x: Math.round(srcCx - r.width / 2),
+    y: Math.round(srcCy - r.height / 2),
+    width: Math.round(r.width),
+    height: Math.round(r.height),
+  };
 }
 
 export function translateNodeInCutoutSpace(
@@ -1096,7 +1117,8 @@ function drawLoupeNode(
     readonly imageOffsetY: number;
     readonly originX: number;
     readonly originY: number;
-    readonly priorRedactRects: readonly Rect[];
+    readonly allRedactNodes: readonly RedactAnnotationNode[];
+    readonly drawnRedactIds: ReadonlySet<string>;
   },
 ): void {
   const rect = normalizeRect(node.rect);
@@ -1109,49 +1131,49 @@ function drawLoupeNode(
   const sampleH = rect.height / mag;
   const sampleX = cx - sampleW / 2;
   const sampleY = cy - sampleH / 2;
-  const sampleRect: Rect = { x: sampleX, y: sampleY, width: sampleW, height: sampleH };
 
-  const ink = getInkSpec(node.ink);
-  const borderWidth = Math.max(2, node.strokeWidth);
+  // Clamp sample region strictly to visible crop / cutout bounds so cropped-out pixels never leak
+  const crop = getEffectiveCropRect(doc);
+  const sx0 = clampNumber(sampleX, crop.x, crop.x + crop.width);
+  const sy0 = clampNumber(sampleY, crop.y, crop.y + crop.height);
+  const sx1 = clampNumber(sampleX + sampleW, sx0, crop.x + crop.width);
+  const sy1 = clampNumber(sampleY + sampleH, sy0, crop.y + crop.height);
+  const sw = sx1 - sx0;
+  const sh = sy1 - sy0;
+  const clampedSampleRect: Rect = { x: sx0, y: sy0, width: sw, height: sh };
 
-  // 1. Subtle drop shadow under lens
-  ctx.save();
-  ctx.shadowColor = "rgba(0, 0, 0, 0.36)";
-  ctx.shadowBlur = 16;
-  ctx.shadowOffsetX = 0;
-  ctx.shadowOffsetY = 6;
-  traceLoupePath(ctx, rect, node.shape);
-  ctx.fillStyle = "#111113";
-  ctx.fill();
-  ctx.restore();
+  const overlappingRedacts =
+    sw >= 0.5 && sh >= 0.5 && renderMeta.allRedactNodes.length > 0
+      ? renderMeta.allRedactNodes.filter((r) =>
+          rectsOverlap(normalizeRect(r.rect), clampedSampleRect),
+        )
+      : [];
+  const intersectsRedact = overlappingRedacts.length > 0;
 
-  // 2. Clipped magnified content (respect prior redactions so secrets can never leak through a loupe)
-  ctx.save();
-  traceLoupePath(ctx, rect, node.shape);
-  ctx.clip();
-  ctx.fillStyle = "#111113";
-  ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
+  // Snapshot underlying canvas BEFORE painting the Loupe's #111113 fill/shadow so prior redactions
+  // are preserved instead of sampling black void, and apply any not-yet-drawn overlapping redacts
+  // onto the snapshot so secrets never leak regardless of nodeOrder.
+  let redactedSnapshot: {
+    readonly canvas: HTMLCanvasElement;
+    readonly dstX: number;
+    readonly dstY: number;
+    readonly dstW: number;
+    readonly dstH: number;
+  } | null = null;
 
-  const intersectsRedact =
-    renderMeta.priorRedactRects.length > 0 &&
-    renderMeta.priorRedactRects.some((r) => rectsOverlap(r, sampleRect));
-
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-
-  if (intersectsRedact && typeof document !== "undefined") {
-    // Snapshot from already-rendered canvas (which already has redactions applied)
-    const canvasPxX = (sampleX - renderMeta.originX + renderMeta.imageOffsetX) * scale;
-    const canvasPxY = (sampleY - renderMeta.originY + renderMeta.imageOffsetY) * scale;
-    const canvasPxW = sampleW * scale;
-    const canvasPxH = sampleH * scale;
-    const cSx0 = clampNumber(canvasPxX, 0, ctx.canvas.width);
-    const cSy0 = clampNumber(canvasPxY, 0, ctx.canvas.height);
-    const cSx1 = clampNumber(canvasPxX + canvasPxW, cSx0, ctx.canvas.width);
-    const cSy1 = clampNumber(canvasPxY + canvasPxH, cSy0, ctx.canvas.height);
+  if (intersectsRedact && sw >= 0.5 && sh >= 0.5 && typeof document !== "undefined") {
+    const safeScale = Math.max(1e-6, scale);
+    const rawCanvasX0 = (sx0 - renderMeta.originX + renderMeta.imageOffsetX) * safeScale;
+    const rawCanvasY0 = (sy0 - renderMeta.originY + renderMeta.imageOffsetY) * safeScale;
+    const rawCanvasX1 = (sx1 - renderMeta.originX + renderMeta.imageOffsetX) * safeScale;
+    const rawCanvasY1 = (sy1 - renderMeta.originY + renderMeta.imageOffsetY) * safeScale;
+    const cSx0 = clampNumber(rawCanvasX0, 0, ctx.canvas.width);
+    const cSy0 = clampNumber(rawCanvasY0, 0, ctx.canvas.height);
+    const cSx1 = clampNumber(rawCanvasX1, cSx0, ctx.canvas.width);
+    const cSy1 = clampNumber(rawCanvasY1, cSy0, ctx.canvas.height);
     const cSw = cSx1 - cSx0;
     const cSh = cSy1 - cSy0;
-    if (cSw >= 1 && cSh >= 1) {
+    if (cSw > 0 && cSh > 0) {
       const snapCanvas = document.createElement("canvas");
       snapCanvas.width = Math.max(1, Math.ceil(cSw));
       snapCanvas.height = Math.max(1, Math.ceil(cSh));
@@ -1168,50 +1190,93 @@ function drawLoupeNode(
           snapCanvas.width,
           snapCanvas.height,
         );
-        const dstX = rect.x + ((cSx0 - canvasPxX) / Math.max(1e-6, scale)) * mag;
-        const dstY = rect.y + ((cSy0 - canvasPxY) / Math.max(1e-6, scale)) * mag;
-        const dstW = (cSw / Math.max(1e-6, scale)) * mag;
-        const dstH = (cSh / Math.max(1e-6, scale)) * mag;
-        ctx.drawImage(
-          snapCanvas,
-          0,
-          0,
-          snapCanvas.width,
-          snapCanvas.height,
-          dstX,
-          dstY,
-          dstW,
-          dstH,
+
+        const pendingRedacts = overlappingRedacts.filter(
+          (redactNode) => !renderMeta.drawnRedactIds.has(redactNode.id),
         );
+        const clampedLogicalX0 = renderMeta.originX - renderMeta.imageOffsetX + cSx0 / safeScale;
+        const clampedLogicalY0 = renderMeta.originY - renderMeta.imageOffsetY + cSy0 / safeScale;
+        const clampedLogicalW = cSw / safeScale;
+        const clampedLogicalH = cSh / safeScale;
+
+        if (pendingRedacts.length > 0 && clampedLogicalW > 0 && clampedLogicalH > 0) {
+          snapCtx.save();
+          snapCtx.scale(snapCanvas.width / clampedLogicalW, snapCanvas.height / clampedLogicalH);
+          snapCtx.translate(-clampedLogicalX0, -clampedLogicalY0);
+          for (const redactNode of pendingRedacts) {
+            drawRedactNode(snapCtx, sourceImage, doc, redactNode, scale);
+          }
+          snapCtx.restore();
+        }
+
+        redactedSnapshot = {
+          canvas: snapCanvas,
+          dstX: rect.x + (clampedLogicalX0 - sampleX) * mag,
+          dstY: rect.y + (clampedLogicalY0 - sampleY) * mag,
+          dstW: clampedLogicalW * mag,
+          dstH: clampedLogicalH * mag,
+        };
       }
     }
-  } else {
+  }
+
+  const ink = getInkSpec(node.ink);
+  const borderWidth = Math.max(2, node.strokeWidth);
+
+  // 1. Subtle drop shadow under lens
+  ctx.save();
+  ctx.shadowColor = "rgba(0, 0, 0, 0.36)";
+  ctx.shadowBlur = 16;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 6;
+  traceLoupePath(ctx, rect, node.shape);
+  ctx.fillStyle = "#111113";
+  ctx.fill();
+  ctx.restore();
+
+  // 2. Clipped magnified content
+  ctx.save();
+  traceLoupePath(ctx, rect, node.shape);
+  ctx.clip();
+  ctx.fillStyle = "#111113";
+  ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+
+  if (intersectsRedact) {
+    if (redactedSnapshot) {
+      ctx.drawImage(
+        redactedSnapshot.canvas,
+        0,
+        0,
+        redactedSnapshot.canvas.width,
+        redactedSnapshot.canvas.height,
+        redactedSnapshot.dstX,
+        redactedSnapshot.dstY,
+        redactedSnapshot.dstW,
+        redactedSnapshot.dstH,
+      );
+    }
+  } else if (sw >= 0.5 && sh >= 0.5) {
     const imgDim = getSourceImageDimensions(sourceImage);
     const ratioX = imgDim.width / Math.max(1, doc.source.width);
     const ratioY = imgDim.height / Math.max(1, doc.source.height);
-    const sx0 = clampNumber(sampleX, 0, doc.source.width);
-    const sy0 = clampNumber(sampleY, 0, doc.source.height);
-    const sx1 = clampNumber(sampleX + sampleW, sx0, doc.source.width);
-    const sy1 = clampNumber(sampleY + sampleH, sy0, doc.source.height);
-    const sw = sx1 - sx0;
-    const sh = sy1 - sy0;
-    if (sw >= 0.5 && sh >= 0.5) {
-      const dstX = rect.x + (sx0 - sampleX) * mag;
-      const dstY = rect.y + (sy0 - sampleY) * mag;
-      const dstW = sw * mag;
-      const dstH = sh * mag;
-      ctx.drawImage(
-        sourceImage,
-        sx0 * ratioX,
-        sy0 * ratioY,
-        Math.max(1, sw * ratioX),
-        Math.max(1, sh * ratioY),
-        dstX,
-        dstY,
-        dstW,
-        dstH,
-      );
-    }
+    const dstX = rect.x + (sx0 - sampleX) * mag;
+    const dstY = rect.y + (sy0 - sampleY) * mag;
+    const dstW = sw * mag;
+    const dstH = sh * mag;
+    ctx.drawImage(
+      sourceImage,
+      sx0 * ratioX,
+      sy0 * ratioY,
+      Math.max(1, sw * ratioX),
+      Math.max(1, sh * ratioY),
+      dstX,
+      dstY,
+      dstW,
+      dstH,
+    );
   }
   ctx.restore();
 
@@ -1233,6 +1298,7 @@ function drawLoupeNode(
 function drawImageOverlayNode(
   ctx: CanvasRenderingContext2D,
   node: ImageOverlayAnnotationNode,
+  scale: number,
   onOverlayImageLoad?: () => void,
 ): void {
   const rect = normalizeRect(node.rect);
@@ -1257,16 +1323,38 @@ function drawImageOverlayNode(
     return;
   }
 
-  if (node.shadow) {
-    ctx.save();
-    ctx.shadowColor = "rgba(0, 0, 0, 0.28)";
-    ctx.shadowBlur = 16;
-    ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = 6;
-    traceRoundedRect(ctx, rect.x, rect.y, rect.width, rect.height, radius);
-    ctx.fillStyle = "#ffffff";
-    ctx.fill();
-    ctx.restore();
+  if (node.shadow && typeof document !== "undefined") {
+    const offScale = Math.min(4, Math.max(1, scale));
+    const maxDim = Math.max(1, rect.width, rect.height);
+    const clampedScale = Math.min(offScale, 4096 / maxDim);
+    const offW = Math.max(1, Math.round(rect.width * clampedScale));
+    const offH = Math.max(1, Math.round(rect.height * clampedScale));
+    const offCanvas = document.createElement("canvas");
+    offCanvas.width = offW;
+    offCanvas.height = offH;
+    const offCtx = offCanvas.getContext("2d");
+    if (offCtx) {
+      offCtx.save();
+      offCtx.scale(offW / rect.width, offH / rect.height);
+      if (radius > 0) {
+        traceRoundedRect(offCtx, 0, 0, rect.width, rect.height, radius);
+        offCtx.clip();
+      }
+      offCtx.imageSmoothingEnabled = true;
+      offCtx.imageSmoothingQuality = "high";
+      offCtx.drawImage(img, 0, 0, rect.width, rect.height);
+      offCtx.restore();
+
+      ctx.shadowColor = "rgba(0, 0, 0, 0.28)";
+      ctx.shadowBlur = 16;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 6;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(offCanvas, 0, 0, offW, offH, rect.x, rect.y, rect.width, rect.height);
+      ctx.restore();
+      return;
+    }
   }
 
   ctx.save();
@@ -1291,14 +1379,15 @@ function drawSceneNode(
     readonly imageOffsetY: number;
     readonly originX: number;
     readonly originY: number;
-    readonly priorRedactRects: Rect[];
+    readonly allRedactNodes: readonly RedactAnnotationNode[];
+    readonly drawnRedactIds: Set<string>;
     readonly onOverlayImageLoad?: () => void;
   },
 ): void {
   switch (node.type) {
     case "redact":
       drawRedactNode(ctx, image, doc, node, scale);
-      renderMeta.priorRedactRects.push(normalizeRect(node.rect));
+      renderMeta.drawnRedactIds.add(node.id);
       break;
     case "rect":
       drawRectNode(ctx, node);
@@ -1325,7 +1414,7 @@ function drawSceneNode(
       drawLoupeNode(ctx, image, doc, node, scale, renderMeta);
       break;
     case "image":
-      drawImageOverlayNode(ctx, node, renderMeta.onOverlayImageLoad);
+      drawImageOverlayNode(ctx, node, scale, renderMeta.onOverlayImageLoad);
       break;
     default:
       break;
@@ -1416,6 +1505,13 @@ export function renderDocumentToCanvas(
   const ratioX = imgDim.width / Math.max(1, doc.source.width);
   const ratioY = imgDim.height / Math.max(1, doc.source.height);
   const rawLayers = options?.layers ?? partitionSceneRenderLayers(doc);
+  const allRawRedactNodes: RedactAnnotationNode[] = [];
+  for (const id of doc.nodeOrder) {
+    const node = doc.nodes[id];
+    if (node?.type === "redact") {
+      allRawRedactNodes.push(node);
+    }
+  }
 
   if (cutoutsActive) {
     ctx.translate(layout.imageOffsetX, layout.imageOffsetY);
@@ -1513,7 +1609,10 @@ export function renderDocumentToCanvas(
       imageOffsetY: layout.imageOffsetY,
       originX: 0,
       originY: 0,
-      priorRedactRects: [] as Rect[],
+      allRedactNodes: allRawRedactNodes.map(
+        (node) => mapNodeToCutoutSpace(node, cutoutLayout) as RedactAnnotationNode,
+      ),
+      drawnRedactIds: new Set<string>(),
       onOverlayImageLoad: options?.onOverlayImageLoad,
     };
 
@@ -1565,7 +1664,8 @@ export function renderDocumentToCanvas(
       imageOffsetY: layout.imageOffsetY,
       originX: crop.x,
       originY: crop.y,
-      priorRedactRects: [] as Rect[],
+      allRedactNodes: allRawRedactNodes,
+      drawnRedactIds: new Set<string>(),
       onOverlayImageLoad: options?.onOverlayImageLoad,
     };
 

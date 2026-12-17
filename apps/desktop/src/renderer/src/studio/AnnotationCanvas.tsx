@@ -21,6 +21,7 @@ import {
   type CutoutStrip,
   type EllipseAnnotationNode,
   type FreehandAnnotationNode,
+  type ImageOverlayAnnotationNode,
   type InkTokenId,
   type LineAnnotationNode,
   type LoupeAnnotationNode,
@@ -62,6 +63,7 @@ import {
   computeBackdropLayout,
   getAnnotationNodeBounds,
   getEffectiveCropRect,
+  mapCutoutCenteredRectToSource,
   mapNodeToCutoutSpace,
   renderDocumentToCanvas,
   translateAnnotationNode,
@@ -171,6 +173,8 @@ interface BoxResizeSession {
   readonly nodeId: string;
   readonly pointerId: number;
   readonly originNode: ResizableBoxNode;
+  readonly resizeInCutoutSpace: boolean;
+  readonly originCutoutNode?: LoupeAnnotationNode | ImageOverlayAnnotationNode;
   readonly grabOffset: Point;
   changed: boolean;
   latestNode: ResizableBoxNode;
@@ -225,6 +229,7 @@ type PointerSession =
       readonly kind: "draw";
       readonly tool: StudioTool;
       readonly start: Point;
+      readonly startCutout: Point;
       readonly nodeId: string;
       readonly points: Point[];
       latestDraft: AnnotationNode | null;
@@ -958,10 +963,12 @@ export function AnnotationCanvas({
       // Drawing tools
       const nodeId = createNodeId(activeTool);
       const startPt: Point = { x: Math.round(pt.x), y: Math.round(pt.y) };
+      const startCutout: Point = { x: Math.round(cutoutPt.x), y: Math.round(cutoutPt.y) };
       pointerSessionRef.current = {
         kind: "draw",
         tool: activeTool,
         start: startPt,
+        startCutout,
         nodeId,
         points: [startPt],
         latestDraft: null,
@@ -1049,19 +1056,44 @@ export function AnnotationCanvas({
             session.points.push(currPt);
           }
         }
-        const nextDraft = buildDraftNode(
-          session.tool,
-          session.nodeId,
-          session.start,
-          currPt,
-          session.points,
-          activeInk,
-          strokeWidth,
-          haloEnabled,
-          redactMode,
-          loupeMagnification,
-          loupeShape,
-        );
+        let nextDraft: AnnotationNode | null;
+        if (cutoutsActive && session.tool === "loupe") {
+          const currCutoutPt: Point = { x: Math.round(cutoutPt.x), y: Math.round(cutoutPt.y) };
+          const cutoutDraft = buildDraftNode(
+            session.tool,
+            session.nodeId,
+            session.startCutout,
+            currCutoutPt,
+            session.points,
+            activeInk,
+            strokeWidth,
+            haloEnabled,
+            redactMode,
+            loupeMagnification,
+            loupeShape,
+          );
+          nextDraft =
+            cutoutDraft?.type === "loupe"
+              ? {
+                  ...cutoutDraft,
+                  rect: mapCutoutCenteredRectToSource(cutoutDraft.rect, cutoutLayout),
+                }
+              : cutoutDraft;
+        } else {
+          nextDraft = buildDraftNode(
+            session.tool,
+            session.nodeId,
+            session.start,
+            currPt,
+            session.points,
+            activeInk,
+            strokeWidth,
+            haloEnabled,
+            redactMode,
+            loupeMagnification,
+            loupeShape,
+          );
+        }
         session.latestDraft = nextDraft;
         setDraftNode(nextDraft);
       }
@@ -1427,8 +1459,20 @@ export function AnnotationCanvas({
       event.preventDefault();
       event.stopPropagation();
 
-      const startDocPt = toDocPoint(event.clientX, event.clientY);
-      const originBounds = node.type === "freehand" ? getAnnotationNodeBounds(node) : node.rect;
+      const resizeInCutoutSpace = cutoutsActive && (node.type === "loupe" || node.type === "image");
+      const originCutoutNode = resizeInCutoutSpace
+        ? (mapNodeToCutoutSpace(node, cutoutLayout) as
+            | LoupeAnnotationNode
+            | ImageOverlayAnnotationNode)
+        : undefined;
+      const startPt = resizeInCutoutSpace
+        ? toCutoutPoint(event.clientX, event.clientY)
+        : toDocPoint(event.clientX, event.clientY);
+      const originBounds = originCutoutNode
+        ? originCutoutNode.rect
+        : node.type === "freehand"
+          ? getAnnotationNodeBounds(node)
+          : node.rect;
       const handlePt = computeResizeHandlePoint(originBounds, handle);
 
       boxResizeSessionRef.current = {
@@ -1436,9 +1480,11 @@ export function AnnotationCanvas({
         nodeId: node.id,
         pointerId: event.pointerId,
         originNode: node,
+        resizeInCutoutSpace,
+        originCutoutNode,
         grabOffset: {
-          x: handlePt.x - startDocPt.x,
-          y: handlePt.y - startDocPt.y,
+          x: handlePt.x - startPt.x,
+          y: handlePt.y - startPt.y,
         },
         changed: false,
         latestNode: node,
@@ -1450,7 +1496,7 @@ export function AnnotationCanvas({
         // Ignore synthetic pointer events without active pointer capture
       }
     },
-    [image, toDocPoint],
+    [cutoutLayout, cutoutsActive, image, toCutoutPoint, toDocPoint],
   );
 
   const handleBoxResizePointerMove = useCallback(
@@ -1460,14 +1506,30 @@ export function AnnotationCanvas({
       event.preventDefault();
       event.stopPropagation();
 
-      const rawPt = toDocPoint(event.clientX, event.clientY);
+      const rawPt = session.resizeInCutoutSpace
+        ? toCutoutPoint(event.clientX, event.clientY)
+        : toDocPoint(event.clientX, event.clientY);
       const adjustedPt: Point = {
         x: rawPt.x + session.grabOffset.x,
         y: rawPt.y + session.grabOffset.y,
       };
-      const nextNode = computeHandleResizedNode(session.originNode, session.handle, adjustedPt, {
-        preserveAspect: event.shiftKey,
-      });
+      const nextNode: ResizableBoxNode =
+        session.resizeInCutoutSpace && session.originCutoutNode
+          ? (() => {
+              const resizedCutout = computeHandleResizedNode(
+                session.originCutoutNode,
+                session.handle,
+                adjustedPt,
+                { preserveAspect: event.shiftKey },
+              );
+              return {
+                ...resizedCutout,
+                rect: mapCutoutCenteredRectToSource(resizedCutout.rect, cutoutLayout),
+              };
+            })()
+          : computeHandleResizedNode(session.originNode, session.handle, adjustedPt, {
+              preserveAspect: event.shiftKey,
+            });
 
       const nextBounds = getAnnotationNodeBounds(nextNode);
       const originBounds = getAnnotationNodeBounds(session.originNode);
@@ -1481,7 +1543,17 @@ export function AnnotationCanvas({
       session.latestNode = nextNode;
       setDraftEditNode(nextNode);
 
-      const overlayRect = toOverlayRect(nextBounds);
+      const displayBounds = cutoutsActive
+        ? getAnnotationNodeBounds(mapNodeToCutoutSpace(nextNode, cutoutLayout))
+        : nextBounds;
+      const overlayRect = cutoutsActive
+        ? {
+            left: (displayBounds.x + layout.imageOffsetX) * scale,
+            top: (displayBounds.y + layout.imageOffsetY) * scale,
+            width: displayBounds.width * scale,
+            height: displayBounds.height * scale,
+          }
+        : toOverlayRect(nextBounds);
       const anchorX =
         session.handle === "nw" || session.handle === "sw" || session.handle === "w"
           ? overlayRect.left
@@ -1495,12 +1567,21 @@ export function AnnotationCanvas({
             ? overlayRect.top + overlayRect.height / 2
             : overlayRect.top + overlayRect.height;
       setHandleReadout({
-        label: `${Math.round(nextBounds.width)} × ${Math.round(nextBounds.height)}`,
+        label: `${Math.round(displayBounds.width)} × ${Math.round(displayBounds.height)}`,
         left: anchorX,
         top: anchorY,
       });
     },
-    [toDocPoint, toOverlayRect],
+    [
+      cutoutLayout,
+      cutoutsActive,
+      layout.imageOffsetX,
+      layout.imageOffsetY,
+      scale,
+      toCutoutPoint,
+      toDocPoint,
+      toOverlayRect,
+    ],
   );
 
   const finishBoxResizeSession = useCallback(
@@ -1699,8 +1780,13 @@ export function AnnotationCanvas({
     : null;
   const textEditorBox = effectiveTextEditor
     ? computeInlineTextEditorGeometry({
-        position: effectiveTextEditor.position,
-        cropOrigin: { x: crop.x, y: crop.y },
+        position: cutoutsActive
+          ? {
+              x: mapSourceCoordToCutout(effectiveTextEditor.position.x, cutoutLayout.slicesX),
+              y: mapSourceCoordToCutout(effectiveTextEditor.position.y, cutoutLayout.slicesY),
+            }
+          : effectiveTextEditor.position,
+        cropOrigin: cutoutsActive ? { x: 0, y: 0 } : { x: crop.x, y: crop.y },
         imageOffset: { x: layout.imageOffsetX, y: layout.imageOffsetY },
         scale,
         displayWidth,
@@ -1709,6 +1795,66 @@ export function AnnotationCanvas({
         withPill: effectiveTextEditor.withPill,
       })
     : null;
+
+  const cutoutSeamBadges = useMemo(() => {
+    if (activeTool !== "cutout" || !doc.cutouts || doc.cutouts.length === 0) return [];
+    const slotCounts = new Map<string, number>();
+    const badges: {
+      readonly id: string;
+      readonly spanPx: number;
+      readonly left: number;
+      readonly top: number;
+    }[] = [];
+
+    for (const strip of doc.cutouts) {
+      if (strip.end <= strip.start) continue;
+      const isHoriz = strip.axis === "horizontal";
+      const cropStart = isHoriz ? crop.y : crop.x;
+      const cropEnd = isHoriz ? crop.y + crop.height : crop.x + crop.width;
+      if (strip.end <= cropStart || strip.start >= cropEnd) continue;
+
+      const slices = isHoriz ? cutoutLayout.slicesY : cutoutLayout.slicesX;
+      const posDst = mapSourceCoordToCutout(Math.max(strip.start, cropStart), slices);
+      const slotKey = `${strip.axis}:${Math.round(posDst)}`;
+      const slotIndex = slotCounts.get(slotKey) ?? 0;
+      slotCounts.set(slotKey, slotIndex + 1);
+
+      const left = isHoriz
+        ? Math.max(
+            layout.imageOffsetX * scale + 24,
+            (layout.imageOffsetX + cutoutLayout.effectiveWidth) * scale - 24 - slotIndex * 46,
+          )
+        : (layout.imageOffsetX + posDst) * scale;
+      const top = isHoriz
+        ? (layout.imageOffsetY + posDst) * scale
+        : Math.max(
+            layout.imageOffsetY * scale + 14,
+            (layout.imageOffsetY + cutoutLayout.effectiveHeight) * scale - 24 - slotIndex * 24,
+          );
+
+      badges.push({
+        id: strip.id,
+        spanPx: Math.round(strip.end - strip.start),
+        left,
+        top,
+      });
+    }
+    return badges;
+  }, [
+    activeTool,
+    crop.height,
+    crop.width,
+    crop.x,
+    crop.y,
+    cutoutLayout.effectiveHeight,
+    cutoutLayout.effectiveWidth,
+    cutoutLayout.slicesX,
+    cutoutLayout.slicesY,
+    doc.cutouts,
+    layout.imageOffsetX,
+    layout.imageOffsetY,
+    scale,
+  ]);
 
   return (
     <div
@@ -2054,34 +2200,21 @@ export function AnnotationCanvas({
       ) : null}
 
       {/* Removable Seam Badges when Cutout Tool is Active */}
-      {activeTool === "cutout" && doc.cutouts && doc.cutouts.length > 0
-        ? doc.cutouts.map((strip) => {
-            const isHoriz = strip.axis === "horizontal";
-            const slices = isHoriz ? cutoutLayout.slicesY : cutoutLayout.slicesX;
-            const posDst = mapSourceCoordToCutout(strip.start, slices);
-            const left = isHoriz
-              ? (layout.imageOffsetX + cutoutLayout.effectiveWidth) * scale - 24
-              : (layout.imageOffsetX + posDst) * scale;
-            const top = isHoriz
-              ? (layout.imageOffsetY + posDst) * scale
-              : (layout.imageOffsetY + cutoutLayout.effectiveHeight) * scale - 24;
-            return (
-              <button
-                key={strip.id}
-                type="button"
-                aria-label="撤销此裁除带"
-                title={`撤销裁除 (${Math.round(strip.end - strip.start)}px)`}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={() => onCommitDocument(removeCutoutStrip(doc, strip.id))}
-                className="absolute z-20 inline-flex h-5 -translate-x-1/2 -translate-y-1/2 items-center gap-0.5 rounded-full border border-border bg-popover/95 px-1.5 font-mono text-[10px] text-muted-foreground shadow-xs transition-colors hover:border-destructive/60 hover:text-destructive"
-                style={{ left, top }}
-              >
-                <XIcon className="size-2.5" />
-                <span>{Math.round(strip.end - strip.start)}</span>
-              </button>
-            );
-          })
-        : null}
+      {cutoutSeamBadges.map((badge) => (
+        <button
+          key={badge.id}
+          type="button"
+          aria-label="撤销此裁除带"
+          title={`撤销裁除 (${badge.spanPx}px)`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => onCommitDocument(removeCutoutStrip(doc, badge.id))}
+          className="absolute z-20 inline-flex h-5 -translate-x-1/2 -translate-y-1/2 items-center gap-0.5 rounded-full border border-border bg-popover px-1.5 font-mono text-[10px] text-muted-foreground tabular-nums shadow-xs transition-colors hover:border-destructive/60 hover:text-destructive"
+          style={{ left: badge.left, top: badge.top }}
+        >
+          <XIcon className="size-2.5" />
+          <span>{badge.spanPx}</span>
+        </button>
+      ))}
 
       {/* Auto-Redact Privacy Candidate Overlay Boxes */}
       {privacyCandidates.map((candidate) => {

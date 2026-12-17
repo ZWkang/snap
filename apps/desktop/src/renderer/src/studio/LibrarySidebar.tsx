@@ -54,7 +54,7 @@ export interface LibrarySidebarProps {
   readonly onSelectItem: (itemId: string) => void;
   readonly onToggleStar: (itemId: string) => void;
   readonly onDeleteItem: (itemId: string) => void;
-  readonly onBatchDelete?: (itemIds: readonly string[]) => Promise<void> | void;
+  readonly onBatchDelete?: (itemIds: readonly string[]) => Promise<boolean>;
   readonly onBatchExport?: (itemIds: readonly string[]) => Promise<void> | void;
   readonly onPruneRecordings?: () => void;
   readonly onRecoverRecording?: (recoverableId: string) => void;
@@ -151,25 +151,6 @@ export function LibrarySidebar({
     }
   }, [appFilter, distinctApps]);
 
-  // Prune stale selected IDs when items change
-  useEffect(() => {
-    if (selectedIds.size === 0) return;
-    const validSet = new Set(items.map((item) => item.id));
-    let changed = false;
-    const next = new Set<string>();
-    for (const id of selectedIds) {
-      if (validSet.has(id)) {
-        next.add(id);
-      } else {
-        changed = true;
-      }
-    }
-    if (changed) {
-      setSelectedIds(next);
-      setConfirmBatchDelete(false);
-    }
-  }, [items, selectedIds]);
-
   const counts = useMemo(() => {
     let image = 0;
     let video = 0;
@@ -231,6 +212,26 @@ export function LibrarySidebar({
     });
   }, [items, filter, appFilter, searchQuery]);
 
+  const visibleIdSet = useMemo(() => new Set(visibleItems.map((item) => item.id)), [visibleItems]);
+
+  // Prune selected IDs that are no longer visible under active filters or search
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+    let changed = false;
+    const next = new Set<string>();
+    for (const id of selectedIds) {
+      if (visibleIdSet.has(id)) {
+        next.add(id);
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) {
+      setSelectedIds(next);
+      setConfirmBatchDelete(false);
+    }
+  }, [visibleIdSet, selectedIds]);
+
   const toggleSelectMode = () => {
     setSelectMode((prev) => {
       if (prev) {
@@ -267,9 +268,11 @@ export function LibrarySidebar({
 
   const handleRunBatchExport = async () => {
     if (!onBatchExport || selectedIds.size === 0 || batchBusy) return;
+    const targetIds = Array.from(selectedIds).filter((id) => visibleIdSet.has(id));
+    if (targetIds.length === 0) return;
     setBatchBusy(true);
     try {
-      await onBatchExport(Array.from(selectedIds));
+      await onBatchExport(targetIds);
     } finally {
       setBatchBusy(false);
     }
@@ -281,12 +284,19 @@ export function LibrarySidebar({
       setConfirmBatchDelete(true);
       return;
     }
+    const targetIds = Array.from(selectedIds).filter((id) => visibleIdSet.has(id));
+    if (targetIds.length === 0) {
+      setConfirmBatchDelete(false);
+      return;
+    }
     setBatchBusy(true);
     try {
-      await onBatchDelete(Array.from(selectedIds));
-      setSelectedIds(new Set());
+      const succeeded = await onBatchDelete(targetIds);
       setConfirmBatchDelete(false);
-      setSelectMode(false);
+      if (succeeded) {
+        setSelectedIds(new Set());
+        setSelectMode(false);
+      }
     } finally {
       setBatchBusy(false);
     }
@@ -403,7 +413,7 @@ export function LibrarySidebar({
                       "inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-[7px] border px-2 text-[11px] font-medium transition-colors",
                       selectMode
                         ? "border-foreground bg-foreground text-background"
-                        : "border-black/[0.08] bg-card text-muted-foreground hover:text-foreground dark:border-white/[0.09] dark:bg-white/[0.045]",
+                        : "border-border bg-card text-muted-foreground hover:text-foreground",
                     )}
                   >
                     <CheckSquareIcon className="size-3 shrink-0" />
@@ -683,7 +693,7 @@ export function LibrarySidebar({
           <button
             type="button"
             onClick={handleToggleSelectAllVisible}
-            className="text-muted-foreground transition-colors hover:text-foreground"
+            className="text-muted-foreground tabular-nums transition-colors hover:text-foreground"
           >
             {visibleItems.length > 0 && visibleItems.every((item) => selectedIds.has(item.id))
               ? "取消全选"
@@ -696,7 +706,7 @@ export function LibrarySidebar({
                 variant="outline"
                 disabled={selectedIds.size === 0 || batchBusy}
                 onClick={() => void handleRunBatchExport()}
-                className="h-6 px-2 text-[11px]"
+                className="h-6 px-2 text-[11px] tabular-nums"
               >
                 <DownloadIcon className="mr-1 size-3" />
                 导出{selectedIds.size > 0 ? ` (${selectedIds.size})` : ""}
@@ -709,7 +719,7 @@ export function LibrarySidebar({
                 disabled={selectedIds.size === 0 || batchBusy}
                 onClick={() => void handleRunBatchDelete()}
                 className={cn(
-                  "h-6 px-2 text-[11px]",
+                  "h-6 px-2 text-[11px] tabular-nums",
                   !confirmBatchDelete && "text-destructive hover:bg-destructive/10",
                 )}
               >

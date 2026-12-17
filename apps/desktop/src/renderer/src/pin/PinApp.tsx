@@ -104,6 +104,12 @@ export function PinApp() {
 
   const pinStateRef = useRef<PinWindowState | null>(null);
   const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const ocrBusyRef = useRef(false);
   const saveBusyRef = useRef(false);
   const dragRef = useRef<DragSession | null>(null);
@@ -327,7 +333,6 @@ export function PinApp() {
 
     return () => {
       cancelled = true;
-      mountedRef.current = false;
       unsubInit();
       unsubState();
       unsubFeedback();

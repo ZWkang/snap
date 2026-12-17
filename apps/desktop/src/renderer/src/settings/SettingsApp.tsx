@@ -361,6 +361,13 @@ export function SettingsApp() {
   const mountedRef = useRef(true);
   const storageRefreshSeqRef = useRef(0);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const refreshStorage = useCallback(async () => {
     const desktop = window.desktop;
     if (!desktop) return;
@@ -439,7 +446,6 @@ export function SettingsApp() {
 
     return () => {
       cancelled = true;
-      mountedRef.current = false;
       unsubChanged();
       unsubNav();
       unsubRecPrefs();

@@ -6,10 +6,12 @@ import {
   canUndo,
   clearCutoutStrips,
   collectBurnInNodeIds,
+  computeCutoutLayout,
   createDocumentHistory,
   createVideoProjectDocument,
   findSensitiveRectsInOcrLines,
   isVideoAsset,
+  mapCutoutCoordToSource,
   pushDocumentState,
   redoDocument,
   removeAnnotationNode,
@@ -568,6 +570,8 @@ function ImageStudioEditor({
   const [exportScale, setExportScale] = useState<ExportScaleOption>(() =>
     resolveInitialExportScale(appPreferences.exportScale, item.scaleFactor),
   );
+  const exportScalePrefRef = useRef(appPreferences.exportScale);
+  exportScalePrefRef.current = appPreferences.exportScale;
   const prevExportScalePrefRef = useRef(appPreferences.exportScale);
   useEffect(() => {
     if (prevExportScalePrefRef.current === appPreferences.exportScale) return;
@@ -606,6 +610,13 @@ function ImageStudioEditor({
   const [saveTick, setSaveTick] = useState<number>(0);
 
   const loadedItemIdRef = useRef<string>(item.id);
+  const mountedRef = useRef<boolean>(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const lastSavedTickRef = useRef<number>(0);
   const saveSeqRef = useRef<number>(0);
   const historyRef = useRef(history);
@@ -733,11 +744,11 @@ function ImageStudioEditor({
     setIsPanning(false);
     panSessionRef.current = null;
     viewportRef.current?.scrollTo({ left: 0, top: 0 });
-    setExportScale(resolveInitialExportScale(appPreferences.exportScale, item.scaleFactor));
+    setExportScale(resolveInitialExportScale(exportScalePrefRef.current, item.scaleFactor));
     if (initialDocument.backdrop.preset !== "none") {
       setLastFramePreset(initialDocument.backdrop.preset);
     }
-  }, [appPreferences.exportScale, item.id, initialDocument, item.scaleFactor]);
+  }, [item.id, initialDocument, item.scaleFactor]);
 
   // Report live document meta up to parent (for CommandPalette badges)
   useEffect(() => {
@@ -1198,10 +1209,14 @@ function ImageStudioEditor({
   );
 
   const insertImageOverlay = useCallback(
-    (dataUrl: string, naturalWidth: number, naturalHeight: number) => {
-      const crop = getEffectiveCropRect(doc);
-      const maxW = Math.max(64, crop.width * 0.48);
-      const maxH = Math.max(64, crop.height * 0.48);
+    (dataUrl: string, naturalWidth: number, naturalHeight: number, expectedItemId?: string) => {
+      if (!mountedRef.current) return false;
+      if (expectedItemId && loadedItemIdRef.current !== expectedItemId) return false;
+      const currentDoc = historyRef.current.present;
+      const crop = getEffectiveCropRect(currentDoc);
+      const cutoutLayout = computeCutoutLayout(crop, currentDoc.cutouts);
+      const maxW = Math.max(64, cutoutLayout.effectiveWidth * 0.48);
+      const maxH = Math.max(64, cutoutLayout.effectiveHeight * 0.48);
       const aspect = Math.max(0.1, naturalWidth / Math.max(1, naturalHeight));
       let width = Math.min(naturalWidth, maxW);
       let height = width / aspect;
@@ -1211,6 +1226,11 @@ function ImageStudioEditor({
       }
       width = Math.max(48, Math.round(width));
       height = Math.max(48, Math.round(height));
+      const centerX = mapCutoutCoordToSource(cutoutLayout.effectiveWidth / 2, cutoutLayout.slicesX);
+      const centerY = mapCutoutCoordToSource(
+        cutoutLayout.effectiveHeight / 2,
+        cutoutLayout.slicesY,
+      );
       const suffix =
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? crypto.randomUUID().slice(0, 8)
@@ -1222,8 +1242,8 @@ function ImageStudioEditor({
         strokeWidth: 2,
         halo: false,
         rect: {
-          x: Math.round(crop.x + (crop.width - width) / 2),
-          y: Math.round(crop.y + (crop.height - height) / 2),
+          x: Math.round(centerX - width / 2),
+          y: Math.round(centerY - height / 2),
           width,
           height,
         },
@@ -1232,13 +1252,14 @@ function ImageStudioEditor({
         opacity: 1,
         shadow: true,
       };
-      commitDocument(addAnnotationNode(doc, node));
+      commitDocument(addAnnotationNode(currentDoc, node));
       setSelectedNodeId(node.id);
       setActiveTool("select");
       setFramePickerOpen(false);
       setPrivacyInspectorOpen(false);
+      return true;
     },
-    [commitDocument, doc],
+    [commitDocument],
   );
 
   const handlePasteImageOverlay = useCallback(async () => {
@@ -1246,14 +1267,23 @@ function ImageStudioEditor({
       toast.error("请在 Electron 桌面端中粘贴剪贴板图片");
       return;
     }
-    const res = await window.desktop.studio.readClipboardImageDataUrl();
-    if (!res.ok || !res.dataUrl || !res.width || !res.height) {
-      toast(res.error ?? "剪贴板中没有可粘贴的图片");
-      return;
+    const targetItemId = item.id;
+    try {
+      const res = await window.desktop.studio.readClipboardImageDataUrl();
+      if (!mountedRef.current || loadedItemIdRef.current !== targetItemId) return;
+      if (!res.ok || !res.dataUrl || !res.width || !res.height) {
+        toast(res.error ?? "剪贴板中没有可粘贴的图片");
+        return;
+      }
+      if (insertImageOverlay(res.dataUrl, res.width, res.height, targetItemId)) {
+        toast.success("已粘贴图片贴纸，可拖拽调整位置和大小");
+      }
+    } catch {
+      if (mountedRef.current && loadedItemIdRef.current === targetItemId) {
+        toast.error("读取剪贴板图片失败");
+      }
     }
-    insertImageOverlay(res.dataUrl, res.width, res.height);
-    toast.success("已粘贴图片贴纸，可拖拽调整位置和大小");
-  }, [insertImageOverlay]);
+  }, [insertImageOverlay, item.id]);
 
   const handleOverlayFileChange = useCallback(
     (event: ReactChangeEvent<HTMLInputElement>) => {
@@ -1268,10 +1298,12 @@ function ImageStudioEditor({
         toast.error("单张图片贴纸不能超过 12 MB");
         return;
       }
+      const targetItemId = item.id;
       const reader = new FileReader();
       reader.addEventListener(
         "load",
         () => {
+          if (!mountedRef.current || loadedItemIdRef.current !== targetItemId) return;
           const dataUrl = typeof reader.result === "string" ? reader.result : null;
           if (!dataUrl || !dataUrl.startsWith("data:image/")) {
             toast.error("读取图片文件失败");
@@ -1281,14 +1313,24 @@ function ImageStudioEditor({
           img.addEventListener(
             "load",
             () => {
-              insertImageOverlay(dataUrl, img.naturalWidth || 240, img.naturalHeight || 240);
-              toast.success("已插入图片贴纸");
+              if (!mountedRef.current || loadedItemIdRef.current !== targetItemId) return;
+              if (
+                insertImageOverlay(
+                  dataUrl,
+                  img.naturalWidth || 240,
+                  img.naturalHeight || 240,
+                  targetItemId,
+                )
+              ) {
+                toast.success("已插入图片贴纸");
+              }
             },
             { once: true },
           );
           img.addEventListener(
             "error",
             () => {
+              if (!mountedRef.current || loadedItemIdRef.current !== targetItemId) return;
               toast.error("图片格式无法解析");
             },
             { once: true },
@@ -1300,13 +1342,14 @@ function ImageStudioEditor({
       reader.addEventListener(
         "error",
         () => {
+          if (!mountedRef.current || loadedItemIdRef.current !== targetItemId) return;
           toast.error("读取图片文件失败");
         },
         { once: true },
       );
       reader.readAsDataURL(file);
     },
-    [insertImageOverlay],
+    [insertImageOverlay, item.id],
   );
 
   const handleApplyCandidate = useCallback(
@@ -3041,12 +3084,12 @@ function ImageStudioEditor({
 
           {/* On-Demand Vision QR / Barcode Result Bar */}
           {ocrQrCodes.length > 0 ? (
-            <div className="absolute right-4 bottom-3 left-4 z-20 flex justify-center pointer-events-none">
-              <div className="pointer-events-auto flex max-w-xl flex-col gap-1.5 rounded-xl border border-border bg-card/95 px-3 py-2 shadow-[var(--shadow-overlay)] backdrop-blur-md">
+            <div className="pointer-events-none absolute right-4 bottom-3 left-4 z-20 flex justify-center">
+              <div className="pointer-events-auto flex w-full max-w-xl min-w-0 flex-col gap-1.5 rounded-xl border border-border bg-card px-3 py-2 shadow-[var(--shadow-overlay)]">
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
                     <QrCodeIcon className="size-3.5 text-primary" />
-                    <span>识别到 {ocrQrCodes.length} 个二维码 / 条码</span>
+                    <span className="tabular-nums">识别到 {ocrQrCodes.length} 个二维码 / 条码</span>
                   </div>
                   <button
                     type="button"
@@ -3057,11 +3100,11 @@ function ImageStudioEditor({
                     <XIcon className="size-3.5" />
                   </button>
                 </div>
-                <div className="flex flex-col gap-1">
-                  {ocrQrCodes.slice(0, 3).map((qr, idx) => (
+                <div className="flex max-h-40 flex-col gap-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {ocrQrCodes.map((qr, idx) => (
                     <div
                       key={`${qr.symbology}-${idx}-${qr.payload.slice(0, 24)}`}
-                      className="flex items-center gap-2 rounded-lg border border-border/70 bg-background px-2 py-1"
+                      className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-background px-2 py-1"
                     >
                       <span
                         className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground"
@@ -3074,8 +3117,18 @@ function ImageStudioEditor({
                         variant="ghost"
                         className="h-6 shrink-0 px-2 text-[11px]"
                         onClick={() => {
-                          void window.desktop?.clipboard.writeText(qr.payload);
-                          toast.success("已复制二维码内容");
+                          void (async () => {
+                            if (!window.desktop) {
+                              toast.error("请在 Electron 桌面端中复制内容");
+                              return;
+                            }
+                            try {
+                              await window.desktop.clipboard.writeText(qr.payload);
+                              toast.success("已复制二维码内容");
+                            } catch {
+                              toast.error("复制二维码内容失败");
+                            }
+                          })();
                         }}
                       >
                         <CopyIcon data-icon="inline-start" className="size-3" />
@@ -3087,11 +3140,20 @@ function ImageStudioEditor({
                           variant="outline"
                           className="h-6 shrink-0 px-2 text-[11px]"
                           onClick={() => {
-                            void window.desktop?.ocr.openQrUrl(qr.payload).then((res) => {
-                              if (res && !res.ok) {
-                                toast.error(res.error ?? "无法打开该链接");
+                            void (async () => {
+                              if (!window.desktop) {
+                                toast.error("请在 Electron 桌面端中打开链接");
+                                return;
                               }
-                            });
+                              try {
+                                const res = await window.desktop.ocr.openQrUrl(qr.payload);
+                                if (!res.ok) {
+                                  toast.error(res.error ?? "无法打开该链接");
+                                }
+                              } catch {
+                                toast.error("无法打开该链接");
+                              }
+                            })();
                           }}
                         >
                           <ExternalLinkIcon data-icon="inline-start" className="size-3" />

@@ -715,46 +715,81 @@ export function App() {
   );
 
   const handleBatchDelete = useCallback(
-    async (itemIds: readonly string[]) => {
-      if (!window.desktop || itemIds.length === 0) return;
-      const res = await window.desktop.studio.batchDelete(itemIds);
-      if (res.ok && res.deletedCount > 0) {
-        const deletedSet = new Set(itemIds);
-        const remaining = itemsRef.current.filter((entry) => !deletedSet.has(entry.id));
-        setItems((prev) => prev.filter((entry) => !deletedSet.has(entry.id)));
-        setActiveId((curr) => (curr && deletedSet.has(curr) ? (remaining[0]?.id ?? null) : curr));
-        setExtractedFrameOrigin((prev) =>
-          prev && (deletedSet.has(prev.imageItemId) || deletedSet.has(prev.videoItemId))
-            ? null
-            : prev,
-        );
-        void refreshStorageAndRecovery();
-        toast.success(`已批量删除 ${res.deletedCount} 条素材`);
-      } else {
+    async (itemIds: readonly string[]): Promise<boolean> => {
+      if (!window.desktop || itemIds.length === 0) return false;
+      try {
+        const res = await window.desktop.studio.batchDelete(itemIds);
+        const deletedIds = res.deletedIds;
+        const deletedCount = deletedIds ? deletedIds.length : res.deletedCount;
+        const failedCount = res.failedCount ?? Math.max(0, itemIds.length - deletedCount);
+
+        if (deletedCount > 0) {
+          const optimisticDeletedIds =
+            deletedIds ?? (failedCount === 0 && deletedCount === itemIds.length ? itemIds : null);
+          if (optimisticDeletedIds) {
+            const deletedSet = new Set(optimisticDeletedIds);
+            const remaining = itemsRef.current.filter((entry) => !deletedSet.has(entry.id));
+            setItems((prev) => prev.filter((entry) => !deletedSet.has(entry.id)));
+            setActiveId((curr) =>
+              curr && deletedSet.has(curr) ? (remaining[0]?.id ?? null) : curr,
+            );
+            setExtractedFrameOrigin((prev) =>
+              prev && (deletedSet.has(prev.imageItemId) || deletedSet.has(prev.videoItemId))
+                ? null
+                : prev,
+            );
+          }
+          if (!optimisticDeletedIds || failedCount > 0) {
+            void refreshLibrary();
+          }
+          void refreshStorageAndRecovery();
+          if (failedCount > 0) {
+            toast.warning(
+              `已删除 ${deletedCount} 条素材，另有 ${failedCount} 条未能删除（可能正在使用中）`,
+            );
+            return false;
+          }
+          toast.success(`已批量删除 ${deletedCount} 条素材`);
+          return true;
+        }
         toast.error("批量删除失败");
+        return false;
+      } catch {
+        toast.error("批量删除失败");
+        return false;
       }
     },
-    [refreshStorageAndRecovery],
+    [refreshLibrary, refreshStorageAndRecovery],
   );
 
   const handleBatchExport = useCallback(async (itemIds: readonly string[]) => {
     if (!window.desktop || itemIds.length === 0) return;
-    const res = await window.desktop.studio.batchExport(itemIds);
-    if (res.cancelled) return;
-    if (res.ok && res.exportedCount > 0) {
-      const targetDir = res.directory;
-      if (targetDir) {
-        toast.success(`已批量导出 ${res.exportedCount} 个文件`, {
-          action: {
-            label: "打开目录",
-            onClick: () => void window.desktop?.studio.revealPath(targetDir),
-          },
-        });
+    try {
+      const res = await window.desktop.studio.batchExport(itemIds);
+      if (res.cancelled) return;
+      if (res.ok && res.exportedCount > 0) {
+        const revealTarget = res.firstExportedPath;
+        const skipped = res.skippedCount ?? 0;
+        const message =
+          skipped > 0
+            ? `已批量导出 ${res.exportedCount} 个文件，跳过 ${skipped} 个`
+            : `已批量导出 ${res.exportedCount} 个文件`;
+        const showToast = skipped > 0 ? toast.warning : toast.success;
+        if (revealTarget) {
+          showToast(message, {
+            action: {
+              label: "打开目录",
+              onClick: () => void window.desktop?.studio.revealPath(revealTarget),
+            },
+          });
+        } else {
+          showToast(message);
+        }
       } else {
-        toast.success(`已批量导出 ${res.exportedCount} 个文件`);
+        toast.error(res.error ?? "批量导出失败");
       }
-    } else {
-      toast.error(res.error ?? "批量导出失败");
+    } catch {
+      toast.error("批量导出失败");
     }
   }, []);
 
