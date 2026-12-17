@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, type spawn as NodeSpawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -59,6 +59,29 @@ function countNonTransparentPixels(
     }
   }
   return count;
+}
+
+function smallCornerCallout(clipId: string, endMs: number): VideoEffectBlock {
+  return {
+    id: `callout-${clipId}`,
+    clipId,
+    kind: "callout",
+    sourceStartMs: 0,
+    sourceEndMs: endMs,
+    enabled: true,
+    origin: "manual",
+    fadeMs: 0,
+    annotation: {
+      id: `ann-${clipId}`,
+      type: "rect",
+      ink: "emerald",
+      strokeWidth: 2,
+      halo: false,
+      rect: { x: 4, y: 4, width: 20, height: 16 },
+      radius: 2,
+      fillOpacity: 0.2,
+    },
+  };
 }
 
 describe("Windows Video Studio RGBA overlay rasterizer & streaming", () => {
@@ -425,6 +448,137 @@ describe("Windows Video Studio RGBA overlay rasterizer & streaming", () => {
     });
     const epipeStats = await streamEffectsOverlayToWritable(epipeSink, plan);
     assert.ok(epipeStats.framesWritten <= 3);
+
+    // Late async EPIPE emitted AFTER streamEffectsOverlayToWritable resolves must NOT throw uncaught error
+    const lateErrorSink = new Writable({
+      write(_chunk: Buffer, _enc, cb) {
+        cb();
+      },
+    });
+    const lateStats = await streamEffectsOverlayToWritable(lateErrorSink, plan);
+    assert.equal(lateStats.framesWritten, plan.frameCount + plan.padFrames);
+    assert.ok(
+      lateErrorSink.listenerCount("error") >= 1,
+      "error sink must remain attached after streamEffectsOverlayToWritable resolves",
+    );
+    assert.doesNotThrow(() => {
+      lateErrorSink.emit("error", Object.assign(new Error("late write EPIPE"), { code: "EPIPE" }));
+    });
+
+    // Also verify late EPIPE after AbortSignal cancellation does not throw
+    const lateAbortCtrl = new AbortController();
+    const lateAbortSink = new Writable({
+      highWaterMark: 16,
+      write(_chunk: Buffer, _enc, cb) {
+        lateAbortCtrl.abort();
+        setTimeout(cb, 1);
+      },
+    });
+    await streamEffectsOverlayToWritable(lateAbortSink, plan, lateAbortCtrl.signal);
+    assert.doesNotThrow(() => {
+      lateAbortSink.emit("error", Object.assign(new Error("late abort EPIPE"), { code: "EPIPE" }));
+    });
+
+    // Verify WindowsFfmpegRecordingBackend attaches a permanent stdin error sink immediately
+    // after spawning ffmpeg so late async EPIPE on child.stdin never crashes Electron main.
+    const { EventEmitter } = await import("node:events");
+    const { PassThrough } = await import("node:stream");
+    const mockDir = await mkdtemp(join(tmpdir(), "snap-win-epipe-backend-"));
+    try {
+      const mockStdin = new PassThrough();
+      const mockStdout = new PassThrough();
+      const mockStderr = new PassThrough();
+      const mockChild = Object.assign(new EventEmitter(), {
+        stdin: mockStdin,
+        stdout: mockStdout,
+        stderr: mockStderr,
+        kill: () => true,
+      });
+      const fakeInput = join(mockDir, "in.mp4");
+      const fakeOutput = join(mockDir, "out.mp4");
+      await writeFile(fakeInput, "stub");
+
+      let stdinListenersAtSpawn = 0;
+      const backend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        execCommand: async (bin) => {
+          if (bin === "/fake/ffprobe.exe") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                streams: [
+                  {
+                    codec_type: "video",
+                    codec_name: "h264",
+                    width: 320,
+                    height: 180,
+                    avg_frame_rate: "30/1",
+                    r_frame_rate: "30/1",
+                  },
+                ],
+                format: { duration: "0.5", size: "1024" },
+              }),
+            };
+          }
+          return { exitCode: 0, stderr: "", stdout: "" };
+        },
+        spawnProcess: (() => {
+          queueMicrotask(() => {
+            stdinListenersAtSpawn = mockStdin.listenerCount("error");
+            mockStdout.end();
+            mockStderr.end();
+            mockChild.emit("close", 1);
+          });
+          return mockChild;
+        }) as unknown as typeof NodeSpawn,
+      });
+
+      const job = backend.startTranscode({
+        inputPath: fakeInput,
+        outputPath: fakeOutput,
+        format: "mp4-original",
+        clips: [{ id: "c1", sourceStartMs: 0, sourceEndMs: 500, speed: 1, mute: false }],
+        effects: [
+          {
+            id: "call-epipe",
+            clipId: "c1",
+            kind: "callout",
+            sourceStartMs: 0,
+            sourceEndMs: 500,
+            enabled: true,
+            origin: "manual",
+            fadeMs: 0,
+            annotation: {
+              id: "a-epipe",
+              type: "rect",
+              ink: "crimson",
+              strokeWidth: 2,
+              halo: false,
+              rect: { x: 10, y: 10, width: 30, height: 20 },
+              radius: 2,
+              fillOpacity: 0.1,
+            },
+          },
+        ],
+      });
+      await assert.rejects(job.done, /ffmpeg/);
+      assert.ok(
+        stdinListenersAtSpawn >= 1,
+        "child.stdin must have an error listener attached immediately after spawn",
+      );
+      assert.doesNotThrow(() => {
+        mockStdin.emit(
+          "error",
+          Object.assign(new Error("post-close write EPIPE"), { code: "EPIPE" }),
+        );
+      });
+    } finally {
+      await rm(mockDir, { recursive: true, force: true });
+    }
   });
 
   it(
@@ -774,6 +928,143 @@ describe("Windows Video Studio RGBA overlay rasterizer & streaming", () => {
         // Ensure no leftover temp filter script or staging files remain in workDir
         const leftover = (await readdir(workDir)).filter((f) => f.startsWith(".snap-"));
         assert.deepEqual(leftover, []);
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "preserves privacy redactions on 4x speed clips and non-contiguous trailing 1ms clips when extended effects run [vcfr]",
+    { timeout: 15_000 },
+    async () => {
+      const bins = hasSystemFfmpegPair();
+      if (!bins) return;
+
+      const workDir = await mkdtemp(join(tmpdir(), "snap-win-redact-vcfr-"));
+      try {
+        const srcMp4 = join(workDir, "src-red-30fps.mp4");
+        // Solid bright-red 30fps 1.0s video so any dropped solid redaction leaks obvious bright red.
+        await execFileAsync(bins.ffmpeg, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=0xff0000:s=320x180:r=30:d=1.0",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          "-preset",
+          "ultrafast",
+          srcMp4,
+        ]);
+
+        const backend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: bins.ffmpeg,
+          ffprobePath: bins.ffprobe,
+          searchOptions: { isExecutable: () => true },
+        });
+
+        const { readFile } = await import("node:fs/promises");
+        const extractAllFrames = async (mp4Path: string, prefix: string): Promise<string[]> => {
+          const outPattern = join(workDir, `${prefix}-%03d.png`);
+          await execFileAsync(bins.ffmpeg, [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            mp4Path,
+            "-vsync",
+            "0",
+            outPattern,
+          ]);
+          return (await readdir(workDir))
+            .filter((f) => f.startsWith(`${prefix}-`) && f.endsWith(".png"))
+            .toSorted()
+            .map((f) => join(workDir, f));
+        };
+
+        // (a) 30fps 4x clip with a 50ms solid redaction [360, 410] + callout extended effect.
+        // Output span [90ms, 102.5ms] overlaps 30fps output frames k=2 (66.7ms) and k=3 (100ms).
+        const out4x = join(workDir, "out-4x-redact.mp4");
+        await backend.startTranscode({
+          inputPath: srcMp4,
+          outputPath: out4x,
+          format: "mp4-original",
+          clips: [{ id: "c1", sourceStartMs: 0, sourceEndMs: 1000, speed: 4, mute: false }],
+          effects: [
+            {
+              id: "r-50ms",
+              clipId: "c1",
+              kind: "redact",
+              sourceStartMs: 360,
+              sourceEndMs: 410,
+              enabled: true,
+              origin: "manual",
+              rect: { x: 0, y: 0, width: 1, height: 1 },
+              mode: "solid",
+              intensity: 12,
+            },
+            smallCornerCallout("c1", 1000),
+          ],
+        }).done;
+
+        const frames4x = await extractAllFrames(out4x, "f4x");
+        assert.ok(frames4x.length >= 4, `expected >= 4 output frames, got ${frames4x.length}`);
+        for (const frameIdx of [2, 3]) {
+          const decoded = decodePngToRgba(await readFile(frames4x[frameIdx]!));
+          assert.ok(decoded);
+          const [r, g, b] = pixelAt(decoded.data, decoded.width, 160, 90);
+          assert.ok(
+            r < 60 && g < 60 && b < 60,
+            `4x speed redaction leaked unredacted pixel on output frame k=${frameIdx}: rgb=(${r},${g},${b})`,
+          );
+        }
+
+        // (b) Non-contiguous trailing 1ms redacted clip [600, 601] after [0, 299] + callout.
+        // Without clipOutputGrid expansion onto [vcfr], trim=end=0.300 drops c2's frame and
+        // every retained frame would leak bright red.
+        const outTail = join(workDir, "out-tail-1ms-redact.mp4");
+        await backend.startTranscode({
+          inputPath: srcMp4,
+          outputPath: outTail,
+          format: "mp4-original",
+          clips: [
+            { id: "c1", sourceStartMs: 0, sourceEndMs: 299, speed: 1, mute: false },
+            { id: "c2", sourceStartMs: 600, sourceEndMs: 601, speed: 1, mute: false },
+          ],
+          effects: [
+            {
+              id: "r-tail-1ms",
+              clipId: "c2",
+              kind: "redact",
+              sourceStartMs: 600,
+              sourceEndMs: 601,
+              enabled: true,
+              origin: "manual",
+              rect: { x: 0, y: 0, width: 1, height: 1 },
+              mode: "solid",
+              intensity: 12,
+            },
+            smallCornerCallout("c1", 299),
+          ],
+        }).done;
+
+        const framesTail = await extractAllFrames(outTail, "ftail");
+        assert.ok(framesTail.length >= 1, "expected at least 1 output frame for trailing 1ms clip");
+        const lastFrame = decodePngToRgba(await readFile(framesTail[framesTail.length - 1]!));
+        assert.ok(lastFrame);
+        const [tr, tg, tb] = pixelAt(lastFrame.data, lastFrame.width, 160, 90);
+        assert.ok(
+          tr < 60 && tg < 60 && tb < 60,
+          `trailing 1ms redaction leaked unredacted pixel on last retained frame: rgb=(${tr},${tg},${tb})`,
+        );
       } finally {
         await rm(workDir, { recursive: true, force: true });
       }

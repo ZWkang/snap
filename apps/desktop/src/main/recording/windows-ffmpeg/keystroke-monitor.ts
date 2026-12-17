@@ -589,11 +589,11 @@ public static class SnapWin32InputMonitor {
         }
 
         bool hasPrimary = item.Ctrl || item.Alt || item.Win;
-        string special = SpecialKeyLabel(item.VkCode);
-        bool isShortcut = hasPrimary || special != null;
-        if (!isShortcut && IsFocusedControlPassword()) {
+        if (!hasPrimary && IsFocusedControlPassword()) {
           continue;
         }
+        string special = SpecialKeyLabel(item.VkCode);
+        bool isShortcut = hasPrimary || special != null;
 
         string baseKey = special;
         if (baseKey == null) {
@@ -650,10 +650,6 @@ public static class SnapWin32InputMonitor {
       }
       _stopping = true;
       _signal.Set();
-      try {
-        Application.ExitThread();
-      } catch {
-      }
       PostThreadMessage(mainThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
       Thread.Sleep(400);
       Environment.Exit(0);
@@ -670,7 +666,7 @@ public static class SnapWin32InputMonitor {
         _mouseProc = MouseCallback;
         _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, mod, 0);
       }
-      Application.Run();
+      if (!_stopping) Application.Run();
     } finally {
       _stopping = true;
       _signal.Set();

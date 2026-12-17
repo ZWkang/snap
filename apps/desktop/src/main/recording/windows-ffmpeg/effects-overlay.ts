@@ -1472,6 +1472,8 @@ function waitForWritableDrain(writable: Writable, signal?: AbortSignal): Promise
   });
 }
 
+const absorbLateWritableError = (): void => undefined;
+
 /**
  * Streams deterministic RGBA overlay frames into FFmpeg's `pipe:0` with static-frame caching,
  * backpressure handling, AbortSignal cancellation, and clean EPIPE absorption.
@@ -1546,6 +1548,11 @@ export async function streamEffectsOverlayToWritable(
       } catch {
         // Ignore end error on already-closed ffmpeg stdin
       }
+    }
+    // Keep a closure-free error sink attached after detaching `onPipeError` so late async
+    // libuv WriteWrap EPIPE errors emitted after resolve/end can never become uncaught errors.
+    if (!writable.listeners("error").includes(absorbLateWritableError)) {
+      writable.on("error", absorbLateWritableError);
     }
     writable.off("error", onPipeError);
   }

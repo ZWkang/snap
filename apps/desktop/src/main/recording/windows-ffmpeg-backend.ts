@@ -725,6 +725,9 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             windowsHide: true,
           });
           activeChild = child;
+          // Keep a permanent error sink on stdin so late async EPIPE WriteWrap completions
+          // after ffmpeg exits or overlay streaming resolves can never crash the main process.
+          child.stdin?.on("error", () => undefined);
 
           let overlayAbort: AbortController | null = null;
           if (overlayPlan && child.stdin) {

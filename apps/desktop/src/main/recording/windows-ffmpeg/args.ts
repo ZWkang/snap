@@ -1039,7 +1039,7 @@ export function buildWindowsTranscodeArgs(
         : null;
   const effectsFps = outputDownsampleFps !== null ? outputDownsampleFps : Math.min(60, nominalFps);
   const effectiveDownsampleFps =
-    outputDownsampleFps ?? (extendedEffects.hasAny && effectsFps < nominalFps ? effectsFps : null);
+    outputDownsampleFps ?? (extendedEffects.hasAny ? effectsFps : null);
   const clipOutputGrid =
     effectiveDownsampleFps !== null
       ? {

@@ -317,4 +317,103 @@ describe("Windows Video Studio effects filter graph", () => {
       "overlay must precede GIF palettegen",
     );
   });
+
+  it("keeps hidden cursor on fast path with cursor telemetry while still supporting follow-cursor zoom", () => {
+    const telemetry: VideoTelemetryData = {
+      version: 1,
+      cursorSamples: [
+        { tMs: 0, x: 0.2, y: 0.3, shape: "arrow", inside: true },
+        { tMs: 1000, x: 0.8, y: 0.7, shape: "arrow", inside: true },
+        { tMs: 1200, x: 0.8, y: 0.7, shape: "arrow", inside: true },
+        { tMs: 2000, x: 0.8, y: 0.7, shape: "arrow", inside: true },
+      ],
+      clicks: [{ tMs: 500, x: 0.35, y: 0.4, button: "left" }],
+      marks: [],
+    };
+    const clips = [
+      { id: "c1", sourceStartMs: 0, sourceEndMs: 2000, speed: 1 as const, mute: false },
+    ];
+
+    // Untouched raw recording with cursor.mode="hidden" + telemetry must stay on fast path
+    const rawDoc = buildWindowsEffectsProjectDoc(
+      {
+        inputPath: "in.mp4",
+        outputPath: "out.mp4",
+        format: "mp4-original",
+        clips,
+        globalEffects: BASE_GLOBAL_EFFECTS,
+      },
+      BASE_SOURCE,
+      clips,
+    );
+    const rawFlags = analyzeWindowsExtendedEffects(rawDoc, telemetry);
+    assert.equal(rawFlags.hasCursor, false);
+    assert.equal(rawFlags.hasOverlay, false);
+    assert.equal(rawFlags.hasAny, false);
+
+    const rawBuilt = buildWindowsTranscodeArgs(
+      {
+        inputPath: "in.mp4",
+        outputPath: "out.mp4",
+        format: "mp4-original",
+        clips,
+        globalEffects: BASE_GLOBAL_EFFECTS,
+      },
+      BASE_SOURCE,
+      { telemetry },
+    );
+    assert.equal(rawBuilt.overlayPlan, undefined);
+    assert.equal(rawBuilt.args.includes("pipe:0"), false);
+
+    // Enabling follow-cursor zoom with cursor.mode="hidden" still activates zoompan tracking without overlay pipe
+    const followZoomEffects: readonly VideoEffectBlock[] = [
+      {
+        id: "z-follow",
+        clipId: "c1",
+        kind: "zoom",
+        sourceStartMs: 0,
+        sourceEndMs: 2000,
+        enabled: true,
+        origin: "manual",
+        scale: 2,
+        focusMode: "follow-cursor",
+        anchor: { x: 0.5, y: 0.5 },
+        enterMs: 0,
+        exitMs: 0,
+        easing: "smooth",
+      },
+    ];
+    const followDoc = buildWindowsEffectsProjectDoc(
+      {
+        inputPath: "in.mp4",
+        outputPath: "out.mp4",
+        format: "mp4-original",
+        clips,
+        effects: followZoomEffects,
+        globalEffects: BASE_GLOBAL_EFFECTS,
+      },
+      BASE_SOURCE,
+      clips,
+    );
+    const followFlags = analyzeWindowsExtendedEffects(followDoc, telemetry);
+    assert.equal(followFlags.hasCursor, false);
+    assert.equal(followFlags.hasOverlay, false);
+    assert.equal(followFlags.hasZoom, true);
+    assert.equal(followFlags.hasAny, true);
+
+    const zp = buildWindowsZoompanFilter({
+      doc: followDoc,
+      telemetry,
+      fps: 30,
+      totalOutputSec: 2,
+      outWidth: 640,
+      outHeight: 360,
+    });
+    const earlyX = evalBalancedExpr(zp.xExpr, 1);
+    const lateX = evalBalancedExpr(zp.xExpr, 58);
+    assert.ok(
+      lateX > earlyX + 100,
+      `expected follow-cursor zoom x to track rightward cursor motion: earlyX=${earlyX}, lateX=${lateX}`,
+    );
+  });
 });

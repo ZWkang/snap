@@ -469,4 +469,64 @@ describe("windows-qr PNG decoder & offline QR detection", () => {
     assert.equal(decodePngToRgba(corruptIdat), null);
     assert.deepEqual(detectQrCodesInPngBuffer(corruptIdat), []);
   });
+
+  it("downscales oversized (>2000px) PNGs with accurate normalized QR boxes and scans 4K non-QR frames fast", () => {
+    // 2400x1800 canvas with a QR code at offset (480, 360), modulePx=12:
+    // Quiet zone = 4*12 = 48px -> QR matrix spans [528..828] x [408..708]
+    // Expected normalized box: x=528/2400=0.22, y=408/1800=0.2267, w=300/2400=0.125, h=300/1800=0.1667
+    const largeQrPng = renderQrCodesToRgbaPng(
+      [{ payload: "https://snap.dev/4k-qr", offsetX: 480, offsetY: 360, modulePx: 12 }],
+      2400,
+      1800,
+      { colorType: 6, filterType: 0 },
+    );
+
+    const detected = detectQrCodesInPngBuffer(largeQrPng);
+    assert.equal(detected.length, 1);
+    const qr = detected[0]!;
+    assert.equal(qr.payload, "https://snap.dev/4k-qr");
+    assert.equal(qr.isUrl, true);
+    assert.ok(Math.abs(qr.box.x - 0.22) < 0.02, `unexpected downscaled box.x=${qr.box.x}`);
+    assert.ok(Math.abs(qr.box.y - 0.2267) < 0.02, `unexpected downscaled box.y=${qr.box.y}`);
+    assert.ok(
+      Math.abs(qr.box.width - 0.125) < 0.02,
+      `unexpected downscaled box.width=${qr.box.width}`,
+    );
+    assert.ok(
+      Math.abs(qr.box.height - 0.1667) < 0.02,
+      `unexpected downscaled box.height=${qr.box.height}`,
+    );
+
+    // 4K (3840x2160) non-QR desktop frame must complete without multi-second main-thread stall
+    const w = 3840;
+    const h = 2160;
+    const sidebarRow = new Uint8Array(w * 4);
+    const headerRow = new Uint8Array(w * 4);
+    for (let x = 0; x < w; x += 1) {
+      const off = x * 4;
+      const bodyV = x < 600 ? 32 : 245;
+      sidebarRow[off] = bodyV;
+      sidebarRow[off + 1] = bodyV;
+      sidebarRow[off + 2] = bodyV;
+      sidebarRow[off + 3] = 255;
+      headerRow[off] = 48;
+      headerRow[off + 1] = 48;
+      headerRow[off + 2] = 54;
+      headerRow[off + 3] = 255;
+    }
+    const rawRows: Uint8Array[] = [];
+    for (let y = 0; y < h; y += 1) {
+      rawRows.push(y < 120 ? headerRow : sidebarRow);
+    }
+    const png4k = encodePng({ width: w, height: h, colorType: 6, rawRows, filterType: 0 });
+
+    const startMs = performance.now();
+    const res4k = detectQrCodesInPngBuffer(png4k);
+    const elapsedMs = performance.now() - startMs;
+    assert.deepEqual(res4k, []);
+    assert.ok(
+      elapsedMs < 1000,
+      `expected downscaled 4K non-QR scan to finish quickly, took ${elapsedMs.toFixed(1)}ms`,
+    );
+  });
 });

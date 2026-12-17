@@ -453,6 +453,8 @@ export async function startWindowsRecordingSession(
       inputMonitor = handle;
       handle.child.once("exit", () => {
         runtime.closedChildren.add(handle.child);
+        unterminatedChildren.delete(handle.child);
+        runtime.lingeringChildren.delete(handle.child);
         if (inputMonitor === handle) {
           inputMonitor = null;
         }
@@ -460,6 +462,14 @@ export async function startWindowsRecordingSession(
       handle.child.once("close", () => {
         runtime.closedChildren.add(handle.child);
         runtime.stdioClosedChildren.add(handle.child);
+        unterminatedChildren.delete(handle.child);
+        runtime.lingeringChildren.delete(handle.child);
+        if (inputMonitor === handle) {
+          inputMonitor = null;
+        }
+      });
+      handle.child.once("error", () => {
+        runtime.closedChildren.add(handle.child);
         unterminatedChildren.delete(handle.child);
         runtime.lingeringChildren.delete(handle.child);
         if (inputMonitor === handle) {
@@ -484,9 +494,15 @@ export async function startWindowsRecordingSession(
   const stopInputMonitorGracefully = async (): Promise<void> => {
     const handle = inputMonitor;
     if (!handle) return;
+    if (!hasChildExited(handle.child)) {
+      unterminatedChildren.add(handle.child);
+      runtime.lingeringChildren.add(handle.child);
+    }
     inputMonitor = null;
     handle.stop();
     if (hasChildExited(handle.child)) {
+      unterminatedChildren.delete(handle.child);
+      runtime.lingeringChildren.delete(handle.child);
       return;
     }
     const exited = await runtime.waitForChildProcessExit(

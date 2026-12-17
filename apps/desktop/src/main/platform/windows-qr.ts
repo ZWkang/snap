@@ -8,6 +8,7 @@ const MAX_PNG_DIMENSION = 16_384;
 const MAX_PNG_PIXELS = 64_000_000;
 const MAX_QR_CODES_PER_IMAGE = 5;
 const MAX_QR_SCAN_PASSES = 10;
+const MAX_QR_SCAN_LONG_EDGE = 1_600;
 
 export interface DecodedRgbaImage {
   readonly width: number;
@@ -150,8 +151,8 @@ export function decodePngToRgba(pngBuffer: Buffer): DecodedRgbaImage | null {
     return null;
   }
 
-  const prevRow = new Uint8Array(stride);
-  const currRow = new Uint8Array(stride);
+  let prevRow = new Uint8Array(stride);
+  let currRow = new Uint8Array(stride);
   const rgba = new Uint8ClampedArray(width * height * 4);
   const paletteEntries = palette ? Math.floor(palette.length / 3) : 0;
 
@@ -162,31 +163,44 @@ export function decodePngToRgba(pngBuffer: Buffer): DecodedRgbaImage | null {
       return null;
     }
 
-    for (let x = 0; x < stride; x += 1) {
-      const rawByte = inflated[rowOffset + 1 + x]!;
-      const left = x >= bpp ? currRow[x - bpp]! : 0;
-      const up = prevRow[x]!;
-      const upLeft = x >= bpp ? prevRow[x - bpp]! : 0;
-
-      let recon: number;
-      switch (filterType) {
-        case 0:
-          recon = rawByte;
-          break;
-        case 1:
-          recon = (rawByte + left) & 0xff;
-          break;
-        case 2:
-          recon = (rawByte + up) & 0xff;
-          break;
-        case 3:
-          recon = (rawByte + ((left + up) >> 1)) & 0xff;
-          break;
-        default:
-          recon = (rawByte + paethPredictor(left, up, upLeft)) & 0xff;
-          break;
-      }
-      currRow[x] = recon;
+    const srcRowStart = rowOffset + 1;
+    switch (filterType) {
+      case 0:
+        currRow.set(inflated.subarray(srcRowStart, srcRowStart + stride));
+        break;
+      case 1:
+        for (let x = 0; x < bpp; x += 1) {
+          currRow[x] = inflated[srcRowStart + x]!;
+        }
+        for (let x = bpp; x < stride; x += 1) {
+          currRow[x] = (inflated[srcRowStart + x]! + currRow[x - bpp]!) & 0xff;
+        }
+        break;
+      case 2:
+        for (let x = 0; x < stride; x += 1) {
+          currRow[x] = (inflated[srcRowStart + x]! + prevRow[x]!) & 0xff;
+        }
+        break;
+      case 3:
+        for (let x = 0; x < bpp; x += 1) {
+          currRow[x] = (inflated[srcRowStart + x]! + (prevRow[x]! >> 1)) & 0xff;
+        }
+        for (let x = bpp; x < stride; x += 1) {
+          currRow[x] =
+            (inflated[srcRowStart + x]! + ((currRow[x - bpp]! + prevRow[x]!) >> 1)) & 0xff;
+        }
+        break;
+      default:
+        for (let x = 0; x < bpp; x += 1) {
+          currRow[x] = (inflated[srcRowStart + x]! + prevRow[x]!) & 0xff;
+        }
+        for (let x = bpp; x < stride; x += 1) {
+          currRow[x] =
+            (inflated[srcRowStart + x]! +
+              paethPredictor(currRow[x - bpp]!, prevRow[x]!, prevRow[x - bpp]!)) &
+            0xff;
+        }
+        break;
     }
 
     const dstRowOffset = y * width * 4;
@@ -235,7 +249,9 @@ export function decodePngToRgba(pngBuffer: Buffer): DecodedRgbaImage | null {
       }
     }
 
-    prevRow.set(currRow);
+    const swap = prevRow;
+    prevRow = currRow;
+    currRow = swap;
   }
 
   return { width, height, data: rgba };
@@ -335,9 +351,53 @@ function extractRgbaSubregion(
   return out;
 }
 
+function downscaleRgbaForQrScan(decoded: DecodedRgbaImage, maxLongEdge: number): DecodedRgbaImage {
+  const { width: srcW, height: srcH, data } = decoded;
+  const longEdge = Math.max(srcW, srcH);
+  if (longEdge <= maxLongEdge) {
+    return decoded;
+  }
+
+  const scale = maxLongEdge / longEdge;
+  const dstW = Math.max(1, Math.round(srcW * scale));
+  const dstH = Math.max(1, Math.round(srcH * scale));
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+  const srcStride = srcW * 4;
+  const sx0Offsets = new Int32Array(dstW);
+  const sx1Offsets = new Int32Array(dstW);
+  for (let x = 0; x < dstW; x += 1) {
+    sx0Offsets[x] = Math.min(srcW - 1, Math.floor((x + 0.25) * scaleX)) * 4;
+    sx1Offsets[x] = Math.min(srcW - 1, Math.floor((x + 0.75) * scaleX)) * 4;
+  }
+
+  for (let y = 0; y < dstH; y += 1) {
+    const r0 = Math.min(srcH - 1, Math.floor((y + 0.25) * scaleY)) * srcStride;
+    const r1 = Math.min(srcH - 1, Math.floor((y + 0.75) * scaleY)) * srcStride;
+    const dstRow = y * dstW * 4;
+    for (let x = 0; x < dstW; x += 1) {
+      const sx0 = sx0Offsets[x]!;
+      const sx1 = sx1Offsets[x]!;
+      const p00 = r0 + sx0;
+      const p01 = r0 + sx1;
+      const p10 = r1 + sx0;
+      const p11 = r1 + sx1;
+      const dst = dstRow + x * 4;
+      out[dst] = (data[p00]! + data[p01]! + data[p10]! + data[p11]!) >> 2;
+      out[dst + 1] = (data[p00 + 1]! + data[p01 + 1]! + data[p10 + 1]! + data[p11 + 1]!) >> 2;
+      out[dst + 2] = (data[p00 + 2]! + data[p01 + 2]! + data[p10 + 2]! + data[p11 + 2]!) >> 2;
+      out[dst + 3] = 255;
+    }
+  }
+
+  return { width: dstW, height: dstH, data: out };
+}
+
 /**
  * Offline QR code detection over a PNG image buffer using bundled `jsqr`.
- * Iteratively masks detected QR polygons (with overlapping 2x2 tile fallback when multiple
+ * Downscales oversized (>1600px) frames before scanning, reuses decoded RGBA buffers in place,
+ * and iteratively masks detected QR polygons (with overlapping 2x2 tile fallback when multiple
  * equal-size QR codes confuse jsQR's global finder-pattern grouping) up to 5 distinct QR codes.
  */
 export function detectQrCodesInPngBuffer(pngBuffer: Buffer): readonly QrCodeDetection[] {
@@ -346,8 +406,8 @@ export function detectQrCodesInPngBuffer(pngBuffer: Buffer): readonly QrCodeDete
   const decoded = decodePngToRgba(pngBuffer);
   if (!decoded) return [];
 
-  const { width, height } = decoded;
-  const work = new Uint8ClampedArray(decoded.data);
+  const scan = downscaleRgbaForQrScan(decoded, MAX_QR_SCAN_LONG_EDGE);
+  const { width, height, data: work } = scan;
   const results: QrCodeDetection[] = [];
   const seen = new Set<string>();
   let totalPasses = 0;

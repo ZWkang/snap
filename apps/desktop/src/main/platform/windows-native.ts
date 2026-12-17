@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Rect } from "@snap/core";
-import type { OcrResult, WindowSnapTarget } from "../../shared/ipc";
+import type { OcrResult, QrCodeDetection, WindowSnapTarget } from "../../shared/ipc";
 import type { ClipboardFileHelperResult } from "../recording/backend";
 import type { PlatformNativeBridge } from "./native-bridge";
 import { buildOcrResult, parseOcrLines, parseWindowTargets } from "./ocr-format";
@@ -749,7 +749,12 @@ export class WindowsNativeBridge implements PlatformNativeBridge {
           error: "Windows OCR 返回了格式无效的识别行数据",
         };
       }
-      const qrCodes = detectQrCodesInPngBuffer(pngBuffer);
+      let qrCodes: readonly QrCodeDetection[] = [];
+      try {
+        qrCodes = detectQrCodesInPngBuffer(pngBuffer);
+      } catch {
+        qrCodes = [];
+      }
       return buildOcrResult({
         engine: "windows-ocr",
         lines: parsedLines,

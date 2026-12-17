@@ -197,8 +197,31 @@ describe("Windows keystroke & click monitor", () => {
     assert.ok(SNAP_WIN32_INPUT_MONITOR_CSHARP_SOURCE.includes("WH_MOUSE_LL = 14"));
     assert.ok(SNAP_WIN32_INPUT_MONITOR_CSHARP_SOURCE.includes("EM_GETPASSWORDCHAR"));
     assert.ok(SNAP_WIN32_INPUT_MONITOR_CSHARP_SOURCE.includes("IsPassword"));
+    assert.ok(
+      SNAP_WIN32_INPUT_MONITOR_CSHARP_SOURCE.includes(
+        "if (!hasPrimary && IsFocusedControlPassword())",
+      ),
+      "password guard must suppress all non-primary keys including Space/Backspace/Enter/arrows",
+    );
+    assert.equal(
+      SNAP_WIN32_INPUT_MONITOR_CSHARP_SOURCE.includes(
+        "if (!isShortcut && IsFocusedControlPassword())",
+      ),
+      false,
+    );
     assert.ok(SNAP_WIN32_INPUT_MONITOR_CSHARP_SOURCE.includes("Console.In.Read()"));
-    assert.ok(SNAP_WIN32_INPUT_MONITOR_CSHARP_SOURCE.includes("Application.ExitThread()"));
+    assert.ok(
+      SNAP_WIN32_INPUT_MONITOR_CSHARP_SOURCE.includes("PostThreadMessage(mainThreadId, WM_QUIT"),
+    );
+    assert.equal(
+      SNAP_WIN32_INPUT_MONITOR_CSHARP_SOURCE.includes("Application.ExitThread()"),
+      false,
+      "stdinGuard must not call wrong-thread no-op Application.ExitThread()",
+    );
+    assert.ok(
+      SNAP_WIN32_INPUT_MONITOR_CSHARP_SOURCE.includes("if (!_stopping) Application.Run();"),
+      "main thread must skip Application.Run() if stdin EOF arrived early",
+    );
 
     // Verify default spawner passes env vars rather than interpolating paths
     const seenSpawn: Array<{ cmd: string; args: readonly string[]; env?: NodeJS.ProcessEnv }> = [];
@@ -516,6 +539,127 @@ describe("Windows keystroke & click monitor", () => {
       await abortSession.waitForExit();
       assert.equal((abortMonitor as unknown as MockProcessHandle).stdinEnded, true);
       assert.ok((abortMonitor as unknown as MockProcessHandle).killCalls.length > 0);
+
+      // Verify concurrent session.kill() during stopInputMonitorGracefully()'s 150ms exit wait
+      // still tracks and signals the still-alive monitor child instead of dropping it.
+      const raceDir = join(workDir, "kill-during-graceful-stop");
+      await mkdir(raceDir, { recursive: true });
+      let raceMonitor: MockProcessHandle | null = null;
+      const raceBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 500,
+        spawnProcess: (() => {
+          const mock = createMockProcess({ closeOnKill: true });
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.stdout.write("frame=2\nout_time_us=66000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+        spawnKeystrokeMonitor: () => {
+          raceMonitor = createMockProcess({ closeOnStdinEnd: false, closeOnKill: true });
+          return raceMonitor.child;
+        },
+      });
+
+      const raceSession = await raceBackend.startRecording({
+        sessionId: "ks-race-kill-1",
+        outputPath: join(raceDir, "raw.mp4"),
+        posterPath: join(raceDir, "poster.jpg"),
+        telemetryPath: join(raceDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+        captureKeystrokes: true,
+      });
+
+      assert.ok(raceMonitor);
+      const raceHandle = raceMonitor as MockProcessHandle;
+      // Enter stopInputMonitorGracefully()'s 150ms wait window (monitor ignores stdin EOF)
+      const pendingStop = raceSession.sendCommand({ type: "stop" });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(raceHandle.stdinEnded, true);
+      assert.equal(
+        raceHandle.killCalls.length,
+        0,
+        "monitor should still be inside the 150ms graceful wait before kill()",
+      );
+
+      raceSession.kill();
+      const raceExit = await raceSession.waitForExit();
+      await pendingStop.catch(() => undefined);
+      assert.equal(raceExit.signal, "SIGKILL");
+      assert.ok(
+        raceHandle.killCalls.length > 0,
+        "session.kill() during graceful monitor stop must still signal the monitor child",
+      );
+      assert.equal(
+        await raceBackend.reapLingeringProcesses(50),
+        true,
+        "killed monitor child must be cleaned from lingeringChildren after exit",
+      );
+
+      // Verify monitor spawn "error" cleans up tracking so subsequent stop/restart never hangs
+      const errDir = join(workDir, "monitor-spawn-error");
+      await mkdir(errDir, { recursive: true });
+      let errMonitor: MockProcessHandle | null = null;
+      const errBackend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        searchOptions: { isExecutable: () => true },
+        gracefulStopTimeoutMs: 200,
+        spawnProcess: (() => {
+          const mock = createMockProcess({ closeOnStdinEnd: true, closeOnKill: true });
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            mock.stdout.write("frame=2\nout_time_us=66000\nprogress=continue\n");
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+        spawnKeystrokeMonitor: () => {
+          errMonitor = createMockProcess({ closeOnStdinEnd: false, closeOnKill: false });
+          return errMonitor.child;
+        },
+      });
+      const errSession = await errBackend.startRecording({
+        sessionId: "ks-err-1",
+        outputPath: join(errDir, "raw.mp4"),
+        posterPath: join(errDir, "poster.jpg"),
+        telemetryPath: join(errDir, "telemetry.jsonl"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 320, height: 240 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+        captureKeystrokes: true,
+      });
+      assert.ok(errMonitor);
+      (errMonitor as MockProcessHandle).child.emit("error", new Error("spawn powershell ENOENT"));
+      await errSession.sendCommand({ type: "abort" });
+      await errSession.waitForExit();
+      assert.equal(await errBackend.reapLingeringProcesses(50), true);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
