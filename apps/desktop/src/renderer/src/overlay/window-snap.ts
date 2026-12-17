@@ -1,7 +1,13 @@
 import { clampRectToBounds, type Point, type Rect } from "@snap/core";
-import type { WindowSnapTarget } from "../../../shared/ipc";
+import type {
+  CaptureInitialAction,
+  LastStillSelection,
+  WindowSnapClickBehavior,
+  WindowSnapTarget,
+} from "../../../shared/ipc";
 
 export const MIN_SNAP_WINDOW_DIM_PX = 8;
+export const MIN_STILL_SELECTION_DIM_PX = 4;
 export const DEFAULT_EDGE_SNAP_THRESHOLD_PX = 6;
 export const WHEEL_STEP_THRESHOLD_PX = 36;
 export const WHEEL_STEP_COOLDOWN_MS = 120;
@@ -472,4 +478,63 @@ export function snapSelectionEdgesToWindows(
     verticalGuides: xAxis.guides,
     horizontalGuides: yAxis.guides,
   };
+}
+
+export function shouldInstantCommitWindowClick(
+  behavior: WindowSnapClickBehavior | undefined,
+  modifierPressed: boolean,
+  isMotionMode: boolean,
+): boolean {
+  if (isMotionMode) return false;
+  return behavior === "instant-copy" ? !modifierPressed : modifierPressed;
+}
+
+export function formatWindowSnapBadgeHint(options: {
+  readonly isMotionMode: boolean;
+  readonly initialAction?: CaptureInitialAction;
+  readonly clickBehavior?: WindowSnapClickBehavior;
+  readonly layerCount: number;
+}): string {
+  const suffix = options.layerCount > 1 ? " · 滚轮切层" : "";
+  if (options.isMotionMode) {
+    return `⏎ 录屏${suffix}`;
+  }
+  if (options.initialAction === "scroll") {
+    return `单击长截图${suffix}`;
+  }
+  if (options.initialAction === "ocr") {
+    return `单击识别${suffix}`;
+  }
+  if (options.clickBehavior === "instant-copy") {
+    return `单击复制${suffix}`;
+  }
+  return `⏎ 复制${suffix}`;
+}
+
+export function resolveLastStillSelectionRect(
+  lastSelection: LastStillSelection | null | undefined,
+  displayId: number,
+  viewportBounds: Rect,
+  minDim = MIN_STILL_SELECTION_DIM_PX,
+): Rect | null {
+  if (!lastSelection || lastSelection.displayId !== displayId) return null;
+  const intViewport = normalizeViewportBounds(viewportBounds);
+  if (!intViewport) return null;
+  const { x, y, width, height } = lastSelection.rect;
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+  const safeMinDim = sanitizeMinExtent(minDim, MIN_STILL_SELECTION_DIM_PX);
+  const clamped = clampRectToBounds(lastSelection.rect, intViewport);
+  if (clamped.width < safeMinDim || clamped.height < safeMinDim) {
+    return null;
+  }
+  return clamped;
 }

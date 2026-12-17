@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Rect } from "@snap/core";
-import type { WindowSnapTarget } from "../../../shared/ipc";
+import type { LastStillSelection, WindowSnapTarget } from "../../../shared/ipc";
 import {
   DEFAULT_EDGE_SNAP_THRESHOLD_PX,
   INITIAL_WHEEL_DEPTH_STATE,
@@ -10,10 +10,13 @@ import {
   WHEEL_STEP_COOLDOWN_MS,
   consumeWheelDepthDelta,
   findWindowsAtPoint,
+  formatWindowSnapBadgeHint,
   getWindowStackKey,
   normalizeWindowDepth,
+  resolveLastStillSelectionRect,
   resolveNextStackDepth,
   resolveWindowAtPointWithDepth,
+  shouldInstantCommitWindowClick,
   snapSelectionEdgesToWindows,
   stepWindowDepth,
 } from "./window-snap";
@@ -31,6 +34,14 @@ function makeWindow(
     appName,
     title,
     bounds,
+  };
+}
+
+function makeLastStill(displayId: number, rect: Rect, scaleFactor = 2): LastStillSelection {
+  return {
+    displayId,
+    rect,
+    scaleFactor,
   };
 }
 
@@ -476,6 +487,166 @@ describe("window-snap", () => {
       expect(step1.rect).toEqual({ x: 100, y: 200, width: 4, height: 100 });
       expect(step2.rect).toEqual({ x: 100, y: 200, width: 4, height: 100 });
       expect(step2.rect.x + step2.rect.width).toBe(104);
+    });
+  });
+
+  describe("shouldInstantCommitWindowClick", () => {
+    test("always returns false in motion mode regardless of behavior or modifier", () => {
+      expect(shouldInstantCommitWindowClick("select", false, true)).toBe(false);
+      expect(shouldInstantCommitWindowClick("select", true, true)).toBe(false);
+      expect(shouldInstantCommitWindowClick("instant-copy", false, true)).toBe(false);
+      expect(shouldInstantCommitWindowClick("instant-copy", true, true)).toBe(false);
+      expect(shouldInstantCommitWindowClick(undefined, true, true)).toBe(false);
+    });
+
+    test("defaults to select behavior when omitted: plain click selects, Cmd/Ctrl+Click instant-commits", () => {
+      expect(shouldInstantCommitWindowClick(undefined, false, false)).toBe(false);
+      expect(shouldInstantCommitWindowClick(undefined, true, false)).toBe(true);
+      expect(shouldInstantCommitWindowClick("select", false, false)).toBe(false);
+      expect(shouldInstantCommitWindowClick("select", true, false)).toBe(true);
+    });
+
+    test("inverts behavior for instant-copy: plain click instant-commits, Cmd/Ctrl+Click selects", () => {
+      expect(shouldInstantCommitWindowClick("instant-copy", false, false)).toBe(true);
+      expect(shouldInstantCommitWindowClick("instant-copy", true, false)).toBe(false);
+    });
+  });
+
+  describe("formatWindowSnapBadgeHint", () => {
+    test("formats mode-accurate Chinese hints with and without stacked wheel suffix", () => {
+      expect(
+        formatWindowSnapBadgeHint({
+          isMotionMode: true,
+          initialAction: "scroll",
+          clickBehavior: "instant-copy",
+          layerCount: 1,
+        }),
+      ).toBe("⏎ 录屏");
+      expect(
+        formatWindowSnapBadgeHint({
+          isMotionMode: true,
+          layerCount: 2,
+        }),
+      ).toBe("⏎ 录屏 · 滚轮切层");
+
+      expect(
+        formatWindowSnapBadgeHint({
+          isMotionMode: false,
+          initialAction: "scroll",
+          clickBehavior: "select",
+          layerCount: 1,
+        }),
+      ).toBe("单击长截图");
+      expect(
+        formatWindowSnapBadgeHint({
+          isMotionMode: false,
+          initialAction: "scroll",
+          clickBehavior: "instant-copy",
+          layerCount: 3,
+        }),
+      ).toBe("单击长截图 · 滚轮切层");
+
+      expect(
+        formatWindowSnapBadgeHint({
+          isMotionMode: false,
+          initialAction: "ocr",
+          clickBehavior: "instant-copy",
+          layerCount: 1,
+        }),
+      ).toBe("单击识别");
+      expect(
+        formatWindowSnapBadgeHint({
+          isMotionMode: false,
+          initialAction: "ocr",
+          clickBehavior: "select",
+          layerCount: 2,
+        }),
+      ).toBe("单击识别 · 滚轮切层");
+
+      expect(
+        formatWindowSnapBadgeHint({
+          isMotionMode: false,
+          initialAction: "default",
+          clickBehavior: "instant-copy",
+          layerCount: 1,
+        }),
+      ).toBe("单击复制");
+      expect(
+        formatWindowSnapBadgeHint({
+          isMotionMode: false,
+          clickBehavior: "instant-copy",
+          layerCount: 2,
+        }),
+      ).toBe("单击复制 · 滚轮切层");
+
+      expect(
+        formatWindowSnapBadgeHint({
+          isMotionMode: false,
+          initialAction: "default",
+          clickBehavior: "select",
+          layerCount: 1,
+        }),
+      ).toBe("⏎ 复制");
+      expect(
+        formatWindowSnapBadgeHint({
+          isMotionMode: false,
+          layerCount: 2,
+        }),
+      ).toBe("⏎ 复制 · 滚轮切层");
+    });
+  });
+
+  describe("resolveLastStillSelectionRect", () => {
+    test("returns clamped rect when displayId matches and rect fits viewport", () => {
+      expect(
+        resolveLastStillSelectionRect(
+          makeLastStill(1, { x: 100, y: 80, width: 400, height: 300 }),
+          1,
+          VIEWPORT,
+        ),
+      ).toEqual({ x: 100, y: 80, width: 400, height: 300 });
+
+      // Partially outside viewport clamps cleanly
+      expect(
+        resolveLastStillSelectionRect(
+          makeLastStill(1, { x: -40, y: 700, width: 300, height: 400 }),
+          1,
+          VIEWPORT,
+        ),
+      ).toEqual({ x: 0, y: 700, width: 260, height: 200 });
+    });
+
+    test("returns null for missing selection, mismatched displayId, off-screen, or invalid rects", () => {
+      expect(resolveLastStillSelectionRect(null, 1, VIEWPORT)).toBeNull();
+      expect(resolveLastStillSelectionRect(undefined, 1, VIEWPORT)).toBeNull();
+      expect(
+        resolveLastStillSelectionRect(
+          makeLastStill(2, { x: 100, y: 80, width: 400, height: 300 }),
+          1,
+          VIEWPORT,
+        ),
+      ).toBeNull();
+      expect(
+        resolveLastStillSelectionRect(
+          makeLastStill(1, { x: 1500, y: 100, width: 300, height: 200 }),
+          1,
+          VIEWPORT,
+        ),
+      ).toBeNull();
+      expect(
+        resolveLastStillSelectionRect(
+          makeLastStill(1, { x: 100, y: 100, width: 3, height: 200 }),
+          1,
+          VIEWPORT,
+        ),
+      ).toBeNull();
+      expect(
+        resolveLastStillSelectionRect(
+          makeLastStill(1, { x: Number.NaN, y: 100, width: 300, height: 200 }),
+          1,
+          VIEWPORT,
+        ),
+      ).toBeNull();
     });
   });
 });

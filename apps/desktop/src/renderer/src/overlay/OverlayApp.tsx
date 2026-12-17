@@ -32,6 +32,7 @@ import {
   PinIcon,
   RotateCcwIcon,
   ScanTextIcon,
+  ScrollTextIcon,
   XIcon,
 } from "lucide-react";
 import {
@@ -49,17 +50,20 @@ import type {
   RecordingStateSnapshot,
   WindowSnapTarget,
 } from "../../../shared/ipc";
-import { useAppTheme } from "../lib/use-app-theme";
 import { PreRecordDock, type PreRecordPopoverKind } from "./PreRecordDock";
 import { IS_MAC, formatKey } from "../lib/platform";
+import { useAppTheme } from "../lib/use-app-theme";
 import {
   DEFAULT_EDGE_SNAP_THRESHOLD_PX,
   INITIAL_WHEEL_DEPTH_STATE,
   MIN_SNAP_WINDOW_DIM_PX,
   consumeWheelDepthDelta,
   findWindowsAtPoint,
+  formatWindowSnapBadgeHint,
   getWindowStackKey,
+  resolveLastStillSelectionRect,
   resolveNextStackDepth,
+  shouldInstantCommitWindowClick,
   snapSelectionEdgesToWindows,
   stepWindowDepth,
   type WheelDepthState,
@@ -71,12 +75,14 @@ const LOUPE_CELL = 8;
 const LOUPE_CANVAS_W = LOUPE_COLS * LOUPE_CELL;
 const LOUPE_CANVAS_H = LOUPE_ROWS * LOUPE_CELL;
 const LOUPE_BOX_SIZE = { width: 132, height: 140 } as const;
-const DOCK_SIZE = { width: 512, height: 40 } as const;
+const DOCK_SIZE = { width: 608, height: 40 } as const;
+const OCR_DOCK_SIZE = { width: 492, height: 40 } as const;
 const DEFAULT_PRE_RECORD_DOCK_SIZE: Size = { width: 540, height: 40 };
 const PILL_SIZE = { width: 136, height: 24 } as const;
 const PILL_WITH_APP_SIZE = { width: 260, height: 24 } as const;
 const DRAG_THRESHOLD_PX = 4;
 const DOUBLE_CLICK_MS = 400;
+const MIN_SCROLL_CAPTURE_DIM_PX = 24;
 
 const OPTICAL_PILL_STYLE: CSSProperties = {
   backgroundColor: "var(--surface-optical-pill)",
@@ -92,6 +98,7 @@ type DragInteraction =
       readonly moved: boolean;
       readonly snapCandidate: WindowSnapTarget | null;
       readonly instantCommit: boolean;
+      readonly modifierPressed: boolean;
     }
   | {
       readonly kind: "move";
@@ -347,6 +354,7 @@ export function OverlayApp() {
   const micAudioCtxRef = useRef<AudioContext | null>(null);
   const micRafRef = useRef<number | null>(null);
   const startingRecordingRef = useRef(false);
+  const startingScrollCaptureRef = useRef(false);
   const revertingToScreenshotRef = useRef(false);
   const prepareRevisionRef = useRef(0);
   const suppressLostCaptureRef = useRef(false);
@@ -612,6 +620,7 @@ export function OverlayApp() {
     }
     stopMicTestIfActive();
     startingRecordingRef.current = false;
+    startingScrollCaptureRef.current = false;
     revertingToScreenshotRef.current = false;
     setIsDragging(false);
     updateCursorInside(false);
@@ -801,6 +810,7 @@ export function OverlayApp() {
           dragRef.current = { kind: "none" };
           lastSnapClickRef.current = null;
           startingRecordingRef.current = false;
+          startingScrollCaptureRef.current = false;
           revertingToScreenshotRef.current = false;
           selectionRef.current = validInitSelection;
           cursorRef.current = initPt;
@@ -1019,7 +1029,16 @@ export function OverlayApp() {
       const backing = backingCanvasRef.current;
       const targetRect = overrideRect ?? selectionRef.current;
       const targetWindow = overrideWindow !== undefined ? overrideWindow : snappedWindow;
-      if (!desktop || !session || !targetRect || !backing || exportingRef.current) return;
+      if (
+        !desktop ||
+        !session ||
+        !targetRect ||
+        !backing ||
+        exportingRef.current ||
+        startingScrollCaptureRef.current
+      ) {
+        return;
+      }
       if (targetRect.width < 2 || targetRect.height < 2) return;
 
       exportingRef.current = true;
@@ -1070,6 +1089,85 @@ export function OverlayApp() {
     },
     [session, snappedWindow],
   );
+
+  const handleStartScrollCapture = useCallback(
+    async (overrideRect?: Rect, overrideWindow?: WindowSnapTarget | null) => {
+      const desktop = window.desktop;
+      const targetRect = overrideRect ?? selectionRef.current;
+      const targetWindow = overrideWindow !== undefined ? overrideWindow : snappedWindowRef.current;
+      if (
+        !desktop?.scrollCapture ||
+        !session ||
+        !targetRect ||
+        startingScrollCaptureRef.current ||
+        exportingRef.current
+      ) {
+        return;
+      }
+      if (
+        targetRect.width < MIN_SCROLL_CAPTURE_DIM_PX ||
+        targetRect.height < MIN_SCROLL_CAPTURE_DIM_PX
+      ) {
+        setRecordingError(
+          `长截图区域至少需 ${MIN_SCROLL_CAPTURE_DIM_PX}×${MIN_SCROLL_CAPTURE_DIM_PX}px`,
+        );
+        return;
+      }
+
+      startingScrollCaptureRef.current = true;
+      setRecordingError(null);
+      const reqSessionId = session.sessionId;
+      try {
+        const result = await desktop.scrollCapture.start({
+          sessionId: reqSessionId,
+          displayId: session.displayId,
+          rect: targetRect,
+          scaleFactor: session.scaleFactor,
+          ...(targetWindow
+            ? {
+                ...(targetWindow.appName ? { appName: targetWindow.appName } : {}),
+                ...(targetWindow.title ? { windowTitle: targetWindow.title } : {}),
+              }
+            : {}),
+        });
+        if (!result.ok) {
+          if (result.needsPermission) {
+            void desktop.guide.open("intro");
+          }
+          if (sessionRef.current?.sessionId === reqSessionId) {
+            setRecordingError(result.error ?? "无法启动长截图，请重试");
+          }
+        }
+      } catch (err) {
+        if (sessionRef.current?.sessionId === reqSessionId) {
+          setRecordingError(err instanceof Error ? err.message : "无法启动长截图，请重试");
+        }
+      } finally {
+        startingScrollCaptureRef.current = false;
+      }
+    },
+    [session],
+  );
+
+  const handleApplyLastStillSelection = useCallback(() => {
+    if (!session || session.intent === "motion") return;
+    const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
+    const clamped = resolveLastStillSelectionRect(
+      session.lastStillSelection,
+      session.displayId,
+      bounds,
+    );
+    if (!clamped) return;
+    cancelActiveDrag();
+    window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
+    updateSelection(clamped);
+    snappedWindowRef.current = null;
+    setSnappedWindow(null);
+    lastSnapClickRef.current = null;
+    clearHoverSnap();
+    syncSnapGuides(null);
+    setRecordingError(null);
+  }, [cancelActiveDrag, clearHoverSnap, session, syncSnapGuides, updateSelection]);
 
   const updateRecordingPrefs = useCallback(
     (patch: Partial<RecordingPreferences>) => {
@@ -1922,7 +2020,10 @@ export function OverlayApp() {
 
       const currentSelection = selectionRef.current;
       const hasValidStillSelection = Boolean(
-        currentSelection && currentSelection.width >= 4 && currentSelection.height >= 4,
+        dragRef.current.kind === "none" &&
+        currentSelection &&
+        currentSelection.width >= 4 &&
+        currentSelection.height >= 4,
       );
       const activeHoveredWindow =
         !hasValidStillSelection &&
@@ -1968,9 +2069,24 @@ export function OverlayApp() {
         }
       };
 
+      const triggerScrollCapture = () => {
+        if (hasValidStillSelection) {
+          void handleStartScrollCapture();
+          return;
+        }
+        if (activeHoveredWindow) {
+          window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
+          void handleStartScrollCapture(activeHoveredWindow.bounds, activeHoveredWindow);
+        }
+      };
+
       if (event.key === "Enter" && !event.repeat) {
         event.preventDefault();
-        triggerStillCommit(defaultAction);
+        if (session.initialAction === "scroll") {
+          triggerScrollCapture();
+        } else {
+          triggerStillCommit(defaultAction);
+        }
         return;
       }
       if (
@@ -1998,6 +2114,11 @@ export function OverlayApp() {
         if (lower === "o") {
           event.preventDefault();
           triggerStillCommit("ocr");
+          return;
+        }
+        if (lower === "l") {
+          event.preventDefault();
+          triggerScrollCapture();
         }
       }
     };
@@ -2040,6 +2161,7 @@ export function OverlayApp() {
     handleOpenPopoverChange,
     handleRevertToScreenshot,
     handleSelectFullscreenRecording,
+    handleStartScrollCapture,
     refreshHoverSnapAt,
     session,
     toggleSnapMode,
@@ -2145,10 +2267,37 @@ export function OverlayApp() {
         if (session) {
           window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
         }
+        if (session?.intent !== "motion" && session?.initialAction === "scroll") {
+          updateSelection(candidate.bounds);
+          snappedWindowRef.current = candidate;
+          setSnappedWindow(candidate);
+          setDowngradedFromWindow(null);
+          recordingTargetKindRef.current = "region";
+          setRecordingTargetKind("region");
+          clearHoverSnap();
+          lastSnapClickRef.current = { windowId: candidate.windowId, at: Date.now() };
+          if (!drag.modifierPressed) {
+            void handleStartScrollCapture(candidate.bounds, candidate);
+          }
+          return;
+        }
+        if (session?.intent !== "motion" && session?.initialAction === "ocr") {
+          updateSelection(candidate.bounds);
+          snappedWindowRef.current = candidate;
+          setSnappedWindow(candidate);
+          setDowngradedFromWindow(null);
+          recordingTargetKindRef.current = "window";
+          setRecordingTargetKind("window");
+          clearHoverSnap();
+          lastSnapClickRef.current = { windowId: candidate.windowId, at: Date.now() };
+          if (!drag.modifierPressed) {
+            void commitSelection("ocr", candidate.bounds, candidate);
+          }
+          return;
+        }
         if (session?.intent !== "motion" && drag.instantCommit) {
           clearHoverSnap();
-          const action: CaptureCommitAction = session?.initialAction === "ocr" ? "ocr" : "copy";
-          void commitSelection(action, candidate.bounds, candidate);
+          void commitSelection("copy", candidate.bounds, candidate);
           return;
         }
         updateSelection(candidate.bounds);
@@ -2161,11 +2310,7 @@ export function OverlayApp() {
         recordingTargetKindRef.current = nextKind;
         setRecordingTargetKind(nextKind);
         clearHoverSnap();
-        if (session?.intent !== "motion" && session?.initialAction === "ocr") {
-          void commitSelection("ocr", candidate.bounds, candidate);
-        } else {
-          lastSnapClickRef.current = { windowId: candidate.windowId, at: Date.now() };
-        }
+        lastSnapClickRef.current = { windowId: candidate.windowId, at: Date.now() };
         return;
       }
 
@@ -2173,6 +2318,8 @@ export function OverlayApp() {
       if (current && current.width >= minValid && current.height >= minValid) {
         if (session?.intent !== "motion" && session?.initialAction === "ocr") {
           void commitSelection("ocr", current, null);
+        } else if (session?.intent !== "motion" && session?.initialAction === "scroll") {
+          void handleStartScrollCapture(current, null);
         }
       } else {
         updateSelection(null);
@@ -2205,14 +2352,19 @@ export function OverlayApp() {
         elapsed <= DOUBLE_CLICK_MS
       ) {
         lastSnapClickRef.current = null;
-        const action: CaptureCommitAction = session?.initialAction === "ocr" ? "ocr" : "copy";
-        void commitSelection(action, drag.originRect, snappedWindow);
+        if (session?.initialAction === "scroll") {
+          void handleStartScrollCapture(drag.originRect, snappedWindow);
+        } else {
+          const action: CaptureCommitAction = session?.initialAction === "ocr" ? "ocr" : "copy";
+          void commitSelection(action, drag.originRect, snappedWindow);
+        }
       }
     }
   }, [
     applyPointerMove,
     clearHoverSnap,
     commitSelection,
+    handleStartScrollCapture,
     refreshHoverSnapAt,
     releaseActivePointerCapture,
     session,
@@ -2272,6 +2424,7 @@ export function OverlayApp() {
         setSnappedWindow(null);
         setDowngradedFromWindow(null);
         setRecordingTargetKind("region");
+        setRecordingError(null);
         lastSnapClickRef.current = null;
         if (snapModeRef.current === "window" && session.windows.length > 0) {
           const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
@@ -2315,8 +2468,21 @@ export function OverlayApp() {
       snapCandidate = resolved.target;
     }
 
-    const instantCommit = !motionMode && (IS_MAC ? event.metaKey : event.ctrlKey);
-    dragRef.current = { kind: "select", start: pt, moved: false, snapCandidate, instantCommit };
+    const modifierPressed = IS_MAC ? event.metaKey : event.ctrlKey;
+    const instantCommit = shouldInstantCommitWindowClick(
+      session.windowSnapClickBehavior,
+      modifierPressed,
+      motionMode,
+    );
+    setRecordingError(null);
+    dragRef.current = {
+      kind: "select",
+      start: pt,
+      moved: false,
+      snapCandidate,
+      instantCommit,
+      modifierPressed,
+    };
     if (!snapCandidate) {
       syncSnapGuides(null);
       setSnappedWindow(null);
@@ -2337,6 +2503,7 @@ export function OverlayApp() {
     }
     capturePointerOnStage(event.pointerId);
     window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
+    setRecordingError(null);
     const pt: Point = { x: event.clientX, y: event.clientY };
     dragRef.current = {
       kind: "move",
@@ -2367,6 +2534,7 @@ export function OverlayApp() {
     }
     capturePointerOnStage(event.pointerId);
     window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
+    setRecordingError(null);
     altKeyRef.current = event.altKey;
     const pt: Point = { x: event.clientX, y: event.clientY };
     dragRef.current = { kind: "resize", handle, originCursor: pt, originRect: currentSelection };
@@ -2432,6 +2600,7 @@ export function OverlayApp() {
   const isMotionIntent = session?.intent === "motion";
   const isCountdown = Boolean(isMotionIntent && recordingState?.phase === "countdown");
   const isOcrMode = !isMotionIntent && session?.initialAction === "ocr";
+  const isScrollMode = !isMotionIntent && session?.initialAction === "scroll";
   const defaultCommitAction: CaptureCommitAction = isOcrMode ? "ocr" : "copy";
   const minSelectionDim = isMotionIntent ? RECORDING_LIMITS.minDimensionPx : 4;
   const hasValidSelection = Boolean(
@@ -2452,15 +2621,23 @@ export function OverlayApp() {
       : activeSnapPreview.appName || activeSnapPreview.title || "窗口"
     : "";
   const showSnapBadgeHint = Boolean(activeSnapPreview && activeSnapPreview.bounds.width >= 260);
-  const snapBadgeHint = isMotionIntent
-    ? activeSnapLayerTotal > 1
-      ? "⏎ 录屏 · 滚轮切层"
-      : "⏎ 录屏"
-    : activeSnapLayerTotal > 1
-      ? `⏎ ${isOcrMode ? "识别" : "复制"} · 滚轮切层`
-      : `⏎ ${isOcrMode ? "识别" : "复制"}`;
+  const snapBadgeHint = formatWindowSnapBadgeHint({
+    isMotionMode: Boolean(isMotionIntent),
+    initialAction: session?.initialAction,
+    clickBehavior: session?.windowSnapClickBehavior,
+    layerCount: activeSnapLayerTotal,
+  });
   const estimatedBadgeWidth =
-    activeSnapLayerTotal > 1 ? (showSnapBadgeHint ? 380 : 250) : showSnapBadgeHint ? 290 : 220;
+    activeSnapLayerTotal > 1 ? (showSnapBadgeHint ? 410 : 250) : showSnapBadgeHint ? 320 : 220;
+  const lastStillSelectionRect =
+    session && !isMotionIntent
+      ? resolveLastStillSelectionRect(session.lastStillSelection, session.displayId, {
+          x: 0,
+          y: 0,
+          width: session.width,
+          height: session.height,
+        })
+      : null;
 
   const displayArea = Math.max(1, viewport.width * viewport.height);
   const previewCoversAlmostScreen = Boolean(
@@ -2515,9 +2692,11 @@ export function OverlayApp() {
         ? activeSnapPreview.bounds
         : null;
 
+  const stillDockSize = isOcrMode ? OCR_DOCK_SIZE : DOCK_SIZE;
+
   const stillDockPos =
     !isMotionIntent && hasValidSelection && selection
-      ? placeFloatingHud(selection, viewport, DOCK_SIZE, 12, 8)
+      ? placeFloatingHud(selection, viewport, stillDockSize, 12, 8)
       : null;
 
   const motionDockPos =
@@ -2541,7 +2720,12 @@ export function OverlayApp() {
     : null;
 
   const dockAvoidRect: Rect | undefined = stillDockPos
-    ? { x: stillDockPos.x, y: stillDockPos.y, width: DOCK_SIZE.width, height: DOCK_SIZE.height }
+    ? {
+        x: stillDockPos.x,
+        y: stillDockPos.y,
+        width: stillDockSize.width,
+        height: stillDockSize.height,
+      }
     : undefined;
 
   const showCrosshair = Boolean(
@@ -3033,7 +3217,12 @@ export function OverlayApp() {
                   className="fixed left-1/2 z-30 flex h-8 max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-hidden rounded-lg bg-popover px-2 text-[11px] text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]"
                 >
                   <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-muted px-1.5 py-0.5 font-medium text-foreground">
-                    {isOcrMode ? (
+                    {isScrollMode ? (
+                      <>
+                        <ScrollTextIcon className="size-3 shrink-0" />
+                        <span>长截图选区</span>
+                      </>
+                    ) : isOcrMode ? (
                       <>
                         <ScanTextIcon className="size-3 shrink-0" />
                         <span>OCR 框选</span>
@@ -3084,6 +3273,20 @@ export function OverlayApp() {
                     </>
                   )}
 
+                  {lastStillSelectionRect ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleApplyLastStillSelection}
+                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                      >
+                        <HistoryIcon className="size-3 shrink-0" />
+                        <span>上次选区</span>
+                      </button>
+                      <Separator orientation="vertical" className="h-3.5 shrink-0" />
+                    </>
+                  ) : null}
+
                   <button
                     type="button"
                     onClick={() => setShowRuler((prev) => !prev)}
@@ -3101,7 +3304,7 @@ export function OverlayApp() {
                   </span>
                   <Separator orientation="vertical" className="h-3.5 shrink-0" />
                   <span className="inline-flex shrink-0 items-center gap-1 px-1 text-muted-foreground">
-                    <Kbd>⏎</Kbd> {isOcrMode ? "识别" : "复制"}
+                    <Kbd>⏎</Kbd> {isScrollMode ? "长截图" : isOcrMode ? "识别" : "复制"}
                   </span>
                   <Separator orientation="vertical" className="h-3.5 shrink-0" />
                   <button
@@ -3144,7 +3347,11 @@ export function OverlayApp() {
                 onPointerDown={handlePointerDownMove}
                 onDoubleClick={() => {
                   if (!isMotionIntent) {
-                    void commitSelection(defaultCommitAction);
+                    if (isScrollMode) {
+                      void handleStartScrollCapture();
+                    } else {
+                      void commitSelection(defaultCommitAction);
+                    }
                   }
                 }}
                 className="fixed z-10"
@@ -3269,6 +3476,18 @@ export function OverlayApp() {
                   </button>
                 ) : null}
 
+                {!isOcrMode && !isScrollMode ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleStartScrollCapture()}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <ScrollTextIcon className="size-3.5 shrink-0" />
+                    <span>长截图</span>
+                    <Kbd>L</Kbd>
+                  </button>
+                ) : null}
+
                 <button
                   type="button"
                   onClick={() => void commitSelection("pin")}
@@ -3311,7 +3530,7 @@ export function OverlayApp() {
                   </span>
                 </button>
 
-                {isOcrMode ? (
+                {isOcrMode || isScrollMode ? (
                   <button
                     type="button"
                     onClick={() => void commitSelection("copy")}
@@ -3335,10 +3554,19 @@ export function OverlayApp() {
 
                 <button
                   type="button"
-                  onClick={() => void commitSelection(defaultCommitAction)}
+                  onClick={() =>
+                    void (isScrollMode
+                      ? handleStartScrollCapture()
+                      : commitSelection(defaultCommitAction))
+                  }
                   className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground shadow-[var(--shadow-btn-primary)] hover:opacity-90"
                 >
-                  {isOcrMode ? (
+                  {isScrollMode ? (
+                    <>
+                      <ScrollTextIcon className="size-3.5 shrink-0" />
+                      <span>长截图</span>
+                    </>
+                  ) : isOcrMode ? (
                     <>
                       <ScanTextIcon className="size-3.5 shrink-0" />
                       <span>OCR</span>
