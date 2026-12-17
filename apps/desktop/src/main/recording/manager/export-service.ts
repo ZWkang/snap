@@ -738,6 +738,15 @@ export class VideoExportService {
             // once disk commit succeeds (BEFORE async clipboard writes or post-commit supersede checks)
             // so a later failed export can never fall back to an older unredacted external Save-As file.
             const committedOutputPath = userSavePath ?? recorded?.exportedPath ?? null;
+            if (request.mode === "save" && userSavePath && !cancelled) {
+              this.ctx.host.onExportSaved?.({
+                filePath: userSavePath,
+                itemId: request.itemId,
+                mediaKind: extension === "gif" ? "gif" : "video",
+                format: extension,
+                ...(item.appName ? { appName: item.appName } : {}),
+              });
+            }
             if (
               committedOutputPath &&
               (recorded || renamedToUserSavePath) &&

@@ -20,6 +20,7 @@ import {
   migrateVideoDocumentToV2,
   needsVideoCompositeExport,
   parseVideoTelemetryJsonl,
+  resetVideoProjectEdits,
   serializeVideoTelemetryJsonl,
   setVideoClipSpeed,
   setVideoClipTransitionIn,
@@ -585,5 +586,41 @@ describe("@snap/core video effects v2, telemetry & render evaluation", () => {
       },
     } as unknown as ReturnType<typeof createVideoProjectDocument>;
     expect(migrateVideoDocumentToV2(nonObjectMalformed).globalEffects.keystrokes).toBeUndefined();
+  });
+
+  test("defaults baked-cursor recordings (cursorHiddenInRaw: false) to hidden vector cursor while preserving auto-zoom telemetry", () => {
+    const bakedSource: VideoProjectSource = {
+      ...SAMPLE_SOURCE,
+      cursorHiddenInRaw: false,
+    };
+    const telemetry = {
+      version: 1 as const,
+      cursorSamples: [
+        { tMs: 0, x: 0.2, y: 0.2, shape: "arrow" as const, inside: true },
+        { tMs: 1_000, x: 0.6, y: 0.5, shape: "pointer" as const, inside: true },
+      ],
+      clicks: [{ tMs: 1_000, x: 0.6, y: 0.5, button: "left" as const }],
+      marks: [],
+    };
+    const demoDoc = synthesizeInitialVideoDocument(bakedSource, telemetry, {
+      ...DEFAULT_RECORDING_EFFECTS,
+      preset: "demo-pro",
+      autoZoom: true,
+    });
+    expect(demoDoc.globalEffects.cursor.mode).toBe("hidden");
+    expect(demoDoc.effects.some((e) => e.kind === "zoom")).toBe(true);
+
+    const rawDoc = synthesizeInitialVideoDocument(bakedSource, telemetry, {
+      ...DEFAULT_RECORDING_EFFECTS,
+      preset: "raw",
+    });
+    expect(rawDoc.globalEffects.cursor.mode).toBe("hidden");
+    expect(needsVideoCompositeExport(rawDoc)).toBe(false);
+
+    const switched = applyVideoEffectPreset(rawDoc, "clean-frame", telemetry);
+    expect(switched.globalEffects.cursor.mode).toBe("hidden");
+
+    const reset = resetVideoProjectEdits(demoDoc);
+    expect(reset.globalEffects.cursor.mode).toBe("hidden");
   });
 });

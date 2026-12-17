@@ -82,6 +82,7 @@ import {
   type MicLevelMonitorHandle,
 } from "../lib/mic-level-monitor";
 import { IS_MAC } from "../lib/platform";
+import { IntegrationsSettingsTab } from "./IntegrationsSettingsTab";
 import {
   SegmentedControl,
   SettingsRow,
@@ -120,12 +121,12 @@ const NAV_ITEMS: readonly NavItemDef[] = [
     subtitle: "窗口吸附、导出格式、保存目录、画框、贴图、OCR 与 7 类脱敏",
     icon: CameraIcon,
     keywords:
-      "捕获 截屏 png jpeg jpg 格式 format 质量 quality 压缩 尺寸 倍率 1x 2x retina ai 1568 剪贴板 窗口吸附 单击 直接复制 window snap click select direct instant-copy 保存 目录 save 命名 模板 template {app} 画框 frame 悬浮贴图 pin 透明度 opacity 滚轮 OCR code smart 二维码 qr 脱敏 redact 隐私 API Key JWT 私钥 邮箱 手机 IPv4 烧录 burn-in",
+      "捕获 截屏 png jpeg jpg 格式 format 质量 quality 压缩 尺寸 倍率 1x 2x retina ai 1568 剪贴板 窗口吸附 控件 辅助功能 element snap ax 单击 直接复制 window snap click select direct instant-copy 保存 目录 save 命名 模板 template {app} 画框 frame 悬浮贴图 pin 透明度 opacity 滚轮 OCR code smart 二维码 qr 表格 table markdown tsv 脱敏 redact 隐私 API Key JWT 私钥 邮箱 手机 IPv4 烧录 burn-in",
   },
   {
     id: "recording",
     label: "录屏与音频",
-    subtitle: "ScreenCaptureKit 参数、麦克风电平测试与默认特效",
+    subtitle: "录屏编码参数、麦克风电平测试与默认特效",
     icon: VideoIcon,
     keywords:
       "录屏 mp4 gif 帧率 fps 30 60 倒计时 countdown 系统音频 麦克风 mic 设备 电平 测试 meter 回声 特效 演示增强 光标 自动缩放 按键 快捷键 浮层 keystroke 输入监控 贴图 空间 HUD",
@@ -137,6 +138,14 @@ const NAV_ITEMS: readonly NavItemDef[] = [
     icon: HardDriveIcon,
     keywords:
       "存储 storage 磁盘 配额 quota 清理 prune 保留 retention 周期 上限 永久 7天 30天 90天 100条 300条 500条 1000条 2GB 崩溃 恢复 recover 历史库 目录 日志 Finder runtime log",
+  },
+  {
+    id: "integrations",
+    label: "开发者与集成",
+    subtitle: "本地 CLI 控制通道、snap:// 唤起、导出后置 Hook 与只读 MCP",
+    icon: TerminalIcon,
+    keywords:
+      "开发者 集成 integration cli socket pipe 命令行 url scheme snap:// 唤起 hook post-export 脚本 自动化 mcp agent claude codex 只读",
   },
 ] as const;
 
@@ -781,6 +790,9 @@ export function SettingsApp() {
   const renderGeneralTab = () => {
     const screenPerm = formatPermissionBadge(settingsSnap?.permissions.screen ?? "granted");
     const micPerm = formatPermissionBadge(settingsSnap?.permissions.microphone ?? "not-determined");
+    const accessibilityPerm = formatPermissionBadge(
+      settingsSnap?.permissions.accessibility ?? "denied",
+    );
     const ocrReady = settingsSnap?.permissions.nativeOcrAvailable ?? true;
 
     return (
@@ -892,6 +904,30 @@ export function SettingsApp() {
               </div>
             }
           />
+          {IS_MAC ? (
+            <SettingsRow
+              label="辅助功能（控件级吸附）"
+              description="可选权限；授予后可在截屏时自动识别并吸附窗口内的按钮、输入框与局部容器"
+              control={
+                <div className="flex items-center gap-2">
+                  {settingsSnap?.permissions.accessibility !== "granted" ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        void window.desktop?.settings.openSystemPrivacy("accessibility")
+                      }
+                    >
+                      系统隐私设置
+                    </Button>
+                  ) : null}
+                  <Badge variant={accessibilityPerm.variant} className="h-5 px-2 text-[10.5px]">
+                    {accessibilityPerm.label}
+                  </Badge>
+                </div>
+              }
+            />
+          ) : null}
           <SettingsRow
             label="Vision OCR 引擎"
             description="macOS Vision 本地离线识字与敏感数据扫描，零云端上传"
@@ -1082,6 +1118,39 @@ export function SettingsApp() {
               />
             }
           />
+          {IS_MAC ? (
+            <SettingsRow
+              label="窗口内控件级智能吸附"
+              description={
+                settingsSnap?.permissions.accessibility === "granted"
+                  ? "悬停时自动吸附窗口内的按钮、工具栏与区块，滚轮可在控件与整窗层级间切换"
+                  : "需在「通用」中授予 macOS 辅助功能权限；未授权时自动平滑回退到整窗吸附"
+              }
+              control={
+                <div className="flex items-center gap-2">
+                  {prefs.elementSnapEnabled &&
+                  settingsSnap?.permissions.accessibility !== "granted" ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        void window.desktop?.settings.openSystemPrivacy("accessibility")
+                      }
+                    >
+                      去授权
+                    </Button>
+                  ) : null}
+                  <Switch
+                    checked={prefs.elementSnapEnabled}
+                    aria-label="窗口内控件级智能吸附"
+                    onCheckedChange={(checked) =>
+                      void updateAppPrefs({ elementSnapEnabled: checked })
+                    }
+                  />
+                </div>
+              }
+            />
+          ) : null}
           <SettingsRow
             label="自动复制到剪贴板"
             description="截屏确认后立即写入 PNG 图像，可直接 ⌘V 粘贴"
@@ -1664,7 +1733,11 @@ export function SettingsApp() {
           />
           <SettingsRow
             label="录屏按键可视化浮层"
-            description="录屏时在画面底部实时显示快捷键（密码输入自动屏蔽）；需授予 macOS「输入监控」权限"
+            description={
+              IS_MAC
+                ? "录屏时在画面底部实时显示快捷键（密码输入自动屏蔽）；需授予 macOS「输入监控」权限"
+                : "录屏时在画面底部实时显示快捷键（密码输入自动屏蔽）；Windows 原生低层键盘监听即开即用"
+            }
             control={
               <div className="flex items-center gap-2">
                 {recordingPrefs.keystrokeOverlay && window.desktop?.platform === "darwin" ? (
@@ -1980,6 +2053,14 @@ export function SettingsApp() {
         return renderRecordingTab();
       case "storage":
         return renderStorageTab();
+      case "integrations":
+        return (
+          <IntegrationsSettingsTab
+            preferences={prefs}
+            settingsSnap={settingsSnap}
+            onUpdatePreferences={updateAppPrefs}
+          />
+        );
       default:
         return renderGeneralTab();
     }

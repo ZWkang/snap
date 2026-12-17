@@ -8,6 +8,7 @@ import {
   formatCaptureFileName,
   INITIAL_CAPTURE_SESSION,
   isVideoAsset,
+  normalizeMediaKind,
   transitionCaptureSession,
   WORKSPACE_NAME,
   type AppHotkeyId,
@@ -15,6 +16,9 @@ import {
   type AppPreferencesPatch,
   type CaptureMode,
   type CaptureSessionState,
+  type ControlCaptureMode,
+  type ControlItemSummary,
+  type MediaKind,
   type RecordingPreferences,
   type RecordingTarget,
   type Rect,
@@ -52,6 +56,9 @@ import {
   type CaptureDelayStateSnapshot,
   type CaptureInitialAction,
   type CaptureItemSummary,
+  type ElementHitTestRequest,
+  type ElementHitTestResult,
+  type ElementSnapCandidate,
   type ExtractVideoFrameOptions,
   type HotkeyRegistrationMap,
   type ImageBytesPayload,
@@ -78,6 +85,11 @@ import {
   type WindowSnapTarget,
 } from "../shared/ipc";
 import { normalizeComparablePath } from "../shared/platform";
+import {
+  createIntegrationsController,
+  extractSnapUrlFromArgv,
+  type IntegrationsController,
+} from "./integrations";
 import { FileAppPreferencesStore } from "./app-preferences";
 import {
   createCaptureBackend,
@@ -547,22 +559,40 @@ function resolveActiveSaveDirectory(): string {
   return appPreferencesStore.get().saveDirectory ?? resolveDefaultSaveDirectory();
 }
 
+function getMacAccessibilityPermission(): ScreenPermissionState {
+  if (process.platform !== "darwin") return "granted";
+  try {
+    return systemPreferences.isTrustedAccessibilityClient(false) ? "granted" : "denied";
+  } catch {
+    return "unknown";
+  }
+}
+
 function getSettingsStateSnapshot(): SettingsStateSnapshot {
   const capturePerms = captureBackend.getPermissions(nativeBridge.isOcrAvailable());
+  let urlSchemeRegistered = false;
+  try {
+    urlSchemeRegistered = app.isDefaultProtocolClient("snap");
+  } catch {
+    urlSchemeRegistered = false;
+  }
   return {
     preferences: appPreferencesStore.get(),
     hotkeyStatus: hotkeyRegistrationStatus,
     permissions: {
       screen: capturePerms.screen,
       microphone: getMacMicrophonePermission(),
+      accessibility: getMacAccessibilityPermission(),
       nativeOcrAvailable: capturePerms.nativeOcrAvailable,
       isPackaged: capturePerms.isPackaged,
       appName: capturePerms.appName,
+      urlSchemeRegistered,
     },
     paths: {
       libraryDir: join(app.getPath("userData"), "library"),
       runtimeLogPath: join(app.getPath("userData"), "runtime.log"),
       defaultSaveDir: resolveDefaultSaveDirectory(),
+      controlSocketPath: integrationsController.getControlSocketPath(),
     },
   };
 }
@@ -667,6 +697,7 @@ async function autoSavePngIfEnabled(
   pngBuffer: Buffer,
   appName?: string | null,
   scaleFactor = 1,
+  itemId?: string,
 ): Promise<string | null> {
   const prefs = appPreferencesStore.get();
   if (!prefs.autoSaveToFolder) return null;
@@ -683,6 +714,15 @@ async function autoSavePngIfEnabled(
     );
     const targetPath = await writeUniqueFileBuffer(dir, baseFileName, outputBuffer);
     trustedExternalSavedPaths.add(targetPath);
+    if (itemId !== undefined) {
+      integrationsController.onExportSaved({
+        filePath: targetPath,
+        itemId,
+        mediaKind: "image",
+        format: prefs.exportFormat,
+        ...(appName ? { appName } : {}),
+      });
+    }
     return targetPath;
   } catch {
     return null;
@@ -899,8 +939,179 @@ const recordingHost: RecordingHost = {
     }
     return result.filePath;
   },
+  onExportSaved: (event) => {
+    integrationsController.onExportSaved(event);
+  },
   openQuickLook: openFileInQuickLook,
 };
+
+async function toControlItemSummary(item: CaptureItemSummary): Promise<ControlItemSummary> {
+  const mediaKind = normalizeMediaKind(item.mediaKind);
+  const filePath = isVideoAsset(item)
+    ? ((await libraryStore.resolveMediaFilePath(item.id, "exported")) ??
+      (await libraryStore.resolveMediaFilePath(item.id, "video")))
+    : ((await libraryStore.resolveMediaFilePath(item.id, "rendered")) ??
+      (await libraryStore.resolveMediaFilePath(item.id, "raw")));
+  return {
+    id: item.id,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    mediaKind,
+    width: item.width,
+    height: item.height,
+    scaleFactor: item.scaleFactor,
+    byteSize: item.byteSize,
+    starred: item.starred,
+    savedPath: item.savedPath,
+    filePath: filePath ?? item.savedPath ?? null,
+    ...(item.appName ? { appName: item.appName } : {}),
+    ...(item.windowTitle ? { windowTitle: item.windowTitle } : {}),
+    ...(item.ocrText ? { ocrText: item.ocrText } : {}),
+    tags: item.tags,
+    ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
+  };
+}
+
+async function dispatchExternalCapture(
+  mode?: ControlCaptureMode,
+  initialAction?: "default" | "ocr" | "scroll",
+): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }> {
+  if (mode === "repeat-last") {
+    return repeatLastCapture();
+  }
+  if (mode === "scroll") {
+    return startCapture("area", "scroll");
+  }
+  if (mode === "fullscreen") {
+    return startCapture("fullscreen", initialAction ?? "default");
+  }
+  return startCapture("area", initialAction ?? "default");
+}
+
+async function recognizeItemForExternal(options: {
+  readonly itemId?: string;
+  readonly mode?: "smart" | "code";
+}): Promise<{
+  ok: boolean;
+  itemId?: string;
+  text?: string;
+  lineCount?: number;
+  error?: string;
+}> {
+  if (!options.itemId) {
+    const cap = await startCapture("area", "ocr");
+    return { ok: cap.ok, ...(cap.error ? { error: cap.error } : {}) };
+  }
+  const item = libraryStore.getItem(options.itemId);
+  if (!item) {
+    return { ok: false, itemId: options.itemId, error: "找不到指定素材" };
+  }
+  if (isVideoAsset(item)) {
+    return { ok: false, itemId: options.itemId, error: "视频资产请先抽帧后再执行 OCR" };
+  }
+  const buffer =
+    (await libraryStore.readImageBuffer(options.itemId, "raw")) ??
+    (await libraryStore.readImageBuffer(options.itemId, "rendered"));
+  if (!buffer) {
+    return { ok: false, itemId: options.itemId, error: "找不到待识别的图像资源" };
+  }
+  const resolvedMode = options.mode ?? appPreferencesStore.get().defaultOcrMode;
+  const result = await nativeBridge.recognizeImageBuffer(buffer, resolvedMode);
+  if (result.ok && result.fullText.trim()) {
+    backgroundOcrQueue.cancel(options.itemId);
+    await libraryStore.updateOcrText(options.itemId, result.fullText);
+    notifyStudioHistoryChanged();
+  }
+  return {
+    ok: result.ok,
+    itemId: options.itemId,
+    text: result.fullText,
+    lineCount: result.lines.length,
+    ...(result.error ? { error: result.error } : {}),
+  };
+}
+
+const integrationsController: IntegrationsController = createIntegrationsController({
+  userDataDir: () => app.getPath("userData"),
+  getPreferences: () => appPreferencesStore.get(),
+  controlHandlers: {
+    getStatus: (socketPath) => {
+      const prefs = appPreferencesStore.get();
+      return {
+        appName: app.getName(),
+        version: app.getVersion(),
+        platform: process.platform,
+        pid: process.pid,
+        libraryDir: join(app.getPath("userData"), "library"),
+        socketPath,
+        itemCount: libraryStore.listItems().length,
+        cliSocketEnabled: prefs.cliSocketEnabled,
+        urlSchemeEnabled: prefs.urlSchemeEnabled,
+      };
+    },
+    capture: ({ mode, initialAction }) => dispatchExternalCapture(mode, initialAction),
+    ocr: ({ itemId, mode }) => recognizeItemForExternal({ itemId, mode }),
+    list: async ({ query, limit, kind }) => {
+      const raw = libraryStore.listItems(query);
+      const filtered =
+        kind && kind !== "all"
+          ? raw.filter((entry) => normalizeMediaKind(entry.mediaKind) === (kind as MediaKind))
+          : raw;
+      const capped = filtered.slice(0, Math.max(1, Math.min(200, limit ?? 50)));
+      return Promise.all(capped.map((entry) => toControlItemSummary(entry)));
+    },
+    get: async (itemId) => {
+      const item = libraryStore.getItem(itemId);
+      return item ? toControlItemSummary(item) : null;
+    },
+    open: async (itemId) => {
+      const item = libraryStore.getItem(itemId);
+      if (!item) {
+        return { ok: false, itemId, error: "找不到指定素材" };
+      }
+      openItemInStudio(item.id);
+      return { ok: true, itemId: item.id };
+    },
+    pin: async (itemId) => {
+      const item = libraryStore.getItem(itemId);
+      if (!item) {
+        return { ok: false, itemId, error: "找不到指定素材" };
+      }
+      if (isVideoAsset(item)) {
+        return { ok: false, itemId, error: "视频素材不支持直接贴图置顶" };
+      }
+      const res = await createPinForItem(item.id);
+      return res.ok
+        ? { ok: true, itemId: item.id, ...(res.pinId ? { pinId: res.pinId } : {}) }
+        : { ok: false, itemId: item.id, error: "创建贴图失败" };
+    },
+  },
+  urlHandlers: {
+    onCapture: async (action) => {
+      await dispatchExternalCapture(action.mode, action.initialAction);
+    },
+    onOcr: async (action) => {
+      const res = await recognizeItemForExternal({ itemId: action.itemId, mode: action.mode });
+      if (res.ok && action.itemId && res.text?.trim()) {
+        clipboard.writeText(res.text);
+      }
+    },
+    onOpen: (action) => {
+      if (libraryStore.getItem(action.itemId)) {
+        openItemInStudio(action.itemId);
+      }
+    },
+    onPin: async (action) => {
+      if (libraryStore.getItem(action.itemId)) {
+        await createPinForItem(action.itemId);
+      }
+    },
+    onSettings: (action) => {
+      settingsWindowManager.open(action.tab);
+    },
+  },
+  log: appendRuntimeLog,
+});
 
 const recordingManager = new RecordingManager({
   backend: recordingBackend,
@@ -1039,6 +1250,7 @@ function mapWindowsToDisplay(
 
     mapped.push({
       windowId: target.windowId,
+      ...(target.ownerPid !== undefined ? { ownerPid: target.ownerPid } : {}),
       appName: target.appName,
       title: target.title,
       bounds: {
@@ -1399,6 +1611,7 @@ async function savePngWithDialog(
   suggestedName?: string,
   appName?: string | null,
   parentWindow?: BrowserWindow | null,
+  itemId?: string,
 ): Promise<{
   savedPath: string | null;
   cancelled: boolean;
@@ -1442,6 +1655,13 @@ async function savePngWithDialog(
   );
   await writeFile(result.filePath, outputBuffer);
   trustedExternalSavedPaths.add(result.filePath);
+  integrationsController.onExportSaved({
+    filePath: result.filePath,
+    itemId: itemId ?? "",
+    mediaKind: "image",
+    format: chosenFormat,
+    ...(appName ? { appName } : {}),
+  });
   return { savedPath: result.filePath, cancelled: false, format: chosenFormat };
 }
 
@@ -1653,6 +1873,14 @@ async function startCapture(
         savedPath: autoSavedPath,
         defaultFramePreset: prefs.defaultFramePreset,
       });
+      if (autoSavedPath) {
+        integrationsController.onExportSaved({
+          filePath: autoSavedPath,
+          itemId: item.id,
+          mediaKind: "image",
+          format: prefs.exportFormat,
+        });
+      }
 
       sessionState = transitionCaptureSession(sessionState, { type: "COMPLETE" });
       notifyStudioCaptureCreated(item);
@@ -1680,6 +1908,7 @@ async function startCapture(
 
     sessionFrameStore.clearAllSessions();
     const overlayPrefs = appPreferencesStore.get();
+    const accessibilityGranted = getMacAccessibilityPermission() === "granted";
     const payloads: OverlayPreparePayload[] = frames.map((frame) => {
       const imageUrl = sessionFrameStore.registerSessionFrame(
         sessionId,
@@ -1711,6 +1940,8 @@ async function startCapture(
         intent: "still",
         windowSnapClickBehavior: overlayPrefs.windowSnapClickBehavior,
         lastStillSelection,
+        elementSnapEnabled: overlayPrefs.elementSnapEnabled,
+        accessibilityGranted,
       };
     });
 
@@ -1814,6 +2045,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         pngBuffer,
         request.appName,
         request.scaleFactor,
+        item.id,
       );
       if (autoSavedPath) {
         savedPath = autoSavedPath;
@@ -1838,6 +2070,8 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         scalePngBufferForExport(pngBuffer, request.scaleFactor),
         undefined,
         request.appName,
+        undefined,
+        item.id,
       );
       savedPath = saveResult.savedPath;
       cancelled = saveResult.cancelled;
@@ -2141,6 +2375,15 @@ async function repeatLastCapture(): Promise<{
       windowTitle: selection.windowTitle,
       defaultFramePreset: prefs.defaultFramePreset,
     });
+    if (autoSavedPath) {
+      integrationsController.onExportSaved({
+        filePath: autoSavedPath,
+        itemId: item.id,
+        mediaKind: "image",
+        format: prefs.exportFormat,
+        ...(selection.appName ? { appName: selection.appName } : {}),
+      });
+    }
     notifyStudioCaptureCreated(item);
     const repeatBadge =
       autoSavedPath && prefs.autoCopyOnCapture
@@ -2341,6 +2584,7 @@ async function finishScrollCapture(action: ScrollCaptureCommitAction): Promise<{
         finishResult.pngBuffer,
         finishResult.appName,
         finishResult.scaleFactor ?? 1,
+        item.id,
       );
       if (autoSavedPath) {
         savedPath = autoSavedPath;
@@ -2364,6 +2608,8 @@ async function finishScrollCapture(action: ScrollCaptureCommitAction): Promise<{
         scalePngBufferForExport(finishResult.pngBuffer, finishResult.scaleFactor ?? 1),
         undefined,
         finishResult.appName,
+        undefined,
+        item.id,
       );
       cancelled = saveResult.cancelled;
       if (!saveResult.cancelled && saveResult.savedPath) {
@@ -2531,6 +2777,7 @@ async function savePinItemWithDialog(pinId: string): Promise<{
       undefined,
       item?.appName,
       null,
+      state.itemId,
     );
     if (!result.cancelled && result.savedPath) {
       await libraryStore.updateSavedPath(state.itemId, result.savedPath);
@@ -2790,6 +3037,66 @@ function registerIpcHandlers(): void {
       const slotDisplayId = overlayPool.getSlotDisplayId(event.sender);
       if (slotDisplayId === null || slotDisplayId !== payload.displayId) return;
       overlayPool.clearSelectionsExcept(payload.sessionId, payload.displayId);
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.overlayHitTestElement,
+    async (event, request: ElementHitTestRequest): Promise<ElementHitTestResult> => {
+      if (!overlayPool.isOverlayWebContents(event.sender)) {
+        return { trusted: true, elements: [] };
+      }
+      if (
+        !isRecord(request) ||
+        typeof request.sessionId !== "string" ||
+        typeof request.displayId !== "number" ||
+        !Number.isFinite(request.displayId) ||
+        typeof request.targetPid !== "number" ||
+        !Number.isInteger(request.targetPid) ||
+        request.targetPid <= 0 ||
+        !isRecord(request.globalPoint) ||
+        typeof request.globalPoint.x !== "number" ||
+        typeof request.globalPoint.y !== "number" ||
+        !Number.isFinite(request.globalPoint.x) ||
+        !Number.isFinite(request.globalPoint.y)
+      ) {
+        return { trusted: true, elements: [] };
+      }
+      const slotDisplayId = overlayPool.getSlotDisplayId(event.sender);
+      if (slotDisplayId === null || slotDisplayId !== request.displayId) {
+        return { trusted: true, elements: [] };
+      }
+      if (overlayPool.getActiveSessionId() !== request.sessionId) {
+        return { trusted: true, elements: [] };
+      }
+      if (!nativeBridge.hitTestElementAtPoint) {
+        return { trusted: false, elements: [] };
+      }
+      const result = await nativeBridge.hitTestElementAtPoint(
+        { x: request.globalPoint.x, y: request.globalPoint.y },
+        request.targetPid,
+      );
+      if (!result.trusted || result.elements.length === 0) {
+        return result;
+      }
+      const display = screen.getAllDisplays().find((d) => d.id === request.displayId);
+      if (!display) {
+        return { trusted: result.trusted, elements: [] };
+      }
+      const dx = display.bounds.x;
+      const dy = display.bounds.y;
+      const elements: ElementSnapCandidate[] = result.elements.map((el) => ({
+        role: el.role,
+        title: el.title,
+        bounds: {
+          x: Math.round(el.bounds.x - dx),
+          y: Math.round(el.bounds.y - dy),
+          width: Math.round(el.bounds.width),
+          height: Math.round(el.bounds.height),
+        },
+        globalBounds: el.globalBounds ?? el.bounds,
+      }));
+      return { trusted: result.trusted, elements };
     },
   );
 
@@ -3293,6 +3600,13 @@ function registerIpcHandlers(): void {
             destPath = fallbackPath;
           }
           trustedExternalSavedPaths.add(destPath);
+          integrationsController.onExportSaved({
+            filePath: destPath,
+            itemId: item.id,
+            mediaKind: ext === "gif" ? "gif" : "video",
+            format: ext,
+            ...(item.appName ? { appName: item.appName } : {}),
+          });
           if (!firstExportedPath) {
             firstExportedPath = destPath;
           }
@@ -3320,6 +3634,13 @@ function registerIpcHandlers(): void {
         });
         const destPath = await writeUniqueFileBuffer(outDir, fileName, encoded);
         trustedExternalSavedPaths.add(destPath);
+        integrationsController.onExportSaved({
+          filePath: destPath,
+          itemId: item.id,
+          mediaKind: "image",
+          format: prefs.exportFormat,
+          ...(item.appName ? { appName: item.appName } : {}),
+        });
         if (!firstExportedPath) {
           firstExportedPath = destPath;
         }
@@ -3466,6 +3787,8 @@ function registerIpcHandlers(): void {
         scalePngBufferForExport(buffer, item.scaleFactor),
         undefined,
         item.appName,
+        undefined,
+        item.id,
       );
       if (!result.cancelled && result.savedPath) {
         await libraryStore.updateSavedPath(itemId, result.savedPath);
@@ -4031,6 +4354,9 @@ function registerIpcHandlers(): void {
         registerShortcuts();
         appTray?.updateHotkeys(next.hotkeys);
       }
+      if (next.cliSocketEnabled !== prev.cliSocketEnabled) {
+        await integrationsController.syncPreferences(next);
+      }
 
       return broadcastSettingsChanged();
     },
@@ -4065,16 +4391,22 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.settingsOpenSystemPrivacy,
-    async (_event, target: "screen" | "microphone" | "input-monitoring") => {
+    async (_event, target: "screen" | "microphone" | "input-monitoring" | "accessibility") => {
       if (process.platform !== "darwin") return;
       const url =
         target === "microphone"
           ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
           : target === "input-monitoring"
             ? "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
-            : "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+            : target === "accessibility"
+              ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+              : "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
       await shell.openExternal(url);
     },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.settingsTestPostExportHook, () =>
+    integrationsController.testPostExportHook(),
   );
 
   ipcMain.handle(
@@ -4335,6 +4667,7 @@ function cleanupAllResources(): void {
   captureEscapeRegistered = false;
   registeredGlobalShortcutSet.clear();
   globalShortcut.unregisterAll();
+  void integrationsController.stop();
   backgroundOcrQueue.dispose();
   captureDelayController.dispose();
   scrollCaptureController.dispose();
@@ -4352,11 +4685,30 @@ function cleanupAllResources(): void {
   appTray = null;
 }
 
+let integrationsReady = false;
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!hasSingleInstanceLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("open-url", (event, url) => {
+    event.preventDefault();
+    if (integrationsReady) {
+      void integrationsController.handleUrl(url);
+    } else {
+      integrationsController.enqueuePendingUrl(url);
+    }
+  });
+
+  app.on("second-instance", (_event, argv) => {
+    const incomingUrl = extractSnapUrlFromArgv(argv);
+    if (incomingUrl) {
+      if (integrationsReady) {
+        void integrationsController.handleUrl(incomingUrl);
+      } else {
+        integrationsController.enqueuePendingUrl(incomingUrl);
+      }
+      return;
+    }
     if (permissionGuideManager.isOpen()) {
       permissionGuideManager.focus();
       return;
@@ -4502,6 +4854,21 @@ void app.whenReady().then(async () => {
     initialAppPrefs.hotkeys,
   );
   registerShortcuts();
+
+  if (app.isPackaged) {
+    try {
+      app.setAsDefaultProtocolClient("snap");
+    } catch {
+      // Ignore registration errors on restricted environments
+    }
+  }
+  const startupSnapUrl = extractSnapUrlFromArgv(process.argv);
+  if (startupSnapUrl) {
+    integrationsController.enqueuePendingUrl(startupSnapUrl);
+  }
+  await integrationsController.start();
+  integrationsReady = true;
+  await integrationsController.flushPendingUrls();
 
   app.on("activate", () => {
     if (permissionGuideManager.isOpen()) {

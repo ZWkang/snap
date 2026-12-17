@@ -702,9 +702,7 @@ export function synthesizeInitialVideoDocument(
   const baseGlobalEffects = createVideoGlobalEffectsForPreset(preset, {
     backdropPreset: preset === "raw" ? "none" : defaultEffects.backdropPreset,
     hasTelemetry: hasTelemetry || Boolean(source.cursorHiddenInRaw),
-    ...(source.cursorHiddenInRaw === false && telemetry.cursorSamples.length === 0
-      ? { cursorMode: "hidden" }
-      : {}),
+    ...(source.cursorHiddenInRaw === false ? { cursorMode: "hidden" } : {}),
     cursorEnhanced: preset === "raw" ? false : defaultEffects.cursorEnhanced,
     clickRipple: preset === "raw" ? false : defaultEffects.clickRipple,
   });
@@ -1372,7 +1370,10 @@ export function applyVideoEffectPreset(
         telemetry.marks.length > 0 ||
         (telemetry.keystrokes?.length ?? 0) > 0)),
   );
-  const baseGlobal = createVideoGlobalEffectsForPreset(preset, { hasTelemetry });
+  const baseGlobal = createVideoGlobalEffectsForPreset(preset, {
+    hasTelemetry,
+    ...(doc.source.cursorHiddenInRaw === false ? { cursorMode: "hidden" } : {}),
+  });
   const preservedKeystrokes = normalizeVideoKeystrokeEffects(doc.globalEffects.keystrokes);
   const nextGlobal: VideoGlobalEffects = preservedKeystrokes
     ? { ...baseGlobal, keystrokes: preservedKeystrokes }
@@ -1439,7 +1440,12 @@ export function resetVideoProjectEdits(
     mute: false,
     preset: "raw",
     telemetryRef: doc.telemetryRef,
-    cursorMode: doc.telemetryRef || doc.source.cursorHiddenInRaw ? "native-position" : "hidden",
+    cursorMode:
+      doc.source.cursorHiddenInRaw === false
+        ? "hidden"
+        : doc.telemetryRef || doc.source.cursorHiddenInRaw
+          ? "native-position"
+          : "hidden",
   });
 }
 

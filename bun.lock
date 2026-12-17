@@ -34,6 +34,17 @@
         "vite": "^8.4.1",
       },
     },
+    "packages/cli": {
+      "name": "@snap/cli",
+      "version": "0.0.0",
+      "bin": {
+        "snap": "./src/cli.ts",
+        "snap-mcp": "./src/mcp.ts",
+      },
+      "dependencies": {
+        "@snap/core": "workspace:*",
+      },
+    },
     "packages/core": {
       "name": "@snap/core",
       "version": "0.0.0",
@@ -297,6 +308,8 @@
     "@rolldown/binding-win32-x64-msvc": ["@rolldown/binding-win32-x64-msvc@1.4.0", "", { "os": "win32", "cpu": "x64" }, "sha512-5o9rlhYacTJjg6lmW/FxDNzVUhXja0OIsEZ0eexT5aauCaFlWu4bv5zCt2ZcXq3Wq2C6RWSEHjBemldmwIOj4A=="],
 
     "@rolldown/pluginutils": ["@rolldown/pluginutils@1.1.2", "", {}, "sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA=="],
+
+    "@snap/cli": ["@snap/cli@workspace:packages/cli"],
 
     "@snap/core": ["@snap/core@workspace:packages/core"],
 
