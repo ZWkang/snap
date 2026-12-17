@@ -82,4 +82,50 @@ describe("app-preferences", () => {
     expect(formatCaptureFileName("..", fixedDate)).toBe("snap-20261217-090503.png");
     expect(DEFAULT_APP_PREFERENCES.fileNameTemplate).toBe("snap-{yyyyMMdd}-{HHmmss}");
   });
+
+  it("normalizes windowSnapClickBehavior and Wave 2 scroll/repeatLast hotkeys", () => {
+    expect(DEFAULT_APP_PREFERENCES.windowSnapClickBehavior).toBe("select");
+    expect(DEFAULT_APP_HOTKEYS.scroll).toBe("Control+Shift+S");
+    expect(DEFAULT_APP_HOTKEYS.repeatLast).toBe("Control+Shift+R");
+
+    const updated = normalizeAppPreferences({
+      windowSnapClickBehavior: "instant-copy",
+      hotkeys: {
+        scroll: "Option+Shift+S",
+        repeatLast: "Cmd+Shift+R",
+      },
+    });
+    expect(updated.windowSnapClickBehavior).toBe("instant-copy");
+    expect(updated.hotkeys.scroll).toBe("Alt+Shift+S");
+    expect(updated.hotkeys.repeatLast).toBe("Shift+Command+R");
+
+    const invalid = normalizeAppPreferences({ windowSnapClickBehavior: "bogus" as never }, updated);
+    expect(invalid.windowSnapClickBehavior).toBe("instant-copy");
+  });
+
+  it("upgrades pre-Wave-2 preferences cleanly while preserving existing user customizations", () => {
+    const preWave2Json = {
+      theme: "dark",
+      autoCopyOnCapture: false,
+      hotkeys: {
+        area: "Control+Shift+A",
+        fullscreen: "Control+Shift+F",
+        ocr: "Control+Shift+O",
+        record: "Control+Shift+S", // user previously bound record to Wave 2's scroll default
+        togglePins: "Control+Shift+H",
+        togglePinClickThrough: "Control+Shift+T",
+        openLibrary: "Control+Shift+L",
+        pauseResume: "Control+Shift+K",
+        markHighlight: "Control+Shift+M",
+        discard: "Control+Shift+X",
+      },
+    };
+
+    const migrated = normalizeAppPreferences(preWave2Json);
+    expect(migrated.windowSnapClickBehavior).toBe("select");
+    expect(migrated.autoCopyOnCapture).toBe(false);
+    expect(migrated.hotkeys.record).toBe("Control+Shift+S");
+    expect(migrated.hotkeys.scroll).toBe(DEFAULT_APP_HOTKEYS.scroll);
+    expect(migrated.hotkeys.repeatLast).toBe(DEFAULT_APP_HOTKEYS.repeatLast);
+  });
 });

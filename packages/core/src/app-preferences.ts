@@ -6,6 +6,7 @@ export type SettingsTabId = "general" | "shortcuts" | "capture" | "recording" | 
 export type OcrMode = "smart" | "code";
 export type RedactStyle = "solid" | "mosaic" | "blur";
 export type PinWheelMode = "zoom" | "opacity";
+export type WindowSnapClickBehavior = "select" | "instant-copy";
 
 export const ALL_SENSITIVE_CATEGORIES: readonly SensitiveCategory[] = [
   "api-key",
@@ -30,6 +31,8 @@ export const DEFAULT_APP_HOTKEYS = {
   area: "Control+Shift+A",
   fullscreen: "Control+Shift+F",
   ocr: "Control+Shift+O",
+  scroll: "Control+Shift+S",
+  repeatLast: "Control+Shift+R",
   record: "Control+Shift+V",
   togglePins: "Control+Shift+H",
   togglePinClickThrough: "Control+Shift+T",
@@ -51,6 +54,7 @@ export interface AppPreferences {
   readonly silentMenuBarOnLaunch: boolean;
   readonly showPreviewChip: boolean;
   readonly hotkeys: AppHotkeysConfig;
+  readonly windowSnapClickBehavior: WindowSnapClickBehavior;
   readonly autoCopyOnCapture: boolean;
   readonly autoSaveToFolder: boolean;
   readonly saveDirectory: string | null;
@@ -74,6 +78,7 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   silentMenuBarOnLaunch: false,
   showPreviewChip: true,
   hotkeys: { ...DEFAULT_APP_HOTKEYS },
+  windowSnapClickBehavior: "select",
   autoCopyOnCapture: true,
   autoSaveToFolder: false,
   saveDirectory: null,
@@ -291,6 +296,13 @@ function normalizePinWheelMode(value: unknown, fallback: PinWheelMode): PinWheel
   return value === "zoom" || value === "opacity" ? value : fallback;
 }
 
+function normalizeWindowSnapClickBehavior(
+  value: unknown,
+  fallback: WindowSnapClickBehavior,
+): WindowSnapClickBehavior {
+  return value === "select" || value === "instant-copy" ? value : fallback;
+}
+
 function normalizePinOpacity(value: unknown, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   let closest: number = ALLOWED_PIN_OPACITIES[0];
@@ -358,6 +370,10 @@ export function normalizeAppPreferences(
     showPreviewChip:
       typeof raw.showPreviewChip === "boolean" ? raw.showPreviewChip : base.showPreviewChip,
     hotkeys: normalizeAppHotkeys(raw.hotkeys, base.hotkeys),
+    windowSnapClickBehavior: normalizeWindowSnapClickBehavior(
+      raw.windowSnapClickBehavior,
+      base.windowSnapClickBehavior,
+    ),
     autoCopyOnCapture:
       typeof raw.autoCopyOnCapture === "boolean" ? raw.autoCopyOnCapture : base.autoCopyOnCapture,
     autoSaveToFolder:

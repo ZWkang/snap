@@ -234,6 +234,7 @@ export {
   type PinWheelMode,
   type RedactStyle,
   type SettingsTabId,
+  type WindowSnapClickBehavior,
 } from "./app-preferences";
 
 export {
