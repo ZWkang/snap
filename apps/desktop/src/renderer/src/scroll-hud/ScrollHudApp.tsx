@@ -171,6 +171,20 @@ export function ScrollHudApp() {
             />
           )}
 
+          {snapshot.previewDataUrl ? (
+            <div
+              title="最新拼接底部边缘实时预览"
+              className="relative h-8 w-11 shrink-0 overflow-hidden rounded-[5px] border border-border/80 bg-muted/60"
+            >
+              <img
+                src={snapshot.previewDataUrl}
+                alt=""
+                draggable={false}
+                className="block h-full w-full object-cover object-bottom"
+              />
+            </div>
+          ) : null}
+
           <div className="flex min-w-0 flex-1 flex-col justify-center overflow-hidden pr-0.5">
             <div className="truncate font-mono text-[11px] leading-tight font-medium text-foreground tabular-nums">
               {snapshot.frameCount} 帧 · {snapshot.totalHeight} px

@@ -1,5 +1,14 @@
 import { Separator, cn } from "@snap/design";
-import { CheckIcon, CopyIcon, LockIcon, LockOpenIcon, PencilIcon, XIcon } from "lucide-react";
+import {
+  CheckIcon,
+  CopyIcon,
+  Loader2Icon,
+  LockIcon,
+  LockOpenIcon,
+  PencilIcon,
+  ScanTextIcon,
+  XIcon,
+} from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -83,9 +92,13 @@ export function PinApp() {
   const [introVisible, setIntroVisible] = useState(true);
   const [dragging, setDragging] = useState(false);
   const [copiedFlash, setCopiedFlash] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState(false);
   const [pulsing, setPulsing] = useState(false);
   const [readoutText, setReadoutText] = useState<string | null>(null);
   const [windowWidth, setWindowWidth] = useState<number>(() => window.innerWidth);
+  const [clickThroughHotkey, setClickThroughHotkey] = useState<string>(
+    () => window.desktop?.hotkeys.togglePinClickThrough ?? "Control+Shift+T",
+  );
   const pinWheelModeRef = useRef<"zoom" | "opacity">("zoom");
 
   const pinStateRef = useRef<PinWindowState | null>(null);
@@ -160,20 +173,31 @@ export function PinApp() {
 
   const handleOcr = useCallback(async () => {
     const current = pinStateRef.current;
-    if (!current || !window.desktop) return;
+    if (!current || !window.desktop || ocrBusy) return;
+    setOcrBusy(true);
     flashReadout("识别中…");
-    const result = await window.desktop.ocr.recognizeItem(current.itemId);
-    if (!result.ok) {
-      flashReadout("OCR 不可用");
-      return;
+    try {
+      const result = await window.desktop.ocr.recognizeItem(current.itemId);
+      if (!result.ok) {
+        flashReadout("OCR 不可用");
+        return;
+      }
+      if (!result.fullText.trim()) {
+        flashReadout("未识别到文字");
+        return;
+      }
+      await window.desktop.clipboard.writeText(result.fullText);
+      flashReadout("OCR 已复制");
+    } finally {
+      setOcrBusy(false);
     }
-    if (!result.fullText.trim()) {
-      flashReadout("未识别到文字");
-      return;
-    }
-    await window.desktop.clipboard.writeText(result.fullText);
-    flashReadout("OCR 已复制");
-  }, [flashReadout]);
+  }, [flashReadout, ocrBusy]);
+
+  const handleSave = useCallback(async () => {
+    const current = pinStateRef.current;
+    if (!current || !window.desktop) return;
+    await window.desktop.pin.saveItem(current.pinId);
+  }, []);
 
   const handleResetZoom = useCallback(() => {
     const current = pinStateRef.current;
@@ -349,7 +373,7 @@ export function PinApp() {
     };
   }, []);
 
-  // Sync pinWheelMode preference from main process settings
+  // Sync pinWheelMode and togglePinClickThrough hotkey from main process settings
   useEffect(() => {
     const desktop = window.desktop;
     if (!desktop) return;
@@ -359,11 +383,13 @@ export function PinApp() {
       .then((snap) => {
         if (!cancelled && snap) {
           pinWheelModeRef.current = snap.preferences.pinWheelMode;
+          setClickThroughHotkey(snap.preferences.hotkeys.togglePinClickThrough);
         }
       })
       .catch(() => undefined);
     const unsub = desktop.settings.onChanged((snap) => {
       pinWheelModeRef.current = snap.preferences.pinWheelMode;
+      setClickThroughHotkey(snap.preferences.hotkeys.togglePinClickThrough);
     });
     return () => {
       cancelled = true;
@@ -430,6 +456,12 @@ export function PinApp() {
         return;
       }
 
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        void handleSave();
+        return;
+      }
+
       if (!event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === "o") {
         event.preventDefault();
         void handleOcr();
@@ -450,7 +482,7 @@ export function PinApp() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [handleClose, handleCopy, handleEditInStudio, handleOcr, handleResetZoom]);
+  }, [handleClose, handleCopy, handleEditInStudio, handleOcr, handleResetZoom, handleSave]);
 
   if (!pinState) {
     return null;
@@ -546,6 +578,21 @@ export function PinApp() {
 
             <button
               type="button"
+              disabled={ocrBusy}
+              title="OCR 提取文字 (O)"
+              aria-label="OCR 提取文字"
+              onClick={() => void handleOcr()}
+              className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+            >
+              {ocrBusy ? (
+                <Loader2Icon className="size-3.5 animate-spin" />
+              ) : (
+                <ScanTextIcon className="size-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
               title="进 Studio 编辑并自动收起贴图 (E)"
               aria-label="在 Studio 中编辑"
               onClick={handleEditInStudio}
@@ -556,7 +603,7 @@ export function PinApp() {
 
             <button
               type="button"
-              title={`开启鼠标穿透 (${formatKey("Control+Shift+T")})`}
+              title={`开启鼠标穿透 (${formatKey(clickThroughHotkey)})`}
               aria-label="开启鼠标穿透"
               aria-pressed={pinState.clickThrough}
               onClick={handleToggleClickThrough}
@@ -623,8 +670,8 @@ export function PinApp() {
           <LockIcon className="size-3 shrink-0" />
           <span>
             {isCompact
-              ? `${formatKey("Control+Shift+T")} 解锁`
-              : `穿透中 · ${formatKey("Control+Shift+T")} 解锁`}
+              ? `${formatKey(clickThroughHotkey)} 解锁`
+              : `穿透中 · ${formatKey(clickThroughHotkey)} 解锁`}
           </span>
         </div>
       ) : null}

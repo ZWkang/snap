@@ -613,11 +613,11 @@ export function CommandPalette({
               </CommandItem>
               <CommandItem
                 disabled={!hasActiveItem}
-                value="export-save 保存 png save export file"
+                value="export-save 保存 png jpeg jpg 导出 save export file"
                 onSelect={() => runAction({ type: "save" })}
               >
                 <DownloadIcon />
-                <CommandLabel title="保存 PNG 至磁盘" />
+                <CommandLabel title="保存图像至磁盘" hint="PNG / JPEG" />
                 <CommandShortcut>
                   <Kbd>{formatKey("CommandOrControl+S")}</Kbd>
                 </CommandShortcut>

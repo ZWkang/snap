@@ -10,6 +10,7 @@ import {
   type AppPreferences,
   type AppPreferencesPatch,
   type FramePresetId,
+  type ImageExportFormat,
   type OcrMode,
   type PinWheelMode,
   type RecordingCountdownSeconds,
@@ -115,10 +116,10 @@ const NAV_ITEMS: readonly NavItemDef[] = [
   {
     id: "capture",
     label: "捕获与隐私",
-    subtitle: "窗口吸附、剪贴板、保存目录、画框、悬浮贴图、OCR 与 7 类脱敏",
+    subtitle: "窗口吸附、导出格式、保存目录、画框、贴图、OCR 与 7 类脱敏",
     icon: CameraIcon,
     keywords:
-      "捕获 截屏 png 剪贴板 窗口吸附 单击 直接复制 window snap click select direct instant-copy 保存 目录 save 命名 模板 template 画框 frame 悬浮贴图 pin 透明度 opacity 滚轮 OCR code smart 脱敏 redact 隐私 API Key JWT 私钥 邮箱 手机 IPv4 烧录 burn-in",
+      "捕获 截屏 png jpeg jpg 格式 format 质量 quality 压缩 剪贴板 窗口吸附 单击 直接复制 window snap click select direct instant-copy 保存 目录 save 命名 模板 template {app} 画框 frame 悬浮贴图 pin 透明度 opacity 滚轮 OCR code smart 脱敏 redact 隐私 API Key JWT 私钥 邮箱 手机 IPv4 烧录 burn-in",
   },
   {
     id: "recording",
@@ -131,10 +132,10 @@ const NAV_ITEMS: readonly NavItemDef[] = [
   {
     id: "storage",
     label: "存储与恢复",
-    subtitle: "本地历史库配额、过期清理、崩溃恢复与诊断日志",
+    subtitle: "本地历史库配额、保留策略、过期清理、崩溃恢复与诊断日志",
     icon: HardDriveIcon,
     keywords:
-      "存储 storage 磁盘 配额 quota 清理 prune 保留 30天 500条 7天 2GB 崩溃 恢复 recover 历史库 目录 日志 Finder runtime log",
+      "存储 storage 磁盘 配额 quota 清理 prune 保留 retention 周期 上限 永久 7天 30天 90天 100条 300条 500条 1000条 2GB 崩溃 恢复 recover 历史库 目录 日志 Finder runtime log",
   },
 ] as const;
 
@@ -1074,7 +1075,7 @@ export function SettingsApp() {
           />
           <SettingsRow
             label="同时导出文件到本地目录"
-            description="除内置历史库外，自动同步落盘一份 PNG 至指定目录"
+            description="除内置历史库外，按下方格式自动同步落盘一份至指定目录"
             control={
               <Switch
                 checked={prefs.autoSaveToFolder}
@@ -1083,6 +1084,43 @@ export function SettingsApp() {
               />
             }
           />
+          <SettingsRow
+            label="默认导出格式"
+            description={
+              prefs.exportFormat === "jpeg"
+                ? "JPEG 体积更小，适合文档、邮件与聊天工具发送（剪贴板仍保持无损 PNG）"
+                : "PNG 无损保留清晰文字边缘与透明画框（另存为弹窗仍可随时切 JPEG）"
+            }
+            control={
+              <SegmentedControl<ImageExportFormat>
+                ariaLabel="默认导出格式"
+                value={prefs.exportFormat}
+                options={[
+                  { value: "png", label: "PNG 无损" },
+                  { value: "jpeg", label: "JPEG 轻量" },
+                ]}
+                onValueChange={(val) => void updateAppPrefs({ exportFormat: val })}
+              />
+            }
+          />
+          {prefs.exportFormat === "jpeg" ? (
+            <SettingsRow
+              label="JPEG 压缩质量"
+              description="更高画质体积稍大；92% 兼顾代码文字锐度与小体积"
+              control={
+                <SegmentedControl<number>
+                  ariaLabel="JPEG 压缩质量"
+                  value={prefs.exportQuality <= 78 ? 75 : prefs.exportQuality <= 88 ? 85 : 92}
+                  options={[
+                    { value: 75, label: "75%" },
+                    { value: 85, label: "85%" },
+                    { value: 92, label: "92%" },
+                  ]}
+                  onValueChange={(val) => void updateAppPrefs({ exportQuality: val })}
+                />
+              }
+            />
+          ) : null}
           <SettingsRow
             label="默认导出目录"
             description="支持手动保存 (⌘S) 与自动落盘目录"
@@ -1103,7 +1141,7 @@ export function SettingsApp() {
           />
           <SettingsRow
             label="文件命名模板"
-            description={`预览：${formatCaptureFileName(templateDraft)} · 支持 {yyyyMMdd}、{HHmmss}`}
+            description={`预览：${formatCaptureFileName(templateDraft, new Date(), { appName: "Safari", format: prefs.exportFormat })} · 支持 {yyyyMMdd}、{HHmmss}、{app}`}
             control={
               <div className="flex items-center gap-1.5">
                 <Input
@@ -1698,12 +1736,45 @@ export function SettingsApp() {
           </div>
 
           <SettingsRow
-            label="截图历史自动保留策略"
+            label="截图历史自动清理周期"
             description="星标收藏的截图与标注工程永不自动清理"
             control={
-              <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
-                30 天 · 上限 500 条
-              </Badge>
+              <SegmentedControl<number>
+                ariaLabel="截图历史自动清理周期"
+                value={prefs.imageRetentionDays}
+                options={[
+                  { value: 7, label: "7 天" },
+                  { value: 30, label: "30 天" },
+                  { value: 90, label: "90 天" },
+                  { value: 0, label: "永久" },
+                ]}
+                onValueChange={(val) =>
+                  void updateAppPrefs({ imageRetentionDays: val }).then(() => {
+                    void refreshStorage();
+                  })
+                }
+              />
+            }
+          />
+          <SettingsRow
+            label="非星标截图保留上限"
+            description="超出上限时优先清理最久未访问的非星标截图"
+            control={
+              <SegmentedControl<number>
+                ariaLabel="非星标截图保留上限"
+                value={prefs.imageRetentionMaxItems}
+                options={[
+                  { value: 100, label: "100 条" },
+                  { value: 300, label: "300 条" },
+                  { value: 500, label: "500 条" },
+                  { value: 1000, label: "1000 条" },
+                ]}
+                onValueChange={(val) =>
+                  void updateAppPrefs({ imageRetentionMaxItems: val }).then(() => {
+                    void refreshStorage();
+                  })
+                }
+              />
             }
           />
           <SettingsRow

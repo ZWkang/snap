@@ -1276,9 +1276,11 @@ function ImageStudioEditor({
     if (!window.desktop) return;
     const bytes = await renderForAction(exportScale);
     if (!bytes) return;
-    const res = await window.desktop.studio.saveBytes(bytes);
+    const res = await window.desktop.studio.saveBytes(bytes, undefined, item.appName);
     if (res.ok && !res.cancelled && res.savedPath) {
-      toast.success("已导出 PNG 文件");
+      const lower = res.savedPath.toLowerCase();
+      const formatLabel = lower.endsWith(".jpg") || lower.endsWith(".jpeg") ? "JPEG" : "PNG";
+      toast.success(`已导出 ${formatLabel} 文件`);
       if (hasPendingRedactions && appPreferences.remindBurnInRedactions) {
         toast.warning("原图仍含未烧录脱敏层，建议永久烧录以防历史工程泄漏", {
           action: {
@@ -1293,7 +1295,7 @@ function ImageStudioEditor({
     exportScale,
     handleBurnInRedactions,
     hasPendingRedactions,
-    item.id,
+    item.appName,
     renderForAction,
   ]);
 
@@ -2669,7 +2671,7 @@ function ImageStudioEditor({
 
           <Button size="xs" variant="outline" onClick={() => void handleSavePng()}>
             <DownloadIcon data-icon="inline-start" className="size-3" />
-            保存 PNG
+            {appPreferences.exportFormat === "jpeg" ? "保存 JPG" : "保存 PNG"}
             <Kbd>{formatKey("CommandOrControl+S")}</Kbd>
           </Button>
 

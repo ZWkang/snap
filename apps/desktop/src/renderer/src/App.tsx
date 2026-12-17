@@ -634,23 +634,30 @@ export function App() {
     }
   }, []);
 
-  const handleToggleStar = useCallback(async (itemId: string) => {
-    if (!window.desktop) return;
-    const target = itemsRef.current.find((entry) => entry.id === itemId);
-    const res = await window.desktop.studio.toggleStar(itemId);
-    if (res.ok && res.starred !== undefined) {
-      setItems((prev) =>
-        prev.map((entry) =>
-          entry.id === itemId ? { ...entry, starred: res.starred ?? entry.starred } : entry,
-        ),
-      );
-      const retentionCopy =
-        target && isVideoAsset(target)
-          ? "已收藏（永久保留，不受 7 天 / 2 GB 清理）"
-          : "已收藏（永久保留，不受 30 天清理）";
-      toast.success(res.starred ? retentionCopy : "已取消收藏");
-    }
-  }, []);
+  const handleToggleStar = useCallback(
+    async (itemId: string) => {
+      if (!window.desktop) return;
+      const target = itemsRef.current.find((entry) => entry.id === itemId);
+      const res = await window.desktop.studio.toggleStar(itemId);
+      if (res.ok && res.starred !== undefined) {
+        setItems((prev) =>
+          prev.map((entry) =>
+            entry.id === itemId ? { ...entry, starred: res.starred ?? entry.starred } : entry,
+          ),
+        );
+        const imagePolicyCopy =
+          appPreferences.imageRetentionDays > 0
+            ? `已收藏（永久保留，不受 ${appPreferences.imageRetentionDays} 天 / ${appPreferences.imageRetentionMaxItems} 条清理）`
+            : `已收藏（永久保留，不受 ${appPreferences.imageRetentionMaxItems} 条上限清理）`;
+        const retentionCopy =
+          target && isVideoAsset(target)
+            ? "已收藏（永久保留，不受 7 天 / 2 GB 清理）"
+            : imagePolicyCopy;
+        toast.success(res.starred ? retentionCopy : "已取消收藏");
+      }
+    },
+    [appPreferences.imageRetentionDays, appPreferences.imageRetentionMaxItems],
+  );
 
   const handleDeleteItem = useCallback(
     async (itemId: string) => {
