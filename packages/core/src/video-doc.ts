@@ -257,70 +257,77 @@ function normalizeCutSegment(segment: VideoTrimRange, durationMs: number): Video
   return { startMs, endMs };
 }
 
-function mergeCutSegments(
-  segments: readonly VideoTrimRange[],
-  durationMs: number,
-): readonly VideoTrimRange[] {
-  const valid: VideoTrimRange[] = [];
-  for (const segment of segments) {
-    const normalized = normalizeCutSegment(segment, durationMs);
-    if (normalized) {
-      valid.push(normalized);
-    }
-  }
-  if (valid.length <= 1) {
-    return valid;
-  }
-
-  valid.sort((a, b) => (a.startMs !== b.startMs ? a.startMs - b.startMs : a.endMs - b.endMs));
-
-  const merged: VideoTrimRange[] = [];
-  for (const segment of valid) {
-    const previous = merged[merged.length - 1];
-    if (previous && segment.startMs <= previous.endMs) {
-      merged[merged.length - 1] = {
-        startMs: previous.startMs,
-        endMs: Math.max(previous.endMs, segment.endMs),
-      };
-    } else {
-      merged.push(segment);
-    }
-  }
-  return merged;
-}
-
 export function computeV1KeptSegments(doc: VideoProjectDocumentV1): readonly VideoTrimRange[] {
-  const durationMs = normalizeDurationMs(doc.source.durationMs);
-  if (durationMs <= 0) {
+  const rawDurationMs =
+    typeof doc.source.durationMs === "number" && Number.isFinite(doc.source.durationMs)
+      ? Math.max(0, doc.source.durationMs)
+      : 0;
+  const durationMs = normalizeDurationMs(rawDurationMs);
+  if (durationMs <= 0 || rawDurationMs < 1) {
     return [];
   }
 
-  const trimStart = clampNumber(Math.round(doc.trim.startMs), 0, durationMs);
-  const trimEnd = clampNumber(Math.round(doc.trim.endMs), trimStart, durationMs);
-  if (trimEnd <= trimStart) {
+  const rawTrimStart = clampNumber(doc.trim.startMs, 0, rawDurationMs);
+  const rawTrimEnd = clampNumber(doc.trim.endMs, rawTrimStart, rawDurationMs);
+  if (rawTrimEnd - rawTrimStart < 1) {
     return [];
   }
 
-  const mergedCuts = mergeCutSegments(doc.cutSegments, durationMs);
-  const kept: VideoTrimRange[] = [];
-  let cursor = trimStart;
-
-  for (const cut of mergedCuts) {
-    if (cut.endMs <= trimStart || cut.startMs >= trimEnd) {
+  const rawCuts: Array<{ readonly startMs: number; readonly endMs: number }> = [];
+  for (const segment of doc.cutSegments) {
+    if (
+      !segment ||
+      typeof segment.startMs !== "number" ||
+      !Number.isFinite(segment.startMs) ||
+      typeof segment.endMs !== "number" ||
+      !Number.isFinite(segment.endMs)
+    ) {
       continue;
     }
-    const cutStart = Math.max(cut.startMs, trimStart);
-    const cutEnd = Math.min(cut.endMs, trimEnd);
+    const s = clampNumber(segment.startMs, rawTrimStart, rawTrimEnd);
+    const e = clampNumber(segment.endMs, rawTrimStart, rawTrimEnd);
+    if (e - s >= 1) {
+      rawCuts.push({ startMs: s, endMs: e });
+    }
+  }
+  rawCuts.sort((a, b) => (a.startMs !== b.startMs ? a.startMs - b.startMs : a.endMs - b.endMs));
+  const mergedCuts: Array<{ startMs: number; endMs: number }> = [];
+  for (const cut of rawCuts) {
+    const prev = mergedCuts[mergedCuts.length - 1];
+    if (prev && cut.startMs <= prev.endMs) {
+      prev.endMs = Math.max(prev.endMs, cut.endMs);
+    } else {
+      mergedCuts.push({ startMs: cut.startMs, endMs: cut.endMs });
+    }
+  }
+
+  const kept: VideoTrimRange[] = [];
+  const pushKeptRange = (rawStart: number, rawEnd: number): void => {
+    if (rawEnd - rawStart < 1) return;
+    const startMs = clampNumber(Math.round(rawStart), 0, durationMs);
+    const endMs = clampNumber(Math.round(rawEnd), startMs, durationMs);
+    if (endMs - startMs >= 1) {
+      kept.push({ startMs, endMs });
+    }
+  };
+
+  let cursor = rawTrimStart;
+  for (const cut of mergedCuts) {
+    if (cut.endMs <= rawTrimStart || cut.startMs >= rawTrimEnd) {
+      continue;
+    }
+    const cutStart = Math.max(cut.startMs, rawTrimStart);
+    const cutEnd = Math.min(cut.endMs, rawTrimEnd);
     if (cutStart > cursor) {
-      kept.push({ startMs: cursor, endMs: cutStart });
+      pushKeptRange(cursor, cutStart);
     }
     if (cutEnd > cursor) {
       cursor = cutEnd;
     }
   }
 
-  if (cursor < trimEnd) {
-    kept.push({ startMs: cursor, endMs: trimEnd });
+  if (cursor < rawTrimEnd) {
+    pushKeptRange(cursor, rawTrimEnd);
   }
 
   return kept;
@@ -792,9 +799,12 @@ export function isVideoProjectDocumentV2(value: unknown): value is VideoProjectD
       ) {
         return false;
       }
+      const rawStart = clampNumber(c.sourceStartMs, 0, durationMs);
+      const rawEnd = clampNumber(c.sourceEndMs, 0, durationMs);
+      const rawSpan = Math.abs(rawEnd - rawStart);
       const a = clampNumber(Math.round(c.sourceStartMs), 0, roundedDuration);
       const b = clampNumber(Math.round(c.sourceEndMs), 0, roundedDuration);
-      if (Math.abs(b - a) > 0) {
+      if (rawSpan >= 1 && Math.abs(b - a) >= 1) {
         hasPositiveClip = true;
       }
     }
@@ -846,10 +856,17 @@ export function migrateVideoDocumentToV2(
   }
 
   // Normalize v2 clips and anchored effects
+  const rawDurationMs =
+    typeof doc.source.durationMs === "number" && Number.isFinite(doc.source.durationMs)
+      ? Math.max(0, doc.source.durationMs)
+      : 0;
   const normalizedClips: VideoClip[] = [];
   const seenClipIds = new Set<string>();
   for (let i = 0; i < doc.clips.length; i += 1) {
     const rawClip = doc.clips[i]!;
+    const rawA = clampNumber(rawClip.sourceStartMs, 0, rawDurationMs);
+    const rawB = clampNumber(rawClip.sourceEndMs, 0, rawDurationMs);
+    if (Math.abs(rawB - rawA) < 1) continue;
     const a = clampNumber(Math.round(rawClip.sourceStartMs), 0, durationMs);
     const b = clampNumber(Math.round(rawClip.sourceEndMs), 0, durationMs);
     const startMs = Math.min(a, b);

@@ -1,7 +1,18 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { renameSync, statSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -25,6 +36,7 @@ import type {
   VideoTimelinePreview,
   VideoTimelineThumbnail,
 } from "../../shared/ipc";
+import { normalizeComparablePath } from "../../shared/platform";
 import { copyWindowsFileToClipboard, type PowerShellRunner } from "../platform/windows-native";
 import type {
   ClipboardFileHelperResult,
@@ -934,6 +946,9 @@ export function buildWindowsTranscodeArgs(
 
   // shortcut: Windows ffmpeg transcode renders timeline clips, backdrop padding, per-clip redactions, PR budget & GIF palette;
   // GPU vector callout / spring auto-zoom / click-ripple compositing (matching Swift VideoEffectsCompositor) is deferred to Phase 2.
+  const nominalFps = hasActiveRedactions
+    ? redactionFps
+    : Math.max(1, Math.min(240, Math.round(source.fps > 0 ? source.fps : 30)));
   let totalOutputSec = 0;
   for (let i = 0; i < clips.length; i += 1) {
     const clip = clips[i]!;
@@ -945,7 +960,19 @@ export function buildWindowsTranscodeArgs(
     const clipOutputSec = Math.max(0.001, (endSec - startSec) / speed);
     totalOutputSec += clipOutputSec;
 
+    const firstGridFrameIndex = Math.ceil(startSec * nominalFps - 1e-6);
+    const hasInteriorGridFrame = firstGridFrameIndex / nominalFps < endSec - 1e-6;
+    const coverFrameIndex = Math.floor(startSec * nominalFps + 1e-6);
+    const trimStartSec = hasInteriorGridFrame
+      ? startSec
+      : Math.max(0, coverFrameIndex / nominalFps - 0.0005);
+    const trimFilter = hasInteriorGridFrame
+      ? `trim=start=${startSec.toFixed(3)}:end=${endSec.toFixed(3)}`
+      : `trim=start=${trimStartSec.toFixed(4)}:end=${endSec.toFixed(4)}`;
+
     const clipVideoInput = hasActiveRedactions ? `vnorm${i}` : "0:v";
+    const preTrimPrefix =
+      !hasActiveRedactions && !hasInteriorGridFrame ? `fps=${nominalFps},settb=AVTB,` : "";
     const clipRedactions = buildClipRedactionFilters(
       `vtrim${i}`,
       clip,
@@ -963,14 +990,12 @@ export function buildWindowsTranscodeArgs(
     }
 
     if (clipRedactions.filters.length > 0) {
-      filterParts.push(
-        `[${clipVideoInput}]trim=start=${startSec.toFixed(3)}:end=${endSec.toFixed(3)}[vtrim${i}]`,
-      );
+      filterParts.push(`[${clipVideoInput}]${preTrimPrefix}${trimFilter}[vtrim${i}]`);
       filterParts.push(...clipRedactions.filters);
       filterParts.push(`[${clipRedactions.outLabel}]${postTrimOps.join(",")}[v${i}]`);
     } else {
       filterParts.push(
-        `[${clipVideoInput}]trim=start=${startSec.toFixed(3)}:end=${endSec.toFixed(3)},${postTrimOps.join(",")}[v${i}]`,
+        `[${clipVideoInput}]${preTrimPrefix}${trimFilter},${postTrimOps.join(",")}[v${i}]`,
       );
     }
     concatInputs.push(`[v${i}]`);
@@ -1340,6 +1365,9 @@ async function readWindowsPartsMeta(partsDir: string): Promise<WindowsPartsMeta 
   const unconfirmedMerged = new Set<string>();
   for (const name of progressMeta?.unconfirmedParts ?? []) unconfirmedMerged.add(name);
   for (const name of abnormalMeta?.unconfirmedParts ?? []) unconfirmedMerged.add(name);
+  for (const confirmedName of confirmedMerged) {
+    unconfirmedMerged.delete(confirmedName);
+  }
   const hasConfirmedField =
     progressMeta?.confirmedParts !== undefined || abnormalMeta?.confirmedParts !== undefined;
   return {
@@ -1354,11 +1382,48 @@ async function readWindowsPartsMeta(partsDir: string): Promise<WindowsPartsMeta 
   };
 }
 
+async function isGenuineRegularFileUnderParent(targetPath: string): Promise<boolean> {
+  try {
+    const st = await lstat(targetPath);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    const [resolvedTarget, resolvedParent] = await Promise.all([
+      realpath(targetPath),
+      realpath(dirname(targetPath)),
+    ]);
+    return (
+      normalizeComparablePath(resolvedTarget, process.platform) ===
+      normalizeComparablePath(join(resolvedParent, basename(targetPath)), process.platform)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function isGenuineDirUnderParent(targetPath: string): Promise<boolean> {
+  try {
+    const st = await lstat(targetPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    const [resolvedTarget, resolvedParent] = await Promise.all([
+      realpath(targetPath),
+      realpath(dirname(targetPath)),
+    ]);
+    return (
+      normalizeComparablePath(resolvedTarget, process.platform) ===
+      normalizeComparablePath(join(resolvedParent, basename(targetPath)), process.platform)
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function scanWinPartFiles(partsDir: string): Promise<{
   readonly files: string[];
   readonly hasMissingOrEmptySegments: boolean;
   readonly meta: WindowsPartsMeta | null;
 }> {
+  if (!(await isGenuineDirUnderParent(partsDir))) {
+    return { files: [], hasMissingOrEmptySegments: false, meta: null };
+  }
   const meta = await readWindowsPartsMeta(partsDir);
   let entries: string[];
   try {
@@ -1390,16 +1455,6 @@ async function scanWinPartFiles(partsDir: string): Promise<{
   }
 
   const confirmedLower = new Set((meta?.confirmedParts ?? []).map((name) => name.toLowerCase()));
-  let maxConfirmedIndex = -1;
-  for (const name of meta?.confirmedParts ?? []) {
-    const m = /^part-(\d+)\.mp4$/i.exec(name);
-    if (m?.[1]) {
-      const idx = Number.parseInt(m[1], 10);
-      if (Number.isFinite(idx) && idx > maxConfirmedIndex) {
-        maxConfirmedIndex = idx;
-      }
-    }
-  }
   const parsedParts: Array<{ readonly index: number; readonly name: string }> = [];
   for (const name of entries) {
     const match = /^part-(\d+)\.mp4$/i.exec(name);
@@ -1409,10 +1464,11 @@ async function scanWinPartFiles(partsDir: string): Promise<{
     const nameLower = name.toLowerCase();
     if (
       unconfirmedLower.has(nameLower) ||
-      (maxConfirmedIndex >= 0 && index < maxConfirmedIndex && !confirmedLower.has(nameLower))
+      (confirmedLower.size > 0 && !confirmedLower.has(nameLower))
     ) {
-      // Failed pre-first-frame resume part explicitly recorded as unconfirmed (e.g. rename hit
-      // EBUSY) or skipped before a later confirmed segment: never mix its frames into recovery.
+      // Exclude explicitly unconfirmed resume parts AND any unlisted segment when new-format
+      // `confirmedParts` metadata is present (including unconfirmed trailing resume segments
+      // left behind if the app crashed before first-frame confirmation).
       unconfirmedIndices.add(index);
       continue;
     }
@@ -1425,9 +1481,13 @@ async function scanWinPartFiles(partsDir: string): Promise<{
 
   for (const entry of parsedParts) {
     const fullPath = join(partsDir, entry.name);
+    if (!(await isGenuineRegularFileUnderParent(fullPath))) {
+      hasMissingOrEmptySegments = true;
+      continue;
+    }
     try {
-      const st = await stat(fullPath);
-      if (st.isFile() && st.size > 0) {
+      const st = await lstat(fullPath);
+      if (st.isFile() && !st.isSymbolicLink() && st.size > 0) {
         valid.push({ index: entry.index, name: entry.name, path: fullPath });
       } else {
         hasMissingOrEmptySegments = true;
@@ -2238,6 +2298,14 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       const partFileName = basename(partPath);
       const isResumeSegment = !cleanupPartsDirOnAbort || segmentPaths.length > 0;
       const isolatedResumePartPath = join(partsDir, `unconfirmed-resume-${partFileName}`);
+      if (isResumeSegment) {
+        // Persist pending unconfirmed status BEFORE spawning ffmpeg so neither an abrupt crash
+        // before first-frame confirmation nor a failed empty/ENOENT resume attempt can leak
+        // unconfirmed trailing frames or create unexplained index gaps during recovery.
+        unconfirmedPartNames.add(partFileName);
+        persistPartsMetaSync(false);
+        void persistPartsMeta();
+      }
       const isolateUnconfirmedResumePartSync = (): void => {
         unconfirmedPartNames.add(partFileName);
         let renamedOrMissing = false;
@@ -2453,7 +2521,9 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           resolvedWidth = width;
           resolvedHeight = height;
           lockedOutputSize = { width, height };
+          unconfirmedPartNames.delete(partFileName);
           segmentPaths.push(partPath);
+          persistPartsMetaSync(false);
           void persistPartsMeta();
           if (!startedEmitted) {
             startedEmitted = true;
@@ -3658,13 +3728,22 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     let hasMissingOrEmptySegments = false;
     let partsMeta: WindowsPartsMeta | null = null;
     try {
-      const st = await stat(damagedPath);
-      if (st.isFile() && st.size > 0) {
+      const st = await lstat(damagedPath);
+      if (
+        st.isFile() &&
+        !st.isSymbolicLink() &&
+        st.size > 0 &&
+        (await isGenuineRegularFileUnderParent(damagedPath))
+      ) {
         sourceFiles = [damagedPath];
         partsMeta = await readWindowsPartsMeta(
           join(dirname(damagedPath), WINDOWS_RECORDING_PARTS_DIR),
         );
-      } else if (st.isDirectory()) {
+      } else if (
+        st.isDirectory() &&
+        !st.isSymbolicLink() &&
+        (await isGenuineDirUnderParent(damagedPath))
+      ) {
         const scanned = await scanWinPartFiles(damagedPath);
         sourceFiles = scanned.files;
         hasMissingOrEmptySegments = scanned.hasMissingOrEmptySegments;
@@ -3676,10 +3755,15 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
 
     if (sourceFiles.length === 0) {
       const winPartsDir = join(dirname(damagedPath), WINDOWS_RECORDING_PARTS_DIR);
-      const scanned = await scanWinPartFiles(winPartsDir);
-      sourceFiles = scanned.files;
-      hasMissingOrEmptySegments = scanned.hasMissingOrEmptySegments;
-      partsMeta = scanned.meta;
+      if (
+        normalizeComparablePath(winPartsDir, process.platform) !==
+        normalizeComparablePath(damagedPath, process.platform)
+      ) {
+        const scanned = await scanWinPartFiles(winPartsDir);
+        sourceFiles = scanned.files;
+        hasMissingOrEmptySegments = scanned.hasMissingOrEmptySegments;
+        partsMeta = scanned.meta;
+      }
     }
 
     if (sourceFiles.length === 0) {

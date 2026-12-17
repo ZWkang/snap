@@ -21,6 +21,7 @@ import {
   type Rect,
   type RedactAnnotationNode,
   type SnapDocument,
+  type VideoExportPreset,
   type VideoProjectDocument,
   type VideoTelemetryData,
 } from "@snap/core";
@@ -131,6 +132,7 @@ export interface StudioEditorProps {
   readonly initialVideoDocument?: VideoProjectDocument;
   readonly initialVideoTelemetry?: VideoTelemetryData;
   readonly initialVerifiedExportPath?: string;
+  readonly initialVerifiedExportPreset?: VideoExportPreset;
   readonly onDocumentSaved?: (item: CaptureItemSummary) => void;
   readonly onOpenExtractedItem?: (item: CaptureItemSummary) => void;
   readonly onOpenCommandPalette: () => void;
@@ -366,6 +368,7 @@ export function StudioEditor(props: StudioEditorProps) {
         initialDocument={videoDoc}
         initialTelemetry={props.initialVideoTelemetry}
         initialVerifiedExportPath={props.initialVerifiedExportPath}
+        initialVerifiedExportPreset={props.initialVerifiedExportPreset}
         onDocumentSaved={props.onDocumentSaved}
         onOpenExtractedItem={props.onOpenExtractedItem}
         onOpenCommandPalette={props.onOpenCommandPalette}

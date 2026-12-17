@@ -1563,4 +1563,125 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
     assert.equal(hud.isVisible(), false);
     hud.destroy();
   });
+
+  it("closes Round-17 HUD toast timer bugs: repeated pushState never extends deadline and combined active+pending queues drive timers", async () => {
+    FakeBrowserWindow.instances = [];
+    const hud = new RecordingHudWindow();
+
+    // 1) Repeated pushState while a toast is active MUST NOT extend toastDeadlineMs
+    const recordingSnapshot = {
+      phase: "recording" as const,
+      sessionId: "sess-r17-hud",
+      format: "mp4" as const,
+      fps: 30 as const,
+      countdownSeconds: 0 as const,
+      countdownRemaining: 0,
+      startedAtMs: 1_000,
+      pausedAtMs: null,
+      elapsedMs: 1_000,
+      pauseReason: null,
+      audio: {
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        micMuted: false,
+        sysAudioMuted: false,
+      },
+      hudCollapsed: false,
+      bridgedFromFrozenStill: false,
+      lastSelection: null,
+      pendingSelection: null,
+      lastError: null,
+      discardConfirmExpiresAtMs: null,
+      micTestActive: false,
+      target: {
+        kind: "region" as const,
+        displayId: 1,
+        localRect: { x: 100, y: 100, width: 400, height: 300 },
+        scaleFactor: 1,
+      },
+    };
+    hud.showForRecording(
+      recordingSnapshot,
+      { x: 100, y: 100, width: 400, height: 300 },
+      { x: 0, y: 0, width: 1440, height: 900 },
+    );
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    const sender = win.webContents as unknown as Electron.WebContents;
+    hud.flushPendingToast(sender);
+
+    hud.pushToast({
+      id: "normal-info",
+      tone: "info",
+      title: "普通提示",
+      durationMs: 2_500,
+    });
+    const initialDeadline = hud.getToastDeadlineMs();
+    assert.ok(initialDeadline > 0);
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    hud.pushState({ ...recordingSnapshot, elapsedMs: 1_060 });
+    assert.equal(
+      hud.getToastDeadlineMs(),
+      initialDeadline,
+      "Round-17: Unchanged active toast MUST NOT have its deadline extended by periodic pushState ticks",
+    );
+
+    // When a discard-confirm toast is pruned by pushState while normal-info remains,
+    // deadline shrinks (never increases above previous deadline)
+    hud.pushToast({
+      id: "discard-confirm",
+      tone: "warning",
+      title: "再按一次放弃录屏",
+      durationMs: 3_000,
+    });
+    const expandedDeadline = hud.getToastDeadlineMs();
+    assert.ok(expandedDeadline > initialDeadline);
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    hud.pushState({ ...recordingSnapshot, elapsedMs: 1_100, discardConfirmExpiresAtMs: null });
+    const prunedDeadline = hud.getToastDeadlineMs();
+    assert.ok(
+      prunedDeadline > 0 && prunedDeadline < expandedDeadline,
+      `Round-17: Pruning discard-confirm should shrink deadline (${prunedDeadline} < ${expandedDeadline})`,
+    );
+
+    // 2) Combined activeToasts + pendingToasts remaining duration across reload & dismissToast
+    win.webContents.emit("did-start-loading");
+    hud.pushToast({
+      id: "queued-during-reload",
+      tone: "warning",
+      title: "重载期间的新提示",
+      durationMs: 4_000,
+    });
+    const combinedDeadline = hud.getToastDeadlineMs();
+    assert.ok(
+      combinedDeadline > prunedDeadline + 2_500,
+      `Round-17: pushToast during reload MUST account for active + pending remaining time (${combinedDeadline} vs ${prunedDeadline})`,
+    );
+
+    // Dismissing active toast while pending toast remains MUST keep window expanded for pending toast
+    hud.dismissToast("normal-info", sender);
+    assert.ok(
+      hud.getToastDeadlineMs() > Date.now() + 2_500,
+      "Round-17: dismissToast MUST keep combined remaining time for queued pendingToasts",
+    );
+
+    // Pruning the only pending discard-confirm toast when activeToasts is empty immediately clears timer
+    hud.dismissToast("queued-during-reload", sender);
+    hud.pushToast({
+      id: "discard-confirm",
+      tone: "warning",
+      title: "再按一次放弃录屏",
+      durationMs: 3_000,
+    });
+    assert.ok(hud.getToastDeadlineMs() > 0);
+    hud.pushState({ ...recordingSnapshot, elapsedMs: 1_200, discardConfirmExpiresAtMs: null });
+    assert.equal(
+      hud.getToastDeadlineMs(),
+      0,
+      "Round-17: Pruning the sole pending toast via pushState MUST immediately collapse toast timer",
+    );
+    hud.destroy();
+  });
 });

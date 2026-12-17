@@ -119,6 +119,7 @@ export interface VideoStudioWorkspaceProps {
   readonly initialDocument: VideoProjectDocument;
   readonly initialTelemetry?: VideoTelemetryData;
   readonly initialVerifiedExportPath?: string;
+  readonly initialVerifiedExportPreset?: VideoExportPreset;
   readonly onDocumentSaved?: (item: CaptureItemSummary) => void;
   readonly onOpenExtractedItem?: (item: CaptureItemSummary) => void;
   readonly onOpenCommandPalette: () => void;
@@ -212,6 +213,7 @@ export function VideoStudioWorkspace({
   initialDocument,
   initialTelemetry,
   initialVerifiedExportPath,
+  initialVerifiedExportPreset,
   onDocumentSaved,
   onOpenExtractedItem,
   externalCommandRef,
@@ -254,7 +256,12 @@ export function VideoStudioWorkspace({
   const [exportJob, setExportJob] = useState<ExportJobState | null>(null);
   const [copiedFlash, setCopiedFlash] = useState(false);
   const [lastExported, setLastExported] = useState<ExportedArtifactState | null>(() =>
-    resolveInitialExportedArtifact(initialDocument, initialVerifiedExportPath, item.byteSize),
+    resolveInitialExportedArtifact(
+      initialDocument,
+      initialVerifiedExportPath,
+      item.byteSize,
+      initialVerifiedExportPreset,
+    ),
   );
   const [timelinePreview, setTimelinePreview] = useState<VideoTimelinePreview | null>(null);
 
@@ -845,7 +852,7 @@ export function VideoStudioWorkspace({
             outputPath: res.outputPath,
             byteSize: res.byteSize ?? est.estimatedBytes,
             preset,
-            docSignature: buildDocSignature(currentDoc),
+            docSignature: buildDocSignature({ ...currentDoc, exportPreset: preset }),
           });
         }
 

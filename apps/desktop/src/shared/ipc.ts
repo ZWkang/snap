@@ -674,6 +674,7 @@ export interface DesktopApi {
       document: VideoProjectDocument;
       telemetry?: VideoTelemetryData;
       verifiedExportPath?: string;
+      verifiedExportPreset?: VideoExportPreset;
     } | null>;
     saveVideoDocument(
       itemId: string,

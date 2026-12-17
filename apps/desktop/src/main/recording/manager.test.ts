@@ -11,6 +11,7 @@ import {
   readFile,
   rename,
   rm,
+  stat,
   symlink,
   utimes,
   writeFile,
@@ -2473,10 +2474,16 @@ describe("RecordingManager full lifecycle & guards", () => {
       const staging = await store.createStagingSession("recover-race-1");
       await writeFile(staging.rawVideoPath, Buffer.alloc(1024, 0x22));
       let releaseRecover!: () => void;
+      let markRecoverEntered!: () => void;
+      const recoverEntered = new Promise<void>((resolve) => {
+        markRecoverEntered = resolve;
+      });
       backend.recoverRecording = async (_damaged, outputPath, posterPath) => {
-        await new Promise<void>((resolve) => {
+        const waitPromise = new Promise<void>((resolve) => {
           releaseRecover = resolve;
         });
+        markRecoverEntered();
+        await waitPromise;
         await writeFile(outputPath, Buffer.alloc(1024, 0x22));
         await writeFile(posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
         return {
@@ -2489,7 +2496,7 @@ describe("RecordingManager full lifecycle & guards", () => {
         };
       };
       const recoverPromise = manager.recoverRecording(staging.stagingId);
-      await flushMicrotasks();
+      await recoverEntered;
       const concurrentDiscard = await manager.discardRecoverableRecording(staging.stagingId);
       assert.equal(concurrentDiscard.ok, false);
       releaseRecover();
@@ -10763,6 +10770,515 @@ describe("RecordingManager full lifecycle & guards", () => {
         assert.equal(isVideoProjectDocumentV2(v2Valid), true, `Core V2 accept ${validMs}ms`);
         assert.equal(isValidVideoProjectDocument(v1Valid), true, `Storage V1 accept ${validMs}ms`);
         assert.equal(isValidVideoProjectDocument(v2Valid), true, `Storage V2 accept ${validMs}ms`);
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-17 manager regressions: stale-doc export lock, case-insensitive external path eviction, verifiedExportPreset, GIF lock-verified auto-copy, failedStagingCleanups quit guard, and symlink staging recovery rejection", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-manager-r17-"));
+    try {
+      const clock = { nowMs: 1_770_000_000_000 };
+      const dummySrcDir = join(workDir, "src");
+      await mkdir(dummySrcDir, { recursive: true });
+      let dummySeq = 0;
+      const makeVideoOpts = async () => {
+        dummySeq += 1;
+        const vPath = join(dummySrcDir, `raw-${dummySeq}.mp4`);
+        const pPath = join(dummySrcDir, `poster-${dummySeq}.jpg`);
+        await writeFile(vPath, Buffer.alloc(1024, 0x30 + (dummySeq % 10)));
+        await writeFile(pPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        return {
+          sourceVideoPath: vPath,
+          sourcePosterPath: pPath,
+          moveSource: false,
+          width: 640,
+          height: 360,
+          durationMs: 2_000,
+          fps: 30,
+          codec: "h264",
+          hasSystemAudio: false,
+          hasMicAudio: false,
+        };
+      };
+
+      // 1) Stale-doc exportVideo aborts via itemDocSaveSeq instead of overwriting newer saveVideoDocument
+      {
+        const baseDir = join(workDir, "r17-stale-doc");
+        const store = new CaptureLibraryStore({
+          baseDir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await store.init();
+        const item = await store.createVideoItem(await makeVideoOpts());
+        const loaded = (await store.getVideoDocument(item.id, { strict: true }))!;
+        const oldDoc = loaded.document;
+        const redactedDoc = {
+          ...oldDoc,
+          effects: [
+            {
+              id: "r17-redact",
+              kind: "redact" as const,
+              clipId: oldDoc.clips[0]!.id,
+              sourceStartMs: 0,
+              sourceEndMs: 2_000,
+              enabled: true,
+              origin: "manual" as const,
+              rect: { x: 0.1, y: 0.1, width: 0.5, height: 0.5 },
+              mode: "solid" as const,
+              intensity: 1,
+            },
+          ],
+        };
+        let transcodeCalls = 0;
+        const backend = new MockRecordingBackend();
+        backend.startTranscode = () => {
+          transcodeCalls += 1;
+          throw new Error("should not run transcode for stale document");
+        };
+        const manager = new RecordingManager({
+          backend,
+          libraryStore: store,
+          preferencesStore: new MemoryRecordingPreferencesStore(),
+          host: createMockHost().host,
+          now: () => clock.nowMs,
+        });
+
+        let releaseLock!: () => void;
+        let lockHeld!: () => void;
+        const lockHeldP = new Promise<void>((r) => {
+          lockHeld = r;
+        });
+        const outerLockP = store.withItemLock(item.id, async () => {
+          lockHeld();
+          await new Promise<void>((r) => {
+            releaseLock = r;
+          });
+        });
+        await lockHeldP;
+
+        // Start exportVideo with oldDoc (blocks on itemLock), then save redactedDoc (bumps itemDocSaveSeq)
+        const exportP = manager.exportVideo({
+          itemId: item.id,
+          preset: "mp4-original",
+          mode: "library",
+          document: oldDoc,
+        });
+        await flushMicrotasks();
+        const saveP = manager.saveVideoDocument(item.id, redactedDoc);
+        await flushMicrotasks();
+        releaseLock();
+        await outerLockP;
+
+        const [exportRes, saveRes] = await Promise.all([exportP, saveP]);
+        assert.equal(saveRes.ok, true);
+        assert.equal(exportRes.ok, false);
+        assert.equal(exportRes.staleDocument, true);
+        assert.equal(transcodeCalls, 0);
+        const onDisk = (await store.getVideoDocument(item.id, { strict: true }))!;
+        assert.equal(
+          onDisk.document.effects.some((e) => e.id === "r17-redact"),
+          true,
+          "Round-17: Stale exportVideo MUST NOT overwrite newer redacted video.json",
+        );
+        manager.dispose();
+      }
+
+      // 2) verifiedExportPreset persistence across reload + case-insensitive external path eviction
+      {
+        const baseDir = join(workDir, "r17-preset-and-case");
+        const extOutDir = join(workDir, "r17-ext-out");
+        await mkdir(extOutDir, { recursive: true });
+        const store = new CaptureLibraryStore({
+          baseDir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await store.init();
+        const itemA = await store.createVideoItem(await makeVideoOpts());
+        const itemB = await store.createVideoItem(await makeVideoOpts());
+        const backend = new MockRecordingBackend();
+        backend.startTranscode = (config, reqJobId) => {
+          const jobId = reqJobId ?? "r17-tx";
+          const done = (async () => {
+            await writeFile(config.outputPath, Buffer.from(`OUT-${jobId}`));
+            return {
+              type: "done" as const,
+              outputPath: config.outputPath,
+              durationMs: 2_000,
+              width: 640,
+              height: 360,
+              sizeBytes: 16,
+              format: config.format,
+            };
+          })();
+          return { jobId, onEvent: () => () => undefined, cancel: () => undefined, done };
+        };
+        const saveQueue = [join(extOutDir, "SharedOut.mp4"), join(extOutDir, "sharedout.mp4")];
+        const mockHost = createMockHost();
+        mockHost.host.showSaveVideoDialog = async () => saveQueue.shift() ?? null;
+        const manager = new RecordingManager({
+          backend,
+          libraryStore: store,
+          preferencesStore: new MemoryRecordingPreferencesStore(),
+          host: mockHost.host,
+          now: () => clock.nowMs,
+        });
+
+        // Library export records verifiedExportPreset and survives reload
+        const libPr = await manager.exportVideo({
+          itemId: itemA.id,
+          preset: "mp4-pr-10mb",
+          mode: "library",
+        });
+        assert.equal(libPr.ok, true);
+        const docWithPreset = await manager.getVideoDocument(itemA.id);
+        assert.equal(docWithPreset?.verifiedExportPreset, "mp4-pr-10mb");
+
+        const reloadedStore = new CaptureLibraryStore({
+          baseDir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await reloadedStore.init();
+        const reloadedManager = new RecordingManager({
+          backend,
+          libraryStore: reloadedStore,
+          preferencesStore: new MemoryRecordingPreferencesStore(),
+          host: createMockHost().host,
+          now: () => clock.nowMs,
+        });
+        const reloadedDoc = await reloadedManager.getVideoDocument(itemA.id);
+        assert.equal(
+          reloadedDoc?.verifiedExportPreset,
+          "mp4-pr-10mb",
+          "Round-17: verifiedExportPreset MUST survive reload via index.json exportedPresets",
+        );
+        reloadedManager.dispose();
+
+        // Save itemA -> SharedOut.mp4, then itemB -> sharedout.mp4 (same file on case-insensitive FS)
+        const saveA = await manager.exportVideo({
+          itemId: itemA.id,
+          preset: "mp4-original",
+          mode: "save",
+        });
+        assert.equal(saveA.ok, true);
+        assert.equal(manager.getLatestExportedPath(itemA.id), join(extOutDir, "SharedOut.mp4"));
+        assert.equal(manager.getLatestExportedPreset(itemA.id), "mp4-original");
+
+        // Probe whether extOutDir is actually case-insensitive on the host OS
+        const sameInodeOnCaseFlip = await Promise.all([
+          stat(join(extOutDir, "SharedOut.mp4")),
+          stat(join(extOutDir, "sharedout.mp4")),
+        ])
+          .then(([a, b]) => a.dev === b.dev && a.ino === b.ino)
+          .catch(() => false);
+
+        const saveB = await manager.exportVideo({
+          itemId: itemB.id,
+          preset: "mp4-pr-10mb",
+          mode: "save",
+        });
+        assert.equal(saveB.ok, true);
+        if (sameInodeOnCaseFlip) {
+          assert.equal(
+            manager.getLatestExportedPath(itemA.id),
+            null,
+            "Round-17: Case-variant overwrite on case-insensitive FS MUST evict itemA cached path",
+          );
+          assert.equal(manager.getLatestExportedPreset(itemA.id), undefined);
+        }
+        assert.equal(manager.getLatestExportedPreset(itemB.id), "mp4-pr-10mb");
+        manager.dispose();
+      }
+
+      // 3) GIF stop auto-copy checks video.json digest inside itemLock (skips stale unredacted GIF if mutated concurrently)
+      {
+        const baseDir = join(workDir, "r17-gif-copy");
+        const store = new CaptureLibraryStore({
+          baseDir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await store.init();
+        const backend = new MockRecordingBackend();
+        backend.startTranscode = (config, reqJobId) => {
+          const jobId = reqJobId ?? "gif-tx";
+          const done = (async () => {
+            await writeFile(config.outputPath, Buffer.from("GIF89a-UNREDACTED"));
+            return {
+              type: "done" as const,
+              outputPath: config.outputPath,
+              durationMs: 1_000,
+              width: 320,
+              height: 240,
+              sizeBytes: 17,
+              format: "gif-compact" as const,
+            };
+          })();
+          return { jobId, onEvent: () => () => undefined, cancel: () => undefined, done };
+        };
+        const prefs = new MemoryRecordingPreferencesStore({
+          format: "gif",
+          countdownSeconds: 0,
+        });
+        const mockHost = createMockHost();
+        let manager!: RecordingManager;
+        let mutateOnCreated = true;
+        let concurrentSaveP: Promise<unknown> | null = null;
+        mockHost.host.notifyCaptureCreated = (createdItem) => {
+          if (mutateOnCreated) {
+            // Acquire itemLock synchronously before GIF auto-copy queues its lock, and save a redaction
+            concurrentSaveP = store.withItemLock(createdItem.id, async (lockToken) => {
+              const docRes = await store.getVideoDocument(createdItem.id, {
+                strict: true,
+                lockToken,
+              });
+              if (!docRes) return;
+              await store.saveVideoDocument(
+                createdItem.id,
+                {
+                  ...docRes.document,
+                  effects: [
+                    {
+                      id: "gif-redact",
+                      kind: "redact",
+                      clipId: docRes.document.clips[0]!.id,
+                      sourceStartMs: 0,
+                      sourceEndMs: 1_000,
+                      enabled: true,
+                      origin: "manual",
+                      rect: { x: 0, y: 0, width: 1, height: 1 },
+                      mode: "solid",
+                      intensity: 1,
+                    },
+                  ],
+                },
+                { lockToken },
+              );
+            });
+          }
+        };
+        manager = new RecordingManager({
+          backend,
+          libraryStore: store,
+          preferencesStore: prefs,
+          host: mockHost.host,
+          now: () => clock.nowMs,
+        });
+
+        // Case A: Concurrent redaction mutation -> unredacted GIF MUST NOT be copied to clipboard
+        backend.autoEmitStoppedOnStop = false;
+        await manager.startSelection();
+        assert.equal(
+          (
+            await manager.begin({
+              target: SAMPLE_REGION,
+              format: "gif",
+              fps: 30,
+              countdownSeconds: 0,
+              audio: {
+                captureSystemAudio: false,
+                captureMicrophone: false,
+                microphoneDeviceId: null,
+              },
+            })
+          ).ok,
+          true,
+        );
+        const handleA = backend.lastSession!;
+        const stopAP = manager.stop();
+        await flushMicrotasks();
+        await writeFile(handleA.config.outputPath, Buffer.alloc(512, 0x22));
+        await writeFile(handleA.config.posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        handleA.emit({
+          type: "stopped",
+          sessionId: handleA.sessionId,
+          outputPath: handleA.config.outputPath,
+          posterPath: handleA.config.posterPath,
+          durationMs: 1_000,
+          width: 320,
+          height: 240,
+          fps: 15,
+          codec: "h264",
+          sizeBytes: 512,
+          hasSystemAudio: false,
+          hasMicAudio: false,
+          aborted: false,
+        });
+        handleA.finishProcess(0);
+        const stopARes = await stopAP;
+        if (concurrentSaveP) await concurrentSaveP;
+        assert.equal(stopARes.ok, true);
+        assert.equal(
+          backend.copiedFiles.length,
+          0,
+          "Round-17: Stale unredacted GIF MUST NOT be auto-copied when video.json changed concurrently",
+        );
+
+        // Case B: Unmodified GIF -> isolated verified GIF copy IS copied to clipboard
+        mutateOnCreated = false;
+        await manager.startSelection();
+        assert.equal(
+          (
+            await manager.begin({
+              target: SAMPLE_REGION,
+              format: "gif",
+              fps: 30,
+              countdownSeconds: 0,
+              audio: {
+                captureSystemAudio: false,
+                captureMicrophone: false,
+                microphoneDeviceId: null,
+              },
+            })
+          ).ok,
+          true,
+        );
+        const handleB = backend.lastSession!;
+        const stopBP = manager.stop();
+        await flushMicrotasks();
+        await writeFile(handleB.config.outputPath, Buffer.alloc(512, 0x23));
+        await writeFile(handleB.config.posterPath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        handleB.emit({
+          type: "stopped",
+          sessionId: handleB.sessionId,
+          outputPath: handleB.config.outputPath,
+          posterPath: handleB.config.posterPath,
+          durationMs: 1_000,
+          width: 320,
+          height: 240,
+          fps: 15,
+          codec: "h264",
+          sizeBytes: 512,
+          hasSystemAudio: false,
+          hasMicAudio: false,
+          aborted: false,
+        });
+        handleB.finishProcess(0);
+        const stopBRes = await stopBP;
+        assert.equal(stopBRes.ok, true);
+        assert.equal(backend.copiedFiles.length, 1);
+        manager.dispose();
+      }
+
+      // 4) failedStagingCleanups keeps isBusy() true and blocks flushForQuit() until cleanup/marking succeeds
+      {
+        const baseDir = join(workDir, "r17-failed-staging-quit");
+        const store = new CaptureLibraryStore({
+          baseDir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await store.init();
+        const backend = new MockRecordingBackend();
+        const prefs = new MemoryRecordingPreferencesStore({
+          countdownSeconds: 0,
+        });
+        const manager = new RecordingManager({
+          backend,
+          libraryStore: store,
+          preferencesStore: prefs,
+          host: createMockHost().host,
+          now: () => clock.nowMs,
+        });
+
+        await manager.startSelection();
+        assert.equal(
+          (
+            await manager.begin({
+              target: SAMPLE_REGION,
+              format: "mp4",
+              fps: 30,
+              countdownSeconds: 0,
+              audio: {
+                captureSystemAudio: false,
+                captureMicrophone: false,
+                microphoneDeviceId: null,
+              },
+            })
+          ).ok,
+          true,
+        );
+        const handle = backend.lastSession!;
+
+        let failCleanup = true;
+        const origDiscard = store.discardStagingSession.bind(store);
+        const origMark = store.markStagingDiscarded.bind(store);
+        store.discardStagingSession = async (stagingId: string) => {
+          if (failCleanup) {
+            throw new Error("EACCES simulated discard failure");
+          }
+          return origDiscard(stagingId);
+        };
+        store.markStagingDiscarded = async (stagingId: string) => {
+          if (failCleanup) {
+            return false;
+          }
+          return origMark(stagingId);
+        };
+
+        const abortP = manager.discard(true);
+        await flushMicrotasks();
+        handle.finishProcess(0);
+        const abortRes = await abortP;
+        assert.equal(abortRes.ok, false);
+        assert.equal(
+          manager.isBusy(),
+          true,
+          "Round-17: failedStagingCleanups MUST keep manager.isBusy() true",
+        );
+
+        const blockedQuit = await manager.flushForQuit(150);
+        assert.equal(
+          blockedQuit.ok,
+          false,
+          "Round-17: flushForQuit MUST NOT report ok:true while staging discard failed without durable marker",
+        );
+
+        failCleanup = false;
+        const cleanQuit = await manager.flushForQuit(300);
+        assert.equal(cleanQuit.ok, true);
+        assert.equal(manager.isBusy(), false);
+      }
+
+      // 5) recoverRecording validates staging source via libraryStore and rejects symlinked raw.mp4 before calling backend
+      {
+        const baseDir = join(workDir, "r17-recover-sym");
+        const store = new CaptureLibraryStore({
+          baseDir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await store.init();
+        const staging = await store.createStagingSession("r17-sym-rec");
+        const externalTarget = join(workDir, "ext-rec-target.mp4");
+        await writeFile(externalTarget, Buffer.alloc(1024, 0x55));
+        await symlink(externalTarget, staging.rawVideoPath);
+
+        let backendRecoverCalls = 0;
+        const backend = new MockRecordingBackend();
+        backend.recoverRecording = async () => {
+          backendRecoverCalls += 1;
+          return { ok: true, recovered: true, durationMs: 1_000, sizeBytes: 1024 };
+        };
+        const manager = new RecordingManager({
+          backend,
+          libraryStore: store,
+          preferencesStore: new MemoryRecordingPreferencesStore(),
+          host: createMockHost().host,
+          now: () => clock.nowMs,
+        });
+        const recRes = await manager.recoverRecording(staging.stagingId);
+        assert.equal(recRes.ok, false);
+        assert.equal(
+          backendRecoverCalls,
+          0,
+          "Round-17: Symlinked staging raw.mp4 MUST be rejected before invoking backend.recoverRecording",
+        );
+        manager.dispose();
       }
     } finally {
       await rm(workDir, { recursive: true, force: true });

@@ -15,6 +15,8 @@ import {
   isDiscardConfirmationActive,
   isGifAsset,
   isVideoAsset,
+  isVideoProjectDocumentV1,
+  isVideoProjectDocumentV2,
   migrateVideoDocumentToV2,
   normalizeMediaKind,
   placeExternalHud,
@@ -765,6 +767,82 @@ describe("@snap/core recording & generic history contracts", () => {
       });
       expect(direct.phase).toBe("recording");
       expect(direct.bridgedFromFrozenStill).toBe(false);
+    });
+  });
+
+  describe("Round-17 strict 1ms raw-span contract", () => {
+    const baseSource = {
+      durationMs: 2_000,
+      width: 640,
+      height: 360,
+      fps: 30,
+      codec: "h264",
+      hasSystemAudio: false,
+      hasMicAudio: false,
+      byteSize: 1024,
+    };
+
+    test("rejects sub-1ms fractional spans that round to >= 1ms across V1 and V2", () => {
+      // V1 fractional trim [0.4, 0.8] has raw span 0.4ms (< 1ms) even though round(0.4)=0, round(0.8)=1
+      const v1SubTrim = {
+        version: 1 as const,
+        source: baseSource,
+        trim: { startMs: 0.4, endMs: 0.8 },
+        cutSegments: [],
+        audio: { mute: false },
+        exportPreset: "mp4-original" as const,
+      };
+      expect(migrateVideoDocumentToV2(v1SubTrim).clips).toEqual([]);
+
+      // V1 cut leaving a 0.4ms sliver [0.4, 0.8] drops the sliver while keeping valid [100, 500]
+      const v1Sliver = {
+        version: 1 as const,
+        source: baseSource,
+        trim: { startMs: 0.4, endMs: 500 },
+        cutSegments: [{ id: "cut-1", startMs: 0.8, endMs: 100 }],
+        audio: { mute: false },
+        exportPreset: "mp4-original" as const,
+      };
+      expect(computeKeptSegments(migrateVideoDocumentToV2(v1Sliver))).toEqual([
+        { startMs: 100, endMs: 500 },
+      ]);
+
+      // V2 clip [0.4, 0.8] has raw span 0.4ms (< 1ms): rejected by guard and dropped by migration
+      const baseV2 = createVideoProjectDocument(baseSource);
+      const v2SubClip = {
+        ...baseV2,
+        clips: [
+          { id: "c-sub", sourceStartMs: 0.4, sourceEndMs: 0.8, speed: 1 as const, mute: false },
+        ],
+      };
+      expect(isVideoProjectDocumentV2(v2SubClip)).toBe(false);
+      expect(migrateVideoDocumentToV2(v2SubClip).clips).toEqual([]);
+
+      // Exact 1ms clip [1, 2] and V1 trim [1, 2] are accepted and preserved
+      const v1Exact1ms = {
+        ...v1SubTrim,
+        trim: { startMs: 1, endMs: 2 },
+      };
+      expect(isVideoProjectDocumentV1(v1Exact1ms)).toBe(true);
+      expect(computeKeptSegments(migrateVideoDocumentToV2(v1Exact1ms))).toEqual([
+        { startMs: 1, endMs: 2 },
+      ]);
+
+      const v2Exact1ms = {
+        ...v2SubClip,
+        clips: [{ id: "c-1ms", sourceStartMs: 1, sourceEndMs: 2, speed: 1 as const, mute: false }],
+      };
+      expect(isVideoProjectDocumentV2(v2Exact1ms)).toBe(true);
+      expect(migrateVideoDocumentToV2(v2Exact1ms).clips).toEqual([
+        {
+          id: "c-1ms",
+          sourceStartMs: 1,
+          sourceEndMs: 2,
+          speed: 1,
+          mute: false,
+          transitionIn: "none",
+        },
+      ]);
     });
   });
 });

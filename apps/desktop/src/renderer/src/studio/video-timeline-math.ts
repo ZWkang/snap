@@ -839,15 +839,21 @@ export function resolveInitialExportedArtifact(
   initialDocument: VideoProjectDocument,
   verifiedExportPath: string | undefined,
   byteSize: number,
+  verifiedExportPreset?: VideoExportPreset,
 ): VideoExportedArtifactSnapshot | null {
   if (!verifiedExportPath) {
     return null;
   }
+  const preset: VideoExportPreset =
+    verifiedExportPreset ??
+    (verifiedExportPath.toLowerCase().endsWith(".gif")
+      ? "gif-compact"
+      : initialDocument.exportPreset);
   return {
     outputPath: verifiedExportPath,
     byteSize,
-    preset: initialDocument.exportPreset,
-    docSignature: buildVideoDocSignature(initialDocument),
+    preset,
+    docSignature: buildVideoDocSignature({ ...initialDocument, exportPreset: preset }),
   };
 }
 
@@ -863,7 +869,9 @@ export function computeVideoExportSyncState(
   const edited = hasVideoEdits(doc);
   const docSignature = buildVideoDocSignature(doc);
   const activeExportMatchesDoc = Boolean(
-    lastExported && lastExported.docSignature === docSignature,
+    lastExported &&
+    lastExported.docSignature === docSignature &&
+    lastExported.preset === doc.exportPreset,
   );
   const needsExportSync = Boolean(
     (edited || doc.exportPreset !== "mp4-original" || doc.source.cursorHiddenInRaw) &&

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmodSync, existsSync } from "node:fs";
+import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { addCutSegment, setVideoMuted, setVideoTrim } from "@snap/core";
-import { CaptureLibraryStore } from "../storage";
+import { CaptureLibraryStore, isValidVideoProjectDocument } from "../storage";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -529,6 +530,284 @@ describe("CaptureLibraryStore v2 (videos, refCount locks, independent LRU, stagi
         await rm(srcDir, { recursive: true, force: true });
       }
     } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-17 storage hardening: concurrent init, index-first rollback, unrecovered move preservation, hardlink/symlink staging guards, and exportedPresets persistence", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-storage-r17-"));
+    const restorePerms: string[] = [];
+    try {
+      // 1) Concurrent init() shares in-flight reload and preserves live items if index.json becomes unreadable
+      const initBase = join(workDir, "init-concurrent");
+      const store = new CaptureLibraryStore({ baseDir: initBase, maxItems: 1 });
+      await store.init();
+      const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+      const firstImg = await store.createItem({
+        pngBuffer: png,
+        width: 320,
+        height: 200,
+        scaleFactor: 1,
+        savedPath: null,
+      });
+      const indexPath = join(initBase, "index.json");
+      await chmod(indexPath, 0o000);
+      restorePerms.push(indexPath);
+      await Promise.all([store.init(), store.init()]);
+      assert.ok(
+        store.getItem(firstImg.id),
+        "Round-17: Unreadable reload MUST NOT wipe existing live items in memory",
+      );
+      await assert.rejects(
+        () =>
+          store.createItem({
+            pngBuffer: png,
+            width: 320,
+            height: 200,
+            scaleFactor: 1,
+            savedPath: null,
+          }),
+        /拒绝覆盖 index\.json/,
+      );
+      await chmod(indexPath, 0o644);
+      await store.init();
+      assert.ok(store.getItem(firstImg.id));
+
+      // 2) Durable index-first rollback for createItem, deleteItem, and pruneRecordings when persistIndex fails
+      const rollbackBase = join(workDir, "rollback-base");
+      const rbStore = new CaptureLibraryStore({
+        baseDir: rollbackBase,
+        maxItems: 1,
+        recordingMaxBytes: 1_000_000,
+      });
+      await rbStore.init();
+      const keptImg = await rbStore.createItem({
+        pngBuffer: png,
+        width: 200,
+        height: 200,
+        scaleFactor: 1,
+        savedPath: null,
+      });
+      const vidSrcDir = join(workDir, "rb-vid-src");
+      await mkdir(vidSrcDir, { recursive: true });
+      const dummyVid = await writeDummyVideoFiles(vidSrcDir, "rb-v1", 4096);
+      const keptVid = await rbStore.createVideoItem({
+        sourceVideoPath: dummyVid.videoPath,
+        sourcePosterPath: dummyVid.posterPath,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+
+      // Make rollbackBase read-only so persistIndex() fails while captures/ stays readable/writable
+      await chmod(rollbackBase, 0o555);
+      restorePerms.push(rollbackBase);
+
+      await assert.rejects(() =>
+        rbStore.createItem({
+          pngBuffer: png,
+          width: 200,
+          height: 200,
+          scaleFactor: 1,
+          savedPath: null,
+        }),
+      );
+      assert.ok(
+        rbStore.getItem(keptImg.id),
+        "createItem persist failure MUST restore evicted item",
+      );
+      assert.equal(existsSync(join(rollbackBase, "captures", keptImg.id, "rendered.png")), true);
+
+      await assert.rejects(() => rbStore.deleteItem(keptImg.id));
+      assert.ok(
+        rbStore.getItem(keptImg.id),
+        "deleteItem persist failure MUST restore deleted item",
+      );
+      assert.equal(existsSync(join(rollbackBase, "captures", keptImg.id, "rendered.png")), true);
+
+      await assert.rejects(() => rbStore.pruneRecordings({ targetBytes: 0 }));
+      assert.ok(
+        rbStore.getItem(keptVid.id),
+        "pruneRecordings persist failure MUST restore pruned video item",
+      );
+      assert.equal(existsSync(join(rollbackBase, "captures", keptVid.id, "raw.mp4")), true);
+      await chmod(rollbackBase, 0o755);
+
+      // 3) createVideoItem rollback preserves un-restored moved files inside itemDir instead of deleting them
+      const moveBase = join(workDir, "move-rollback-base");
+      const moveSrcDir = join(workDir, "move-src-dir");
+      await mkdir(moveSrcDir, { recursive: true });
+      const soleRawPath = join(moveSrcDir, "raw.mp4");
+      const soleExportPath = join(moveSrcDir, "exported.gif");
+      await writeFile(soleRawPath, Buffer.from("SOLE-RAW-BYTES"));
+      await writeFile(soleExportPath, Buffer.from("GIF89a-SOLE"));
+      let createVideoNowCalls = 0;
+      let armedMoveFailure = false;
+      const moveStore = new CaptureLibraryStore({
+        baseDir: moveBase,
+        now: () => {
+          createVideoNowCalls += 1;
+          if (armedMoveFailure && createVideoNowCalls === 2) {
+            // Triggered AFTER moveSource moved raw.mp4 & exported.gif into itemDir, BEFORE persistIndex()
+            chmodSync(moveSrcDir, 0o555);
+            chmodSync(moveBase, 0o555);
+            restorePerms.push(moveSrcDir, moveBase);
+          }
+          return 1_700_000_000_000 + createVideoNowCalls * 1000;
+        },
+      });
+      await moveStore.init();
+      createVideoNowCalls = 0;
+      armedMoveFailure = true;
+      const moveItemId = "r17-preserved-item";
+      await assert.rejects(
+        () =>
+          moveStore.createVideoItem({
+            id: moveItemId,
+            mediaKind: "gif",
+            sourceVideoPath: soleRawPath,
+            sourceExportedPath: soleExportPath,
+            moveSource: true,
+            width: 320,
+            height: 240,
+            durationMs: 1_500,
+            fps: 15,
+            codec: "h264",
+            hasSystemAudio: false,
+            hasMicAudio: false,
+          }),
+        /部分素材未能回迁至暂存区/,
+      );
+      await chmod(moveSrcDir, 0o755);
+      await chmod(moveBase, 0o755);
+      assert.equal(moveStore.getItem(moveItemId), null);
+      const preservedRaw = join(moveBase, "captures", moveItemId, "raw.mp4");
+      assert.equal(existsSync(preservedRaw), true, "Unrecovered sole raw.mp4 MUST remain intact");
+      assert.equal((await readFile(preservedRaw)).toString("utf8"), "SOLE-RAW-BYTES");
+      assert.equal(
+        existsSync(join(moveBase, "captures", moveItemId, "video.json")),
+        false,
+        "Generated video.json MUST be cleaned up during partial rollback",
+      );
+
+      // 4) Hardlinked .discarded marker rejection, symlinked .staging / raw.mp4 rejection, and exportedPresets persistence
+      const secBase = join(workDir, "sec-base");
+      const secStore = new CaptureLibraryStore({ baseDir: secBase });
+      await secStore.init();
+
+      const staging = await secStore.createStagingSession("r17-hardlink-sess");
+      const victimFile = join(workDir, "hardlink-victim.txt");
+      await writeFile(victimFile, "KEEP-ME-INTACT", "utf8");
+      const markerPath = join(staging.dirPath, ".discarded");
+      await link(victimFile, markerPath);
+      await secStore.markStagingDiscarded(staging.stagingId);
+      assert.equal(
+        await readFile(victimFile, "utf8"),
+        "KEEP-ME-INTACT",
+        "Round-17: writeStagingMarkerSafely MUST NEVER truncate/overwrite a hardlinked marker (nlink > 1)",
+      );
+
+      // Symlinked raw.mp4 inside staging dir MUST NOT be treated as recoverable
+      const symStaging = await secStore.createStagingSession("r17-sym-raw-sess");
+      await symlink(victimFile, symStaging.rawVideoPath);
+      assert.equal(await secStore.resolveRecoverableStagingSource(symStaging.stagingId), null);
+
+      // Symlinked .staging root MUST be rejected by createStagingSession
+      const symRootBase = join(workDir, "sym-root-create");
+      const extDir = join(workDir, "ext-staging-target");
+      await mkdir(symRootBase, { recursive: true });
+      await mkdir(extDir, { recursive: true });
+      await symlink(extDir, join(symRootBase, ".staging"));
+      const symRootStore = new CaptureLibraryStore({ baseDir: symRootBase });
+      await assert.rejects(
+        () => symRootStore.createStagingSession("bad-session"),
+        /暂存根目录无效/,
+      );
+
+      // exportedPresets persists across recordExportedVariant -> reload -> invalidateExportedVariant
+      const presetSrcDir = join(workDir, "preset-src");
+      await mkdir(presetSrcDir, { recursive: true });
+      const presetVid = await writeDummyVideoFiles(presetSrcDir, "preset-v1", 2048);
+      const presetItem = await secStore.createVideoItem({
+        sourceVideoPath: presetVid.videoPath,
+        sourcePosterPath: presetVid.posterPath,
+        moveSource: false,
+        width: 1280,
+        height: 720,
+        durationMs: 3_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const prExportFile = join(presetSrcDir, "pr-out.mp4");
+      await writeFile(prExportFile, Buffer.from("PR-MP4-BYTES"));
+      const recRes = await secStore.recordExportedVariant(presetItem.id, prExportFile, {
+        mediaKind: "video",
+        exportPreset: "mp4-pr-10mb",
+        moveSource: false,
+      });
+      assert.ok(recRes);
+      assert.equal(secStore.getExportedPreset(presetItem.id), "mp4-pr-10mb");
+
+      const reloadedSec = new CaptureLibraryStore({ baseDir: secBase });
+      await reloadedSec.init();
+      assert.equal(
+        reloadedSec.getExportedPreset(presetItem.id),
+        "mp4-pr-10mb",
+        "Round-17: exportedPresets MUST survive CaptureLibraryStore reload via index.json",
+      );
+      await reloadedSec.invalidateExportedVariant(presetItem.id);
+      assert.equal(reloadedSec.getExportedPreset(presetItem.id), undefined);
+
+      // 5) Storage isValidVideoProjectDocument rejects sub-1ms fractional spans that round to >= 1ms
+      const baseSrc = {
+        durationMs: 1_000,
+        width: 640,
+        height: 360,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+        byteSize: 512,
+      };
+      assert.equal(
+        isValidVideoProjectDocument({
+          version: 1,
+          source: baseSrc,
+          trim: { startMs: 0.4, endMs: 0.8 },
+          cutSegments: [],
+          audio: { mute: false },
+          exportPreset: "mp4-original",
+        }),
+        false,
+      );
+      assert.equal(
+        isValidVideoProjectDocument({
+          version: 2,
+          source: baseSrc,
+          clips: [{ id: "c1", sourceStartMs: 0.4, sourceEndMs: 0.8, speed: 1, mute: false }],
+          audio: { mute: false },
+          globalEffects: {
+            backdrop: { preset: "none", padding: 0, cornerRadius: 0, shadow: "none" },
+            aspectRatio: "auto",
+            cursor: { mode: "hidden", size: 1, smoothing: "none", clickRipple: false },
+            autoZoom: { enabled: false, scale: 1.5, holdMs: 400 },
+          },
+          effects: [],
+          exportPreset: "mp4-original",
+        }),
+        false,
+      );
+    } finally {
+      for (const p of restorePerms) {
+        await chmod(p, 0o755).catch(() => undefined);
+      }
       await rm(workDir, { recursive: true, force: true });
     }
   });

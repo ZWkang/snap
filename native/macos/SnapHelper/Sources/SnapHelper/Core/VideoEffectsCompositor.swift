@@ -607,7 +607,8 @@ public enum VideoEffectsEvaluator {
     globalEffects: TranscodeGlobalEffectsSpec,
     effects: [TranscodeEffectSpec],
     telemetry: ParsedTelemetry,
-    smoothedTrack: [SmoothedCursorSample]
+    smoothedTrack: [SmoothedCursorSample],
+    frameDurationMs: Double = 0.0
   ) -> EvaluatedEffectFrame {
     guard !segments.isEmpty else {
       return EvaluatedEffectFrame(
@@ -649,6 +650,7 @@ public enum VideoEffectsEvaluator {
 
     var activeZoom: TranscodeEffectSpec?
     var redacts: [(block: TranscodeEffectSpec, opacity: Double)] = []
+    var seenRedactIds = Set<String>()
     var spotlights: [(block: TranscodeEffectSpec, opacity: Double)] = []
     var callouts: [(block: TranscodeEffectSpec, opacity: Double)] = []
 
@@ -658,7 +660,9 @@ public enum VideoEffectsEvaluator {
       case "zoom":
         if activeZoom == nil { activeZoom = eff }
       case "redact":
-        redacts.append((eff, 1.0))
+        if seenRedactIds.insert(eff.id).inserted {
+          redacts.append((eff, 1.0))
+        }
       case "spotlight":
         let fallbackFade = eff.fadeMs ?? 180.0
         let op = evaluateFadeOpacity(
@@ -683,6 +687,41 @@ public enum VideoEffectsEvaluator {
         if op > 0.005 { callouts.append((eff, op)) }
       default:
         break
+      }
+    }
+
+    // An output frame stamped at `clampedMs` stays visible across `[clampedMs, clampedMs + frameDurationMs)`.
+    // Include any enabled redaction whose segment intersects this display interval (even across
+    // clip boundaries, e.g. a 1ms redacted clip B = [1001, 1002) inside the 1000ms 30fps frame).
+    let safeFrameDurMs = frameDurationMs.isFinite && frameDurationMs > 0 ? frameDurationMs : 0.0
+    if safeFrameDurMs > 0 {
+      let frameStartTl = clampedMs
+      let frameEndTl = min(totalMs, clampedMs + safeFrameDurMs)
+      if frameEndTl > frameStartTl {
+        for seg in segments {
+          guard seg.timelineStartMs < frameEndTl && seg.timelineEndMs > frameStartTl else { continue }
+          let overlapStartTl = max(seg.timelineStartMs, frameStartTl)
+          let overlapEndTl = min(seg.timelineEndMs, frameEndTl)
+          guard overlapEndTl > overlapStartTl else { continue }
+          let segSpeed = normalizeSpeed(seg.clip.speed)
+          let segSrcStart = clamp(
+            seg.clip.sourceStartMs + (overlapStartTl - seg.timelineStartMs) * segSpeed,
+            seg.clip.sourceStartMs,
+            seg.clip.sourceEndMs
+          )
+          let segSrcEnd = clamp(
+            seg.clip.sourceStartMs + (overlapEndTl - seg.timelineStartMs) * segSpeed,
+            seg.clip.sourceStartMs,
+            seg.clip.sourceEndMs
+          )
+          guard segSrcEnd > segSrcStart else { continue }
+          for eff in effects where eff.enabled && eff.kind == "redact" && eff.clipId == seg.clip.id {
+            guard eff.sourceStartMs < segSrcEnd && eff.sourceEndMs > segSrcStart else { continue }
+            if seenRedactIds.insert(eff.id).inserted {
+              redacts.append((eff, 1.0))
+            }
+          }
+        }
       }
     }
 
@@ -741,6 +780,7 @@ public final class VideoEffectsRenderPlan: @unchecked Sendable {
   public let effects: [TranscodeEffectSpec]
   public let telemetry: ParsedTelemetry
   public let smoothedCursorTrack: [SmoothedCursorSample]
+  public let frameDurationMs: Double
   public let backdropImage: CIImage
   public let innerFrameMaskImage: CIImage?
   public let ciContext: CIContext
@@ -754,7 +794,8 @@ public final class VideoEffectsRenderPlan: @unchecked Sendable {
     globalEffects: TranscodeGlobalEffectsSpec,
     clips: [TranscodeClipSpec],
     effects: [TranscodeEffectSpec],
-    telemetry: ParsedTelemetry
+    telemetry: ParsedTelemetry,
+    frameDurationMs: Double = 0.0
   ) {
     self.sourceTrackID = sourceTrackID
     self.preferredTransform = preferredTransform
@@ -762,6 +803,7 @@ public final class VideoEffectsRenderPlan: @unchecked Sendable {
     self.globalEffects = globalEffects
     self.effects = effects
     self.telemetry = telemetry
+    self.frameDurationMs = frameDurationMs.isFinite && frameDurationMs > 0 ? frameDurationMs : 0.0
     self.segments = VideoEffectsEvaluator.buildTimelineSegments(clips: clips)
 
     let transformedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
@@ -992,7 +1034,8 @@ public final class VideoEffectsCompositor: NSObject, AVVideoCompositing, @unchec
       globalEffects: plan.globalEffects,
       effects: plan.effects,
       telemetry: plan.telemetry,
-      smoothedTrack: plan.smoothedCursorTrack
+      smoothedTrack: plan.smoothedCursorTrack,
+      frameDurationMs: plan.frameDurationMs
     )
 
     let finalImage = Self.composeCIImage(

@@ -27,12 +27,14 @@ import {
   computePlayheadScrollTarget,
   computeTrackWidthPx,
   computeTrimmedClipSourceRange,
+  computeVideoExportSyncState,
   computeZoomAnchoredScrollLeft,
   estimateCalloutSourceBounds,
   getPlayheadVisibility,
   hitTestCalloutAnnotation,
   resolveClipTimeBasis,
   resolveEffectTimeBasis,
+  resolveInitialExportedArtifact,
   resolveVideoCursorCapability,
 } from "../renderer/src/studio/video-timeline-math";
 
@@ -562,5 +564,64 @@ describe("video-timeline-math", () => {
     const centeredBounds = estimateCalloutSourceBounds(centeredText);
     assert.ok(Math.abs(centeredBounds.x + centeredBounds.width / 2 - 720) <= 2);
     assert.ok(Math.abs(centeredBounds.y + centeredBounds.height / 2 - 450) <= 2);
+  });
+
+  it("closes Round-17 Studio export preset sync: detects verifiedExportPreset mismatch against document.exportPreset", () => {
+    const baseSource = {
+      durationMs: 4_000,
+      width: 1280,
+      height: 720,
+      fps: 30,
+      codec: "h264",
+      hasSystemAudio: false,
+      hasMicAudio: false,
+      byteSize: 2_000_000,
+      cursorHiddenInRaw: false,
+    };
+
+    // Document requests mp4-pr-10mb, but verified exported.mp4 on disk was produced by mp4-original
+    const prDoc = createVideoProjectDocument(baseSource, { exportPreset: "mp4-pr-10mb" });
+    const mismatchedInitial = resolveInitialExportedArtifact(
+      prDoc,
+      "/tmp/captures/item-1/exported.mp4",
+      1_500_000,
+      "mp4-original",
+    );
+    assert.ok(mismatchedInitial);
+    assert.equal(mismatchedInitial.preset, "mp4-original");
+
+    const mismatchedSync = computeVideoExportSyncState(prDoc, mismatchedInitial);
+    assert.equal(mismatchedSync.activeExportMatchesDoc, false);
+    assert.equal(mismatchedSync.needsExportSync, true);
+
+    // Switching doc back to mp4-original matches the verified mp4-original artifact
+    const matchingOrigSync = computeVideoExportSyncState(
+      { ...prDoc, exportPreset: "mp4-original" },
+      mismatchedInitial,
+    );
+    assert.equal(matchingOrigSync.activeExportMatchesDoc, true);
+    assert.equal(matchingOrigSync.needsExportSync, false);
+
+    // Reversed: doc has mp4-original, verified artifact on disk was produced by mp4-pr-10mb
+    const origDoc = createVideoProjectDocument(baseSource, { exportPreset: "mp4-original" });
+    const prArtifact = resolveInitialExportedArtifact(
+      origDoc,
+      "/tmp/captures/item-1/exported.mp4",
+      900_000,
+      "mp4-pr-10mb",
+    );
+    assert.equal(prArtifact?.preset, "mp4-pr-10mb");
+    assert.equal(computeVideoExportSyncState(origDoc, prArtifact).activeExportMatchesDoc, false);
+
+    // Matching mp4-pr-10mb artifact marks export in sync
+    const matchingPrArtifact = resolveInitialExportedArtifact(
+      prDoc,
+      "/tmp/captures/item-1/exported.mp4",
+      900_000,
+      "mp4-pr-10mb",
+    );
+    const syncedPr = computeVideoExportSyncState(prDoc, matchingPrArtifact);
+    assert.equal(syncedPr.activeExportMatchesDoc, true);
+    assert.equal(syncedPr.needsExportSync, false);
   });
 });

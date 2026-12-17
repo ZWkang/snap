@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, type ChildProcess, type spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -4973,6 +4973,332 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
             luma < 40,
             `P1-11: Unconfirmed white resume segment leaked into recovered video (sample ${f} luma=${luma})`,
           );
+        }
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("closes Round-17 Windows pre-spawn unconfirmedParts persistence and recoverRecording symlink guards", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-win-r17-meta-sym-"));
+    try {
+      // 1) Pre-spawn unconfirmedParts persistence on resume() BEFORE first-frame confirmation
+      const children: MockChildHandle[] = [];
+      let metaSnapshotAtResumeSpawn: {
+        confirmedParts?: string[];
+        unconfirmedParts?: string[];
+      } | null = null;
+      const recDir = join(workDir, "rec-prespawn");
+      const metaPath = join(recDir, WINDOWS_RECORDING_PARTS_DIR, WINDOWS_RECORDING_PARTS_META_FILE);
+
+      const backend = new WindowsFfmpegRecordingBackend({
+        platform: "win32",
+        ffmpegPath: "/fake/ffmpeg.exe",
+        ffprobePath: "/fake/ffprobe.exe",
+        startupTimeoutMs: 5_000,
+        searchOptions: { isExecutable: () => true },
+        resolveCaptureGeometry: async () => ({
+          logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+          physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+        }),
+        spawnProcess: (() => {
+          const mock = createMockChild();
+          const idx = children.length;
+          children.push(mock);
+          if (idx === 1 && existsSync(metaPath)) {
+            metaSnapshotAtResumeSpawn = JSON.parse(
+              execFileSync(
+                process.execPath,
+                [
+                  "-e",
+                  "const fs=require('fs');process.stdout.write(fs.readFileSync(process.argv[1],'utf8'));",
+                  metaPath,
+                ],
+                { encoding: "utf8" },
+              ),
+            ) as { confirmedParts?: string[]; unconfirmedParts?: string[] };
+          }
+          queueMicrotask(() => {
+            mock.emitSpawn();
+            if (idx === 0) {
+              mock.emitProgress("frame=5\nout_time_us=100000\nprogress=continue\n");
+            }
+          });
+          return mock.child;
+        }) as unknown as typeof spawn,
+      });
+
+      const handle = await backend.startRecording({
+        sessionId: "r17-prespawn",
+        outputPath: join(recDir, "raw.mp4"),
+        posterPath: join(recDir, "poster.jpg"),
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 0, y: 0, width: 640, height: 360 },
+          scaleFactor: 1,
+        },
+        excludeWindowIds: [],
+        fps: 30,
+        captureSystemAudio: false,
+        captureMicrophone: false,
+        microphoneDeviceId: null,
+        maxWidth: 1920,
+        maxHeight: 1080,
+      });
+
+      const pauseP = handle.sendCommand({ type: "pause" });
+      await new Promise((r) => setTimeout(r, 15));
+      children[0]!.emitClose(0);
+      await pauseP;
+
+      const resumeP = handle.sendCommand({ type: "resume" });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(children.length, 2);
+      assert.ok(
+        metaSnapshotAtResumeSpawn !== null,
+        "Round-17: parts-meta.json MUST be persisted synchronously BEFORE spawning resumed segment",
+      );
+      assert.deepEqual(
+        (metaSnapshotAtResumeSpawn as { confirmedParts?: string[] }).confirmedParts,
+        ["part-000.mp4"],
+      );
+      assert.deepEqual(
+        (metaSnapshotAtResumeSpawn as { unconfirmedParts?: string[] }).unconfirmedParts,
+        ["part-001.mp4"],
+      );
+
+      // Once first frame arrives, part-001.mp4 moves from unconfirmedParts to confirmedParts
+      children[1]!.emitProgress("frame=1\nout_time_us=33333\nprogress=continue\n");
+      await resumeP;
+      await new Promise((r) => setTimeout(r, 20));
+      const confirmedMeta = JSON.parse(await readFile(metaPath, "utf8")) as {
+        confirmedParts?: string[];
+        unconfirmedParts?: string[];
+      };
+      assert.deepEqual(confirmedMeta.confirmedParts, ["part-000.mp4", "part-001.mp4"]);
+      assert.equal(confirmedMeta.unconfirmedParts?.includes("part-001.mp4") ?? false, false);
+
+      const abortP = handle.sendCommand({ type: "abort" });
+      children[1]!.emitClose(0);
+      await abortP;
+
+      // 2) recoverRecording rejects symlinks (file, win-parts dir, and part-000.mp4 inside win-parts)
+      const victimDir = join(workDir, "external-victim");
+      await mkdir(victimDir, { recursive: true });
+      const victimMp4 = join(victimDir, "part-000.mp4");
+      await writeFile(victimMp4, Buffer.alloc(1024, 0x11));
+
+      const symFileDir = join(workDir, "sym-file-case");
+      await mkdir(symFileDir, { recursive: true });
+      const symDamagedMp4 = join(symFileDir, "raw.mp4");
+      await symlink(victimMp4, symDamagedMp4);
+      const symFileRes = await backend.recoverRecording(
+        symDamagedMp4,
+        join(symFileDir, "recovered.mp4"),
+        join(symFileDir, "poster.jpg"),
+      );
+      assert.equal(symFileRes.recovered, false);
+
+      const symDirCase = join(workDir, "sym-dir-case");
+      await mkdir(symDirCase, { recursive: true });
+      const symWinParts = join(symDirCase, WINDOWS_RECORDING_PARTS_DIR);
+      await symlink(victimDir, symWinParts);
+      const symDirRes = await backend.recoverRecording(
+        symWinParts,
+        join(symDirCase, "recovered.mp4"),
+        join(symDirCase, "poster.jpg"),
+      );
+      assert.equal(symDirRes.recovered, false);
+
+      const symChildCase = join(workDir, "sym-child-case", WINDOWS_RECORDING_PARTS_DIR);
+      await mkdir(symChildCase, { recursive: true });
+      await symlink(victimMp4, join(symChildCase, "part-000.mp4"));
+      const symChildRes = await backend.recoverRecording(
+        symChildCase,
+        join(workDir, "sym-child-case", "recovered.mp4"),
+        join(workDir, "sym-child-case", "poster.jpg"),
+      );
+      assert.equal(symChildRes.recovered, false);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it(
+    "closes Round-17 Windows sub-frame short-clip export ([1,2), [1001,1002), [1001,1031), [960,990)) with and without redaction",
+    { skip: !LOCAL_FFMPEG || !LOCAL_FFPROBE },
+    async () => {
+      const workDir = await mkdtemp(join(tmpdir(), "snap-win-r17-shortclip-"));
+      try {
+        const backend = new WindowsFfmpegRecordingBackend({
+          platform: "win32",
+          ffmpegPath: LOCAL_FFMPEG!,
+          ffprobePath: LOCAL_FFPROBE!,
+          searchOptions: { isExecutable: () => true },
+        });
+        const black1s = join(workDir, "black1s.mp4");
+        const white1s = join(workDir, "white1s.mp4");
+        const src2s = join(workDir, "black-then-white-2s.mp4");
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=160x120:r=30:d=1",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          black1s,
+        ]);
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=white:s=160x120:r=30:d=1",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          white1s,
+        ]);
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-i",
+          black1s,
+          "-i",
+          white1s,
+          "-filter_complex",
+          "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+          "-map",
+          "[v]",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          src2s,
+        ]);
+
+        const frameBytes = 160 * 120;
+        const readCenterLumas = (mp4Path: string): number[] => {
+          const gray = execFileSync(LOCAL_FFMPEG!, [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            mp4Path,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+          ]);
+          const count = Math.floor(gray.length / frameBytes);
+          const lumas: number[] = [];
+          for (let f = 0; f < count; f += 1) {
+            lumas.push(gray[f * frameBytes + 60 * 160 + 80] ?? -1);
+          }
+          return lumas;
+        };
+
+        const cases: Array<{
+          readonly name: string;
+          readonly startMs: number;
+          readonly endMs: number;
+          readonly redact: boolean;
+          readonly expectDark: boolean;
+        }> = [
+          { name: "clip-1-2-plain", startMs: 1, endMs: 2, redact: false, expectDark: true },
+          {
+            name: "clip-1001-1002-plain",
+            startMs: 1001,
+            endMs: 1002,
+            redact: false,
+            expectDark: false,
+          },
+          {
+            name: "clip-1001-1002-redact",
+            startMs: 1001,
+            endMs: 1002,
+            redact: true,
+            expectDark: true,
+          },
+          {
+            name: "clip-1001-1031-plain",
+            startMs: 1001,
+            endMs: 1031,
+            redact: false,
+            expectDark: false,
+          },
+          {
+            name: "clip-1001-1031-redact",
+            startMs: 1001,
+            endMs: 1031,
+            redact: true,
+            expectDark: true,
+          },
+          { name: "clip-960-990-plain", startMs: 960, endMs: 990, redact: false, expectDark: true },
+        ];
+
+        for (const tc of cases) {
+          const outPath = join(workDir, `${tc.name}.mp4`);
+          const job = backend.startTranscode({
+            inputPath: src2s,
+            outputPath: outPath,
+            format: "mp4-original",
+            clips: [
+              { id: "c1", sourceStartMs: tc.startMs, sourceEndMs: tc.endMs, speed: 1, mute: true },
+            ],
+            ...(tc.redact
+              ? {
+                  effects: [
+                    {
+                      id: "r1",
+                      kind: "redact" as const,
+                      clipId: "c1",
+                      sourceStartMs: tc.startMs,
+                      sourceEndMs: tc.endMs,
+                      enabled: true,
+                      origin: "manual" as const,
+                      rect: { x: 0, y: 0, width: 1, height: 1 },
+                      mode: "solid" as const,
+                      intensity: 1,
+                    },
+                  ],
+                }
+              : {}),
+          });
+          await job.done;
+          const lumas = readCenterLumas(outPath);
+          assert.ok(
+            lumas.length >= 1,
+            `Round-17 ${tc.name}: expected >= 1 frame, got ${lumas.length}`,
+          );
+          for (const luma of lumas) {
+            if (tc.expectDark) {
+              assert.ok(
+                luma < 45,
+                `Round-17 ${tc.name}: expected dark frame (<45), got luma=${luma}`,
+              );
+            } else {
+              assert.ok(
+                luma > 200,
+                `Round-17 ${tc.name}: expected white frame (>200), got luma=${luma}`,
+              );
+            }
+          }
         }
       } finally {
         await rm(workDir, { recursive: true, force: true });

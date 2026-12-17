@@ -4,6 +4,7 @@ import {
   normalizeMediaKind,
   type FramePresetId,
   type SnapDocument,
+  type VideoExportPreset,
   type VideoProjectDocument,
   type VideoTelemetryData,
 } from "@snap/core";
@@ -84,6 +85,7 @@ type ActiveWorkspaceState =
       readonly document: VideoProjectDocument;
       readonly telemetry?: VideoTelemetryData;
       readonly verifiedExportPath?: string;
+      readonly verifiedExportPreset?: VideoExportPreset;
     };
 
 const DEFAULT_STUDIO_META: {
@@ -358,6 +360,9 @@ export function App() {
               ...(videoRes.verifiedExportPath
                 ? { verifiedExportPath: videoRes.verifiedExportPath }
                 : {}),
+              ...(videoRes.verifiedExportPreset
+                ? { verifiedExportPreset: videoRes.verifiedExportPreset }
+                : {}),
             });
             return;
           }
@@ -385,6 +390,9 @@ export function App() {
               ...(videoRes.telemetry ? { telemetry: videoRes.telemetry } : {}),
               ...(videoRes.verifiedExportPath
                 ? { verifiedExportPath: videoRes.verifiedExportPath }
+                : {}),
+              ...(videoRes.verifiedExportPreset
+                ? { verifiedExportPreset: videoRes.verifiedExportPreset }
                 : {}),
             });
             return;
@@ -1246,6 +1254,11 @@ export function App() {
                   initialVerifiedExportPath={
                     activeWorkspace.kind === "video"
                       ? activeWorkspace.verifiedExportPath
+                      : undefined
+                  }
+                  initialVerifiedExportPreset={
+                    activeWorkspace.kind === "video"
+                      ? activeWorkspace.verifiedExportPreset
                       : undefined
                   }
                   onDocumentSaved={handleDocumentSaved}
