@@ -548,6 +548,9 @@ export class MacOsNativeBridge implements PlatformNativeBridge {
     if (process.platform !== "darwin") {
       return { trusted: false, elements: [] };
     }
+    if (Date.now() < this.axUntrustedUntilMs) {
+      return { trusted: false, elements: [] };
+    }
     const pid = Math.round(targetPid);
     if (
       !Number.isFinite(globalPoint.x) ||
@@ -555,10 +558,7 @@ export class MacOsNativeBridge implements PlatformNativeBridge {
       !Number.isSafeInteger(pid) ||
       pid <= 0
     ) {
-      return { trusted: false, elements: [] };
-    }
-    if (Date.now() < this.axUntrustedUntilMs) {
-      return { trusted: false, elements: [] };
+      return { trusted: true, elements: [] };
     }
 
     const binaryPath = this.getPrecompiledBinaryPath();
@@ -591,9 +591,18 @@ export class MacOsNativeBridge implements PlatformNativeBridge {
         },
       );
       if (controller.signal.aborted) {
-        return { trusted: false, elements: [] };
+        return { trusted: true, elements: [] };
       }
-      const parsed = parseElementHitTestResult(JSON.parse(stdout));
+      const raw: unknown = JSON.parse(stdout);
+      if (
+        typeof raw !== "object" ||
+        raw === null ||
+        Array.isArray(raw) ||
+        typeof (raw as Record<string, unknown>).trusted !== "boolean"
+      ) {
+        return { trusted: true, elements: [] };
+      }
+      const parsed = parseElementHitTestResult(raw);
       if (!parsed.trusted) {
         this.axUntrustedUntilMs = Date.now() + AX_UNTRUSTED_CACHE_MS;
       } else {
@@ -601,7 +610,7 @@ export class MacOsNativeBridge implements PlatformNativeBridge {
       }
       return parsed;
     } catch {
-      return { trusted: false, elements: [] };
+      return { trusted: true, elements: [] };
     } finally {
       if (this.axInFlightAbort === controller) {
         this.axInFlightAbort = null;

@@ -1618,7 +1618,7 @@ function ImageStudioEditor({
           return;
         }
         const res = await window.desktop.ocr.recognizeItem(requestItemId, mode);
-        if (loadedItemIdRef.current !== requestItemId) {
+        if (!mountedRef.current || loadedItemIdRef.current !== requestItemId) {
           return;
         }
         if (!res.ok) {
@@ -1638,7 +1638,13 @@ function ImageStudioEditor({
           try {
             await window.desktop.clipboard.writeText(res.fullText);
           } catch {
+            if (!mountedRef.current || loadedItemIdRef.current !== requestItemId) {
+              return;
+            }
             toast.error("复制识别文字失败");
+            return;
+          }
+          if (!mountedRef.current || loadedItemIdRef.current !== requestItemId) {
             return;
           }
           if (table && qrCodes.length > 0) {
@@ -1655,13 +1661,23 @@ function ImageStudioEditor({
         } else if (qrCodes[0]) {
           try {
             await window.desktop.clipboard.writeText(qrCodes[0].payload);
+            if (!mountedRef.current || loadedItemIdRef.current !== requestItemId) {
+              return;
+            }
             toast.success("已识别二维码内容并复制到剪贴板");
           } catch {
+            if (!mountedRef.current || loadedItemIdRef.current !== requestItemId) {
+              return;
+            }
             toast.error("复制二维码内容失败");
           }
         }
+      } catch {
+        if (mountedRef.current && loadedItemIdRef.current === requestItemId) {
+          toast.error("OCR 识别失败");
+        }
       } finally {
-        if (loadedItemIdRef.current === requestItemId) {
+        if (mountedRef.current && loadedItemIdRef.current === requestItemId) {
           setRunningOcr(false);
         }
       }
@@ -1676,16 +1692,23 @@ function ImageStudioEditor({
         return;
       }
 
+      const requestItemId = item.id;
       const writeTable = async (table: OcrTableData) => {
         const content = format === "markdown" ? table.markdown : table.tsv;
         try {
           await window.desktop?.clipboard.writeText(content);
+          if (!mountedRef.current || loadedItemIdRef.current !== requestItemId) {
+            return;
+          }
           toast.success(
             format === "markdown"
               ? `已复制 Markdown 表格（${table.rowCount}×${table.columnCount}）`
               : `已复制 TSV 表格（${table.rowCount}×${table.columnCount}）`,
           );
         } catch {
+          if (!mountedRef.current || loadedItemIdRef.current !== requestItemId) {
+            return;
+          }
           toast.error(format === "markdown" ? "复制 Markdown 表格失败" : "复制 TSV 表格失败");
         }
       };
@@ -1696,11 +1719,10 @@ function ImageStudioEditor({
       }
 
       if (runningOcr) return;
-      const requestItemId = item.id;
       setRunningOcr(true);
       try {
         const res = await window.desktop.ocr.recognizeItem(requestItemId, "smart");
-        if (loadedItemIdRef.current !== requestItemId) {
+        if (!mountedRef.current || loadedItemIdRef.current !== requestItemId) {
           return;
         }
         if (!res.ok) {
@@ -1715,8 +1737,12 @@ function ImageStudioEditor({
           return;
         }
         await writeTable(detectedTable);
+      } catch {
+        if (mountedRef.current && loadedItemIdRef.current === requestItemId) {
+          toast.error("OCR 识别失败");
+        }
       } finally {
-        if (loadedItemIdRef.current === requestItemId) {
+        if (mountedRef.current && loadedItemIdRef.current === requestItemId) {
           setRunningOcr(false);
         }
       }

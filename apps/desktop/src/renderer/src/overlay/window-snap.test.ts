@@ -769,5 +769,116 @@ describe("window-snap", () => {
       expect(isPointInRect({ x: 99, y: 220 }, rect)).toBe(false);
       expect(isPointInRect({ x: Number.NaN, y: 220 }, rect)).toBe(false);
     });
+
+    test("discards stale async AX response when cursor left leaf control into parent container", async () => {
+      const globalObj = globalThis as { window?: unknown };
+      const hadWindow = "window" in globalObj;
+      const previousWindow = globalObj.window;
+      if (!hadWindow) {
+        globalObj.window = {};
+      }
+      try {
+        const { resolveAxHitTestUpdate } = await import("./OverlayApp");
+        const windowStack = [makeWindow(10, { x: 0, y: 0, width: 1200, height: 800 }, "Safari")];
+        const elements = [
+          makeElement("AXButton", { x: 100, y: 100, width: 60, height: 32 }, "Back"),
+          makeElement("AXToolbar", { x: 20, y: 80, width: 1100, height: 64 }, "Nav"),
+        ];
+
+        // Cursor moved out of AXButton into sibling area inside AXToolbar -> MUST discard as stale
+        const stale = resolveAxHitTestUpdate(
+          windowStack,
+          elements,
+          VIEWPORT,
+          { x: 120, y: 115 },
+          { x: 350, y: 115 },
+        );
+        expect(stale).toEqual({ kind: "stale" });
+
+        // Cursor still inside AXButton -> keeps leaf bounds as AXButton, not AXToolbar
+        const fresh = resolveAxHitTestUpdate(
+          windowStack,
+          elements,
+          VIEWPORT,
+          { x: 120, y: 115 },
+          { x: 130, y: 118 },
+        );
+        expect(fresh.kind).toBe("elements");
+        if (fresh.kind === "elements") {
+          expect(fresh.leafBounds).toEqual({ x: 100, y: 100, width: 60, height: 32 });
+          expect(fresh.elements.map((el) => el.role)).toEqual(["AXButton", "AXToolbar"]);
+          expect(fresh.queryPoint).toEqual({ x: 120, y: 115 });
+        }
+
+        // Empty AX result caches queryPoint (not currentPoint) and skips hover sync when cursor drifted > 4px
+        const emptyMoved = resolveAxHitTestUpdate(
+          windowStack,
+          [],
+          VIEWPORT,
+          { x: 200, y: 200 },
+          { x: 220, y: 200 },
+        );
+        expect(emptyMoved).toEqual({
+          kind: "empty",
+          queryPoint: { x: 200, y: 200 },
+          shouldSyncHover: false,
+        });
+
+        const emptyNear = resolveAxHitTestUpdate(
+          windowStack,
+          [],
+          VIEWPORT,
+          { x: 200, y: 200 },
+          { x: 203, y: 202 },
+        );
+        expect(emptyNear).toEqual({
+          kind: "empty",
+          queryPoint: { x: 200, y: 200 },
+          shouldSyncHover: true,
+        });
+      } finally {
+        if (!hadWindow) {
+          delete globalObj.window;
+        } else {
+          globalObj.window = previousWindow;
+        }
+      }
+    });
+
+    test("keeps AX sub-control clicks as region targets so recording bridge never expands to parent window", async () => {
+      const globalObj = globalThis as { window?: unknown };
+      const hadWindow = "window" in globalObj;
+      const previousWindow = globalObj.window;
+      if (!hadWindow) {
+        globalObj.window = {};
+      }
+      try {
+        const { resolveBridgeWindowTarget, resolveSnapClickRecordingKind } =
+          await import("./OverlayApp");
+        const parentWindow: WindowSnapTarget = {
+          windowId: 42,
+          appName: "Safari",
+          title: "Docs",
+          bounds: { x: 120, y: 140, width: 240, height: 120 },
+          globalBounds: { x: 0, y: 0, width: 1200, height: 800 },
+        };
+
+        const elementKind = resolveSnapClickRecordingKind("element", "still", true);
+        expect(elementKind).toBe("region");
+        expect(resolveBridgeWindowTarget(elementKind, parentWindow)).toBeNull();
+        expect(resolveSnapClickRecordingKind("element", "motion", true)).toBe("region");
+
+        const windowKind = resolveSnapClickRecordingKind("window", "still", true);
+        expect(windowKind).toBe("window");
+        expect(resolveBridgeWindowTarget(windowKind, parentWindow)).toEqual(parentWindow);
+        expect(resolveSnapClickRecordingKind("window", "motion", false)).toBe("region");
+      } finally {
+        if (!hadWindow) {
+          delete globalObj.window;
+        } else {
+          globalObj.window = previousWindow;
+        }
+      }
+    });
   });
 });

@@ -106,6 +106,7 @@ type DragInteraction =
       readonly start: Point;
       readonly moved: boolean;
       readonly snapCandidate: WindowSnapTarget | null;
+      readonly snapLayerKind: SnapLayerKind;
       readonly instantCommit: boolean;
       readonly modifierPressed: boolean;
     }
@@ -220,6 +221,74 @@ function areNumberListsEqual(a: readonly number[], b: readonly number[]): boolea
 
 function getMinWindowSnapDim(intent: OverlayPreparePayload["intent"] | undefined): number {
   return intent === "motion" ? RECORDING_LIMITS.minDimensionPx : MIN_SNAP_WINDOW_DIM_PX;
+}
+
+export type AxHitTestUpdate =
+  | { readonly kind: "stale" }
+  | {
+      readonly kind: "elements";
+      readonly leafBounds: Rect;
+      readonly queryPoint: Point;
+      readonly elements: readonly ElementSnapCandidate[];
+    }
+  | {
+      readonly kind: "empty";
+      readonly queryPoint: Point;
+      readonly shouldSyncHover: boolean;
+    };
+
+export function resolveAxHitTestUpdate(
+  windowStack: readonly WindowSnapTarget[],
+  resElements: readonly ElementSnapCandidate[],
+  bounds: Rect,
+  queryPoint: Point,
+  currentPoint: Point,
+): AxHitTestUpdate {
+  const mergedAll = mergeElementsIntoSnapStack(windowStack, resElements, bounds);
+  const firstElementLayer = mergedAll.find((layer) => layer.kind === "element");
+  if (firstElementLayer) {
+    if (!isPointInRect(currentPoint, firstElementLayer.bounds)) {
+      return { kind: "stale" };
+    }
+    const containingElements: ElementSnapCandidate[] = [];
+    for (const layer of mergedAll) {
+      if (layer.kind === "element" && layer.element && isPointInRect(currentPoint, layer.bounds)) {
+        containingElements.push(layer.element);
+      }
+    }
+    return {
+      kind: "elements",
+      leafBounds: firstElementLayer.bounds,
+      queryPoint,
+      elements: containingElements,
+    };
+  }
+
+  return {
+    kind: "empty",
+    queryPoint,
+    shouldSyncHover:
+      Math.hypot(currentPoint.x - queryPoint.x, currentPoint.y - queryPoint.y) <=
+      AX_EMPTY_CACHE_RADIUS_PX,
+  };
+}
+
+export function resolveSnapClickRecordingKind(
+  snapLayerKind: SnapLayerKind,
+  intent: OverlayPreparePayload["intent"] | undefined,
+  isMac: boolean,
+): "window" | "region" {
+  if (snapLayerKind === "element") {
+    return "region";
+  }
+  return intent !== "motion" || isMac ? "window" : "region";
+}
+
+export function resolveBridgeWindowTarget(
+  recordingTargetKind: "region" | "window" | "fullscreen",
+  snappedWindow: WindowSnapTarget | null,
+): WindowSnapTarget | null {
+  return recordingTargetKind === "window" ? snappedWindow : null;
 }
 
 function hoverSnapFromStack(
@@ -684,25 +753,47 @@ export function OverlayApp() {
             return;
           }
 
-          const mergedAll = mergeElementsIntoSnapStack(windowStack, res.elements, bounds);
-          const containingElements: ElementSnapCandidate[] = [];
-          for (const layer of mergedAll) {
-            if (
-              layer.kind === "element" &&
-              layer.element &&
-              isPointInRect(currentPt, layer.bounds)
-            ) {
-              containingElements.push(layer.element);
-            }
+          const update = resolveAxHitTestUpdate(
+            windowStack,
+            res.elements,
+            bounds,
+            query.pt,
+            currentPt,
+          );
+          if (update.kind === "stale") {
+            return;
           }
-          const leafBounds = containingElements[0]?.bounds ?? null;
+          if (update.kind === "elements") {
+            axCacheRef.current = {
+              sessionId: query.sessionId,
+              windowId: query.windowId,
+              leafBounds: update.leafBounds,
+              queryPoint: update.queryPoint,
+              elements: update.elements,
+            };
+
+            const next = buildHoverSnapAt(
+              latestSession.windows,
+              currentPt,
+              bounds,
+              hoverSnapRef.current,
+              minDim,
+              update.elements,
+            );
+            syncHoverSnap(next);
+            return;
+          }
+
           axCacheRef.current = {
             sessionId: query.sessionId,
             windowId: query.windowId,
-            leafBounds,
-            queryPoint: currentPt,
-            elements: containingElements,
+            leafBounds: null,
+            queryPoint: update.queryPoint,
+            elements: [],
           };
+          if (!update.shouldSyncHover) {
+            return;
+          }
 
           const next = buildHoverSnapAt(
             latestSession.windows,
@@ -710,7 +801,7 @@ export function OverlayApp() {
             bounds,
             hoverSnapRef.current,
             minDim,
-            containingElements,
+            [],
           );
           syncHoverSnap(next);
         })
@@ -1819,7 +1910,10 @@ export function OverlayApp() {
       displayId: session.displayId,
       selection: rect,
       scaleFactor: session.scaleFactor,
-      windowTarget: snappedWindowRef.current,
+      windowTarget: resolveBridgeWindowTarget(
+        recordingTargetKindRef.current,
+        snappedWindowRef.current,
+      ),
     });
     if (!res.ok && res.error) {
       setRecordingError(res.error);
@@ -2095,6 +2189,7 @@ export function OverlayApp() {
         dragRef.current = {
           ...dragRef.current,
           snapCandidate: null,
+          snapLayerKind: "window",
           instantCommit: false,
         };
       }
@@ -2599,12 +2694,17 @@ export function OverlayApp() {
           return;
         }
         if (session?.intent !== "motion" && session?.initialAction === "ocr") {
+          const ocrTargetKind = resolveSnapClickRecordingKind(
+            drag.snapLayerKind,
+            session?.intent,
+            IS_MAC,
+          );
           updateSelection(candidate.bounds);
           snappedWindowRef.current = candidate;
           setSnappedWindow(candidate);
           setDowngradedFromWindow(null);
-          recordingTargetKindRef.current = "window";
-          setRecordingTargetKind("window");
+          recordingTargetKindRef.current = ocrTargetKind;
+          setRecordingTargetKind(ocrTargetKind);
           clearHoverSnap();
           lastSnapClickRef.current = { windowId: candidate.windowId, at: Date.now() };
           if (!drag.modifierPressed) {
@@ -2618,12 +2718,15 @@ export function OverlayApp() {
           return;
         }
         updateSelection(candidate.bounds);
-        const allowMotionWindowTarget = session?.intent !== "motion" || IS_MAC;
-        const nextSnapped = allowMotionWindowTarget ? candidate : null;
-        const nextKind: "window" | "region" = allowMotionWindowTarget ? "window" : "region";
+        const isElementSnap = drag.snapLayerKind === "element";
+        const nextKind = resolveSnapClickRecordingKind(drag.snapLayerKind, session?.intent, IS_MAC);
+        const nextSnapped =
+          session?.intent !== "motion" || nextKind === "window" ? candidate : null;
         snappedWindowRef.current = nextSnapped;
         setSnappedWindow(nextSnapped);
-        setDowngradedFromWindow(session?.intent === "motion" && !IS_MAC ? candidate : null);
+        setDowngradedFromWindow(
+          !isElementSnap && session?.intent === "motion" && !IS_MAC ? candidate : null,
+        );
         recordingTargetKindRef.current = nextKind;
         setRecordingTargetKind(nextKind);
         clearHoverSnap();
@@ -2773,6 +2876,7 @@ export function OverlayApp() {
 
     const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
     let snapCandidate: WindowSnapTarget | null = null;
+    let snapLayerKind: SnapLayerKind = "window";
     if (!selectionRef.current && snapModeRef.current === "window" && session.windows.length > 0) {
       const minDim = getMinWindowSnapDim(session.intent);
       const windowStack = findWindowsAtPoint(session.windows, pt, bounds, {
@@ -2789,6 +2893,7 @@ export function OverlayApp() {
       );
       syncHoverSnap(resolved);
       snapCandidate = resolved.target;
+      snapLayerKind = resolved.layerKind;
     }
 
     const modifierPressed = IS_MAC ? event.metaKey : event.ctrlKey;
@@ -2803,6 +2908,7 @@ export function OverlayApp() {
       start: pt,
       moved: false,
       snapCandidate,
+      snapLayerKind,
       instantCommit,
       modifierPressed,
     };

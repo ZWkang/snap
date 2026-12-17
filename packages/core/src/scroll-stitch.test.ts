@@ -1717,5 +1717,173 @@ describe("scroll-stitch engine", () => {
       const expected = slice2dViewport(doc, 38, 0, 152, finalFrame.height);
       expect(finalFrame.data).toEqual(expected.data);
     });
+
+    test("falls back to pad layout in crop mode when cumulative drift shrinks overlap below 16px", () => {
+      const vw = 80;
+      const vh = 140;
+      const footerH = 16;
+      const doc = createRichDocument(240, 520, 107);
+      // Cumulative drift: 0 -> +14 -> +28 -> +42 -> +56 -> +70 -> +84 (commonWidth = 80 - 84 = -4 < 16)
+      const makeFrame = (scrollX: number, scrollY: number): RgbaFrame => {
+        const frame = slice2dViewport(doc, scrollX, scrollY, vw, vh);
+        const data = new Uint8ClampedArray(frame.data);
+        drawStickyFooter(data, vw, vh, footerH);
+        return { width: vw, height: vh, data };
+      };
+      const frames = [
+        makeFrame(10, 0),
+        makeFrame(24, 32), // dx = +14, dy = 32
+        makeFrame(38, 64), // dx = +14, dy = 32
+        makeFrame(52, 96), // dx = +14, dy = 32
+        makeFrame(66, 128), // dx = +14, dy = 32
+        makeFrame(80, 160), // dx = +14, dy = 32
+        makeFrame(94, 192), // dx = +14, dy = 32
+      ];
+      const baseFrame = frames[0]!;
+
+      const session = new ScrollStitchSession({
+        horizontalAlignMode: "crop",
+        maxHorizontalDriftPx: 24,
+        seamFeatherRows: 0,
+      });
+
+      expect(session.appendFrame(frames[0]!).status).toBe("initialized");
+      for (let i = 1; i < frames.length; i++) {
+        const res = session.appendFrame(frames[i]!);
+        expect(res.status).toBe("appended");
+        expect(res.deltaY).toBe(32);
+        expect(res.deltaX).toBe(14);
+      }
+
+      // Pad fallback layout: outWidth = maxOffset (84) - minOffset (0) + vw (80) = 164, originBaseX = 0
+      const expectedWidth = 84 + vw;
+      const expectedHeight = vh + 6 * 32;
+      const stitched = session.buildResult();
+      expect(stitched.width).toBe(expectedWidth);
+      expect(stitched.height).toBe(expectedHeight);
+      expect(session.getStats().width).toBe(expectedWidth);
+
+      // Base frame rows stay intact at x in [0, 80)
+      for (let x = 0; x < vw; x++) {
+        const outOff = (20 * expectedWidth + x) * 4;
+        const docOff = (20 * doc.width + (10 + x)) * 4;
+        expect(stitched.data[outOff]).toBe(doc.data[docOff]);
+        expect(stitched.data[outOff + 1]).toBe(doc.data[docOff + 1]);
+        expect(stitched.data[outOff + 2]).toBe(doc.data[docOff + 2]);
+        expect(stitched.data[outOff + 3]).toBe(255);
+      }
+
+      // Final drifted strip body rows stay completely preserved at x in [84, 164) instead of being clipped away
+      const lastStripBodyRow = expectedHeight - footerH - 8;
+      for (let x = 0; x < vw; x++) {
+        const outOff = (lastStripBodyRow * expectedWidth + (84 + x)) * 4;
+        const docOff = (lastStripBodyRow * doc.width + (94 + x)) * 4;
+        expect(stitched.data[outOff]).toBe(doc.data[docOff]);
+        expect(stitched.data[outOff + 1]).toBe(doc.data[docOff + 1]);
+        expect(stitched.data[outOff + 2]).toBe(doc.data[docOff + 2]);
+        expect(stitched.data[outOff + 3]).toBe(255);
+      }
+
+      // Stationary sticky footer remains preserved at x in [0, 80)
+      const footerOutRow = expectedHeight - Math.floor(footerH / 2);
+      const footerSrcRow = vh - Math.floor(footerH / 2);
+      for (let x = 0; x < vw; x++) {
+        const outOff = (footerOutRow * expectedWidth + x) * 4;
+        const srcOff = (footerSrcRow * vw + x) * 4;
+        expect(stitched.data[outOff]).toBe(baseFrame.data[srcOff]);
+        expect(stitched.data[outOff + 1]).toBe(baseFrame.data[srcOff + 1]);
+        expect(stitched.data[outOff + 2]).toBe(baseFrame.data[srcOff + 2]);
+        expect(stitched.data[outOff + 3]).toBe(255);
+      }
+
+      const tail = session.getTailPreviewFrame(60);
+      expect(tail).not.toBeNull();
+      expect(tail!.width).toBe(expectedWidth);
+      expect(tail!.height).toBe(60);
+      expect(tail!.data).toEqual(stitched.data.subarray((expectedHeight - 60) * expectedWidth * 4));
+    });
+
+    test("keeps stationary sticky footer horizontally aligned with sticky header under 2D drift in crop and pad modes", () => {
+      const vw = 160;
+      const vh = 150;
+      const headerH = 22;
+      const footerH = 20;
+      const doc = createRichDocument(240, 500, 108);
+
+      const makeSticky2dFrame = (scrollX: number, scrollY: number): RgbaFrame => {
+        const frame = slice2dViewport(doc, scrollX, scrollY, vw, vh);
+        const data = new Uint8ClampedArray(frame.data);
+        drawStickyHeader(data, vw, headerH);
+        drawStickyFooter(data, vw, vh, footerH);
+        return { width: vw, height: vh, data };
+      };
+
+      const frames = [
+        makeSticky2dFrame(30, 0),
+        makeSticky2dFrame(38, 36), // dx = +8, dy = 36
+        makeSticky2dFrame(46, 72), // dx = +8, dy = 36, cumDeltaX = +16
+      ];
+      const baseFrame = frames[0]!;
+
+      for (const mode of ["crop", "pad"] as const) {
+        const session = new ScrollStitchSession({
+          horizontalAlignMode: mode,
+          seamFeatherRows: 0,
+        });
+
+        expect(session.appendFrame(frames[0]!).status).toBe("initialized");
+        const r1 = session.appendFrame(frames[1]!);
+        expect(r1.status).toBe("appended");
+        expect(r1.deltaY).toBe(36);
+        expect(r1.deltaX).toBe(8);
+        expect(r1.stickyTopRows).toBeGreaterThanOrEqual(headerH - 2);
+        expect(r1.stickyBottomRows).toBeGreaterThanOrEqual(footerH - 2);
+
+        const r2 = session.appendFrame(frames[2]!);
+        expect(r2.status).toBe("appended");
+        expect(r2.deltaY).toBe(36);
+        expect(r2.deltaX).toBe(8);
+
+        const stitched = session.buildResult();
+        const expectedWidth = mode === "crop" ? vw - 16 : vw + 16;
+        const originBaseX = mode === "crop" ? 16 : 0;
+        expect(stitched.width).toBe(expectedWidth);
+
+        // Verify sticky header rows and sticky footer rows share exact srcOffsetX = 0 alignment
+        const checkHeaderY = Math.floor(headerH / 2);
+        const checkFooterLocalY = Math.floor(footerH / 2);
+        const checkFooterOutY = stitched.height - footerH + checkFooterLocalY;
+        const checkFooterSrcY = vh - footerH + checkFooterLocalY;
+
+        for (let outX = 0; outX < expectedWidth; outX++) {
+          const srcX = outX + originBaseX;
+          const headerOutOff = (checkHeaderY * expectedWidth + outX) * 4;
+          const footerOutOff = (checkFooterOutY * expectedWidth + outX) * 4;
+
+          if (srcX >= 0 && srcX < vw) {
+            const headerSrcOff = (checkHeaderY * vw + srcX) * 4;
+            const footerSrcOff = (checkFooterSrcY * vw + srcX) * 4;
+            expect(stitched.data[headerOutOff]).toBe(baseFrame.data[headerSrcOff]);
+            expect(stitched.data[headerOutOff + 1]).toBe(baseFrame.data[headerSrcOff + 1]);
+            expect(stitched.data[headerOutOff + 2]).toBe(baseFrame.data[headerSrcOff + 2]);
+            expect(stitched.data[footerOutOff]).toBe(baseFrame.data[footerSrcOff]);
+            expect(stitched.data[footerOutOff + 1]).toBe(baseFrame.data[footerSrcOff + 1]);
+            expect(stitched.data[footerOutOff + 2]).toBe(baseFrame.data[footerSrcOff + 2]);
+            expect(stitched.data[footerOutOff + 3]).toBe(255);
+          } else {
+            expect(stitched.data[headerOutOff + 3]).toBe(0);
+            expect(stitched.data[footerOutOff + 3]).toBe(0);
+          }
+        }
+
+        // Tail preview matches bottom rows of buildResult bit-for-bit (including sticky footer)
+        const tail = session.getTailPreviewFrame(footerH + 16);
+        expect(tail).not.toBeNull();
+        expect(tail!.width).toBe(expectedWidth);
+        expect(tail!.data).toEqual(
+          stitched.data.subarray((stitched.height - (footerH + 16)) * expectedWidth * 4),
+        );
+      }
+    });
   });
 });

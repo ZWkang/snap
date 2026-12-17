@@ -2239,7 +2239,10 @@ export class ScrollStitchSession {
     const commonRight = minOffset + this.width;
     const commonWidth = commonRight - commonLeft;
     if (commonWidth < MIN_CROP_OVERLAP_WIDTH_PX) {
-      return { outWidth: this.width, originBaseX: 0 };
+      return {
+        outWidth: maxOffset - minOffset + this.width,
+        originBaseX: minOffset,
+      };
     }
     return {
       outWidth: commonWidth,
@@ -2477,7 +2480,7 @@ export class ScrollStitchSession {
           this.width,
           footerFrom - cursorRow,
           totalHeight - footerFrom,
-          this.cumulativeDeltaX,
+          0,
           out,
           outWidth,
           footerFrom - windowStart,
@@ -2563,7 +2566,7 @@ export class ScrollStitchSession {
         this.width,
         0,
         footerRows,
-        this.cumulativeDeltaX,
+        0,
         out,
         outWidth,
         cursorRow,
