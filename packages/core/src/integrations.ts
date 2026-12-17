@@ -145,6 +145,9 @@ export function parseSnapUrl(rawUrl: string): SnapUrlParseResult {
   if (parsed.protocol !== "snap:") {
     return { ok: false, error: `不支持的协议：${parsed.protocol}` };
   }
+  if (parsed.username || parsed.password || parsed.port) {
+    return { ok: false, error: "URL 格式无效" };
+  }
 
   const host = parsed.hostname.toLowerCase();
   const pathSegment = parsed.pathname.replace(/^\/+|\/+$/g, "").toLowerCase();
@@ -165,7 +168,15 @@ export function parseSnapUrl(rawUrl: string): SnapUrlParseResult {
       ) {
         return { ok: false, error: `不支持的捕获模式：${rawMode}` };
       }
-      const rawInitial = parsed.searchParams.get("action")?.toLowerCase();
+      const rawInitial = parsed.searchParams.get("action")?.trim().toLowerCase();
+      if (
+        rawInitial &&
+        rawInitial !== "ocr" &&
+        rawInitial !== "scroll" &&
+        rawInitial !== "default"
+      ) {
+        return { ok: false, error: `不支持的捕获动作：${rawInitial}` };
+      }
       const initialAction =
         rawInitial === "ocr" || rawInitial === "scroll" || rawInitial === "default"
           ? rawInitial
@@ -184,7 +195,10 @@ export function parseSnapUrl(rawUrl: string): SnapUrlParseResult {
       if (rawId !== null && !isSafeControlItemId(rawId)) {
         return { ok: false, error: "无效的素材 ID" };
       }
-      const rawMode = parsed.searchParams.get("mode")?.toLowerCase();
+      const rawMode = parsed.searchParams.get("mode")?.trim().toLowerCase();
+      if (rawMode && rawMode !== "code" && rawMode !== "smart") {
+        return { ok: false, error: `不支持的 OCR 模式：${rawMode}` };
+      }
       const mode = rawMode === "code" || rawMode === "smart" ? rawMode : undefined;
       return {
         ok: true,
@@ -235,18 +249,21 @@ export interface PostExportHookContext {
   readonly appName?: string;
 }
 
+const HOOK_PLACEHOLDER_PATTERN = /\{(path|id|kind|format|app)\}/g;
+
 export function expandPostExportHookArgs(
   args: readonly string[],
   context: PostExportHookContext,
 ): readonly string[] {
-  const safeApp = context.appName ?? "";
+  const values: Readonly<Record<string, string>> = {
+    path: context.filePath,
+    id: context.itemId,
+    kind: context.mediaKind,
+    format: context.format,
+    app: context.appName ?? "",
+  };
   return args.map((arg) =>
-    arg
-      .replaceAll("{path}", () => context.filePath)
-      .replaceAll("{id}", () => context.itemId)
-      .replaceAll("{kind}", () => context.mediaKind)
-      .replaceAll("{format}", () => context.format)
-      .replaceAll("{app}", () => safeApp),
+    arg.replace(HOOK_PLACEHOLDER_PATTERN, (match, key: string) => values[key] ?? match),
   );
 }
 

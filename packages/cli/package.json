@@ -1,0 +1,13 @@
+{
+  "name": "@snap/cli",
+  "version": "0.0.0",
+  "private": true,
+  "bin": {
+    "snap": "./src/cli.ts",
+    "snap-mcp": "./src/mcp.ts"
+  },
+  "type": "module",
+  "dependencies": {
+    "@snap/core": "workspace:*"
+  }
+}

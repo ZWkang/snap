@@ -19,7 +19,24 @@ const SOURCE_ELECTRON_APP = join(DESKTOP_DIR, "node_modules", "electron", "dist"
 const BUNDLE_ID = "com.snap.desktop";
 const APP_NAME = "snap";
 const APP_VERSION = "0.1.0";
+export const SNAP_URL_SCHEME = "snap";
 export const PREFERRED_LOCAL_CERT_NAME = "Snap Local Dev";
+
+export interface MacBundleUrlType {
+  readonly CFBundleTypeRole: "Viewer";
+  readonly CFBundleURLName: string;
+  readonly CFBundleURLSchemes: readonly string[];
+}
+
+export function buildSnapBundleUrlTypes(bundleId: string = BUNDLE_ID): readonly MacBundleUrlType[] {
+  return [
+    {
+      CFBundleTypeRole: "Viewer",
+      CFBundleURLName: bundleId,
+      CFBundleURLSchemes: [SNAP_URL_SCHEME],
+    },
+  ];
+}
 
 export interface CodeSigningIdentity {
   readonly sha1: string;
@@ -363,6 +380,19 @@ async function setPlistValue(
   await execFileAsync("/usr/bin/plutil", ["-replace", key, `-${type}`, value, plistPath]);
 }
 
+export async function applySnapUrlTypesToPlist(
+  plistPath: string,
+  bundleId: string = BUNDLE_ID,
+): Promise<void> {
+  await execFileAsync("/usr/bin/plutil", [
+    "-replace",
+    "CFBundleURLTypes",
+    "-json",
+    JSON.stringify(buildSnapBundleUrlTypes(bundleId)),
+    plistPath,
+  ]);
+}
+
 async function main(): Promise<void> {
   if (process.platform !== "darwin") {
     throw new Error("scripts/package-mac-app.ts only supports macOS.");
@@ -439,6 +469,7 @@ async function main(): Promise<void> {
       "snap 仅在你手动开启麦克风录音或测试音量时使用麦克风。所有音频仅保存在本机。",
     );
     await setPlistValue(infoPlistPath, "ApplePersistenceIgnoreState", "bool", "true");
+    await applySnapUrlTypesToPlist(infoPlistPath, BUNDLE_ID);
 
     const signing = await resolveCodeSigningIdentity();
 

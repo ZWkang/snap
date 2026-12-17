@@ -1,9 +1,19 @@
 import { describe, expect, test } from "bun:test";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import {
+  applySnapUrlTypesToPlist,
+  buildSnapBundleUrlTypes,
   parseCodeSigningIdentities,
   PREFERRED_LOCAL_CERT_NAME,
   selectCodeSigningIdentity,
+  SNAP_URL_SCHEME,
 } from "./package-mac-app";
+
+const execFileAsync = promisify(execFile);
 
 describe("package-mac-app code signing identity resolution", () => {
   test("parses valid and untrusted keychain identities and deduplicates by SHA-1", () => {
@@ -121,5 +131,64 @@ Policy: Code Signing
       ],
     });
     expect(envWithExpiredFirst.signArg).toBe("2222222222222222222222222222222222222222");
+  });
+});
+
+describe("package-mac-app Info.plist CFBundleURLTypes", () => {
+  test("builds snap CFBundleURLTypes entry", () => {
+    expect(buildSnapBundleUrlTypes()).toEqual([
+      {
+        CFBundleTypeRole: "Viewer",
+        CFBundleURLName: "com.snap.desktop",
+        CFBundleURLSchemes: [SNAP_URL_SCHEME],
+      },
+    ]);
+  });
+
+  test("writes valid CFBundleURLTypes into a real macOS Info.plist", async () => {
+    if (process.platform !== "darwin") return;
+    const dir = await mkdtemp(join(tmpdir(), "snap-plist-"));
+    try {
+      const plistPath = join(dir, "Info.plist");
+      await writeFile(
+        plistPath,
+        `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.snap.desktop</string>
+</dict>
+</plist>
+`,
+        "utf8",
+      );
+
+      await applySnapUrlTypesToPlist(plistPath);
+      await execFileAsync("/usr/bin/plutil", ["-lint", plistPath]);
+      const { stdout } = await execFileAsync("/usr/bin/plutil", [
+        "-convert",
+        "json",
+        "-o",
+        "-",
+        plistPath,
+      ]);
+      const parsed = JSON.parse(stdout) as {
+        CFBundleURLTypes?: Array<{
+          CFBundleTypeRole: string;
+          CFBundleURLName: string;
+          CFBundleURLSchemes: string[];
+        }>;
+      };
+      expect(parsed.CFBundleURLTypes).toEqual([
+        {
+          CFBundleTypeRole: "Viewer",
+          CFBundleURLName: "com.snap.desktop",
+          CFBundleURLSchemes: ["snap"],
+        },
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
