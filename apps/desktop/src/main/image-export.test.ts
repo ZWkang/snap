@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  buildCollisionCandidateFileName,
   buildImageSaveDialogFilters,
   clampJpegQuality,
+  computeScaledExportDimensions,
   encodeImageForExport,
   ensureImageFileExtension,
+  flattenPremultipliedBgraToWhite,
   resolveExportFormatFromPath,
 } from "./image-export";
 
@@ -51,5 +54,37 @@ describe("image-export helpers", () => {
     assert.equal(jpg.byteLength, 3);
 
     assert.throws(() => encodeImageForExport(png, "jpeg", 85, () => Buffer.alloc(0)), /JPEG/);
+  });
+
+  it("flattens premultiplied transparent BGRA onto white and skips already-opaque buffers", () => {
+    const opaque = Buffer.from([10, 20, 30, 255, 40, 50, 60, 255]);
+    assert.equal(flattenPremultipliedBgraToWhite(opaque), null);
+
+    // Pixel 0: fully transparent (0,0,0,0) -> white (255,255,255,255)
+    // Pixel 1: 50% premultiplied red (0,0,128,128) -> (127,127,255,255)
+    const alphaBgra = Buffer.from([0, 0, 0, 0, 0, 0, 128, 128]);
+    const flattened = flattenPremultipliedBgraToWhite(alphaBgra);
+    assert.ok(flattened);
+    assert.deepEqual(Array.from(flattened), [255, 255, 255, 255, 127, 127, 255, 255]);
+  });
+
+  it("appends collision suffixes before extensions", () => {
+    assert.equal(buildCollisionCandidateFileName("snap-Safari.jpg", 1), "snap-Safari.jpg");
+    assert.equal(buildCollisionCandidateFileName("snap-Safari.jpg", 2), "snap-Safari-2.jpg");
+    assert.equal(buildCollisionCandidateFileName("snap", 3), "snap-3");
+  });
+
+  it("computes 1x and AI-1568 downscaled export dimensions accurately", () => {
+    assert.equal(computeScaledExportDimensions(2000, 1000, 2, "original"), null);
+    assert.deepEqual(computeScaledExportDimensions(2000, 1000, 2, "1x"), {
+      width: 1000,
+      height: 500,
+    });
+    assert.equal(computeScaledExportDimensions(1000, 500, 1, "1x"), null);
+    assert.deepEqual(computeScaledExportDimensions(3136, 1568, 2, "ai-1568"), {
+      width: 1568,
+      height: 784,
+    });
+    assert.equal(computeScaledExportDimensions(1200, 800, 2, "ai-1568"), null);
   });
 });

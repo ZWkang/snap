@@ -1,4 +1,4 @@
-import type { OcrTextLine, WindowSnapTarget } from "../../shared/ipc";
+import type { OcrTextLine, QrCodeDetection, WindowSnapTarget } from "../../shared/ipc";
 
 const CODE_LINE_NUMBER_PATTERN = /^(\s*\d+)(\s{2,})(.*)$/;
 const CODE_SINGLE_SPACE_NUMBER_PATTERN = /^(\s*)(\d+)(\s+)(.*)$/;
@@ -34,6 +34,46 @@ export function parseWindowTargets(raw: unknown): readonly WindowSnapTarget[] {
       appName: entry.appName,
       title: entry.title,
       bounds: { x, y, width, height },
+    });
+  }
+  return results;
+}
+
+export function isSafeExternalQrUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function parseQrCodes(raw: unknown): readonly QrCodeDetection[] {
+  if (!isRecord(raw) || !Array.isArray(raw.qrCodes)) return [];
+  const results: QrCodeDetection[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw.qrCodes) {
+    if (!isRecord(entry) || !isRecord(entry.box)) continue;
+    if (typeof entry.payload !== "string") continue;
+    const payload = entry.payload.trim();
+    if (!payload || seen.has(payload)) continue;
+    const { x, y, width, height } = entry.box;
+    if (
+      !isFiniteNumber(x) ||
+      !isFiniteNumber(y) ||
+      !isFiniteNumber(width) ||
+      !isFiniteNumber(height)
+    ) {
+      continue;
+    }
+    seen.add(payload);
+    results.push({
+      payload,
+      symbology: typeof entry.symbology === "string" ? entry.symbology : "QR",
+      box: { x, y, width, height },
+      isUrl: isSafeExternalQrUrl(payload),
     });
   }
   return results;

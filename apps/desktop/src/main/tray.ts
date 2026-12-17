@@ -20,6 +20,8 @@ export interface TrayCallbacks {
   readonly onResumeArranging: () => void;
   readonly onCancelArranging: () => void;
   readonly onTogglePins: () => void;
+  readonly onPinClipboard: () => void;
+  readonly onReopenLastClosedPin: () => void;
   readonly onCloseAllPins: () => void;
   readonly onTogglePinClickThrough: () => void;
   readonly onUnlockAllPinClickThrough: () => void;
@@ -127,6 +129,15 @@ export function createAppTray(
       },
       { type: "separator" },
       {
+        label: "贴图剪贴板图片",
+        accelerator: hotkeys.pinClipboard,
+        click: () => callbacks.onPinClipboard(),
+      },
+      {
+        label: "恢复上次关闭的贴图",
+        click: () => callbacks.onReopenLastClosedPin(),
+      },
+      {
         label: "显隐所有悬浮贴图",
         accelerator: hotkeys.togglePins,
         click: () => callbacks.onTogglePins(),
@@ -218,6 +229,15 @@ export function createAppTray(
     return Menu.buildFromTemplate([
       ...topItems,
       { type: "separator" },
+      {
+        label: "贴图剪贴板图片",
+        accelerator: hotkeys.pinClipboard,
+        click: () => callbacks.onPinClipboard(),
+      },
+      {
+        label: "恢复上次关闭的贴图",
+        click: () => callbacks.onReopenLastClosedPin(),
+      },
       {
         label: "显隐所有悬浮贴图",
         accelerator: hotkeys.togglePins,

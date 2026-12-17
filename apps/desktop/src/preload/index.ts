@@ -33,6 +33,7 @@ import {
   type PreviewChipPayload,
   type PruneRecordingsOptions,
   type RecordingDiscardConfirmContext,
+  type RecordingKeystrokePayload,
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
   type RecordingToastPayload,
@@ -201,6 +202,8 @@ const desktopApi: DesktopApi = {
       subscribeIpc(IPC_CHANNELS.recordingMeter, listener),
     onToast: (listener: (toast: RecordingToastPayload) => void) =>
       subscribeIpc(IPC_CHANNELS.recordingToast, listener),
+    onKeystroke: (listener: (payload: RecordingKeystrokePayload) => void) =>
+      subscribeIpc(IPC_CHANNELS.recordingKeystroke, listener),
   },
   studio: {
     listRecent: (query?: string) => ipcRenderer.invoke(IPC_CHANNELS.studioListRecent, query),
@@ -213,6 +216,13 @@ const desktopApi: DesktopApi = {
       ipcRenderer.invoke(IPC_CHANNELS.studioBurnInRedactions, itemId, document, burnedPngBytes),
     toggleStar: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioToggleStar, itemId),
     deleteItem: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioDeleteItem, itemId),
+    batchDelete: (itemIds: readonly string[]) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioBatchDelete, itemIds),
+    batchExport: (itemIds: readonly string[]) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioBatchExport, itemIds),
+    importClipboardImage: () => ipcRenderer.invoke(IPC_CHANNELS.studioImportClipboardImage),
+    readClipboardImageDataUrl: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioReadClipboardImageDataUrl),
     copyItem: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioCopyItem, itemId),
     copyBytes: (pngBytes: Uint8Array) => ipcRenderer.invoke(IPC_CHANNELS.studioCopyBytes, pngBytes),
     copyPath: (
@@ -273,6 +283,11 @@ const desktopApi: DesktopApi = {
     close: (pinId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinClose, pinId),
     closeCurrent: () => ipcRenderer.invoke(IPC_CHANNELS.pinCloseCurrent),
     closeAll: () => ipcRenderer.invoke(IPC_CHANNELS.pinCloseAll),
+    reopenLast: () => ipcRenderer.invoke(IPC_CHANNELS.pinReopenLast),
+    pinClipboardImage: () => ipcRenderer.invoke(IPC_CHANNELS.pinClipboardImage),
+    startFileDrag: (pinId: string) => {
+      ipcRenderer.send(IPC_CHANNELS.pinStartFileDrag, pinId);
+    },
     getInitState: () => ipcRenderer.invoke(IPC_CHANNELS.pinGetInitState),
     moveBy: (dx: number, dy: number) => {
       ipcRenderer.send(IPC_CHANNELS.pinMoveBy, { dx, dy });
@@ -321,10 +336,11 @@ const desktopApi: DesktopApi = {
       subscribeIpc(IPC_CHANNELS.guideStateChanged, listener),
   },
   ocr: {
-    recognizeItem: (itemId: string, mode?: "smart" | "code") =>
-      ipcRenderer.invoke(IPC_CHANNELS.ocrRecognizeItem, itemId, mode),
+    recognizeItem: (itemId: string, mode?: "smart" | "code", variant?: "raw" | "rendered") =>
+      ipcRenderer.invoke(IPC_CHANNELS.ocrRecognizeItem, itemId, mode, variant),
     recognizeBytes: (pngBytes: Uint8Array, mode?: "smart" | "code") =>
       ipcRenderer.invoke(IPC_CHANNELS.ocrRecognizeBytes, pngBytes, mode),
+    openQrUrl: (url: string) => ipcRenderer.invoke(IPC_CHANNELS.ocrOpenQrUrl, url),
   },
   clipboard: {
     writeText: (text: string) => ipcRenderer.invoke(IPC_CHANNELS.clipboardWriteText, text),
@@ -335,7 +351,7 @@ const desktopApi: DesktopApi = {
     update: (patch: AppPreferencesPatch) => ipcRenderer.invoke(IPC_CHANNELS.settingsUpdate, patch),
     resetHotkeys: () => ipcRenderer.invoke(IPC_CHANNELS.settingsResetHotkeys),
     chooseSaveDir: () => ipcRenderer.invoke(IPC_CHANNELS.settingsChooseSaveDir),
-    openSystemPrivacy: (target: "screen" | "microphone") =>
+    openSystemPrivacy: (target: "screen" | "microphone" | "input-monitoring") =>
       ipcRenderer.invoke(IPC_CHANNELS.settingsOpenSystemPrivacy, target),
     revealPath: (target: "library" | "runtime-log" | "save-dir") =>
       ipcRenderer.invoke(IPC_CHANNELS.settingsRevealPath, target),

@@ -264,7 +264,11 @@ export function compareItemsLruOldestFirst(a: CaptureItemSummary, b: CaptureItem
 }
 
 export function computeHasAnnotations(document: SnapDocument): boolean {
-  return document.nodeOrder.length > 0 || document.backdrop.preset !== "none";
+  return (
+    document.nodeOrder.length > 0 ||
+    document.backdrop.preset !== "none" ||
+    (document.cutouts?.length ?? 0) > 0
+  );
 }
 
 export function normalizeOptionalRect(value: unknown): Rect | undefined {
@@ -565,6 +569,23 @@ export function isValidSnapDocument(value: unknown): value is SnapDocument {
   }
   if (!isRecord(value.backdrop) || typeof value.backdrop.preset !== "string") return false;
   if (!isRecord(value.nodes) || !Array.isArray(value.nodeOrder)) return false;
+  if (value.cutouts !== undefined) {
+    if (!Array.isArray(value.cutouts)) return false;
+    for (const strip of value.cutouts) {
+      if (
+        !isRecord(strip) ||
+        typeof strip.id !== "string" ||
+        strip.id.trim().length === 0 ||
+        (strip.axis !== "horizontal" && strip.axis !== "vertical") ||
+        !isFiniteNumber(strip.start) ||
+        !isFiniteNumber(strip.end) ||
+        strip.end <= strip.start ||
+        (strip.seamStyle !== "clean" && strip.seamStyle !== "line" && strip.seamStyle !== "torn")
+      ) {
+        return false;
+      }
+    }
+  }
   return true;
 }
 

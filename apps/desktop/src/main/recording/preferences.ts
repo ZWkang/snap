@@ -96,6 +96,8 @@ export function normalizeRecordingPreferences(
       typeof raw.hudCollapsedByDefault === "boolean"
         ? raw.hudCollapsedByDefault
         : base.hudCollapsedByDefault,
+    keystrokeOverlay:
+      typeof raw.keystrokeOverlay === "boolean" ? raw.keystrokeOverlay : base.keystrokeOverlay,
     defaultEffects: normalizeDefaultEffects(
       raw.defaultEffects,
       base.defaultEffects ?? DEFAULT_RECORDING_EFFECTS,

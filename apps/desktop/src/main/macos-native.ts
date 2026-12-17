@@ -12,6 +12,7 @@ import {
   formatOcrText,
   groupLinesIntoRows,
   parseOcrLines,
+  parseQrCodes,
   parseWindowTargets,
 } from "./platform/ocr-format";
 import { resolveSnapHelperPath } from "./recording/helper-path";
@@ -50,8 +51,15 @@ struct OcrLinePayload: Encodable {
   let confidence: Double
 }
 
+struct QrCodePayload: Encodable {
+  let payload: String
+  let symbology: String
+  let box: RectPayload
+}
+
 struct OcrResponsePayload: Encodable {
   let lines: [OcrLinePayload]
+  let qrCodes: [QrCodePayload]?
 }
 
 func clamp01(_ value: Double) -> Double {
@@ -274,9 +282,12 @@ func handleOcr(imagePath: String) {
   }
   request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
 
+  let barcodeRequest = VNDetectBarcodesRequest()
+  barcodeRequest.symbologies = [.qr, .aztec, .pdf417, .dataMatrix, .ean13, .code128]
+
   let handler = VNImageRequestHandler(url: url, options: [:])
   do {
-    try handler.perform([request])
+    try handler.perform([request, barcodeRequest])
   } catch {
     writeStderr("Vision OCR failed: " + error.localizedDescription)
     exit(1)
@@ -311,7 +322,30 @@ func handleOcr(imagePath: String) {
     )
   }
 
-  emitJson(OcrResponsePayload(lines: lines))
+  var qrCodes: [QrCodePayload] = []
+  var seenPayloads: Set<String> = []
+  for barcode in barcodeRequest.results ?? [] {
+    guard let rawPayload = barcode.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !rawPayload.isEmpty,
+          !seenPayloads.contains(rawPayload)
+    else {
+      continue
+    }
+    seenPayloads.insert(rawPayload)
+    let rect = barcode.boundingBox
+    let topLeftY = clamp01(1.0 - Double(rect.origin.y) - Double(rect.size.height))
+    let box = RectPayload(
+      x: clamp01(Double(rect.origin.x)),
+      y: topLeftY,
+      width: clamp01(Double(rect.size.width)),
+      height: clamp01(Double(rect.size.height))
+    )
+    qrCodes.append(
+      QrCodePayload(payload: rawPayload, symbology: barcode.symbology.rawValue, box: box)
+    )
+  }
+
+  emitJson(OcrResponsePayload(lines: lines, qrCodes: qrCodes.isEmpty ? nil : qrCodes))
 }
 
 let cliArgs = Array(CommandLine.arguments.dropFirst())
@@ -540,6 +574,7 @@ export class MacOsNativeBridge implements PlatformNativeBridge {
 
       const parsed: unknown = JSON.parse(stdout);
       const parsedLines = parseOcrLines(parsed);
+      const qrCodes = parseQrCodes(parsed);
       const rows = groupLinesIntoRows(parsedLines);
       const orderedLines = rows.flat();
       const fullText = formatOcrText(rows, mode);
@@ -549,6 +584,7 @@ export class MacOsNativeBridge implements PlatformNativeBridge {
         engine: "macos-vision",
         fullText,
         lines: orderedLines,
+        ...(qrCodes.length > 0 ? { qrCodes } : {}),
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Vision OCR failed";

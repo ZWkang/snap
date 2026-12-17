@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { Rect } from "@snap/core";
-import { app, BrowserWindow, screen, type Rectangle, type WebContents } from "electron";
+import {
+  app,
+  BrowserWindow,
+  nativeImage,
+  screen,
+  type Rectangle,
+  type WebContents,
+} from "electron";
 import {
   IPC_CHANNELS,
   PIN_MAX_OPACITY,
@@ -22,6 +29,13 @@ import {
 import { collectCgWindowIds } from "./recording/window-id";
 
 const MAX_PIN_WINDOWS = 16;
+const MAX_CLOSED_PIN_HISTORY = 10;
+
+export interface ClosedPinSnapshot {
+  readonly itemId: string;
+  readonly bounds: Rect;
+  readonly opacity: number;
+}
 const MIN_PIN_DIMENSION = 160;
 const MAX_PIN_DIMENSION = 1600;
 const MIN_SHORT_DIMENSION = 48;
@@ -234,7 +248,50 @@ export class PinManager {
   private readonly pins = new Map<string, PinEntry>();
   private readonly creationOrder: string[] = [];
   private readonly mruOrder: string[] = [];
+  private readonly closedHistory: ClosedPinSnapshot[] = [];
   private captureExcluded = false;
+
+  getClosedPinCount(): number {
+    return this.closedHistory.length;
+  }
+
+  popLastClosedPin(): ClosedPinSnapshot | null {
+    return this.closedHistory.pop() ?? null;
+  }
+
+  removeClosedHistoryForItem(itemId: string): void {
+    for (let i = this.closedHistory.length - 1; i >= 0; i -= 1) {
+      if (this.closedHistory[i]?.itemId === itemId) {
+        this.closedHistory.splice(i, 1);
+      }
+    }
+  }
+
+  private recordClosedSnapshot(entry: PinEntry): void {
+    const rawBounds = !entry.window.isDestroyed()
+      ? entry.window.getBounds()
+      : (entry.savedBounds ?? {
+          x: 0,
+          y: 0,
+          width: entry.state.width,
+          height: entry.state.height,
+        });
+    // Deduplicate same itemId so reopening cycles distinct pins
+    this.removeClosedHistoryForItem(entry.state.itemId);
+    this.closedHistory.push({
+      itemId: entry.state.itemId,
+      bounds: {
+        x: rawBounds.x,
+        y: rawBounds.y,
+        width: rawBounds.width,
+        height: rawBounds.height,
+      },
+      opacity: entry.state.opacity,
+    });
+    if (this.closedHistory.length > MAX_CLOSED_PIN_HISTORY) {
+      this.closedHistory.shift();
+    }
+  }
 
   getWindowIds(): readonly number[] {
     return collectCgWindowIds(Array.from(this.pins.values(), (entry) => entry.window));
@@ -612,6 +669,9 @@ export class PinManager {
     if (patch.clickThrough !== undefined) {
       nextClickThrough = patch.clickThrough;
       win.setIgnoreMouseEvents(nextClickThrough, { forward: true });
+      if (nextClickThrough && win.isFocused()) {
+        win.blur();
+      }
     }
 
     const nextState: PinWindowState = {
@@ -639,9 +699,12 @@ export class PinManager {
     entry.window.webContents.send(IPC_CHANNELS.pinActionFeedback, payload);
   }
 
-  closePin(pinId: string): void {
+  closePin(pinId: string, options?: { readonly recordHistory?: boolean }): void {
     const entry = this.pins.get(pinId);
     if (!entry) return;
+    if (options?.recordHistory !== false) {
+      this.recordClosedSnapshot(entry);
+    }
     this.pins.delete(pinId);
     this.removeFromOrder(this.creationOrder, pinId);
     this.removeFromOrder(this.mruOrder, pinId);
@@ -650,7 +713,7 @@ export class PinManager {
     }
   }
 
-  closeByItemId(itemId: string): boolean {
+  closeByItemId(itemId: string, options?: { readonly recordHistory?: boolean }): boolean {
     const matchingPinIds: string[] = [];
     for (const entry of this.pins.values()) {
       if (entry.state.itemId === itemId) {
@@ -658,9 +721,34 @@ export class PinManager {
       }
     }
     for (const pinId of matchingPinIds) {
-      this.closePin(pinId);
+      this.closePin(pinId, options);
+    }
+    if (options?.recordHistory === false) {
+      this.removeClosedHistoryForItem(itemId);
     }
     return matchingPinIds.length > 0;
+  }
+
+  startNativeFileDrag(pinId: string, filePath: string, previewPngBuffer: Buffer | null): boolean {
+    const entry = this.pins.get(pinId);
+    if (!entry || entry.window.isDestroyed()) return false;
+    let icon = previewPngBuffer
+      ? nativeImage.createFromBuffer(previewPngBuffer)
+      : nativeImage.createEmpty();
+    if (!icon.isEmpty()) {
+      const size = icon.getSize();
+      const maxEdge = 96;
+      if (size.width > maxEdge || size.height > maxEdge) {
+        const scale = maxEdge / Math.max(size.width, size.height);
+        icon = icon.resize({
+          width: Math.max(16, Math.round(size.width * scale)),
+          height: Math.max(16, Math.round(size.height * scale)),
+          quality: "good",
+        });
+      }
+    }
+    entry.window.webContents.startDrag({ file: filePath, icon });
+    return true;
   }
 
   getStateForWebContents(sender: WebContents): PinWindowState | null {

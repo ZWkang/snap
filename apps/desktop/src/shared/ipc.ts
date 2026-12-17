@@ -4,6 +4,7 @@ import {
   type AppPreferences,
   type AppPreferencesPatch,
   type CaptureMode,
+  type ImageExportFormat,
   type MediaKind,
   type RecordingAudioConfig,
   type RecordingCountdownSeconds,
@@ -58,6 +59,10 @@ export const IPC_CHANNELS = {
   studioBurnInRedactions: "studio:burn-in-redactions",
   studioToggleStar: "studio:toggle-star",
   studioDeleteItem: "studio:delete-item",
+  studioBatchDelete: "studio:batch-delete",
+  studioBatchExport: "studio:batch-export",
+  studioImportClipboardImage: "studio:import-clipboard-image",
+  studioReadClipboardImageDataUrl: "studio:read-clipboard-image-data-url",
   studioCopyItem: "studio:copy-item",
   studioCopyBytes: "studio:copy-bytes",
   studioCopyPath: "studio:copy-path",
@@ -119,11 +124,15 @@ export const IPC_CHANNELS = {
   recordingStateChanged: "recording:state-changed",
   recordingMeter: "recording:meter",
   recordingToast: "recording:toast",
+  recordingKeystroke: "recording:keystroke",
   pinCreate: "pin:create",
   pinUpdate: "pin:update",
   pinClose: "pin:close",
   pinCloseCurrent: "pin:close-current",
   pinCloseAll: "pin:close-all",
+  pinReopenLast: "pin:reopen-last",
+  pinClipboardImage: "pin:clipboard-image",
+  pinStartFileDrag: "pin:start-file-drag",
   pinGetInitState: "pin:get-init-state",
   pinMoveBy: "pin:move-by",
   pinDragStart: "pin:drag-start",
@@ -151,6 +160,7 @@ export const IPC_CHANNELS = {
   guideStateChanged: "guide:state-changed",
   ocrRecognizeItem: "ocr:recognize-item",
   ocrRecognizeBytes: "ocr:recognize-bytes",
+  ocrOpenQrUrl: "ocr:open-qr-url",
   clipboardWriteText: "clipboard:write-text",
   settingsOpen: "settings:open",
   settingsGetState: "settings:get-state",
@@ -181,6 +191,7 @@ export const DEFAULT_HOTKEYS = {
   scroll: DEFAULT_APP_HOTKEYS.scroll,
   repeatLast: DEFAULT_APP_HOTKEYS.repeatLast,
   record: DEFAULT_APP_HOTKEYS.record,
+  pinClipboard: DEFAULT_APP_HOTKEYS.pinClipboard,
   togglePins: DEFAULT_APP_HOTKEYS.togglePins,
   togglePinClickThrough: DEFAULT_APP_HOTKEYS.togglePinClickThrough,
   openLibrary: DEFAULT_APP_HOTKEYS.openLibrary,
@@ -230,6 +241,7 @@ export interface AudioDevicesSnapshot {
 export interface NativeRecordingPermissions {
   readonly screen: ScreenPermissionState;
   readonly microphone: ScreenPermissionState;
+  readonly inputMonitoring?: ScreenPermissionState;
   readonly macOsVersion: string;
   readonly supportsSystemAudio: boolean;
   readonly supportsNativeMicrophone: boolean;
@@ -392,11 +404,19 @@ export interface OcrTextLine {
   readonly confidence: number;
 }
 
+export interface QrCodeDetection {
+  readonly payload: string;
+  readonly symbology: string;
+  readonly box: Rect;
+  readonly isUrl: boolean;
+}
+
 export interface OcrResult {
   readonly ok: boolean;
   readonly engine: "macos-vision" | "windows-ocr" | "unavailable";
   readonly fullText: string;
   readonly lines: readonly OcrTextLine[];
+  readonly qrCodes?: readonly QrCodeDetection[];
   readonly error?: string;
 }
 
@@ -498,6 +518,12 @@ export interface RecordingMeterPayload {
   readonly micRms: number;
   readonly sysRms: number;
   readonly bytesWritten: number;
+}
+
+export interface RecordingKeystrokePayload {
+  readonly elapsedMs: number;
+  readonly label: string;
+  readonly isShortcut: boolean;
 }
 
 export type RecordingToastTone = "info" | "warning" | "error";
@@ -756,6 +782,7 @@ export interface DesktopApi {
     onStateChanged(listener: (snapshot: RecordingStateSnapshot) => void): () => void;
     onMeter(listener: (meter: RecordingMeterPayload) => void): () => void;
     onToast(listener: (toast: RecordingToastPayload) => void): () => void;
+    onKeystroke(listener: (payload: RecordingKeystrokePayload) => void): () => void;
   };
   studio: {
     listRecent(query?: string): Promise<readonly CaptureItemSummary[]>;
@@ -778,6 +805,26 @@ export interface DesktopApi {
     ): Promise<{ ok: boolean; item?: CaptureItemSummary }>;
     toggleStar(itemId: string): Promise<{ ok: boolean; starred?: boolean }>;
     deleteItem(itemId: string): Promise<{ ok: boolean }>;
+    batchDelete(itemIds: readonly string[]): Promise<{ ok: boolean; deletedCount: number }>;
+    batchExport(itemIds: readonly string[]): Promise<{
+      ok: boolean;
+      exportedCount: number;
+      directory?: string | null;
+      cancelled?: boolean;
+      error?: string;
+    }>;
+    importClipboardImage(): Promise<{
+      ok: boolean;
+      item?: CaptureItemSummary;
+      error?: string;
+    }>;
+    readClipboardImageDataUrl(): Promise<{
+      ok: boolean;
+      dataUrl?: string;
+      width?: number;
+      height?: number;
+      error?: string;
+    }>;
     copyItem(itemId: string): Promise<{ ok: boolean }>;
     copyBytes(pngBytes: Uint8Array): Promise<{ ok: boolean }>;
     copyPath(
@@ -786,14 +833,24 @@ export interface DesktopApi {
       pngBytes?: Uint8Array,
       variant?: StudioMediaDragVariant,
     ): Promise<{ ok: boolean; text?: string }>;
-    saveItem(
-      itemId: string,
-    ): Promise<{ ok: boolean; savedPath?: string | null; cancelled?: boolean }>;
+    saveItem(itemId: string): Promise<{
+      ok: boolean;
+      savedPath?: string | null;
+      cancelled?: boolean;
+      format?: ImageExportFormat;
+      error?: string;
+    }>;
     saveBytes(
       pngBytes: Uint8Array,
       suggestedName?: string,
       appName?: string,
-    ): Promise<{ ok: boolean; savedPath?: string | null; cancelled?: boolean }>;
+    ): Promise<{
+      ok: boolean;
+      savedPath?: string | null;
+      cancelled?: boolean;
+      format?: ImageExportFormat;
+      error?: string;
+    }>;
     revealPath(filePath: string): Promise<void>;
     revealItem(itemId: string, variant?: StudioMediaDragVariant): Promise<{ ok: boolean }>;
     startDrag(itemId: string, variant?: StudioMediaDragVariant): void;
@@ -853,15 +910,22 @@ export interface DesktopApi {
     close(pinId: string): Promise<void>;
     closeCurrent(): Promise<void>;
     closeAll(): Promise<void>;
+    reopenLast(): Promise<{ ok: boolean; pinId?: string; error?: string }>;
+    pinClipboardImage(): Promise<{ ok: boolean; pinId?: string; error?: string }>;
+    startFileDrag(pinId: string): void;
     getInitState(): Promise<PinWindowState | null>;
     moveBy(dx: number, dy: number): void;
     startDrag(): void;
     dragMove(): void;
     endDrag(): void;
     showContextMenu(pinId: string): Promise<void>;
-    saveItem(
-      pinId: string,
-    ): Promise<{ ok: boolean; savedPath?: string | null; cancelled?: boolean }>;
+    saveItem(pinId: string): Promise<{
+      ok: boolean;
+      savedPath?: string | null;
+      cancelled?: boolean;
+      format?: ImageExportFormat;
+      error?: string;
+    }>;
     toggleAll(): Promise<void>;
     editInStudio(itemId: string): Promise<void>;
     onInit(listener: (state: PinWindowState) => void): () => void;
@@ -886,8 +950,13 @@ export interface DesktopApi {
     onStateChanged(listener: (state: PermissionGuideState) => void): () => void;
   };
   ocr: {
-    recognizeItem(itemId: string, mode?: "smart" | "code"): Promise<OcrResult>;
+    recognizeItem(
+      itemId: string,
+      mode?: "smart" | "code",
+      variant?: "raw" | "rendered",
+    ): Promise<OcrResult>;
     recognizeBytes(pngBytes: Uint8Array, mode?: "smart" | "code"): Promise<OcrResult>;
+    openQrUrl(url: string): Promise<{ ok: boolean; error?: string }>;
   };
   clipboard: {
     writeText(text: string): Promise<void>;
@@ -898,7 +967,7 @@ export interface DesktopApi {
     update(patch: AppPreferencesPatch): Promise<SettingsStateSnapshot>;
     resetHotkeys(): Promise<SettingsStateSnapshot>;
     chooseSaveDir(): Promise<{ cancelled: boolean; path: string | null }>;
-    openSystemPrivacy(target: "screen" | "microphone"): Promise<void>;
+    openSystemPrivacy(target: "screen" | "microphone" | "input-monitoring"): Promise<void>;
     revealPath(target: "library" | "runtime-log" | "save-dir"): Promise<void>;
     setHotkeyCapturePaused(paused: boolean): Promise<void>;
     onChanged(listener: (snapshot: SettingsStateSnapshot) => void): () => void;

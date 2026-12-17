@@ -4,6 +4,7 @@ import type {
   CaptureItemSummary,
   OverlayPreparePayload,
   PreviewChipPayload,
+  RecordingKeystrokePayload,
   RecordingMeterPayload,
   RecordingStateSnapshot,
   RecordingToastPayload,
@@ -82,6 +83,7 @@ export interface RecordingHost {
   };
   broadcastState(snapshot: RecordingStateSnapshot): void;
   broadcastMeter(meter: RecordingMeterPayload): void;
+  broadcastKeystroke?(payload: RecordingKeystrokePayload): void;
   broadcastToast(toast: RecordingToastPayload): void;
   broadcastExportProgress(event: VideoExportProgressPayload): void;
   notifyCaptureCreated(item: CaptureItemSummary): void;

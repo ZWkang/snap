@@ -51,6 +51,7 @@ export interface RecordHelperConfig {
   readonly maxHeight: number;
   readonly telemetryPath?: string;
   readonly hideSystemCursor?: boolean;
+  readonly captureKeystrokes?: boolean;
 }
 
 export type RecordHelperCommand =
@@ -120,6 +121,12 @@ export type RecordHelperEvent =
       readonly hasSystemAudio: boolean;
       readonly hasMicAudio: boolean;
       readonly aborted: boolean;
+    }
+  | {
+      readonly type: "keystroke";
+      readonly elapsedMs: number;
+      readonly label: string;
+      readonly isShortcut: boolean;
     }
   | {
       readonly type: "error";

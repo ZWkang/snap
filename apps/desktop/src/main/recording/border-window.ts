@@ -1,7 +1,11 @@
 import { fileURLToPath } from "node:url";
 import type { Rect } from "@snap/core";
 import { app, BrowserWindow } from "electron";
-import { IPC_CHANNELS, type RecordingStateSnapshot } from "../../shared/ipc";
+import {
+  IPC_CHANNELS,
+  type RecordingKeystrokePayload,
+  type RecordingStateSnapshot,
+} from "../../shared/ipc";
 import { getWindowCgWindowId } from "./window-id";
 
 const BORDER_OUTSET_PX = 3;
@@ -74,6 +78,12 @@ export class RecordingBorderWindow {
     this.pendingState = snapshot;
     if (this.loaded && this.window && !this.window.isDestroyed()) {
       this.window.webContents.send(IPC_CHANNELS.recordingStateChanged, snapshot);
+    }
+  }
+
+  pushKeystroke(payload: RecordingKeystrokePayload): void {
+    if (this.loaded && this.window && !this.window.isDestroyed()) {
+      this.window.webContents.send(IPC_CHANNELS.recordingKeystroke, payload);
     }
   }
 

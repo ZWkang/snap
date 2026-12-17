@@ -2320,13 +2320,31 @@ export class CaptureLibraryStore implements MediaFileResolver {
   }
 
   /**
+   * Synchronously configures non-starred screenshot retention policy before `init()` runs
+   * so startup eviction honors persisted user preferences instead of defaults.
+   */
+  configureImageRetentionPolicy(policy: {
+    readonly maxAgeDays?: number;
+    readonly maxItems?: number;
+  }): void {
+    if (policy.maxAgeDays !== undefined && Number.isFinite(policy.maxAgeDays)) {
+      const nextDays = Math.max(0, Math.round(policy.maxAgeDays));
+      this.maxAgeDays = nextDays;
+      this.maxAgeMs = nextDays > 0 ? nextDays * MS_PER_DAY : 0;
+    }
+    if (policy.maxItems !== undefined && Number.isFinite(policy.maxItems)) {
+      this.maxItems = Math.max(1, Math.round(policy.maxItems));
+    }
+  }
+
+  /**
    * Updates non-starred screenshot retention policy at runtime (`maxAgeDays === 0` disables age eviction)
    * and immediately prunes items that exceed the new policy.
    */
   async updateImageRetentionPolicy(policy: {
     readonly maxAgeDays?: number;
     readonly maxItems?: number;
-  }): Promise<{ readonly removedCount: number }> {
+  }): Promise<{ readonly removedCount: number; readonly removedIds: readonly string[] }> {
     let changed = false;
     if (policy.maxAgeDays !== undefined && Number.isFinite(policy.maxAgeDays)) {
       const nextDays = Math.max(0, Math.round(policy.maxAgeDays));
@@ -2344,7 +2362,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
       }
     }
     if (!changed || !this.canPersistIndexNow()) {
-      return { removedCount: 0 };
+      return { removedCount: 0, removedIds: [] };
     }
     const { evictedIds } = await this.runIndexTransaction(
       () => {
@@ -2362,7 +2380,8 @@ export class CaptureLibraryStore implements MediaFileResolver {
     if (evictedIds.size > 0) {
       await this.deleteEvictedItemDirs(evictedIds);
     }
-    return { removedCount: evictedIds.size };
+    const removedIds = Array.from(evictedIds);
+    return { removedCount: removedIds.length, removedIds };
   }
 
   async pruneRecordings(options?: PruneRecordingsOptions): Promise<PruneRecordingsResult> {
@@ -2465,15 +2484,15 @@ export class CaptureLibraryStore implements MediaFileResolver {
   }
 
   private collectImagePruneIds(protectedItemIds?: ReadonlySet<string>): Set<string> {
-    const images = Array.from(this.items.values())
-      .filter((item) => !isVideoAsset(item))
-      .toSorted(compareItemsNewestFirst);
+    const nonStarredImages = Array.from(this.items.values())
+      .filter((item) => !isVideoAsset(item) && !item.starred)
+      .toSorted(compareItemsLruOldestFirst);
     const toRemove = new Set<string>();
 
     if (this.maxAgeMs > 0) {
       const cutoffMs = this.now() - this.maxAgeMs;
-      for (const item of images) {
-        if (item.starred || this.isItemProtectedFromRetention(item.id, protectedItemIds)) {
+      for (const item of nonStarredImages) {
+        if (this.isItemProtectedFromRetention(item.id, protectedItemIds)) {
           continue;
         }
         const createdMs = Date.parse(item.createdAt);
@@ -2483,20 +2502,23 @@ export class CaptureLibraryStore implements MediaFileResolver {
       }
     }
 
-    let remainingCount = images.length - toRemove.size;
-    if (remainingCount > this.maxItems) {
-      for (let i = images.length - 1; i >= 0 && remainingCount > this.maxItems; i -= 1) {
-        const item = images[i];
+    let remainingNonStarredCount = nonStarredImages.length - toRemove.size;
+    if (remainingNonStarredCount > this.maxItems) {
+      for (
+        let i = 0;
+        i < nonStarredImages.length && remainingNonStarredCount > this.maxItems;
+        i += 1
+      ) {
+        const item = nonStarredImages[i];
         if (
           !item ||
-          item.starred ||
           this.isItemProtectedFromRetention(item.id, protectedItemIds) ||
           toRemove.has(item.id)
         ) {
           continue;
         }
         toRemove.add(item.id);
-        remainingCount -= 1;
+        remainingNonStarredCount -= 1;
       }
     }
 

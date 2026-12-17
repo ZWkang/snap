@@ -283,7 +283,7 @@ export class ScrollCaptureController {
     this.inFlightStep = null;
 
     const stats = this.session.getStats();
-    this.previewDataUrl = this.buildSessionTailPreviewDataUrl(this.session);
+    this.previewDataUrl = this.buildSessionTailPreviewDataUrl(this.session, false);
 
     this.updateState({
       ...this.state,
@@ -543,19 +543,27 @@ export class ScrollCaptureController {
     return task;
   }
 
-  private buildSessionTailPreviewDataUrl(session: ScrollStitchSession): string | null {
+  private buildSessionTailPreviewDataUrl(
+    session: ScrollStitchSession,
+    fallbackToPrevious = true,
+  ): string | null {
     if (!this.options.encodePreviewDataUrl) {
       return null;
     }
     try {
-      const tailFrame = session.getTailPreviewFrame(180);
+      const stats = session.getStats();
+      const targetRows = Math.min(
+        Math.max(1, stats.totalHeight),
+        Math.max(180, Math.min(1600, Math.round((Math.max(1, stats.width) * 68) / 96))),
+      );
+      const tailFrame = session.getTailPreviewFrame(targetRows);
       if (!tailFrame) {
-        return this.previewDataUrl;
+        return fallbackToPrevious ? this.previewDataUrl : null;
       }
       const previewFrame = makeDownscaledTailPreviewRgba(tailFrame, 96, 68);
       return this.options.encodePreviewDataUrl(previewFrame);
     } catch {
-      return this.previewDataUrl;
+      return fallbackToPrevious ? this.previewDataUrl : null;
     }
   }
 

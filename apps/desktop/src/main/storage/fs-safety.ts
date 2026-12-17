@@ -151,6 +151,19 @@ export function scaleAnnotationNode(
         rect: scaleRect(node.rect),
         radius: Math.max(0, Math.round(node.radius * avgScale)),
       };
+    case "loupe":
+      return {
+        ...node,
+        strokeWidth,
+        rect: scaleRect(node.rect),
+      };
+    case "image":
+      return {
+        ...node,
+        strokeWidth,
+        rect: scaleRect(node.rect),
+        borderRadius: Math.max(0, Math.round(node.borderRadius * avgScale)),
+      };
   }
 }
 
@@ -173,6 +186,12 @@ export function scaleSnapDocumentToLogical(
     nextNodes[id] = scaleAnnotationNode(node, sx, sy, avgScale);
   }
 
+  const nextCutouts = doc.cutouts?.map((strip) => ({
+    ...strip,
+    start: Math.round(strip.start * (strip.axis === "horizontal" ? sy : sx)),
+    end: Math.round(strip.end * (strip.axis === "horizontal" ? sy : sx)),
+  }));
+
   return {
     ...doc,
     source: {
@@ -187,6 +206,7 @@ export function scaleSnapDocumentToLogical(
       height: cropH,
     },
     nodes: nextNodes,
+    ...(nextCutouts && nextCutouts.length > 0 ? { cutouts: nextCutouts } : {}),
   };
 }
 

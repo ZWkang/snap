@@ -279,6 +279,22 @@ export function parseRecordHelperEvent(raw: unknown): RecordHelperEvent | null {
       };
     }
 
+    case "keystroke": {
+      if (
+        !isFiniteNumber(raw.elapsedMs) ||
+        typeof raw.label !== "string" ||
+        raw.label.trim().length === 0
+      ) {
+        return null;
+      }
+      return {
+        type: "keystroke",
+        elapsedMs: raw.elapsedMs,
+        label: raw.label.trim().slice(0, 24),
+        isShortcut: raw.isShortcut === true,
+      };
+    }
+
     case "error": {
       if (typeof raw.code !== "string" || typeof raw.message !== "string") return null;
       return { type: "error", code: raw.code, message: raw.message };
@@ -550,6 +566,9 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
     return {
       screen: parsePermissionState(raw.screen),
       microphone: parsePermissionState(raw.microphone),
+      ...(raw.inputMonitoring !== undefined
+        ? { inputMonitoring: parsePermissionState(raw.inputMonitoring) }
+        : {}),
       macOsVersion: typeof raw.macOsVersion === "string" ? raw.macOsVersion : "",
       supportsSystemAudio: raw.supportsSystemAudio === true,
       supportsNativeMicrophone: raw.supportsNativeMicrophone === true,

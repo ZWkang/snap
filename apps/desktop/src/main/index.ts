@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import { basename, join, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -87,10 +87,15 @@ import {
 import { CaptureDelayController } from "./capture/delay-countdown";
 import { createAppDragIcon } from "./icons";
 import {
+  buildCollisionCandidateFileName,
   buildImageSaveDialogFilters,
+  computeScaledExportDimensions,
   encodeImageForExport,
+  ensureImageFileExtension,
+  flattenPremultipliedBgraToWhite,
   resolveExportFormatFromPath,
 } from "./image-export";
+import { isSafeExternalQrUrl } from "./platform/ocr-format";
 import {
   BackgroundOcrQueue,
   isActiveRecordingPhase,
@@ -256,6 +261,7 @@ let hotkeyRegistrationStatus: HotkeyRegistrationMap = {
   scroll: true,
   repeatLast: true,
   record: true,
+  pinClipboard: true,
   togglePins: true,
   togglePinClickThrough: true,
   openLibrary: true,
@@ -594,26 +600,86 @@ function encodePngBufferToJpeg(pngBuffer: Buffer, quality: number): Buffer {
   if (image.isEmpty()) {
     throw new Error("无法解码待导出的图像");
   }
+  const size = image.getSize();
+  const bitmap = image.toBitmap();
+  const flattened = flattenPremultipliedBgraToWhite(bitmap);
+  if (flattened && size.width > 0 && size.height > 0) {
+    return nativeImage.createFromBitmap(flattened, size).toJPEG(quality);
+  }
   return image.toJPEG(quality);
+}
+
+const MAX_AUTO_SAVE_COLLISION_ATTEMPTS = 100;
+
+function scalePngBufferForExport(pngBuffer: Buffer, scaleFactor: number): Buffer {
+  const exportScale = appPreferencesStore.get().exportScale;
+  if (exportScale === "original") {
+    return pngBuffer;
+  }
+  const img = nativeImage.createFromBuffer(pngBuffer);
+  if (img.isEmpty()) {
+    return pngBuffer;
+  }
+  const size = img.getSize();
+  const target = computeScaledExportDimensions(size.width, size.height, scaleFactor, exportScale);
+  if (!target) {
+    return pngBuffer;
+  }
+  const resized = img.resize({ width: target.width, height: target.height, quality: "best" });
+  const encoded = resized.toPNG();
+  return encoded.byteLength > 0 ? encoded : pngBuffer;
+}
+
+async function writeUniqueFileBuffer(
+  dir: string,
+  baseFileName: string,
+  buffer: Buffer,
+): Promise<string> {
+  for (let attempt = 1; attempt <= MAX_AUTO_SAVE_COLLISION_ATTEMPTS; attempt += 1) {
+    const candidateName = buildCollisionCandidateFileName(baseFileName, attempt);
+    const targetPath = join(dir, candidateName);
+    try {
+      await writeFile(targetPath, buffer, { flag: "wx" });
+      return targetPath;
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      if (code === "EEXIST") {
+        continue;
+      }
+      throw error;
+    }
+  }
+  const fallbackName = buildCollisionCandidateFileName(baseFileName, Date.now() % 100_000).replace(
+    /(\.[^.]+)$/,
+    `-${randomUUID().slice(0, 6)}$1`,
+  );
+  const fallbackPath = join(dir, fallbackName);
+  await writeFile(fallbackPath, buffer, { flag: "wx" });
+  return fallbackPath;
 }
 
 async function autoSavePngIfEnabled(
   pngBuffer: Buffer,
   appName?: string | null,
+  scaleFactor = 1,
 ): Promise<string | null> {
   const prefs = appPreferencesStore.get();
   if (!prefs.autoSaveToFolder) return null;
   try {
     const dir = resolveActiveSaveDirectory();
     await mkdir(dir, { recursive: true });
-    const targetPath = join(dir, formatDefaultFileName(appName));
+    const baseFileName = formatDefaultFileName(appName);
+    const scaledBuffer = scalePngBufferForExport(pngBuffer, scaleFactor);
     const outputBuffer = encodeImageForExport(
-      pngBuffer,
+      scaledBuffer,
       prefs.exportFormat,
       prefs.exportQuality,
       encodePngBufferToJpeg,
     );
-    await writeFile(targetPath, outputBuffer);
+    const targetPath = await writeUniqueFileBuffer(dir, baseFileName, outputBuffer);
     trustedExternalSavedPaths.add(targetPath);
     return targetPath;
   } catch {
@@ -777,6 +843,10 @@ const recordingHost: RecordingHost = {
     if (phase === "recording" || phase === "paused") {
       appTray?.updateRecordingStatus({ phase, elapsedMs: meter.elapsedMs });
     }
+  },
+  broadcastKeystroke: (payload) => {
+    recordingBorderWindow.pushKeystroke(payload);
+    broadcastToRecordingConsumers(IPC_CHANNELS.recordingKeystroke, payload);
   },
   broadcastToast: (toast: RecordingToastPayload) => {
     recordingHudWindow.pushToast(toast);
@@ -1326,18 +1396,26 @@ async function savePngWithDialog(
   pngBuffer: Buffer,
   suggestedName?: string,
   appName?: string | null,
-  parentWindow?: BrowserWindow,
-): Promise<{ savedPath: string | null; cancelled: boolean }> {
+  parentWindow?: BrowserWindow | null,
+): Promise<{
+  savedPath: string | null;
+  cancelled: boolean;
+  format?: "png" | "jpeg";
+}> {
   const prefs = appPreferencesStore.get();
   const targetWindow =
-    parentWindow && !parentWindow.isDestroyed() && parentWindow.isVisible()
-      ? parentWindow
-      : studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()
-        ? studioWindow
-        : undefined;
+    parentWindow === null
+      ? undefined
+      : parentWindow && !parentWindow.isDestroyed() && parentWindow.isVisible()
+        ? parentWindow
+        : studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()
+          ? studioWindow
+          : undefined;
   const safeName = typeof suggestedName === "string" ? basename(suggestedName.trim()) : "";
   const resolvedDefaultName =
-    safeName && safeName !== "." && safeName !== ".." ? safeName : formatDefaultFileName(appName);
+    safeName && safeName !== "." && safeName !== ".."
+      ? ensureImageFileExtension(safeName, prefs.exportFormat)
+      : formatDefaultFileName(appName);
   const activeDir = resolveActiveSaveDirectory();
   await mkdir(activeDir, { recursive: true }).catch(() => undefined);
   const options: Electron.SaveDialogOptions = {
@@ -1362,7 +1440,7 @@ async function savePngWithDialog(
   );
   await writeFile(result.filePath, outputBuffer);
   trustedExternalSavedPaths.add(result.filePath);
-  return { savedPath: result.filePath, cancelled: false };
+  return { savedPath: result.filePath, cancelled: false, format: chosenFormat };
 }
 
 function enqueueBackgroundOcr(itemId: string): void {
@@ -1556,9 +1634,15 @@ async function startCapture(
       const pngBuffer = targetFrame.mimeType === "image/png" ? targetFrame.buffer : img.toPNG();
       const prefs = appPreferencesStore.get();
       if (prefs.autoCopyOnCapture) {
-        await writePngToClipboard(pngBuffer);
+        await writePngToClipboard(
+          scalePngBufferForExport(pngBuffer, targetFrame.display.scaleFactor),
+        );
       }
-      const autoSavedPath = await autoSavePngIfEnabled(pngBuffer);
+      const autoSavedPath = await autoSavePngIfEnabled(
+        pngBuffer,
+        undefined,
+        targetFrame.display.scaleFactor,
+      );
       const item = await libraryStore.createItem({
         pngBuffer,
         width: targetFrame.display.bounds.width,
@@ -1722,9 +1806,13 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
     if (request.action === "copy") {
       const prefs = appPreferencesStore.get();
       if (prefs.autoCopyOnCapture) {
-        await writePngToClipboard(pngBuffer);
+        await writePngToClipboard(scalePngBufferForExport(pngBuffer, request.scaleFactor));
       }
-      const autoSavedPath = await autoSavePngIfEnabled(pngBuffer, request.appName);
+      const autoSavedPath = await autoSavePngIfEnabled(
+        pngBuffer,
+        request.appName,
+        request.scaleFactor,
+      );
       if (autoSavedPath) {
         savedPath = autoSavedPath;
         item = (await libraryStore.updateSavedPath(item.id, autoSavedPath)) ?? item;
@@ -1779,7 +1867,24 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         ocrText = ocrResult.fullText;
         clipboard.writeText(ocrResult.fullText);
         item = (await libraryStore.updateOcrText(item.id, ocrResult.fullText)) ?? item;
-        maybeShowPreviewChip({ item, badgeText: "OCR 已复制", mediaKind: "image" });
+        const firstQr = ocrResult.qrCodes?.[0];
+        maybeShowPreviewChip({
+          item,
+          badgeText: firstQr ? "OCR 与二维码已识别" : "OCR 已复制",
+          ...(firstQr ? { badgeDetail: firstQr.payload } : {}),
+          mediaKind: "image",
+        });
+      } else if (ocrResult.ok && ocrResult.qrCodes && ocrResult.qrCodes.length > 0) {
+        const qrPayload = ocrResult.qrCodes[0]!.payload;
+        ocrText = qrPayload;
+        clipboard.writeText(qrPayload);
+        item = (await libraryStore.updateOcrText(item.id, qrPayload)) ?? item;
+        maybeShowPreviewChip({
+          item,
+          badgeText: "二维码内容已复制",
+          badgeDetail: qrPayload,
+          mediaKind: "image",
+        });
       } else if (!ocrResult.ok) {
         ocrError = ocrResult.error ?? "OCR 识别失败";
         await writePngToClipboard(pngBuffer);
@@ -2013,9 +2118,13 @@ async function repeatLastCapture(): Promise<{
     }
     const prefs = appPreferencesStore.get();
     if (prefs.autoCopyOnCapture) {
-      await writePngToClipboard(pngBuffer);
+      await writePngToClipboard(scalePngBufferForExport(pngBuffer, resolved.display.scaleFactor));
     }
-    const autoSavedPath = await autoSavePngIfEnabled(pngBuffer, selection.appName);
+    const autoSavedPath = await autoSavePngIfEnabled(
+      pngBuffer,
+      selection.appName,
+      resolved.display.scaleFactor,
+    );
     const item = await libraryStore.createItem({
       pngBuffer,
       width: resolved.localRect.width,
@@ -2218,11 +2327,14 @@ async function finishScrollCapture(action: ScrollCaptureCommitAction): Promise<{
 
     if (action === "copy") {
       if (prefs.autoCopyOnCapture) {
-        await writePngToClipboard(finishResult.pngBuffer);
+        await writePngToClipboard(
+          scalePngBufferForExport(finishResult.pngBuffer, finishResult.scaleFactor ?? 1),
+        );
       }
       const autoSavedPath = await autoSavePngIfEnabled(
         finishResult.pngBuffer,
         finishResult.appName,
+        finishResult.scaleFactor ?? 1,
       );
       if (autoSavedPath) {
         savedPath = autoSavedPath;
@@ -2283,27 +2395,154 @@ async function finishScrollCapture(action: ScrollCaptureCommitAction): Promise<{
   }
 }
 
-async function savePinItemWithDialog(
-  pinId: string,
-): Promise<{ ok: boolean; savedPath?: string | null; cancelled?: boolean }> {
+async function readClipboardImage(): Promise<Electron.NativeImage | null> {
+  try {
+    const items = await clipboard.read();
+    for (const item of items) {
+      const imgType =
+        item.types.find((t) => t === "image/png") ??
+        item.types.find((t) => t === "image/jpeg" || t === "image/webp" || t === "image/bmp") ??
+        item.types.find((t) => t.startsWith("image/"));
+      if (!imgType) continue;
+      const blob = await item.getType(imgType);
+      if (!(blob instanceof Blob)) continue;
+      const bytes = Buffer.from(await blob.arrayBuffer());
+      if (bytes.byteLength === 0) continue;
+      const img = nativeImage.createFromBuffer(bytes);
+      if (!img.isEmpty()) {
+        return img;
+      }
+    }
+  } catch {
+    // Ignore clipboard read failures
+  }
+  return null;
+}
+
+async function importClipboardImageItem(): Promise<{
+  ok: boolean;
+  item?: CaptureItemSummary;
+  error?: string;
+}> {
+  const img = await readClipboardImage();
+  if (!img || img.isEmpty()) {
+    return { ok: false, error: "剪贴板中当前没有图片" };
+  }
+  const pngBuffer = img.toPNG();
+  if (pngBuffer.byteLength === 0) {
+    return { ok: false, error: "无法读取剪贴板图片数据" };
+  }
+  const size = img.getSize();
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  const scaleFactor =
+    Number.isFinite(display.scaleFactor) && display.scaleFactor > 0 ? display.scaleFactor : 1;
+  const logicalW = Math.max(1, Math.round(size.width / scaleFactor));
+  const logicalH = Math.max(1, Math.round(size.height / scaleFactor));
+  const prefs = appPreferencesStore.get();
+  const item = await libraryStore.createItem({
+    pngBuffer,
+    width: logicalW,
+    height: logicalH,
+    scaleFactor,
+    savedPath: null,
+    appName: "Clipboard",
+    windowTitle: "剪贴板图片",
+    defaultFramePreset: prefs.defaultFramePreset,
+  });
+  notifyStudioCaptureCreated(item);
+  enqueueBackgroundOcr(item.id);
+  return { ok: true, item };
+}
+
+async function pinClipboardImage(): Promise<{ ok: boolean; pinId?: string; error?: string }> {
+  const imported = await importClipboardImageItem();
+  if (!imported.ok || !imported.item) {
+    if (Notification.isSupported()) {
+      new Notification({
+        title: "snap",
+        body: imported.error ?? "剪贴板中没有可贴图的图片",
+      }).show();
+    }
+    return { ok: false, error: imported.error ?? "剪贴板中当前没有图片" };
+  }
+  const created = await createPinForItem(imported.item.id);
+  return created.ok ? { ok: true, pinId: created.pinId } : { ok: false, error: "无法创建悬浮贴图" };
+}
+
+async function reopenLastClosedPin(): Promise<{ ok: boolean; pinId?: string; error?: string }> {
+  while (pinManager.getClosedPinCount() > 0) {
+    const snapshot = pinManager.popLastClosedPin();
+    if (!snapshot) break;
+    const item = libraryStore.getItem(snapshot.itemId);
+    if (!item || isVideoAsset(item)) {
+      continue;
+    }
+    const result = pinManager.createPin({
+      itemId: item.id,
+      imageUrl: item.imageUrl,
+      width: item.width,
+      height: item.height,
+      scaleFactor: item.scaleFactor,
+      bounds: snapshot.bounds,
+      initialOpacity: snapshot.opacity,
+    });
+    recordingManager.refreshExclusions();
+    return { ok: true, pinId: result.state.pinId };
+  }
+  return { ok: false, error: "没有可恢复的最近关闭贴图" };
+}
+
+const inFlightPinSaves = new Set<string>();
+
+async function savePinItemWithDialog(pinId: string): Promise<{
+  ok: boolean;
+  savedPath?: string | null;
+  cancelled?: boolean;
+  format?: "png" | "jpeg";
+  error?: string;
+}> {
+  if (inFlightPinSaves.has(pinId)) {
+    return { ok: false, cancelled: true };
+  }
   const entry = pinManager.getEntry(pinId);
   if (!entry) return { ok: false };
-  const { window: pinWindow, state } = entry;
-  const item = libraryStore.getItem(state.itemId);
-  const buffer =
-    (await libraryStore.readImageBuffer(state.itemId, "rendered")) ??
-    (await libraryStore.readImageBuffer(state.itemId, "raw"));
-  if (!buffer) {
-    pinManager.sendActionFeedback(pinId, { label: "图像不可用" });
-    return { ok: false };
+  inFlightPinSaves.add(pinId);
+  try {
+    const { state } = entry;
+    const item = libraryStore.getItem(state.itemId);
+    const buffer =
+      (await libraryStore.readImageBuffer(state.itemId, "rendered")) ??
+      (await libraryStore.readImageBuffer(state.itemId, "raw"));
+    if (!pinManager.getEntry(pinId)) {
+      return { ok: false, cancelled: true };
+    }
+    if (!buffer) {
+      pinManager.sendActionFeedback(pinId, { label: "图像不可用" });
+      return { ok: false, error: "图像不可用" };
+    }
+    const result = await savePngWithDialog(buffer, undefined, item?.appName, null);
+    if (!result.cancelled && result.savedPath) {
+      await libraryStore.updateSavedPath(state.itemId, result.savedPath);
+      notifyStudioHistoryChanged();
+      if (pinManager.getEntry(pinId)) {
+        pinManager.sendActionFeedback(pinId, { label: "已保存文件" });
+      }
+    }
+    return {
+      ok: true,
+      savedPath: result.savedPath,
+      cancelled: result.cancelled,
+      ...(result.format ? { format: result.format } : {}),
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "保存文件失败";
+    if (pinManager.getEntry(pinId)) {
+      pinManager.sendActionFeedback(pinId, { label: "保存失败" });
+    }
+    return { ok: false, error: message };
+  } finally {
+    inFlightPinSaves.delete(pinId);
   }
-  const result = await savePngWithDialog(buffer, undefined, item?.appName, pinWindow);
-  if (!result.cancelled && result.savedPath) {
-    await libraryStore.updateSavedPath(state.itemId, result.savedPath);
-    notifyStudioHistoryChanged();
-    pinManager.sendActionFeedback(pinId, { label: "已保存文件" });
-  }
-  return { ok: true, savedPath: result.savedPath, cancelled: result.cancelled };
 }
 
 function registerIpcHandlers(): void {
@@ -2907,13 +3146,160 @@ function registerIpcHandlers(): void {
     recordingManager.invalidateTimelinePreview(itemId);
     const ok = await libraryStore.deleteItem(itemId);
     if (ok) {
-      if (pinManager.closeByItemId(itemId)) {
+      if (pinManager.closeByItemId(itemId, { recordHistory: false })) {
         recordingManager.refreshExclusions();
       }
       recordingManager.pruneStaleCaches();
       notifyStudioHistoryChanged();
     }
     return { ok };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.studioBatchDelete, async (_event, itemIds: readonly string[]) => {
+    if (!Array.isArray(itemIds) || itemIds.length === 0) {
+      return { ok: true, deletedCount: 0 };
+    }
+    const uniqueIds = Array.from(
+      new Set(itemIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+    );
+    let deletedCount = 0;
+    let closedAnyPin = false;
+    for (const itemId of uniqueIds) {
+      backgroundOcrQueue.cancel(itemId);
+      recordingManager.invalidateTimelinePreview(itemId);
+      const ok = await libraryStore.deleteItem(itemId);
+      if (ok) {
+        deletedCount += 1;
+        if (pinManager.closeByItemId(itemId, { recordHistory: false })) {
+          closedAnyPin = true;
+        }
+      }
+    }
+    if (closedAnyPin) {
+      recordingManager.refreshExclusions();
+    }
+    if (deletedCount > 0) {
+      recordingManager.pruneStaleCaches();
+      notifyStudioHistoryChanged();
+    }
+    return { ok: true, deletedCount };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.studioBatchExport, async (_event, itemIds: readonly string[]) => {
+    if (!Array.isArray(itemIds) || itemIds.length === 0) {
+      return { ok: false, exportedCount: 0, error: "未选择任何素材" };
+    }
+    const uniqueIds = Array.from(
+      new Set(itemIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+    );
+    if (uniqueIds.length === 0) {
+      return { ok: false, exportedCount: 0, error: "未选择任何素材" };
+    }
+    const targetWin =
+      studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()
+        ? studioWindow
+        : undefined;
+    const openOptions: Electron.OpenDialogOptions = {
+      title: `批量导出 ${uniqueIds.length} 项素材到文件夹`,
+      defaultPath: resolveActiveSaveDirectory(),
+      properties: ["openDirectory", "createDirectory"],
+    };
+    const picked = targetWin
+      ? await dialog.showOpenDialog(targetWin, openOptions)
+      : await dialog.showOpenDialog(openOptions);
+    if (picked.canceled || picked.filePaths.length === 0 || !picked.filePaths[0]) {
+      return { ok: true, exportedCount: 0, directory: null, cancelled: true };
+    }
+    const outDir = picked.filePaths[0];
+    const prefs = appPreferencesStore.get();
+    let exportedCount = 0;
+
+    for (const itemId of uniqueIds) {
+      const item = libraryStore.getItem(itemId);
+      if (!item) continue;
+      try {
+        if (isVideoAsset(item)) {
+          const mediaPath = await resolveVideoItemMediaPath(itemId, item, undefined);
+          if (!mediaPath) continue;
+          const ext = mediaPath.toLowerCase().endsWith(".gif") ? "gif" : "mp4";
+          const base = formatCaptureFileName(prefs.fileNameTemplate, new Date(item.createdAt), {
+            appName: item.appName,
+            format: "png",
+          }).replace(/\.png$/i, `.${ext}`);
+          let destPath: string | null = null;
+          for (let attempt = 1; attempt <= MAX_AUTO_SAVE_COLLISION_ATTEMPTS; attempt += 1) {
+            const candidate = join(outDir, buildCollisionCandidateFileName(base, attempt));
+            try {
+              await copyFile(mediaPath, candidate, 1); // COPYFILE_EXCL = 1
+              destPath = candidate;
+              break;
+            } catch (err) {
+              const code =
+                typeof err === "object" && err !== null && "code" in err
+                  ? (err as { code?: unknown }).code
+                  : undefined;
+              if (code === "EEXIST") continue;
+              throw err;
+            }
+          }
+          if (destPath) {
+            trustedExternalSavedPaths.add(destPath);
+            exportedCount += 1;
+          }
+          continue;
+        }
+
+        const rawBuf =
+          (await libraryStore.readImageBuffer(itemId, "rendered")) ??
+          (await libraryStore.readImageBuffer(itemId, "raw"));
+        if (!rawBuf) continue;
+        const scaled = scalePngBufferForExport(rawBuf, item.scaleFactor);
+        const encoded = encodeImageForExport(
+          scaled,
+          prefs.exportFormat,
+          prefs.exportQuality,
+          encodePngBufferToJpeg,
+        );
+        const fileName = formatCaptureFileName(prefs.fileNameTemplate, new Date(item.createdAt), {
+          appName: item.appName,
+          format: prefs.exportFormat,
+        });
+        const destPath = await writeUniqueFileBuffer(outDir, fileName, encoded);
+        trustedExternalSavedPaths.add(destPath);
+        exportedCount += 1;
+      } catch {
+        // Skip individual broken item while completing rest of batch
+      }
+    }
+
+    return {
+      ok: exportedCount > 0,
+      exportedCount,
+      directory: outDir,
+      cancelled: false,
+      ...(exportedCount === 0 ? { error: "未能导出所选素材" } : {}),
+    };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.studioImportClipboardImage, async () => {
+    const imported = await importClipboardImageItem();
+    if (imported.ok && imported.item) {
+      openItemInStudio(imported.item.id);
+    }
+    return imported;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.studioReadClipboardImageDataUrl, async () => {
+    const img = await readClipboardImage();
+    if (!img || img.isEmpty()) {
+      return { ok: false, error: "剪贴板中当前没有图片" };
+    }
+    const size = img.getSize();
+    const dataUrl = img.toDataURL();
+    if (!dataUrl || size.width <= 0 || size.height <= 0) {
+      return { ok: false, error: "无法解码剪贴板图片" };
+    }
+    return { ok: true, dataUrl, width: size.width, height: size.height };
   });
 
   ipcMain.handle(IPC_CHANNELS.studioCopyItem, async (_event, itemId: string) => {
@@ -2997,24 +3383,52 @@ function registerIpcHandlers(): void {
     }
 
     const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
-    if (!buffer) return { ok: false };
-    const result = await savePngWithDialog(buffer, undefined, item.appName);
-    if (!result.cancelled && result.savedPath) {
-      await libraryStore.updateSavedPath(itemId, result.savedPath);
-      notifyStudioHistoryChanged();
+    if (!buffer) return { ok: false, error: "图像不可用" };
+    try {
+      const result = await savePngWithDialog(buffer, undefined, item.appName);
+      if (!result.cancelled && result.savedPath) {
+        await libraryStore.updateSavedPath(itemId, result.savedPath);
+        notifyStudioHistoryChanged();
+      }
+      return {
+        ok: true,
+        savedPath: result.savedPath,
+        cancelled: result.cancelled,
+        ...(result.format ? { format: result.format } : {}),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        savedPath: null,
+        cancelled: false,
+        error: error instanceof Error ? error.message : "保存图像失败",
+      };
     }
-    return { ok: true, savedPath: result.savedPath, cancelled: result.cancelled };
   });
 
   ipcMain.handle(
     IPC_CHANNELS.studioSaveBytes,
     async (_event, pngBytes: Uint8Array, suggestedName?: string, appName?: string) => {
       if (!isByteArray(pngBytes)) {
-        return { ok: false, savedPath: null, cancelled: false };
+        return { ok: false, savedPath: null, cancelled: false, error: "无效图像数据" };
       }
       const safeAppName = typeof appName === "string" ? appName : undefined;
-      const result = await savePngWithDialog(Buffer.from(pngBytes), suggestedName, safeAppName);
-      return { ok: true, savedPath: result.savedPath, cancelled: result.cancelled };
+      try {
+        const result = await savePngWithDialog(Buffer.from(pngBytes), suggestedName, safeAppName);
+        return {
+          ok: true,
+          savedPath: result.savedPath,
+          cancelled: result.cancelled,
+          ...(result.format ? { format: result.format } : {}),
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          savedPath: null,
+          cancelled: false,
+          error: error instanceof Error ? error.message : "保存图像失败",
+        };
+      }
     },
   );
 
@@ -3055,6 +3469,26 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.pinCloseAll, () => {
     pinManager.closeAll();
     recordingManager.refreshExclusions();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.pinReopenLast, () => reopenLastClosedPin());
+
+  ipcMain.handle(IPC_CHANNELS.pinClipboardImage, () => pinClipboardImage());
+
+  ipcMain.on(IPC_CHANNELS.pinStartFileDrag, (_event, pinId: string) => {
+    if (typeof pinId !== "string") return;
+    const entry = pinManager.getEntry(pinId);
+    if (!entry) return;
+    const filePath = libraryStore.getImageFilePath(entry.state.itemId, "rendered");
+    if (!filePath) return;
+    void libraryStore
+      .readImageBuffer(entry.state.itemId, "rendered")
+      .then((buffer) => {
+        if (buffer) {
+          pinManager.startNativeFileDrag(pinId, filePath, buffer);
+        }
+      })
+      .catch(() => undefined);
   });
 
   ipcMain.handle(IPC_CHANNELS.pinGetInitState, (event) =>
@@ -3129,6 +3563,15 @@ function registerIpcHandlers(): void {
               return;
             }
             if (!result.fullText.trim()) {
+              const firstQr = result.qrCodes?.[0];
+              if (firstQr) {
+                clipboard.writeText(firstQr.payload);
+                backgroundOcrQueue.cancel(state.itemId);
+                await libraryStore.updateOcrText(state.itemId, firstQr.payload);
+                notifyStudioHistoryChanged();
+                pinManager.sendActionFeedback(pinId, { label: "二维码已复制", copied: true });
+                return;
+              }
               pinManager.sendActionFeedback(pinId, { label: "未识别到文字" });
               return;
             }
@@ -3140,6 +3583,17 @@ function registerIpcHandlers(): void {
           })().catch(() => undefined);
         },
       },
+      ...(pinManager.getClosedPinCount() > 0
+        ? [
+            {
+              label: "恢复上次关闭的贴图",
+              accelerator: "CommandOrControl+Shift+T",
+              click: () => {
+                void reopenLastClosedPin();
+              },
+            },
+          ]
+        : []),
       {
         label: "进 Studio 编辑（自动退避）",
         accelerator: "E",
@@ -3373,7 +3827,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.ocrRecognizeItem,
-    async (_event, itemId: string, mode?: "smart" | "code") => {
+    async (_event, itemId: string, mode?: "smart" | "code", variant?: "raw" | "rendered") => {
       const resolvedMode = mode ?? appPreferencesStore.get().defaultOcrMode;
       const item = libraryStore.getItem(itemId);
       if (item && isVideoAsset(item)) {
@@ -3385,9 +3839,11 @@ function registerIpcHandlers(): void {
           error: "视频资产请先抽帧为静态截图后再进行 OCR 识别",
         };
       }
+      const primaryVariant = variant === "rendered" ? "rendered" : "raw";
+      const fallbackVariant = primaryVariant === "rendered" ? "raw" : "rendered";
       const buffer =
-        (await libraryStore.readImageBuffer(itemId, "raw")) ??
-        (await libraryStore.readImageBuffer(itemId, "rendered"));
+        (await libraryStore.readImageBuffer(itemId, primaryVariant)) ??
+        (await libraryStore.readImageBuffer(itemId, fallbackVariant));
       if (!buffer) {
         return {
           ok: false,
@@ -3416,6 +3872,21 @@ function registerIpcHandlers(): void {
       ),
   );
 
+  ipcMain.handle(IPC_CHANNELS.ocrOpenQrUrl, async (_event, rawUrl: string) => {
+    if (typeof rawUrl !== "string" || !isSafeExternalQrUrl(rawUrl)) {
+      return { ok: false, error: "仅支持打开 http/https 安全链接" };
+    }
+    try {
+      await shell.openExternal(rawUrl.trim());
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : "无法打开链接",
+      };
+    }
+  });
+
   ipcMain.handle(IPC_CHANNELS.clipboardWriteText, async (_event, text: string) => {
     await clipboard.writeText(text);
   });
@@ -3442,12 +3913,29 @@ function registerIpcHandlers(): void {
         next.imageRetentionDays !== prev.imageRetentionDays ||
         next.imageRetentionMaxItems !== prev.imageRetentionMaxItems
       ) {
-        const pruneRes = await libraryStore.updateImageRetentionPolicy({
-          maxAgeDays: next.imageRetentionDays,
-          maxItems: next.imageRetentionMaxItems,
-        });
-        if (pruneRes.removedCount > 0) {
-          notifyStudioHistoryChanged();
+        try {
+          const pruneRes = await libraryStore.updateImageRetentionPolicy({
+            maxAgeDays: next.imageRetentionDays,
+            maxItems: next.imageRetentionMaxItems,
+          });
+          if (pruneRes.removedIds.length > 0) {
+            let closedAnyPin = false;
+            for (const removedId of pruneRes.removedIds) {
+              backgroundOcrQueue.cancel(removedId);
+              if (pinManager.closeByItemId(removedId, { recordHistory: false })) {
+                closedAnyPin = true;
+              }
+            }
+            if (closedAnyPin) {
+              recordingManager.refreshExclusions();
+            }
+            notifyStudioHistoryChanged();
+          }
+        } catch (error) {
+          appendRuntimeLog(
+            "error",
+            `settings:update:retention failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
         }
       }
       const hotkeysChanged = (Object.keys(DEFAULT_APP_HOTKEYS) as AppHotkeyId[]).some(
@@ -3492,12 +3980,14 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.settingsOpenSystemPrivacy,
-    async (_event, target: "screen" | "microphone") => {
+    async (_event, target: "screen" | "microphone" | "input-monitoring") => {
       if (process.platform !== "darwin") return;
       const url =
         target === "microphone"
           ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-          : "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+          : target === "input-monitoring"
+            ? "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            : "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
       await shell.openExternal(url);
     },
   );
@@ -3598,6 +4088,12 @@ function registerShortcuts(): void {
       },
     },
     {
+      id: "pinClipboard",
+      handler: () => {
+        void pinClipboardImage();
+      },
+    },
+    {
       id: "togglePins",
       handler: () => {
         pinManager.toggleAllVisibility();
@@ -3651,6 +4147,7 @@ function registerShortcuts(): void {
     scroll: false,
     repeatLast: false,
     record: false,
+    pinClipboard: false,
     togglePins: false,
     togglePinClickThrough: false,
     openLibrary: false,
@@ -3796,12 +4293,13 @@ if (!hasSingleInstanceLock) {
 
 void app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return;
-  await Promise.all([libraryStore.init(), recordingManager.init(), appPreferencesStore.load()]);
+  await appPreferencesStore.load();
   const initialAppPrefs = appPreferencesStore.get();
-  await libraryStore.updateImageRetentionPolicy({
+  libraryStore.configureImageRetentionPolicy({
     maxAgeDays: initialAppPrefs.imageRetentionDays,
     maxItems: initialAppPrefs.imageRetentionMaxItems,
   });
+  await Promise.all([libraryStore.init(), recordingManager.init()]);
   applyThemePreference(initialAppPrefs.theme);
   installApplicationMenu();
   installMediaProtocol(sessionFrameStore, libraryStore);
@@ -3888,6 +4386,12 @@ void app.whenReady().then(async () => {
       onCancelArranging: () => void recordingManager.cancelArranging(),
       onTogglePins: () => {
         pinManager.toggleAllVisibility();
+      },
+      onPinClipboard: () => {
+        void pinClipboardImage();
+      },
+      onReopenLastClosedPin: () => {
+        void reopenLastClosedPin();
       },
       onCloseAllPins: () => {
         pinManager.closeAll();

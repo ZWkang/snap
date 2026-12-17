@@ -67,21 +67,42 @@ describe("CaptureLibraryStore image retention policy", () => {
       // Tighten age to 7 days: removes oldest (40d old), keeps starredOld (starred) and recent1/2
       const agePrune = await store.updateImageRetentionPolicy({ maxAgeDays: 7 });
       assert.equal(agePrune.removedCount, 1);
+      assert.deepEqual(agePrune.removedIds, [oldest.id]);
       assert.equal(store.getItem(oldest.id), null);
       assert.ok(store.getItem(starredOld.id));
       assert.ok(store.getItem(recent1.id));
       assert.ok(store.getItem(recent2.id));
 
-      // Tighten maxItems to 2: total 3 items (1 starred + 2 unstarred) -> evicts recent1, keeps starredOld + recent2
-      const countPrune = await store.updateImageRetentionPolicy({ maxItems: 2 });
+      // Starred items do NOT count against non-starred maxItems (1 starred + 2 unstarred <= 2 unstarred cap)
+      const noPruneAtTwo = await store.updateImageRetentionPolicy({ maxItems: 2 });
+      assert.equal(noPruneAtTwo.removedCount, 0);
+      assert.equal(store.listItems().length, 3);
+
+      // Update recent1 so recent1 is newer in LRU (`updatedAt`) than recent2, then tighten cap to 1:
+      // LRU eviction should remove recent2 (older updatedAt) and keep recent1 + starredOld
+      clockMs += 5000;
+      await store.updateSavedPath(recent1.id, "/tmp/recent1.png");
+      const countPrune = await store.updateImageRetentionPolicy({ maxItems: 1 });
       assert.equal(countPrune.removedCount, 1);
-      assert.equal(store.getItem(recent1.id), null);
+      assert.deepEqual(countPrune.removedIds, [recent2.id]);
+      assert.equal(store.getItem(recent2.id), null);
       assert.ok(store.getItem(starredOld.id));
-      assert.ok(store.getItem(recent2.id));
+      assert.ok(store.getItem(recent1.id));
 
       const statsTight = await store.getStorageStats();
       assert.equal(statsTight.imageRetentionDays, 7);
-      assert.equal(statsTight.imageRetentionMaxItems, 2);
+      assert.equal(statsTight.imageRetentionMaxItems, 1);
+
+      // Reopen store with configureImageRetentionPolicy BEFORE init(): must preserve items beyond 30d default
+      clockMs += 60 * 24 * 60 * 60 * 1000; // jump 60 days ahead
+      const reopened = new CaptureLibraryStore({
+        baseDir: dir,
+        now: () => clockMs,
+      });
+      reopened.configureImageRetentionPolicy({ maxAgeDays: 0, maxItems: 1000 });
+      await reopened.init();
+      assert.ok(reopened.getItem(recent1.id));
+      assert.ok(reopened.getItem(starredOld.id));
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { formatOcrText, groupLinesIntoRows, parseOcrLines, parseWindowTargets } from "./ocr-format";
+import {
+  formatOcrText,
+  groupLinesIntoRows,
+  isSafeExternalQrUrl,
+  parseOcrLines,
+  parseQrCodes,
+  parseWindowTargets,
+} from "./ocr-format";
 
 describe("shared OCR and window target parsers", () => {
   it("parses valid window targets and filters malformed entries", () => {
@@ -52,5 +59,39 @@ describe("shared OCR and window target parsers", () => {
     assert.equal(rows.length, 2);
     assert.equal(formatOcrText(rows, "code"), "const x = 1;\nreturn x;");
     assert.equal(formatOcrText(rows, "smart"), "1 const x = 1;\n2 return x;");
+  });
+
+  it("parses QR code detections, deduplicates payloads, and strictly validates external URLs", () => {
+    const qrCodes = parseQrCodes({
+      qrCodes: [
+        {
+          payload: "https://example.com/docs",
+          symbology: "VNBarcodeSymbologyQR",
+          box: { x: 0.1, y: 0.2, width: 0.3, height: 0.3 },
+        },
+        {
+          payload: "https://example.com/docs",
+          symbology: "VNBarcodeSymbologyQR",
+          box: { x: 0.1, y: 0.2, width: 0.3, height: 0.3 },
+        },
+        {
+          payload: "javascript:alert(1)",
+          symbology: "VNBarcodeSymbologyQR",
+          box: { x: 0.5, y: 0.5, width: 0.2, height: 0.2 },
+        },
+        {
+          payload: "file:///etc/passwd",
+          symbology: "VNBarcodeSymbologyQR",
+          box: { x: 0.5, y: 0.5, width: 0.2, height: 0.2 },
+        },
+      ],
+    });
+    assert.equal(qrCodes.length, 3);
+    assert.equal(qrCodes[0]?.isUrl, true);
+    assert.equal(qrCodes[1]?.isUrl, false);
+    assert.equal(qrCodes[2]?.isUrl, false);
+    assert.equal(isSafeExternalQrUrl("http://localhost:3000/test"), true);
+    assert.equal(isSafeExternalQrUrl("javascript:void(0)"), false);
+    assert.equal(isSafeExternalQrUrl("file:///Users/test"), false);
   });
 });

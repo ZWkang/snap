@@ -2973,12 +2973,14 @@ export class RecordingManager {
         this.activeStagingIds.add(staging.stagingId);
 
         const hidesCursorInRaw = this.backend.getCapabilities?.().hidesCursorInRaw ?? true;
+        const captureKeystrokes = this.preferencesStore.get().keystrokeOverlay === true;
         const helperConfig: RecordHelperConfig = {
           sessionId,
           outputPath: staging.rawVideoPath,
           posterPath: staging.posterPath,
           telemetryPath: staging.telemetryPath,
           hideSystemCursor: hidesCursorInRaw,
+          ...(captureKeystrokes ? { captureKeystrokes: true } : {}),
           target: toRecordHelperTarget(effectiveTarget),
           excludeWindowIds,
           fps: this.state.fps,
@@ -3237,6 +3239,15 @@ export class RecordingManager {
             void this.stop();
           }
         }
+        break;
+      }
+
+      case "keystroke": {
+        this.host.broadcastKeystroke?.({
+          elapsedMs: event.elapsedMs,
+          label: event.label,
+          isShortcut: event.isShortcut,
+        });
         break;
       }
 
