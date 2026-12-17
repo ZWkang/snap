@@ -182,6 +182,7 @@ public final class TelemetryRecorder: @unchecked Sendable {
   }
 
   public func recordHighlightMark() {
+    guard !isStoppedLocked() else { return }
     queue.async { [weak self] in
       self?.recordHighlightMarkLocked()
     }
@@ -314,7 +315,7 @@ public final class TelemetryRecorder: @unchecked Sendable {
   }
 
   private func recordHighlightMarkLocked() {
-    guard !isStoppedLocked(), let elapsedMs = elapsedMsProvider() else { return }
+    guard fileHandle != nil, let elapsedMs = elapsedMsProvider() else { return }
     let captureRect = captureRectProvider()
     let norm: TelemetryNormalizedPoint
     if let raw = pointerSampler() {
