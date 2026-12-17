@@ -847,12 +847,13 @@ export function buildWindowsTranscodeArgs(
   const filterParts: string[] = [];
   const concatInputs: string[] = [];
 
+  let perClipVideoInputs: string[] | null = null;
   if (hasActiveRedactions) {
-    // Apply source-PTS redactions BEFORE CFR `fps` resampling so VFR source frames originating
-    // inside a redacted interval (e.g. a 1016.667ms frame carried forward to 1033.333ms across a
-    // 1017ms/1021ms/1033ms split) are already masked before `fps` can reassign their timestamp.
-    // Then normalize to CFR with microsecond `AVTB` timebase so long held VFR frames spanning into
-    // a redaction start (e.g. 1000..1520ms with redaction at 1100ms) are split and masked post-fps.
+    // Apply source-PTS redactions BEFORE per-clip PTS-first trimming and CFR resampling so
+    // VFR source frames originating inside a redacted interval (e.g. a 1016.667ms frame carried
+    // forward across a split seam) are masked before resampling. Importantly, we do NOT run
+    // `fps=...` here before `trim=end=...`, because resampling first can pull a frame at
+    // original PTS >= end (e.g. NTSC 30000/1001 frame 60 at 2002ms) backward before `end`.
     const activeClipById = new Map<string, VideoClip>(clips.map((c) => [c.id, c]));
     const enabledRedacts = (config.effects ?? []).filter(
       (effect): effect is RedactEffectBlock => effect.enabled && effect.kind === "redact",
@@ -915,16 +916,16 @@ export function buildWindowsTranscodeArgs(
     if (!hasOverlappingSourceClips) {
       const preLabel = appendPreFpsRedactions("0:v", activeRedacts, "vpre");
       if (clips.length === 1) {
-        filterParts.push(`[${preLabel}]fps=${redactionFps},settb=AVTB[vnorm0]`);
+        perClipVideoInputs = [preLabel];
       } else {
-        const splitLabels = clips.map((_, idx) => `[vnorm${idx}]`).join("");
-        filterParts.push(
-          `[${preLabel}]fps=${redactionFps},settb=AVTB,split=${clips.length}${splitLabels}`,
-        );
+        const splitLabels = clips.map((_, idx) => `[vpre${idx}]`).join("");
+        filterParts.push(`[${preLabel}]split=${clips.length}${splitLabels}`);
+        perClipVideoInputs = clips.map((_, idx) => `vpre${idx}`);
       }
     } else {
       const rawSplitLabels = clips.map((_, idx) => `[vraw${idx}]`).join("");
       filterParts.push(`[0:v]split=${clips.length}${rawSplitLabels}`);
+      perClipVideoInputs = [];
       for (let i = 0; i < clips.length; i += 1) {
         const clip = clips[i]!;
         const clipBlocks = activeRedacts.filter((b) => {
@@ -939,7 +940,7 @@ export function buildWindowsTranscodeArgs(
           );
         });
         const preLabel = appendPreFpsRedactions(`vraw${i}`, clipBlocks, `vpre${i}`);
-        filterParts.push(`[${preLabel}]fps=${redactionFps},settb=AVTB[vnorm${i}]`);
+        perClipVideoInputs.push(preLabel);
       }
     }
   }
@@ -949,6 +950,7 @@ export function buildWindowsTranscodeArgs(
   const nominalFps = hasActiveRedactions
     ? redactionFps
     : Math.max(1, Math.min(240, Math.round(source.fps > 0 ? source.fps : 30)));
+  const clipPadSec = Math.max(0.15, 2 / nominalFps).toFixed(3);
   let totalOutputSec = 0;
   for (let i = 0; i < clips.length; i += 1) {
     const clip = clips[i]!;
@@ -956,23 +958,30 @@ export function buildWindowsTranscodeArgs(
     // Strictly respect the user's trimmed clip end (never expand to a 50ms floor that would
     // expose frames after clip.sourceEndMs).
     const endSec = Math.max(startSec, Math.min(source.durationMs / 1000, clip.sourceEndMs / 1000));
+    const clipSourceDurSec = Math.max(0.001, endSec - startSec);
     const speed = clip.speed > 0 ? clip.speed : 1;
     const clipOutputSec = Math.max(0.001, (endSec - startSec) / speed);
     totalOutputSec += clipOutputSec;
 
-    const firstGridFrameIndex = Math.ceil(startSec * nominalFps - 1e-6);
-    const hasInteriorGridFrame = firstGridFrameIndex / nominalFps < endSec - 1e-6;
-    const coverFrameIndex = Math.floor(startSec * nominalFps + 1e-6);
-    const trimStartSec = hasInteriorGridFrame
-      ? startSec
-      : Math.max(0, coverFrameIndex / nominalFps - 0.0005);
-    const trimFilter = hasInteriorGridFrame
-      ? `trim=start=${startSec.toFixed(3)}:end=${endSec.toFixed(3)}`
-      : `trim=start=${trimStartSec.toFixed(4)}:end=${endSec.toFixed(4)}`;
+    // Strict PTS-first trim & CFR resampling:
+    // 1. Cut original frames at `endSec` BEFORE any `fps` filter so non-integer framerates
+    //    (e.g. 30000/1001 NTSC) can NEVER pull a frame with original PTS >= endSec backward.
+    // 2. Clone the last surviving covering frame past `endSec`, shift `startSec -> 0`, sample
+    //    at `nominalFps` starting at `0` (`round=down`), keep `[0, clipSourceDurSec)`, and
+    //    restore source PTS (`+startSec`) so downstream per-clip redactions evaluate exact
+    //    source timestamps and every >= 1ms clip (CFR, NTSC, or VFR) emits >= 1 valid frame.
+    const trimChain = [
+      "settb=AVTB",
+      `trim=end=${endSec.toFixed(6)}`,
+      `tpad=stop_mode=clone:stop_duration=${clipPadSec}`,
+      `setpts=PTS-${startSec.toFixed(6)}/TB`,
+      `fps=${nominalFps}:start_time=0:round=down:eof_action=pass`,
+      "settb=AVTB",
+      `trim=start=0:end=${clipSourceDurSec.toFixed(6)}`,
+      `setpts=PTS+${startSec.toFixed(6)}/TB`,
+    ].join(",");
 
-    const clipVideoInput = hasActiveRedactions ? `vnorm${i}` : "0:v";
-    const preTrimPrefix =
-      !hasActiveRedactions && !hasInteriorGridFrame ? `fps=${nominalFps},settb=AVTB,` : "";
+    const clipVideoInput = perClipVideoInputs ? perClipVideoInputs[i]! : "0:v";
     const clipRedactions = buildClipRedactionFilters(
       `vtrim${i}`,
       clip,
@@ -981,7 +990,7 @@ export function buildWindowsTranscodeArgs(
       config.effects ?? [],
       source.width,
       source.height,
-      hasActiveRedactions ? redactionFps : source.fps,
+      nominalFps,
     );
 
     const postTrimOps = [`setpts=(PTS-STARTPTS)/${speed.toFixed(4)}`];
@@ -990,13 +999,11 @@ export function buildWindowsTranscodeArgs(
     }
 
     if (clipRedactions.filters.length > 0) {
-      filterParts.push(`[${clipVideoInput}]${preTrimPrefix}${trimFilter}[vtrim${i}]`);
+      filterParts.push(`[${clipVideoInput}]${trimChain}[vtrim${i}]`);
       filterParts.push(...clipRedactions.filters);
       filterParts.push(`[${clipRedactions.outLabel}]${postTrimOps.join(",")}[v${i}]`);
     } else {
-      filterParts.push(
-        `[${clipVideoInput}]${preTrimPrefix}${trimFilter},${postTrimOps.join(",")}[v${i}]`,
-      );
+      filterParts.push(`[${clipVideoInput}]${trimChain},${postTrimOps.join(",")}[v${i}]`);
     }
     concatInputs.push(`[v${i}]`);
 
@@ -1063,8 +1070,13 @@ export function buildWindowsTranscodeArgs(
   if (config.format === "gif-compact") {
     const gifFps = config.gifFps ?? RECORDING_LIMITS.gifDefaultFps;
     const gifMaxWidth = config.gifMaxWidth ?? RECORDING_LIMITS.gifMaxWidth;
+    // Pad the final frame past 1/gifFps before downsampling so a valid single-frame / short
+    // timeline (e.g. [1, 2) or [1001, 1002)) is never dropped by `fps=${gifFps}`, while trimming
+    // back to `totalOutputSec` keeps longer GIFs at their exact intended duration.
+    const gifPadSec = (1 / Math.max(1, gifFps) + 0.05).toFixed(3);
+    const gifEndSec = Math.max(0.001, totalOutputSec).toFixed(6);
     filterParts.push(
-      `[${videoLabel}]fps=${gifFps},scale='min(iw,${gifMaxWidth})':-2:flags=lanczos,split[gs0][gs1]`,
+      `[${videoLabel}]settb=AVTB,tpad=stop_mode=clone:stop_duration=${gifPadSec},fps=${gifFps}:start_time=0:round=down:eof_action=pass,settb=AVTB,trim=start=0:end=${gifEndSec},scale='min(iw,${gifMaxWidth})':-2:flags=lanczos,split[gs0][gs1]`,
       "[gs0]palettegen=stats_mode=diff[gpal]",
       "[gs1][gpal]paletteuse=dither=bayer:bayer_scale=3[vout]",
     );
@@ -1456,19 +1468,35 @@ async function scanWinPartFiles(partsDir: string): Promise<{
 
   const confirmedLower = new Set((meta?.confirmedParts ?? []).map((name) => name.toLowerCase()));
   const parsedParts: Array<{ readonly index: number; readonly name: string }> = [];
+  let hasMissingOrEmptySegments = false;
   for (const name of entries) {
     const match = /^part-(\d+)\.mp4$/i.exec(name);
     if (!match?.[1]) continue;
     const index = Number.parseInt(match[1], 10);
     if (!Number.isFinite(index) || index < 0) continue;
     const nameLower = name.toLowerCase();
-    if (
-      unconfirmedLower.has(nameLower) ||
-      (confirmedLower.size > 0 && !confirmedLower.has(nameLower))
-    ) {
-      // Exclude explicitly unconfirmed resume parts AND any unlisted segment when new-format
-      // `confirmedParts` metadata is present (including unconfirmed trailing resume segments
-      // left behind if the app crashed before first-frame confirmation).
+    if (unconfirmedLower.has(nameLower)) {
+      // Unrenamed `part-NNN.mp4` still sitting on disk (not isolated as `unconfirmed-resume-part-`):
+      // exclude from auto-merge so unconfirmed frames never leak, and if non-empty or unreadable,
+      // flag `hasMissingOrEmptySegments` so recovery preserves staging as `partial: true`.
+      const fullPath = join(partsDir, name);
+      const st = await lstat(fullPath).catch(() => null);
+      if (!st || !st.isFile() || st.isSymbolicLink() || st.size > 0) {
+        hasMissingOrEmptySegments = true;
+      }
+      unconfirmedIndices.add(index);
+      continue;
+    }
+    if (confirmedLower.size > 0 && !confirmedLower.has(nameLower)) {
+      // Unlisted segment when `confirmedParts` metadata is present: exclude it from auto-merge so
+      // unconfirmed frames never silently leak, AND if the file is non-empty or unreadable, mark
+      // `hasMissingOrEmptySegments = true` so recovery reports `partial: true` and preserves the
+      // staging directory instead of deleting unexplained recorded material.
+      const fullPath = join(partsDir, name);
+      const st = await lstat(fullPath).catch(() => null);
+      if (!st || !st.isFile() || st.isSymbolicLink() || st.size > 0) {
+        hasMissingOrEmptySegments = true;
+      }
       unconfirmedIndices.add(index);
       continue;
     }
@@ -1477,7 +1505,6 @@ async function scanWinPartFiles(partsDir: string): Promise<{
   parsedParts.sort((a, b) => a.index - b.index || a.name.localeCompare(b.name));
 
   const valid: Array<{ readonly index: number; readonly name: string; readonly path: string }> = [];
-  let hasMissingOrEmptySegments = false;
 
   for (const entry of parsedParts) {
     const fullPath = join(partsDir, entry.name);
@@ -2261,14 +2288,14 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       return next;
     };
 
-    const spawnSegment = (
+    const spawnSegment = async (
       segmentGeometry: ResolvedWindowsCaptureGeometry,
       startupSignal?: AbortSignal,
       spawnOptions?: { readonly cleanupPartsDirOnAbort?: boolean },
     ): Promise<void> => {
       const cleanupPartsDirOnAbort = spawnOptions?.cleanupPartsDirOnAbort ?? true;
       if (startupSignal?.aborted) {
-        return Promise.reject(new Error("录屏已取消"));
+        throw new Error("录屏已取消");
       }
       const candidatePartPath = join(
         partsDir,
@@ -2288,9 +2315,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         lockedOutputSize &&
         (width !== lockedOutputSize.width || height !== lockedOutputSize.height)
       ) {
-        return Promise.reject(
-          new Error("目标显示器分辨率或缩放已变化，无法恢复同一录屏会话，请先结束保存当前录屏"),
-        );
+        throw new Error("目标显示器分辨率或缩放已变化，无法恢复同一录屏会话，请先结束保存当前录屏");
       }
 
       nextPartIndex += 1;
@@ -2299,12 +2324,22 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       const isResumeSegment = !cleanupPartsDirOnAbort || segmentPaths.length > 0;
       const isolatedResumePartPath = join(partsDir, `unconfirmed-resume-${partFileName}`);
       if (isResumeSegment) {
-        // Persist pending unconfirmed status BEFORE spawning ffmpeg so neither an abrupt crash
-        // before first-frame confirmation nor a failed empty/ENOENT resume attempt can leak
-        // unconfirmed trailing frames or create unexplained index gaps during recovery.
+        // Durably persist pending unconfirmed status on the ordered `metaPersistChain` BEFORE
+        // spawning ffmpeg so no earlier async write can race/clobber later confirmation and
+        // ffmpeg is never launched without durable pre-registration.
         unconfirmedPartNames.add(partFileName);
-        persistPartsMetaSync(false);
-        void persistPartsMeta();
+        const prePersisted = await persistPartsMeta();
+        if (!prePersisted) {
+          unconfirmedPartNames.delete(partFileName);
+          nextPartIndex -= 1;
+          throw new Error("无法持久化录屏分段元数据，已中止恢复录制");
+        }
+        if (startupSignal?.aborted) {
+          unconfirmedPartNames.delete(partFileName);
+          nextPartIndex -= 1;
+          await persistPartsMeta();
+          throw new Error("录屏已取消");
+        }
       }
       const isolateUnconfirmedResumePartSync = (): void => {
         unconfirmedPartNames.add(partFileName);
@@ -2523,36 +2558,80 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           lockedOutputSize = { width, height };
           unconfirmedPartNames.delete(partFileName);
           segmentPaths.push(partPath);
-          persistPartsMetaSync(false);
-          void persistPartsMeta();
-          if (!startedEmitted) {
-            startedEmitted = true;
-            startTelemetryPolling();
-            emit({
-              type: "started",
-              sessionId: config.sessionId,
-              width: resolvedWidth,
-              height: resolvedHeight,
-              fps: config.fps,
-              codec: "h264",
-              hasSystemAudio,
-              hasMicAudio,
-            });
-            if (startupAudioWarnings.length === 1) {
-              emit({
-                type: "audio-warning",
-                code: startupAudioWarnings[0]!.code,
-                message: startupAudioWarnings[0]!.message,
-              });
-            } else if (startupAudioWarnings.length > 1) {
-              emit({
-                type: "audio-warning",
-                code: "audio_inputs_unavailable",
-                message: startupAudioWarnings.map((w) => w.message).join("；"),
-              });
+          void persistPartsMeta().then(async (confirmedPersisted) => {
+            if (startupSignal?.aborted && !this.hasChildExited(child)) {
+              childEntry.stoppedByUs = true;
+              if (activeChildEntry === childEntry) {
+                activeChildEntry = null;
+              }
+              sendKillSignal(child);
+              const exited = await this.waitForChildProcessExit(
+                child,
+                Math.min(200, escalationWaitMs),
+                unterminatedChildren,
+              );
+              rejectSpawn(
+                exited
+                  ? new Error("录屏已取消")
+                  : createChildKillFailedError("无法终止已取消的录屏子进程"),
+              );
+              return;
             }
-          }
-          resolveSpawn();
+            if (!confirmedPersisted) {
+              if (isResumeSegment) {
+                childEntry.stoppedByUs = true;
+                if (activeChildEntry === childEntry) {
+                  activeChildEntry = null;
+                }
+                const idx = segmentPaths.lastIndexOf(partPath);
+                if (idx >= 0) {
+                  segmentPaths.splice(idx, 1);
+                }
+                paused = true;
+                sendKillSignal(child);
+                await this.waitForChildProcessExit(
+                  child,
+                  Math.min(200, escalationWaitMs),
+                  unterminatedChildren,
+                );
+                await isolateUnconfirmedResumePartAsync();
+                persistPartsMetaSync(true, "无法持久化已确认录屏分段元数据");
+                rejectSpawn(new Error("无法持久化已确认录屏分段元数据，已中止恢复录制"));
+                return;
+              }
+              hadSegmentStopError = true;
+              segmentStopErrorDetail = "无法持久化已确认录屏分段元数据";
+              persistPartsMetaSync(true, segmentStopErrorDetail);
+            }
+            if (!startedEmitted) {
+              startedEmitted = true;
+              startTelemetryPolling();
+              emit({
+                type: "started",
+                sessionId: config.sessionId,
+                width: resolvedWidth,
+                height: resolvedHeight,
+                fps: config.fps,
+                codec: "h264",
+                hasSystemAudio,
+                hasMicAudio,
+              });
+              if (startupAudioWarnings.length === 1) {
+                emit({
+                  type: "audio-warning",
+                  code: startupAudioWarnings[0]!.code,
+                  message: startupAudioWarnings[0]!.message,
+                });
+              } else if (startupAudioWarnings.length > 1) {
+                emit({
+                  type: "audio-warning",
+                  code: "audio_inputs_unavailable",
+                  message: startupAudioWarnings.map((w) => w.message).join("；"),
+                });
+              }
+            }
+            resolveSpawn();
+          });
         };
 
         child.stdout?.setEncoding("utf8");
@@ -2585,17 +2664,19 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
             !finished
           ) {
             const elapsedMs = segmentBaseMs + currentSegmentMs;
-            if (spawnSettled && elapsedMs - lastPersistedMetaMs >= 1_000) {
+            if (startedEmitted && spawnSettled && elapsedMs - lastPersistedMetaMs >= 1_000) {
               lastPersistedMetaMs = elapsedMs;
               void persistPartsMeta();
             }
-            emit({
-              type: "meter",
-              elapsedMs,
-              micRms: 0,
-              sysRms: 0,
-              bytesWritten: totalBytesApprox,
-            });
+            if (startedEmitted) {
+              emit({
+                type: "meter",
+                elapsedMs,
+                micRms: 0,
+                sysRms: 0,
+                bytesWritten: totalBytesApprox,
+              });
+            }
           }
         });
         const flushTrailingProgress = (): void => {

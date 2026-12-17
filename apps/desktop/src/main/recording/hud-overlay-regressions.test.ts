@@ -1682,6 +1682,39 @@ describe("Round-9 HUD toast single-delivery and OverlayPool motion ownership", (
       0,
       "Round-17: Pruning the sole pending toast via pushState MUST immediately collapse toast timer",
     );
+
+    // Round-18 P2-8: Under pauseReason="space-changed", pruning the last queued discard-confirm
+    // toast via pushState() during HUD reload MUST preserve persistent banner and expanded height.
+    const spacePausedSnapshot = {
+      ...recordingSnapshot,
+      phase: "paused" as const,
+      pauseReason: "space-changed" as const,
+      pausedAtMs: 1_200,
+      discardConfirmExpiresAtMs: Date.now() + 3_000,
+    };
+    hud.pushState(spacePausedSnapshot);
+    const expandedHeightBeforeReload = win.bounds.height;
+    assert.ok(
+      expandedHeightBeforeReload >= 120,
+      `Round-18 P2-8: expected expanded height for space-changed banner, got ${expandedHeightBeforeReload}`,
+    );
+
+    win.webContents.emit("did-start-loading");
+    hud.pushToast({
+      id: "discard-confirm",
+      tone: "warning",
+      title: "再按一次放弃录屏",
+      durationMs: 3_000,
+    });
+    assert.ok(hud.getToastDeadlineMs() > 0);
+
+    hud.pushState({ ...spacePausedSnapshot, discardConfirmExpiresAtMs: null });
+    assert.equal(hud.getToastDeadlineMs(), 0);
+    assert.equal(
+      win.bounds.height,
+      expandedHeightBeforeReload,
+      "Round-18 P2-8: Pruning final toast via pushState MUST NOT collapse active space-changed persistent banner",
+    );
     hud.destroy();
   });
 });

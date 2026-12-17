@@ -286,7 +286,7 @@ export function computeV1KeptSegments(doc: VideoProjectDocumentV1): readonly Vid
     }
     const s = clampNumber(segment.startMs, rawTrimStart, rawTrimEnd);
     const e = clampNumber(segment.endMs, rawTrimStart, rawTrimEnd);
-    if (e - s >= 1) {
+    if (e > s) {
       rawCuts.push({ startMs: s, endMs: e });
     }
   }
@@ -785,30 +785,37 @@ export function isVideoProjectDocumentV2(value: unknown): value is VideoProjectD
   if (!candidate.audio || typeof candidate.audio !== "object") return false;
   if (!candidate.globalEffects || typeof candidate.globalEffects !== "object") return false;
   if (!Array.isArray(candidate.effects)) return false;
-  if (durationMs > 0) {
-    const roundedDuration = normalizeDurationMs(durationMs);
-    let hasPositiveClip = false;
-    for (const clip of candidate.clips) {
-      if (!clip || typeof clip !== "object") return false;
-      const c = clip as { readonly sourceStartMs?: unknown; readonly sourceEndMs?: unknown };
-      if (
-        typeof c.sourceStartMs !== "number" ||
-        !Number.isFinite(c.sourceStartMs) ||
-        typeof c.sourceEndMs !== "number" ||
-        !Number.isFinite(c.sourceEndMs)
-      ) {
-        return false;
-      }
-      const rawStart = clampNumber(c.sourceStartMs, 0, durationMs);
-      const rawEnd = clampNumber(c.sourceEndMs, 0, durationMs);
-      const rawSpan = Math.abs(rawEnd - rawStart);
-      const a = clampNumber(Math.round(c.sourceStartMs), 0, roundedDuration);
-      const b = clampNumber(Math.round(c.sourceEndMs), 0, roundedDuration);
-      if (rawSpan >= 1 && Math.abs(b - a) >= 1) {
-        hasPositiveClip = true;
-      }
+  if (durationMs <= 0) {
+    if (candidate.clips.length > 0 || candidate.effects.length > 0) {
+      return false;
     }
-    if (!hasPositiveClip) {
+    return true;
+  }
+  if (candidate.clips.length === 0) {
+    return false;
+  }
+  const roundedDuration = normalizeDurationMs(durationMs);
+  for (const clip of candidate.clips) {
+    if (!clip || typeof clip !== "object") return false;
+    const c = clip as { readonly sourceStartMs?: unknown; readonly sourceEndMs?: unknown };
+    if (
+      typeof c.sourceStartMs !== "number" ||
+      !Number.isFinite(c.sourceStartMs) ||
+      typeof c.sourceEndMs !== "number" ||
+      !Number.isFinite(c.sourceEndMs) ||
+      c.sourceStartMs < 0 ||
+      c.sourceEndMs <= c.sourceStartMs
+    ) {
+      return false;
+    }
+    const rawStart = clampNumber(c.sourceStartMs, 0, durationMs);
+    const rawEnd = clampNumber(c.sourceEndMs, 0, durationMs);
+    if (rawEnd - rawStart < 1) {
+      return false;
+    }
+    const a = clampNumber(Math.round(c.sourceStartMs), 0, roundedDuration);
+    const b = clampNumber(Math.round(c.sourceEndMs), 0, roundedDuration);
+    if (b - a < 1) {
       return false;
     }
   }

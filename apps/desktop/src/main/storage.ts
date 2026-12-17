@@ -433,6 +433,7 @@ function parseIndexEntries(raw: unknown): {
   readonly discardedStagingIds: ReadonlySet<string>;
   readonly needsMigration: boolean;
   readonly hadInvalidEntries: boolean;
+  readonly invalidStructure: boolean;
 } {
   let rawItems: unknown[] | null = null;
   let needsMigration = false;
@@ -528,6 +529,7 @@ function parseIndexEntries(raw: unknown): {
       discardedStagingIds,
       needsMigration: true,
       hadInvalidEntries: true,
+      invalidStructure: true,
     };
   }
 
@@ -563,6 +565,7 @@ function parseIndexEntries(raw: unknown): {
     discardedStagingIds,
     needsMigration,
     hadInvalidEntries,
+    invalidStructure: false,
   };
 }
 
@@ -1339,23 +1342,49 @@ type DiscardMarkerProbeResult =
  * - `"other"`: symlink or directory (ignore)
  */
 async function probeDiscardMarker(filePath: string): Promise<DiscardMarkerProbeResult> {
-  const lstatKind = await probePathLstat(filePath);
-  if (lstatKind === "missing") return "missing";
-  if (lstatKind === "unreadable") return "unreadable-io";
-  if (lstatKind !== "file") return "other";
+  let preStat: Awaited<ReturnType<typeof lstat>>;
   try {
-    await access(filePath, fsConstants.R_OK);
+    preStat = await lstat(filePath);
+  } catch (error) {
+    return getErrnoCode(error) === "ENOENT" ? "missing" : "unreadable-io";
+  }
+  if (!preStat.isFile() || preStat.isSymbolicLink() || preStat.nlink !== 1) {
+    return "other";
+  }
+  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  try {
+    const handle = await open(filePath, fsConstants.O_RDONLY | noFollowFlag);
+    try {
+      const fdStat = await handle.stat();
+      if (!fdStat.isFile() || fdStat.nlink !== 1) {
+        return "other";
+      }
+      const verifiedKind = await probeRegularFileUnderParent(filePath);
+      if (verifiedKind === "missing") return "missing";
+      if (verifiedKind === "unreadable") return "unreadable-io";
+      if (verifiedKind !== "file") return "other";
+      const postStat = await lstat(filePath).catch(() => null);
+      if (
+        !postStat ||
+        !postStat.isFile() ||
+        postStat.isSymbolicLink() ||
+        postStat.nlink !== 1 ||
+        postStat.dev !== fdStat.dev ||
+        postStat.ino !== fdStat.ino
+      ) {
+        return "other";
+      }
+      return "present";
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
   } catch (error) {
     const code = getErrnoCode(error);
     if (code === "ENOENT") return "missing";
+    if (code === "ELOOP") return "other";
     if (code === "EACCES" || code === "EPERM") return "unreadable-perm";
     return "unreadable-io";
   }
-  const verifiedKind = await probeRegularFileUnderParent(filePath);
-  if (verifiedKind === "file") return "present";
-  if (verifiedKind === "missing") return "missing";
-  if (verifiedKind === "unreadable") return "unreadable-io";
-  return "other";
 }
 
 /**
@@ -2786,7 +2815,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
             discardedStagingIds,
             needsMigration,
             hadInvalidEntries,
+            invalidStructure,
           } = parseIndexEntries(parsed);
+          if (invalidStructure) {
+            throw new Error("index.json 顶层结构损坏");
+          }
           for (const discardedId of discardedStagingIds) {
             nextState.discardedStagingIds.add(discardedId);
           }
@@ -3237,16 +3270,12 @@ export class CaptureLibraryStore implements MediaFileResolver {
       committed = true;
 
       const stagingCleaned = await this.cleanupDiscardedStagingDirs();
-      const evicted = this.evictRetentionFromMemory();
-      const pruned = evicted.length > 0;
-      if (dirty || stagingCleaned || pruned) {
-        try {
-          await this.persistIndex();
-        } catch (persistError) {
-          this.restoreEvictedItemsToMemory(evicted);
-          throw persistError;
-        }
-      }
+      const evicted = await this.runIndexTransaction(() => this.evictRetentionFromMemory(), {
+        skipPersist: (evictedItems) => !dirty && !stagingCleaned && evictedItems.length === 0,
+        rollback: (evictedItems) => {
+          this.restoreEvictedItemsToMemory(evictedItems);
+        },
+      });
       if (evicted.length > 0) {
         await this.deleteEvictedItemDirs(new Set(evicted.map((entry) => entry.id)));
       }
@@ -3325,13 +3354,21 @@ export class CaptureLibraryStore implements MediaFileResolver {
       mediaKind: "image",
     };
 
-    this.items.set(id, summary);
-    const evicted = this.evictRetentionFromMemory(new Set([id]));
+    let evicted: readonly EvictedItemSnapshot[] = [];
     try {
-      await this.persistIndex();
+      evicted = await this.runIndexTransaction(
+        () => {
+          this.items.set(id, summary);
+          return this.evictRetentionFromMemory(new Set([id]));
+        },
+        {
+          rollback: (evictedItems) => {
+            this.items.delete(id);
+            this.restoreEvictedItemsToMemory(evictedItems);
+          },
+        },
+      );
     } catch (persistError) {
-      this.items.delete(id);
-      this.restoreEvictedItemsToMemory(evicted);
       await rm(itemDir, { recursive: true, force: true }).catch(() => undefined);
       throw persistError;
     }
@@ -3407,6 +3444,9 @@ export class CaptureLibraryStore implements MediaFileResolver {
       }
 
       let exportedByteSize = 0;
+      let pendingExportedFileName: string | undefined;
+      let pendingExportedTimestampMs: number | undefined;
+      let pendingExportedFileHash: string | undefined;
       if (input.sourceExportedPath && (await pathExists(input.sourceExportedPath))) {
         const ext = normalizeExportExtension(input.sourceExportedPath);
         const exportedFileName = `exported${ext}`;
@@ -3415,14 +3455,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
         if (moveSource) {
           movedFiles.push({ from: input.sourceExportedPath, to: exportedTargetPath });
         }
-        this.exportedVariants.set(id, exportedFileName);
-        this.exportedVariantTimestamps.set(
-          id,
-          Math.max(1, Math.floor(Date.parse(nowIso) || this.now())),
-        );
+        pendingExportedFileName = exportedFileName;
+        pendingExportedTimestampMs = Math.max(1, Math.floor(Date.parse(nowIso) || this.now()));
         const exportedFileHash = await computeFileSha256(exportedTargetPath);
         if (exportedFileHash) {
-          this.exportedFileHashes.set(id, exportedFileHash);
+          pendingExportedFileHash = exportedFileHash;
         }
         const exportedStats = await stat(exportedTargetPath).catch(() => null);
         if (exportedStats?.isFile()) {
@@ -3480,10 +3517,10 @@ export class CaptureLibraryStore implements MediaFileResolver {
           });
 
       await writeFileAtomic(join(itemDir, "video.json"), JSON.stringify(initialDoc, null, 2));
-      if (this.exportedVariants.has(id)) {
-        this.exportedPresets.set(id, initialDoc.exportPreset);
-        this.exportedDocumentDigests.set(id, computeVideoDocumentDigest(initialDoc));
-      }
+      const pendingExportedPreset = pendingExportedFileName ? initialDoc.exportPreset : undefined;
+      const pendingExportedDigest = pendingExportedFileName
+        ? computeVideoDocumentDigest(initialDoc)
+        : undefined;
 
       const isStarred = Boolean(
         input.starred || (input.autoStarIfOverQuota && reportedByteSize > this.recordingMaxBytes),
@@ -3493,7 +3530,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
       }
 
       const posterUrl = buildPosterUrl(id, nowIso);
-      const mediaUrl = resolveVideoMediaUrl(id, nowIso, mediaKind, this.exportedVariants.get(id));
+      const mediaUrl = resolveVideoMediaUrl(id, nowIso, mediaKind, pendingExportedFileName);
       const summary: CaptureItemSummary = {
         id,
         createdAt: nowIso,
@@ -3523,14 +3560,38 @@ export class CaptureLibraryStore implements MediaFileResolver {
         ...(input.recordingTarget ? { recordingTarget: input.recordingTarget } : {}),
       };
 
-      this.items.set(id, summary);
-      const evicted = this.evictRetentionFromMemory(new Set([id]));
-      try {
-        await this.persistIndex();
-      } catch (persistError) {
-        this.restoreEvictedItemsToMemory(evicted);
-        throw persistError;
-      }
+      const evicted = await this.runIndexTransaction(
+        () => {
+          this.items.set(id, summary);
+          if (pendingExportedFileName) {
+            this.exportedVariants.set(id, pendingExportedFileName);
+            if (pendingExportedTimestampMs !== undefined) {
+              this.exportedVariantTimestamps.set(id, pendingExportedTimestampMs);
+            }
+            if (pendingExportedPreset !== undefined) {
+              this.exportedPresets.set(id, pendingExportedPreset);
+            }
+            if (pendingExportedDigest !== undefined) {
+              this.exportedDocumentDigests.set(id, pendingExportedDigest);
+            }
+            if (pendingExportedFileHash !== undefined) {
+              this.exportedFileHashes.set(id, pendingExportedFileHash);
+            }
+          }
+          return this.evictRetentionFromMemory(new Set([id]));
+        },
+        {
+          rollback: (evictedItems) => {
+            this.items.delete(id);
+            this.exportedVariants.delete(id);
+            this.exportedVariantTimestamps.delete(id);
+            this.exportedPresets.delete(id);
+            this.exportedDocumentDigests.delete(id);
+            this.exportedFileHashes.delete(id);
+            this.restoreEvictedItemsToMemory(evictedItems);
+          },
+        },
+      );
       if (evicted.length > 0) {
         await this.deleteEvictedItemDirs(new Set(evicted.map((entry) => entry.id)));
       }
@@ -3697,8 +3758,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
         updatedAt,
       );
 
-      this.items.set(itemId, updated);
-      await this.persistIndex();
+      await this.runIndexTransaction(
+        () => {
+          this.items.set(itemId, updated);
+        },
+        {
+          rollback: () => {
+            this.items.set(itemId, existing);
+          },
+        },
+      );
       return updated;
     });
   }
@@ -3725,8 +3794,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
         updatedAt,
       );
 
-      this.items.set(itemId, updated);
-      await this.persistIndex();
+      await this.runIndexTransaction(
+        () => {
+          this.items.set(itemId, updated);
+        },
+        {
+          rollback: () => {
+            this.items.set(itemId, existing);
+          },
+        },
+      );
       return updated;
     });
   }
@@ -3767,8 +3844,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
         updatedAt,
       );
 
-      this.items.set(itemId, updated);
-      await this.persistIndex();
+      await this.runIndexTransaction(
+        () => {
+          this.items.set(itemId, updated);
+        },
+        {
+          rollback: () => {
+            this.items.set(itemId, existing);
+          },
+        },
+      );
       return updated;
     });
   }
@@ -3859,8 +3944,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
           this.exportedVariants.get(itemId),
         );
 
-        this.items.set(itemId, updated);
-        await this.persistIndex();
+        await this.runIndexTransaction(
+          () => {
+            this.items.set(itemId, updated);
+          },
+          {
+            rollback: () => {
+              this.items.set(itemId, existing);
+            },
+          },
+        );
         return updated;
       },
       options?.lockToken,
@@ -4394,8 +4487,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
         this.exportedVariants.get(itemId),
       );
 
-      this.items.set(itemId, updated);
-      await this.persistIndex();
+      await this.runIndexTransaction(
+        () => {
+          this.items.set(itemId, updated);
+        },
+        {
+          rollback: () => {
+            this.items.set(itemId, existing);
+          },
+        },
+      );
       return updated;
     });
   }
@@ -4416,8 +4517,16 @@ export class CaptureLibraryStore implements MediaFileResolver {
         this.exportedVariants.get(itemId),
       );
 
-      this.items.set(itemId, updated);
-      await this.persistIndex();
+      await this.runIndexTransaction(
+        () => {
+          this.items.set(itemId, updated);
+        },
+        {
+          rollback: () => {
+            this.items.set(itemId, existing);
+          },
+        },
+      );
       return updated;
     });
   }
@@ -4438,14 +4547,31 @@ export class CaptureLibraryStore implements MediaFileResolver {
         this.exportedVariants.get(itemId),
       );
 
-      this.items.set(itemId, updated);
       const markerPath = join(this.getItemDir(itemId), PROTECTED_STARRED_MARKER);
       if (updated.starred) {
         await writeFile(markerPath, "", "utf8").catch(() => undefined);
       } else {
         await rm(markerPath, { force: true }).catch(() => undefined);
       }
-      await this.persistIndex();
+      try {
+        await this.runIndexTransaction(
+          () => {
+            this.items.set(itemId, updated);
+          },
+          {
+            rollback: () => {
+              this.items.set(itemId, existing);
+            },
+          },
+        );
+      } catch (persistError) {
+        if (existing.starred) {
+          await writeFile(markerPath, "", "utf8").catch(() => undefined);
+        } else {
+          await rm(markerPath, { force: true }).catch(() => undefined);
+        }
+        throw persistError;
+      }
       return updated;
     });
   }
@@ -4455,16 +4581,24 @@ export class CaptureLibraryStore implements MediaFileResolver {
       return false;
     }
     return this.runWithItemLock(itemId, async () => {
-      if (!this.items.has(itemId)) {
+      const evicted = await this.runIndexTransaction(
+        () => {
+          if (!this.items.has(itemId)) {
+            return null;
+          }
+          return this.evictItemsFromMemory(new Set([itemId]));
+        },
+        {
+          skipPersist: (res) => res === null,
+          rollback: (res) => {
+            if (res) {
+              this.restoreEvictedItemsToMemory(res);
+            }
+          },
+        },
+      );
+      if (!evicted) {
         return false;
-      }
-
-      const evicted = this.evictItemsFromMemory(new Set([itemId]));
-      try {
-        await this.persistIndex();
-      } catch (persistError) {
-        this.restoreEvictedItemsToMemory(evicted);
-        throw persistError;
       }
       if (this.getItemRefCount(itemId) > 0) {
         this.pendingDeleteDirs.add(itemId);
@@ -4806,16 +4940,21 @@ export class CaptureLibraryStore implements MediaFileResolver {
         ? Math.max(0, options.targetBytes)
         : this.recordingMaxBytes;
 
-    const { toRemove, freedBytes } = this.collectRecordingPruneIds(maxAgeMs, targetBytes);
+    const { toRemove, freedBytes } = await this.runIndexTransaction(
+      () => {
+        const plan = this.collectRecordingPruneIds(maxAgeMs, targetBytes);
+        const evicted = plan.toRemove.size > 0 ? this.evictItemsFromMemory(plan.toRemove) : [];
+        return { ...plan, evicted };
+      },
+      {
+        skipPersist: (plan) => plan.toRemove.size === 0,
+        rollback: (plan) => {
+          this.restoreEvictedItemsToMemory(plan.evicted);
+        },
+      },
+    );
     if (toRemove.size === 0) {
       return { removedCount: 0, freedBytes: 0 };
-    }
-    const evicted = this.evictItemsFromMemory(toRemove);
-    try {
-      await this.persistIndex();
-    } catch (persistError) {
-      this.restoreEvictedItemsToMemory(evicted);
-      throw persistError;
     }
     await this.deleteEvictedItemDirs(toRemove);
     return { removedCount: toRemove.size, freedBytes };
@@ -5435,6 +5574,17 @@ export class CaptureLibraryStore implements MediaFileResolver {
     }
   }
 
+  private isItemProtectedFromRetention(
+    itemId: string,
+    protectedItemIds?: ReadonlySet<string>,
+  ): boolean {
+    return (
+      this.getItemRefCount(itemId) > 0 ||
+      this.itemLocks.has(itemId) ||
+      Boolean(protectedItemIds?.has(itemId))
+    );
+  }
+
   private collectImagePruneIds(protectedItemIds?: ReadonlySet<string>): Set<string> {
     const images = Array.from(this.items.values())
       .filter((item) => !isVideoAsset(item))
@@ -5443,7 +5593,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     const toRemove = new Set<string>();
 
     for (const item of images) {
-      if (item.starred || this.getItemRefCount(item.id) > 0 || protectedItemIds?.has(item.id)) {
+      if (item.starred || this.isItemProtectedFromRetention(item.id, protectedItemIds)) {
         continue;
       }
       const createdMs = Date.parse(item.createdAt);
@@ -5459,8 +5609,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
         if (
           !item ||
           item.starred ||
-          this.getItemRefCount(item.id) > 0 ||
-          protectedItemIds?.has(item.id) ||
+          this.isItemProtectedFromRetention(item.id, protectedItemIds) ||
           toRemove.has(item.id)
         ) {
           continue;
@@ -5488,7 +5637,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
 
     // 1) Age-based expiration for non-starred unlocked recordings
     for (const item of nonStarredRecordings) {
-      if (this.getItemRefCount(item.id) > 0 || protectedItemIds?.has(item.id)) continue;
+      if (this.isItemProtectedFromRetention(item.id, protectedItemIds)) continue;
       const createdMs = Date.parse(item.createdAt);
       if (Number.isFinite(createdMs) && createdMs < cutoffMs) {
         toRemove.add(item.id);
@@ -5507,11 +5656,7 @@ export class CaptureLibraryStore implements MediaFileResolver {
     if (remainingBytes > targetBytes) {
       for (const item of nonStarredRecordings) {
         if (remainingBytes <= targetBytes) break;
-        if (
-          toRemove.has(item.id) ||
-          this.getItemRefCount(item.id) > 0 ||
-          protectedItemIds?.has(item.id)
-        ) {
+        if (toRemove.has(item.id) || this.isItemProtectedFromRetention(item.id, protectedItemIds)) {
           continue;
         }
         toRemove.add(item.id);
@@ -5607,85 +5752,117 @@ export class CaptureLibraryStore implements MediaFileResolver {
     await Promise.all(deletions);
   }
 
-  private persistIndex(): Promise<void> {
-    const run = async (): Promise<void> => {
+  private async writeCurrentIndexToDisk(): Promise<void> {
+    if (this.indexLoadFailed || this.indexInitInFlight) {
+      throw new Error("索引文件尚未成功加载，拒绝覆盖 index.json");
+    }
+    const baseDir = this.getBaseDir();
+    await mkdir(baseDir, { recursive: true });
+    const exportedVariantsObj: Record<string, string> = {};
+    for (const [id, fileName] of this.exportedVariants.entries()) {
+      if (this.items.has(id)) {
+        exportedVariantsObj[id] = fileName;
+      }
+    }
+    const exportedVariantTimestampsObj: Record<string, number> = {};
+    for (const [id, ts] of this.exportedVariantTimestamps.entries()) {
+      if (this.items.has(id)) {
+        exportedVariantTimestampsObj[id] = ts;
+      }
+    }
+    const exportedPresetsObj: Record<string, VideoExportPreset> = {};
+    for (const [id, preset] of this.exportedPresets.entries()) {
+      if (this.items.has(id)) {
+        exportedPresetsObj[id] = preset;
+      }
+    }
+    const exportedDocumentDigestsObj: Record<string, string> = {};
+    for (const [id, digest] of this.exportedDocumentDigests.entries()) {
+      if (this.items.has(id)) {
+        exportedDocumentDigestsObj[id] = digest;
+      }
+    }
+    const exportedFileHashesObj: Record<string, string> = {};
+    for (const [id, fileHash] of this.exportedFileHashes.entries()) {
+      if (this.items.has(id)) {
+        exportedFileHashesObj[id] = fileHash;
+      }
+    }
+    const invalidatedExportsObj: Record<string, number> = {};
+    for (const [id, ts] of this.invalidatedExports.entries()) {
+      if (this.items.has(id)) {
+        invalidatedExportsObj[id] = ts;
+      }
+    }
+    const unknownCommitList: string[] = [];
+    for (const id of this.unknownCommitItems) {
+      if (this.items.has(id)) {
+        unknownCommitList.push(id);
+      }
+    }
+    const payload: LibraryIndexFileV2 = {
+      version: 2,
+      items: Array.from(this.items.values()).toSorted(compareItemsNewestFirst),
+      ...(Object.keys(exportedVariantsObj).length > 0
+        ? { exportedVariants: exportedVariantsObj }
+        : {}),
+      ...(Object.keys(exportedVariantTimestampsObj).length > 0
+        ? { exportedVariantTimestamps: exportedVariantTimestampsObj }
+        : {}),
+      ...(Object.keys(exportedPresetsObj).length > 0
+        ? { exportedPresets: exportedPresetsObj }
+        : {}),
+      ...(Object.keys(exportedDocumentDigestsObj).length > 0
+        ? { exportedDocumentDigests: exportedDocumentDigestsObj }
+        : {}),
+      ...(Object.keys(exportedFileHashesObj).length > 0
+        ? { exportedFileHashes: exportedFileHashesObj }
+        : {}),
+      ...(Object.keys(invalidatedExportsObj).length > 0
+        ? { invalidatedExports: invalidatedExportsObj }
+        : {}),
+      ...(unknownCommitList.length > 0 ? { unknownCommitItems: unknownCommitList } : {}),
+      ...(this.discardedStagingIds.size > 0
+        ? { discardedStagingIds: Array.from(this.discardedStagingIds).toSorted() }
+        : {}),
+    };
+    const indexPath = this.getIndexPath();
+    await writeFileAtomic(indexPath, JSON.stringify(payload, null, 2));
+  }
+
+  private runIndexTransaction<T>(
+    mutate: () => T,
+    options?: {
+      readonly skipPersist?: (result: T) => boolean;
+      readonly rollback?: (result: T) => void;
+    },
+  ): Promise<T> {
+    const run = async (): Promise<T> => {
       if (this.indexLoadFailed || this.indexInitInFlight) {
         throw new Error("索引文件尚未成功加载，拒绝覆盖 index.json");
       }
-      const baseDir = this.getBaseDir();
-      await mkdir(baseDir, { recursive: true });
-      const exportedVariantsObj: Record<string, string> = {};
-      for (const [id, fileName] of this.exportedVariants.entries()) {
-        if (this.items.has(id)) {
-          exportedVariantsObj[id] = fileName;
-        }
+      const result = mutate();
+      if (options?.skipPersist?.(result)) {
+        return result;
       }
-      const exportedVariantTimestampsObj: Record<string, number> = {};
-      for (const [id, ts] of this.exportedVariantTimestamps.entries()) {
-        if (this.items.has(id)) {
-          exportedVariantTimestampsObj[id] = ts;
-        }
+      try {
+        await this.writeCurrentIndexToDisk();
+      } catch (error) {
+        options?.rollback?.(result);
+        throw error;
       }
-      const exportedPresetsObj: Record<string, VideoExportPreset> = {};
-      for (const [id, preset] of this.exportedPresets.entries()) {
-        if (this.items.has(id)) {
-          exportedPresetsObj[id] = preset;
-        }
-      }
-      const exportedDocumentDigestsObj: Record<string, string> = {};
-      for (const [id, digest] of this.exportedDocumentDigests.entries()) {
-        if (this.items.has(id)) {
-          exportedDocumentDigestsObj[id] = digest;
-        }
-      }
-      const exportedFileHashesObj: Record<string, string> = {};
-      for (const [id, fileHash] of this.exportedFileHashes.entries()) {
-        if (this.items.has(id)) {
-          exportedFileHashesObj[id] = fileHash;
-        }
-      }
-      const invalidatedExportsObj: Record<string, number> = {};
-      for (const [id, ts] of this.invalidatedExports.entries()) {
-        if (this.items.has(id)) {
-          invalidatedExportsObj[id] = ts;
-        }
-      }
-      const unknownCommitList: string[] = [];
-      for (const id of this.unknownCommitItems) {
-        if (this.items.has(id)) {
-          unknownCommitList.push(id);
-        }
-      }
-      const payload: LibraryIndexFileV2 = {
-        version: 2,
-        items: Array.from(this.items.values()).toSorted(compareItemsNewestFirst),
-        ...(Object.keys(exportedVariantsObj).length > 0
-          ? { exportedVariants: exportedVariantsObj }
-          : {}),
-        ...(Object.keys(exportedVariantTimestampsObj).length > 0
-          ? { exportedVariantTimestamps: exportedVariantTimestampsObj }
-          : {}),
-        ...(Object.keys(exportedPresetsObj).length > 0
-          ? { exportedPresets: exportedPresetsObj }
-          : {}),
-        ...(Object.keys(exportedDocumentDigestsObj).length > 0
-          ? { exportedDocumentDigests: exportedDocumentDigestsObj }
-          : {}),
-        ...(Object.keys(exportedFileHashesObj).length > 0
-          ? { exportedFileHashes: exportedFileHashesObj }
-          : {}),
-        ...(Object.keys(invalidatedExportsObj).length > 0
-          ? { invalidatedExports: invalidatedExportsObj }
-          : {}),
-        ...(unknownCommitList.length > 0 ? { unknownCommitItems: unknownCommitList } : {}),
-        ...(this.discardedStagingIds.size > 0
-          ? { discardedStagingIds: Array.from(this.discardedStagingIds).toSorted() }
-          : {}),
-      };
-      const indexPath = this.getIndexPath();
-      await writeFileAtomic(indexPath, JSON.stringify(payload, null, 2));
+      return result;
     };
+    const next = this.writeQueue.then(run, run);
+    this.writeQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
+  private persistIndex(): Promise<void> {
+    const run = (): Promise<void> => this.writeCurrentIndexToDisk();
     const next = this.writeQueue.then(run, run);
     this.writeQueue = next.catch(() => undefined);
     return next;

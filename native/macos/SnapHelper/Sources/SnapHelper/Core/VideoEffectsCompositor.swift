@@ -325,7 +325,7 @@ public enum VideoEffectsEvaluator {
       let srcDur = max(0.0, clip.sourceEndMs - clip.sourceStartMs)
       guard srcDur > 0.5 else { continue }
       let speed = normalizeSpeed(clip.speed)
-      let tlDur = max(1.0, (srcDur / speed).rounded())
+      let tlDur = max(1.0, srcDur / speed)
       result.append(
         EvaluatedClipSegmentSpec(
           clip: clip,
@@ -637,8 +637,11 @@ public enum VideoEffectsEvaluator {
 
     let clip = matchedSeg.clip
     let speed = normalizeSpeed(clip.speed)
+    let matchedRate = matchedSeg.timelineDurationMs > 0
+      ? max(0.0, clip.sourceEndMs - clip.sourceStartMs) / matchedSeg.timelineDurationMs
+      : speed
     let localMs = clamp(clampedMs - matchedSeg.timelineStartMs, 0, matchedSeg.timelineDurationMs)
-    let sourceTimeMs = clamp(clip.sourceStartMs + localMs * speed, clip.sourceStartMs, clip.sourceEndMs)
+    let sourceTimeMs = clamp(clip.sourceStartMs + localMs * matchedRate, clip.sourceStartMs, clip.sourceEndMs)
     let clipFadeAlpha = clip.transitionIn == "fade" ? clamp(localMs / clipFadeInDurationMs, 0.0, 1.0) : 1.0
 
     let cursor = sampleCursor(
@@ -704,13 +707,16 @@ public enum VideoEffectsEvaluator {
           let overlapEndTl = min(seg.timelineEndMs, frameEndTl)
           guard overlapEndTl > overlapStartTl else { continue }
           let segSpeed = normalizeSpeed(seg.clip.speed)
+          let segRate = seg.timelineDurationMs > 0
+            ? max(0.0, seg.clip.sourceEndMs - seg.clip.sourceStartMs) / seg.timelineDurationMs
+            : segSpeed
           let segSrcStart = clamp(
-            seg.clip.sourceStartMs + (overlapStartTl - seg.timelineStartMs) * segSpeed,
+            seg.clip.sourceStartMs + (overlapStartTl - seg.timelineStartMs) * segRate,
             seg.clip.sourceStartMs,
             seg.clip.sourceEndMs
           )
           let segSrcEnd = clamp(
-            seg.clip.sourceStartMs + (overlapEndTl - seg.timelineStartMs) * segSpeed,
+            seg.clip.sourceStartMs + (overlapEndTl - seg.timelineStartMs) * segRate,
             seg.clip.sourceStartMs,
             seg.clip.sourceEndMs
           )
@@ -795,7 +801,8 @@ public final class VideoEffectsRenderPlan: @unchecked Sendable {
     clips: [TranscodeClipSpec],
     effects: [TranscodeEffectSpec],
     telemetry: ParsedTelemetry,
-    frameDurationMs: Double = 0.0
+    frameDurationMs: Double = 0.0,
+    segments: [EvaluatedClipSegmentSpec]? = nil
   ) {
     self.sourceTrackID = sourceTrackID
     self.preferredTransform = preferredTransform
@@ -804,7 +811,7 @@ public final class VideoEffectsRenderPlan: @unchecked Sendable {
     self.effects = effects
     self.telemetry = telemetry
     self.frameDurationMs = frameDurationMs.isFinite && frameDurationMs > 0 ? frameDurationMs : 0.0
-    self.segments = VideoEffectsEvaluator.buildTimelineSegments(clips: clips)
+    self.segments = segments ?? VideoEffectsEvaluator.buildTimelineSegments(clips: clips)
 
     let transformedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
     let srcW = max(16.0, abs(Double(transformedRect.width)))

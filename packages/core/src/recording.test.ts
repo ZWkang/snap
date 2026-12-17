@@ -844,5 +844,42 @@ describe("@snap/core recording & generic history contracts", () => {
         },
       ]);
     });
+
+    test("Round-18 P2-4 & P2-5: keeps sub-1ms V1 cut intersections and rejects mixed invalid V2 clips", () => {
+      // P2-4: trim=[1000, 2000), cuts=[0, 1000.8) & [1001.2, 2000) leaves only 0.4ms [1000.8, 1001.2)
+      const v1CutSliver = {
+        version: 1 as const,
+        source: baseSource,
+        trim: { startMs: 1_000, endMs: 2_000 },
+        cutSegments: [
+          { id: "cut-left", startMs: 0, endMs: 1_000.8 },
+          { id: "cut-right", startMs: 1_001.2, endMs: 2_000 },
+        ],
+        audio: { mute: false },
+        exportPreset: "mp4-original" as const,
+      };
+      expect(isVideoProjectDocumentV1(v1CutSliver)).toBe(false);
+      expect(migrateVideoDocumentToV2(v1CutSliver).clips).toEqual([]);
+
+      // P2-5: V2 document mixing a valid clip with a sub-1ms or reversed clip MUST be rejected
+      const baseV2 = createVideoProjectDocument(baseSource);
+      const mixedSub1ms = {
+        ...baseV2,
+        clips: [
+          { id: "c-ok", sourceStartMs: 0, sourceEndMs: 1_000, speed: 1 as const, mute: false },
+          { id: "c-bad", sourceStartMs: 0.4, sourceEndMs: 0.8, speed: 1 as const, mute: false },
+        ],
+      };
+      expect(isVideoProjectDocumentV2(mixedSub1ms)).toBe(false);
+
+      const mixedReversed = {
+        ...baseV2,
+        clips: [
+          { id: "c-ok", sourceStartMs: 0, sourceEndMs: 1_000, speed: 1 as const, mute: false },
+          { id: "c-rev", sourceStartMs: 800, sourceEndMs: 200, speed: 1 as const, mute: false },
+        ],
+      };
+      expect(isVideoProjectDocumentV2(mixedReversed)).toBe(false);
+    });
   });
 });

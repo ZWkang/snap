@@ -5305,4 +5305,316 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       }
     },
   );
+
+  it(
+    "closes Round-18 Windows NTSC sub-frame strict-end trim, 1ms GIF export, and unexplained trailing part recovery (P1-1, P1-3, P2-3)",
+    { skip: !LOCAL_FFMPEG || !LOCAL_FFPROBE },
+    async () => {
+      const workDir = await mkdtemp(join(tmpdir(), "snap-win-r18-"));
+      try {
+        const backend = new WindowsFfmpegRecordingBackend({
+          ffmpegPath: LOCAL_FFMPEG!,
+          ffprobePath: LOCAL_FFPROBE!,
+        });
+
+        // 1) P1-1: 30000/1001 NTSC video (black for 60 frames = 0..2002ms, white for 60 frames >= 2002ms)
+        const ntscBlack = join(workDir, "ntsc-black.mp4");
+        const ntscWhite = join(workDir, "ntsc-white.mp4");
+        const ntscSrc = join(workDir, "ntsc-2s.mp4");
+        const ntscList = join(workDir, "ntsc-concat.txt");
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black:s=160x120:r=30000/1001",
+          "-frames:v",
+          "60",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          ntscBlack,
+        ]);
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=white:s=160x120:r=30000/1001",
+          "-frames:v",
+          "60",
+          "-c:v",
+          "libx264",
+          "-pix_fmt",
+          "yuv420p",
+          ntscWhite,
+        ]);
+        await writeFile(
+          ntscList,
+          `file '${ntscBlack.replace(/'/g, "'\\''")}'\nfile '${ntscWhite.replace(/'/g, "'\\''")}'\n`,
+          "utf8",
+        );
+        execFileSync(LOCAL_FFMPEG!, [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "concat",
+          "-safe",
+          "0",
+          "-i",
+          ntscList,
+          "-c",
+          "copy",
+          ntscSrc,
+        ]);
+
+        const frameBytes = 160 * 120;
+        const readPixelLumas = (mp4Path: string, x: number, y: number): number[] => {
+          const gray = execFileSync(LOCAL_FFMPEG!, [
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            mp4Path,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "pipe:1",
+          ]);
+          const count = Math.floor(gray.length / frameBytes);
+          const lumas: number[] = [];
+          for (let f = 0; f < count; f += 1) {
+            lumas.push(gray[f * frameBytes + y * 160 + x] ?? -1);
+          }
+          return lumas;
+        };
+
+        // 1a) [2001, 2002) plain: MUST output >= 1 frame and ALL pixels dark (no white frame at 2002ms!)
+        const ntsc2001Plain = join(workDir, "ntsc-2001-plain.mp4");
+        await backend.startTranscode({
+          inputPath: ntscSrc,
+          outputPath: ntsc2001Plain,
+          format: "mp4-original",
+          clips: [{ id: "c1", sourceStartMs: 2_001, sourceEndMs: 2_002, speed: 1, mute: true }],
+        }).done;
+        const lumasPlain = readPixelLumas(ntsc2001Plain, 80, 60);
+        assert.ok(
+          lumasPlain.length >= 1,
+          "Round-18 P1-1: NTSC [2001,2002) plain MUST yield >= 1 frame",
+        );
+        for (const luma of lumasPlain) {
+          assert.ok(
+            luma < 45,
+            `Round-18 P1-1: NTSC [2001,2002) plain leaked white frame (luma=${luma})`,
+          );
+        }
+
+        // 1b) [2001, 2002) partial redaction (top-left quarter): unredacted bottom-right pixel MUST remain dark
+        const ntsc2001Partial = join(workDir, "ntsc-2001-partial.mp4");
+        await backend.startTranscode({
+          inputPath: ntscSrc,
+          outputPath: ntsc2001Partial,
+          format: "mp4-original",
+          clips: [{ id: "c1", sourceStartMs: 2_001, sourceEndMs: 2_002, speed: 1, mute: true }],
+          effects: [
+            {
+              id: "r1",
+              kind: "redact",
+              clipId: "c1",
+              sourceStartMs: 2_001,
+              sourceEndMs: 2_002,
+              enabled: true,
+              origin: "manual",
+              rect: { x: 0, y: 0, width: 0.25, height: 0.25 },
+              mode: "solid",
+              intensity: 1,
+            },
+          ],
+        }).done;
+        const lumasUnredacted = readPixelLumas(ntsc2001Partial, 120, 90);
+        assert.ok(lumasUnredacted.length >= 1);
+        for (const luma of lumasUnredacted) {
+          assert.ok(
+            luma < 45,
+            `Round-18 P1-1: NTSC [2001,2002) partial redaction leaked white frame into unredacted region (luma=${luma})`,
+          );
+        }
+
+        // 1c) [1000, 1001) plain: MUST output >= 1 dark frame (never 0 frames)
+        const ntsc1000Plain = join(workDir, "ntsc-1000-plain.mp4");
+        await backend.startTranscode({
+          inputPath: ntscSrc,
+          outputPath: ntsc1000Plain,
+          format: "mp4-original",
+          clips: [{ id: "c1", sourceStartMs: 1_000, sourceEndMs: 1_001, speed: 1, mute: true }],
+        }).done;
+        const lumas1000 = readPixelLumas(ntsc1000Plain, 80, 60);
+        assert.ok(
+          lumas1000.length >= 1,
+          "Round-18 P1-1: NTSC [1000,1001) plain MUST yield >= 1 frame",
+        );
+        for (const luma of lumas1000) {
+          assert.ok(luma < 45, `Round-18 P1-1: expected dark frame, got luma=${luma}`);
+        }
+
+        // 2) P2-3: 1ms GIF exports ([1, 2) plain and [1001, 1002) with redaction) MUST produce valid non-empty GIFs
+        for (const gifCase of [
+          { name: "gif-1-2", startMs: 1, endMs: 2, redact: false },
+          { name: "gif-1001-1002-redact", startMs: 1_001, endMs: 1_002, redact: true },
+        ]) {
+          const gifOut = join(workDir, `${gifCase.name}.gif`);
+          await backend.startTranscode({
+            inputPath: ntscSrc,
+            outputPath: gifOut,
+            format: "gif-compact",
+            gifFps: 10,
+            gifMaxWidth: 160,
+            clips: [
+              {
+                id: "c1",
+                sourceStartMs: gifCase.startMs,
+                sourceEndMs: gifCase.endMs,
+                speed: 1,
+                mute: true,
+              },
+            ],
+            ...(gifCase.redact
+              ? {
+                  effects: [
+                    {
+                      id: "r1",
+                      kind: "redact" as const,
+                      clipId: "c1",
+                      sourceStartMs: gifCase.startMs,
+                      sourceEndMs: gifCase.endMs,
+                      enabled: true,
+                      origin: "manual" as const,
+                      rect: { x: 0, y: 0, width: 1, height: 1 },
+                      mode: "solid" as const,
+                      intensity: 1,
+                    },
+                  ],
+                }
+              : {}),
+          }).done;
+          const gifBytes = await readFile(gifOut);
+          assert.ok(
+            gifBytes.byteLength > 32,
+            `Round-18 P2-3: ${gifCase.name} MUST produce non-empty GIF (got ${gifBytes.byteLength} bytes)`,
+          );
+          assert.equal(gifBytes.subarray(0, 6).toString("ascii"), "GIF89a");
+        }
+
+        // 3) P1-3: Unexplained non-empty trailing part-001.mp4 MUST be excluded from merge AND mark partial: true
+        const trailingPartsDir = join(workDir, "trailing-unexplained", WINDOWS_RECORDING_PARTS_DIR);
+        await mkdir(trailingPartsDir, { recursive: true });
+        await writeFile(join(trailingPartsDir, "part-000.mp4"), await readFile(ntscBlack));
+        await writeFile(join(trailingPartsDir, "part-001.mp4"), await readFile(ntscWhite));
+        await writeFile(
+          join(trailingPartsDir, WINDOWS_RECORDING_PARTS_META_FILE),
+          JSON.stringify({
+            expectedSegmentCount: 1,
+            expectedDurationMs: 2_000,
+            confirmedParts: ["part-000.mp4"],
+            unconfirmedParts: ["part-001.mp4"],
+          }),
+          "utf8",
+        );
+        const recOut = join(workDir, "trailing-unexplained", "recovered.mp4");
+        const recRes = await backend.recoverRecording(
+          trailingPartsDir,
+          recOut,
+          join(workDir, "trailing-unexplained", "poster.jpg"),
+        );
+        assert.equal(recRes.ok, true);
+        assert.equal(recRes.recovered, true);
+        assert.equal(
+          recRes.partial,
+          true,
+          "Round-18 P1-3: Unexplained non-empty trailing part-001.mp4 MUST force partial: true to preserve staging",
+        );
+
+        // 4) P1-3: Failed pre-spawn metadata persistence MUST abort resume() BEFORE spawning child
+        if (process.platform !== "win32") {
+          const roChildren: MockChildHandle[] = [];
+          const roRecDir = join(workDir, "r18-ro-resume");
+          const roPartsDir = join(roRecDir, WINDOWS_RECORDING_PARTS_DIR);
+          const roBackend = new WindowsFfmpegRecordingBackend({
+            platform: "win32",
+            ffmpegPath: "/fake/ffmpeg.exe",
+            ffprobePath: "/fake/ffprobe.exe",
+            startupTimeoutMs: 5_000,
+            searchOptions: { isExecutable: () => true },
+            resolveCaptureGeometry: async () => ({
+              logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+              physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+            }),
+            spawnProcess: (() => {
+              const mock = createMockChild();
+              const idx = roChildren.length;
+              roChildren.push(mock);
+              queueMicrotask(() => {
+                mock.emitSpawn();
+                if (idx === 0) {
+                  mock.emitProgress("frame=5\nout_time_us=100000\nprogress=continue\n");
+                }
+              });
+              return mock.child;
+            }) as unknown as typeof spawn,
+          });
+          const roHandle = await roBackend.startRecording({
+            sessionId: "r18-ro-resume",
+            outputPath: join(roRecDir, "raw.mp4"),
+            posterPath: join(roRecDir, "poster.jpg"),
+            target: {
+              kind: "region",
+              displayId: 1,
+              localRect: { x: 0, y: 0, width: 640, height: 360 },
+              scaleFactor: 1,
+            },
+            excludeWindowIds: [],
+            fps: 30,
+            captureSystemAudio: false,
+            captureMicrophone: false,
+            microphoneDeviceId: null,
+            maxWidth: 1920,
+            maxHeight: 1080,
+          });
+          const roPauseP = roHandle.sendCommand({ type: "pause" });
+          await new Promise((r) => setTimeout(r, 15));
+          roChildren[0]!.emitClose(0);
+          await roPauseP;
+
+          chmodSync(roPartsDir, 0o555);
+          try {
+            await assert.rejects(
+              () => roHandle.sendCommand({ type: "resume" }),
+              /无法持久化录屏分段元数据/,
+            );
+            assert.equal(
+              roChildren.length,
+              1,
+              "Round-18 P1-3: Failed metadata persistence MUST prevent spawning resume FFmpeg child",
+            );
+          } finally {
+            chmodSync(roPartsDir, 0o755);
+            const roAbortP = roHandle.sendCommand({ type: "abort" });
+            await roAbortP;
+          }
+        }
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

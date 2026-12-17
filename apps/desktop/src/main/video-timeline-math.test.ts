@@ -611,7 +611,41 @@ describe("video-timeline-math", () => {
       "mp4-pr-10mb",
     );
     assert.equal(prArtifact?.preset, "mp4-pr-10mb");
-    assert.equal(computeVideoExportSyncState(origDoc, prArtifact).activeExportMatchesDoc, false);
+    const origWithPrExportSync = computeVideoExportSyncState(origDoc, prArtifact);
+    assert.equal(origWithPrExportSync.activeExportMatchesDoc, false);
+    assert.equal(
+      origWithPrExportSync.needsExportSync,
+      true,
+      "Round-18 P2-7: Unedited mp4-original doc with temporary PR export MUST require sync",
+    );
+
+    // Switching doc preset to mp4-pr-10mb aligns cleanly with the PR artifact
+    const switchedToPrSync = computeVideoExportSyncState(
+      { ...origDoc, exportPreset: "mp4-pr-10mb" },
+      prArtifact,
+    );
+    assert.equal(switchedToPrSync.activeExportMatchesDoc, true);
+    assert.equal(switchedToPrSync.needsExportSync, false);
+
+    // Round-18 P2-7: Legacy exported.mp4 with missing verifiedExportPreset MUST NOT fabricate sync
+    const gifDoc = createVideoProjectDocument(baseSource, { exportPreset: "gif-compact" });
+    assert.equal(
+      resolveInitialExportedArtifact(gifDoc, "/tmp/captures/item-1/exported.mp4", 900_000),
+      null,
+    );
+    assert.equal(
+      resolveInitialExportedArtifact(prDoc, "/tmp/captures/item-1/exported.mp4", 900_000),
+      null,
+    );
+    assert.equal(
+      resolveInitialExportedArtifact(
+        origDoc,
+        "/tmp/captures/item-1/exported.mp4",
+        900_000,
+        "gif-compact",
+      ),
+      null,
+    );
 
     // Matching mp4-pr-10mb artifact marks export in sync
     const matchingPrArtifact = resolveInitialExportedArtifact(

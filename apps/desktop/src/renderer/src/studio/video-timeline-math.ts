@@ -844,16 +844,35 @@ export function resolveInitialExportedArtifact(
   if (!verifiedExportPath) {
     return null;
   }
-  const preset: VideoExportPreset =
-    verifiedExportPreset ??
-    (verifiedExportPath.toLowerCase().endsWith(".gif")
-      ? "gif-compact"
-      : initialDocument.exportPreset);
+  const isGifPath = verifiedExportPath.toLowerCase().endsWith(".gif");
+  if (verifiedExportPreset !== undefined) {
+    if (
+      (isGifPath && verifiedExportPreset !== "gif-compact") ||
+      (!isGifPath && verifiedExportPreset === "gif-compact")
+    ) {
+      return null;
+    }
+    return {
+      outputPath: verifiedExportPath,
+      byteSize,
+      preset: verifiedExportPreset,
+      docSignature: buildVideoDocSignature({
+        ...initialDocument,
+        exportPreset: verifiedExportPreset,
+      }),
+    };
+  }
+  if (!isGifPath) {
+    return null;
+  }
   return {
     outputPath: verifiedExportPath,
     byteSize,
-    preset,
-    docSignature: buildVideoDocSignature({ ...initialDocument, exportPreset: preset }),
+    preset: "gif-compact",
+    docSignature: buildVideoDocSignature({
+      ...initialDocument,
+      exportPreset: "gif-compact",
+    }),
   };
 }
 
@@ -873,8 +892,12 @@ export function computeVideoExportSyncState(
     lastExported.docSignature === docSignature &&
     lastExported.preset === doc.exportPreset,
   );
+  const hasConflictingExport = Boolean(lastExported && !activeExportMatchesDoc);
   const needsExportSync = Boolean(
-    (edited || doc.exportPreset !== "mp4-original" || doc.source.cursorHiddenInRaw) &&
+    (edited ||
+      doc.exportPreset !== "mp4-original" ||
+      doc.source.cursorHiddenInRaw ||
+      hasConflictingExport) &&
     !activeExportMatchesDoc,
   );
   return { edited, docSignature, activeExportMatchesDoc, needsExportSync };

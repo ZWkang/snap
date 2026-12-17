@@ -383,7 +383,7 @@ export class RecordingHudWindow {
         if (this.mode === "toast-only") {
           this.forceHide();
         } else {
-          this.clearToastExpansion();
+          this.clearToastOnlyState();
           if (this.mode !== "hidden") {
             this.applyFixedBounds(this.baseBounds, false);
           }
@@ -876,23 +876,27 @@ export class RecordingHudWindow {
     this.scheduleToastWindowTimer(nextDeadlineMs, false);
   }
 
-  private clearToastExpansion(): void {
+  private clearToastOnlyState(): void {
     if (this.activeToastTimer !== null) {
       clearTimeout(this.activeToastTimer);
       this.activeToastTimer = null;
-    }
-    if (this.discardBannerTimer !== null) {
-      clearTimeout(this.discardBannerTimer);
-      this.discardBannerTimer = null;
     }
     this.toastDeadlineMs = 0;
     this.activeToasts = [];
     this.activeToastHeadStartedAtMs = 0;
     this.hasActiveToast = false;
-    this.hasPersistentBanner = false;
     if (this.rendererSubscribed) {
       this.pendingRendererToastReset = true;
     }
+  }
+
+  private clearToastExpansion(): void {
+    this.clearToastOnlyState();
+    if (this.discardBannerTimer !== null) {
+      clearTimeout(this.discardBannerTimer);
+      this.discardBannerTimer = null;
+    }
+    this.hasPersistentBanner = false;
   }
 
   private syncPersistentBanner(snapshot: RecordingStateSnapshot): void {

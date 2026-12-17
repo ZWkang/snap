@@ -456,6 +456,7 @@ export class RecordingManager {
   private readonly itemLatestExportSeq = new Map<string, number>();
   private readonly itemCommittedExportSeq = new Map<string, number>();
   private readonly itemDocSaveSeq = new Map<string, number>();
+  private readonly itemLatestSaveDigest = new Map<string, string>();
   private readonly itemExportCommitChains = new Map<string, Promise<void>>();
   private readonly externalPathLockChains = new Map<string, Promise<void>>();
   private readonly caseInsensitiveDeviceCache = new Map<number | bigint, boolean>();
@@ -481,8 +482,10 @@ export class RecordingManager {
   private pendingLaunchWork: Promise<{
     readonly ok: boolean;
     readonly killFailed?: boolean;
+    readonly cleanupFailed?: boolean;
     readonly error?: string;
   }> | null = null;
+  private pendingLaunchStartSettled: Promise<void> | null = null;
   private readonly lingeringSessions = new Set<LingeringRecordingEntry>();
   private readonly pendingStagingCleanups = new Map<string, Promise<void>>();
   private readonly failedStagingCleanups = new Set<string>();
@@ -1813,6 +1816,7 @@ export class RecordingManager {
 
     const generation = ++this.launchGeneration;
     const inFlightLaunch = this.pendingLaunchWork;
+    const inFlightLaunchStart = this.pendingLaunchStartSettled;
     this.abortPendingLaunch();
     const session = this.activeSession;
     this.clearActiveRecordingTimers();
@@ -1843,18 +1847,40 @@ export class RecordingManager {
       }
     } else if (this.pendingAbortPromise) {
       abortResult = await this.pendingAbortPromise;
-    } else if (inFlightLaunch && this.backend.reapLingeringProcesses) {
-      this.teardownInFlight = true;
-      try {
-        const launchRes = await inFlightLaunch;
-        if (launchRes.killFailed) {
-          abortResult = {
-            ok: false,
-            error: launchRes.error ?? "无法终止启动中的录屏子进程，已保留暂存目录",
-          };
+    } else if (inFlightLaunch) {
+      let shouldAwaitLaunch =
+        Boolean(this.backend.reapLingeringProcesses) || inFlightLaunchStart === null;
+      if (!shouldAwaitLaunch && inFlightLaunchStart) {
+        let settleTimer: ReturnType<typeof setTimeout> | null = null;
+        shouldAwaitLaunch = await Promise.race([
+          inFlightLaunchStart.then(() => true),
+          new Promise<boolean>((resolve) => {
+            settleTimer = globalThis.setTimeout(() => resolve(false), 25);
+          }),
+        ]);
+        if (settleTimer !== null) {
+          globalThis.clearTimeout(settleTimer);
         }
-      } finally {
-        this.teardownInFlight = false;
+      }
+      if (shouldAwaitLaunch) {
+        this.teardownInFlight = true;
+        try {
+          const launchRes = await inFlightLaunch;
+          if (launchRes.killFailed) {
+            abortResult = {
+              ok: false,
+              error: launchRes.error ?? "无法终止启动中的录屏子进程，已保留暂存目录",
+            };
+          } else if (launchRes.cleanupFailed) {
+            abortResult = {
+              ok: true,
+              cleanupFailed: true,
+              error: launchRes.error ?? "录屏已放弃，但暂存目录仍被占用，已标记清理并将自动重试",
+            };
+          }
+        } finally {
+          this.teardownInFlight = false;
+        }
       }
     }
     if (abortResult.ok) {
@@ -2535,9 +2561,9 @@ export class RecordingManager {
       if (!loaded) {
         return null;
       }
-      const verifiedExport = await this.resolveVerifiedVideoExportLocked(itemId, lockToken).catch(
-        () => null,
-      );
+      const verifiedExport = await this.resolveVerifiedVideoExportLocked(itemId, lockToken, {
+        allowPresetMismatchForHydration: true,
+      }).catch(() => null);
       return {
         ...loaded,
         ...(verifiedExport ? { verifiedExportPath: verifiedExport.path } : {}),
@@ -2551,7 +2577,9 @@ export class RecordingManager {
     document: VideoProjectDocument,
   ): Promise<{ ok: boolean; item?: CaptureItemSummary }> {
     if (isValidVideoProjectDocument(document)) {
+      const nextDigest = computeVideoDocumentDigest(migrateVideoDocumentToV2(document));
       this.itemDocSaveSeq.set(itemId, (this.itemDocSaveSeq.get(itemId) ?? 0) + 1);
+      this.itemLatestSaveDigest.set(itemId, nextDigest);
     }
     const item = await this.libraryStore.saveVideoDocument(itemId, document);
     if (!item) {
@@ -2642,7 +2670,10 @@ export class RecordingManager {
     const absPath = resolvePath(filePath);
     const parentReal = await realpath(dirname(absPath)).catch(() => dirname(absPath));
     const entryPath = join(parentReal, basename(absPath));
-    const normalized = normalizeComparablePath(entryPath, process.platform);
+    let normalized = normalizeComparablePath(entryPath, process.platform);
+    if (process.platform === "darwin") {
+      normalized = normalized.normalize("NFC");
+    }
     return (await this.isDirCaseInsensitive(parentReal)) ? normalized.toLowerCase() : normalized;
   }
 
@@ -2653,7 +2684,10 @@ export class RecordingManager {
       return join(parentReal, basename(absPath));
     });
     const resolvedAbs = resolvePath(resolved);
-    const normalized = normalizeComparablePath(resolvedAbs, process.platform);
+    let normalized = normalizeComparablePath(resolvedAbs, process.platform);
+    if (process.platform === "darwin") {
+      normalized = normalized.normalize("NFC");
+    }
     return (await this.isDirCaseInsensitive(dirname(resolvedAbs)))
       ? normalized.toLowerCase()
       : normalized;
@@ -2748,6 +2782,21 @@ export class RecordingManager {
 
     const exportSeq = ++this.nextExportSeq;
     const docSaveSeqAtStart = this.itemDocSaveSeq.get(request.itemId) ?? 0;
+    const requestDocDigest =
+      request.document !== undefined
+        ? computeVideoDocumentDigest(migrateVideoDocumentToV2(request.document))
+        : undefined;
+    const isStaleRequestDocument = (): boolean => {
+      if (requestDocDigest === undefined) {
+        return false;
+      }
+      if ((this.itemDocSaveSeq.get(request.itemId) ?? 0) === docSaveSeqAtStart) {
+        return false;
+      }
+      // Same-content autosaves that raced while waiting on `itemLock` MUST NOT spuriously cancel
+      // the export; only reject when a newer save actually changed the document content.
+      return this.itemLatestSaveDigest.get(request.itemId) !== requestDocDigest;
+    };
     const isSuperseded = (): boolean =>
       (this.itemLatestExportSeq.get(request.itemId) ?? 0) > exportSeq;
 
@@ -2781,10 +2830,7 @@ export class RecordingManager {
           if (isSuperseded()) {
             return { ok: false, cancelled: true };
           }
-          if (
-            request.document !== undefined &&
-            (this.itemDocSaveSeq.get(request.itemId) ?? 0) !== docSaveSeqAtStart
-          ) {
+          if (isStaleRequestDocument()) {
             return { ok: false, staleDocument: true, error: "工程已更新，请重新导出" };
           }
           const onDiskDoc = await this.libraryStore.getVideoDocument(request.itemId, {
@@ -2802,7 +2848,7 @@ export class RecordingManager {
             if (isSuperseded()) {
               return { ok: false, cancelled: true };
             }
-            if ((this.itemDocSaveSeq.get(request.itemId) ?? 0) !== docSaveSeqAtStart) {
+            if (isStaleRequestDocument()) {
               return { ok: false, staleDocument: true, error: "工程已更新，请重新导出" };
             }
             const saved = await this.libraryStore.saveVideoDocument(
@@ -2833,6 +2879,10 @@ export class RecordingManager {
       }
       const document = initialDocOutcome.document;
       const docDigest = computeVideoDocumentDigest(document);
+      const exportedDocDigest = computeVideoDocumentDigest({
+        ...document,
+        exportPreset: request.preset,
+      });
 
       if (request.preset === "gif-compact" && document) {
         const effectiveMs = computeEffectiveDurationMs(document);
@@ -3038,7 +3088,7 @@ export class RecordingManager {
                 if (isSuperseded()) {
                   if ((this.itemCommittedExportSeq.get(request.itemId) ?? 0) < exportSeq) {
                     this.latestExportedPaths.set(request.itemId, targetUserSavePath);
-                    this.latestExportedDigests.set(request.itemId, docDigest);
+                    this.latestExportedDigests.set(request.itemId, exportedDocDigest);
                     this.latestExportedFileHashes.set(request.itemId, exportedFileHash);
                     this.latestExportedPresets.set(request.itemId, request.preset);
                     this.itemCommittedExportSeq.set(request.itemId, exportSeq);
@@ -3056,7 +3106,7 @@ export class RecordingManager {
                       exportPreset: request.preset,
                       savedPath: targetUserSavePath,
                       moveSource: false,
-                      documentDigest: docDigest,
+                      documentDigest: exportedDocDigest,
                       fileHash: exportedFileHash,
                       lockToken,
                     },
@@ -3070,7 +3120,7 @@ export class RecordingManager {
                       await this.libraryStore.invalidateExportedVariant(request.itemId, {
                         preservePaths: [targetUserSavePath],
                         exportPreset: request.preset,
-                        documentDigest: docDigest,
+                        documentDigest: exportedDocDigest,
                         fileHash: exportedFileHash,
                         lockToken,
                       });
@@ -3103,7 +3153,7 @@ export class RecordingManager {
                   exportPreset: request.preset,
                   savedPath: null,
                   moveSource: true,
-                  documentDigest: docDigest,
+                  documentDigest: exportedDocDigest,
                   fileHash: exportedFileHash,
                   lockToken,
                 },
@@ -3120,7 +3170,7 @@ export class RecordingManager {
               (this.itemCommittedExportSeq.get(request.itemId) ?? 0) < exportSeq
             ) {
               this.latestExportedPaths.set(request.itemId, committedOutputPath);
-              this.latestExportedDigests.set(request.itemId, docDigest);
+              this.latestExportedDigests.set(request.itemId, exportedDocDigest);
               this.latestExportedFileHashes.set(request.itemId, exportedFileHash);
               this.latestExportedPresets.set(request.itemId, request.preset);
               this.itemCommittedExportSeq.set(request.itemId, exportSeq);
@@ -3573,6 +3623,7 @@ export class RecordingManager {
     itemHasVideoEdits: boolean,
     docHasEdits: boolean,
     rawVideoPath: string | null,
+    expectedExportPreset: VideoExportPreset,
   ): Promise<{ readonly path: string; readonly expectedHash: string } | null> {
     if (!candidatePath || expectedHash === undefined) return null;
     const resolved = await resolveVideoMediaVariantPath({
@@ -3583,7 +3634,10 @@ export class RecordingManager {
     if (!resolved) return null;
     const digestMatches =
       expectedDigest === currentDigest ||
-      (expectedDigest === undefined && !itemHasVideoEdits && !docHasEdits);
+      (expectedDigest === undefined &&
+        !itemHasVideoEdits &&
+        !docHasEdits &&
+        expectedExportPreset === "mp4-original");
     if (!digestMatches) return null;
     const actualHash = await computeFileSha256(resolved);
     return actualHash === expectedHash ? { path: resolved, expectedHash } : null;
@@ -3612,6 +3666,7 @@ export class RecordingManager {
   private async resolveVerifiedVideoExportLocked(
     itemId: string,
     lockToken: symbol,
+    options?: { readonly allowPresetMismatchForHydration?: boolean },
   ): Promise<{ readonly path: string; readonly preset?: VideoExportPreset } | null> {
     const currentItem = this.libraryStore.getItem(itemId);
     if (!currentItem || !isVideoAsset(currentItem)) {
@@ -3626,6 +3681,7 @@ export class RecordingManager {
     }
     const currentDigest = computeVideoDocumentDigest(loadedDoc.document);
     const docHasEdits = hasVideoEdits(loadedDoc.document);
+    const allowPresetMismatchForHydration = options?.allowPresetMismatchForHydration === true;
     const [exportedLibraryPath, trustedSavedPath, rawVideoPath] = await Promise.all([
       this.libraryStore.resolveExportedFilePath(itemId, lockToken),
       this.libraryStore.getTrustedSavedPath(itemId, lockToken),
@@ -3639,25 +3695,86 @@ export class RecordingManager {
     const libraryHash = this.libraryStore.getExportedFileHash(itemId);
     const libraryPreset = this.libraryStore.getExportedPreset(itemId);
 
+    const verifyCandidateForExport = async (
+      candidatePath: string,
+      recordedDigest: string | undefined,
+      recordedHash: string | undefined,
+      recordedPreset: VideoExportPreset | undefined,
+    ): Promise<{ readonly path: string; readonly preset?: VideoExportPreset } | null> => {
+      const isGifPath = candidatePath.toLowerCase().endsWith(".gif");
+      const effectivePreset: VideoExportPreset | undefined =
+        recordedPreset ?? (isGifPath ? "gif-compact" : undefined);
+      if (effectivePreset !== undefined) {
+        if (
+          (isGifPath && effectivePreset !== "gif-compact") ||
+          (!isGifPath && effectivePreset === "gif-compact")
+        ) {
+          return null;
+        }
+      }
+      const exactPresetCompatible =
+        effectivePreset !== undefined
+          ? effectivePreset === loadedDoc.document.exportPreset
+          : !isGifPath && loadedDoc.document.exportPreset !== "gif-compact";
+      if (exactPresetCompatible) {
+        const verifiedExact = await this.verifyExportedMediaCandidate(
+          candidatePath,
+          recordedDigest,
+          recordedHash,
+          currentDigest,
+          currentItem.hasVideoEdits === true,
+          docHasEdits,
+          rawVideoPath,
+          loadedDoc.document.exportPreset,
+        );
+        if (verifiedExact) {
+          return {
+            path: verifiedExact.path,
+            ...(effectivePreset ? { preset: effectivePreset } : {}),
+          };
+        }
+      }
+      if (
+        allowPresetMismatchForHydration &&
+        effectivePreset !== undefined &&
+        effectivePreset !== loadedDoc.document.exportPreset
+      ) {
+        const presetDigest = computeVideoDocumentDigest({
+          ...loadedDoc.document,
+          exportPreset: effectivePreset,
+        });
+        const verifiedOtherPreset = await this.verifyExportedMediaCandidate(
+          candidatePath,
+          recordedDigest,
+          recordedHash,
+          presetDigest,
+          currentItem.hasVideoEdits === true,
+          docHasEdits,
+          rawVideoPath,
+          effectivePreset,
+        );
+        if (verifiedOtherPreset) {
+          return { path: verifiedOtherPreset.path, preset: effectivePreset };
+        }
+      }
+      return null;
+    };
+
     if (
       exportedLibraryPath &&
       (!latestExportedPath || (latestHash !== undefined && libraryHash === latestHash))
     ) {
-      const verifiedLib = await this.verifyExportedMediaCandidate(
+      const libCandidatePreset =
+        libraryPreset ??
+        (latestHash !== undefined && libraryHash === latestHash ? latestPreset : undefined);
+      const verifiedLib = await verifyCandidateForExport(
         exportedLibraryPath,
         libraryDigest,
         libraryHash,
-        currentDigest,
-        currentItem.hasVideoEdits === true,
-        docHasEdits,
-        rawVideoPath,
+        libCandidatePreset,
       );
       if (verifiedLib) {
-        const preset =
-          libraryPreset ??
-          (latestHash !== undefined && libraryHash === latestHash ? latestPreset : undefined) ??
-          (verifiedLib.path.toLowerCase().endsWith(".gif") ? "gif-compact" : undefined);
-        return { path: verifiedLib.path, ...(preset ? { preset } : {}) };
+        return verifiedLib;
       }
     }
     if (latestExportedPath) {
@@ -3665,38 +3782,17 @@ export class RecordingManager {
         if (this.getLatestExportedPath(itemId) !== latestExportedPath) {
           return null;
         }
-        const verifiedLatest = await this.verifyExportedMediaCandidate(
-          latestExportedPath,
-          latestDigest,
-          latestHash,
-          currentDigest,
-          currentItem.hasVideoEdits === true,
-          docHasEdits,
-          rawVideoPath,
-        );
-        if (!verifiedLatest) return null;
-        const preset =
-          latestPreset ??
-          (verifiedLatest.path.toLowerCase().endsWith(".gif") ? "gif-compact" : undefined);
-        return { path: verifiedLatest.path, ...(preset ? { preset } : {}) };
+        return verifyCandidateForExport(latestExportedPath, latestDigest, latestHash, latestPreset);
       });
     }
     if (trustedSavedPath) {
       return this.withExternalPathLock(trustedSavedPath, async () => {
-        const verifiedSaved = await this.verifyExportedMediaCandidate(
+        return verifyCandidateForExport(
           trustedSavedPath,
           libraryDigest,
           libraryHash,
-          currentDigest,
-          currentItem.hasVideoEdits === true,
-          docHasEdits,
-          rawVideoPath,
+          libraryPreset,
         );
-        if (!verifiedSaved) return null;
-        const preset =
-          libraryPreset ??
-          (verifiedSaved.path.toLowerCase().endsWith(".gif") ? "gif-compact" : undefined);
-        return { path: verifiedSaved.path, ...(preset ? { preset } : {}) };
       });
     }
     return null;
@@ -3759,6 +3855,7 @@ export class RecordingManager {
           false,
           docHasEdits,
           rawVideoPath,
+          loadedDoc.document.exportPreset,
         );
         return verifiedPinned?.path ?? null;
       }
@@ -3921,6 +4018,7 @@ export class RecordingManager {
         item.hasVideoEdits === true,
         initialDocHasEdits,
         initialRawVideoPath,
+        initialLoadedDoc.document.exportPreset,
       );
       if (verified) {
         preCheckedCandidate = { source: "library", ...verified };
@@ -3935,6 +4033,7 @@ export class RecordingManager {
         item.hasVideoEdits === true,
         initialDocHasEdits,
         initialRawVideoPath,
+        initialLoadedDoc.document.exportPreset,
       );
       if (verified) {
         preCheckedCandidate = { source: "latest", ...verified };
@@ -3949,6 +4048,7 @@ export class RecordingManager {
         item.hasVideoEdits === true,
         initialDocHasEdits,
         initialRawVideoPath,
+        initialLoadedDoc.document.exportPreset,
       );
       if (verified) {
         preCheckedCandidate = { source: "saved", ...verified };
@@ -4006,6 +4106,7 @@ export class RecordingManager {
             latestItem.hasVideoEdits === true,
             docHasEdits,
             rawVideoPath,
+            loadedDoc.document.exportPreset,
           );
           if (verifiedLib) {
             const isolatedLibPath = await this.materializeClipboardCopyPath(
@@ -4059,6 +4160,7 @@ export class RecordingManager {
                 latestItem.hasVideoEdits === true,
                 docHasEdits,
                 rawVideoPath,
+                loadedDoc.document.exportPreset,
               );
               if (!verifiedExt) {
                 return null;
@@ -4432,7 +4534,7 @@ export class RecordingManager {
           .quarantineStagingSession(recoverableId)
           .catch(() => null);
       } else {
-        await this.libraryStore.discardStagingSession(recoverableId).catch(() => undefined);
+        await this.runTrackedStagingDiscard(recoverableId);
       }
       this.host.notifyCaptureCreated(item);
       return {
@@ -4468,8 +4570,8 @@ export class RecordingManager {
         this.quarantinedStagingIds.add(recoverableId);
         return { ok: false };
       }
-      const ok = await this.libraryStore.discardStagingSession(recoverableId);
-      return { ok };
+      const status = await this.runTrackedStagingDiscard(recoverableId);
+      return { ok: status === "deleted" || status === "missing" };
     } finally {
       this.activeStagingIds.delete(recoverableId);
     }
@@ -5093,15 +5195,21 @@ export class RecordingManager {
     const launchWork = (async (): Promise<{
       ok: boolean;
       killFailed?: boolean;
+      cleanupFailed?: boolean;
       error?: string;
     }> => {
       let staging: Awaited<ReturnType<typeof this.libraryStore.createStagingSession>> | null = null;
       try {
         staging = await this.libraryStore.createStagingSession(sessionId);
         if (isLaunchCancelled()) {
-          await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
+          const discardStatus = await this.runTrackedStagingDiscard(staging.stagingId);
+          const cleanupFailed = discardStatus === "failed";
           this.hideActiveRecordingUiIfUnowned();
-          return { ok: false, error: "录屏已取消" };
+          return {
+            ok: false,
+            ...(cleanupFailed ? { cleanupFailed: true } : {}),
+            error: cleanupFailed ? "录屏已取消，但清理暂存目录失败" : "录屏已取消",
+          };
         }
         this.activeStagingIds.add(staging.stagingId);
 
@@ -5122,9 +5230,22 @@ export class RecordingManager {
           maxHeight: RECORDING_LIMITS.maxVideoHeight,
         };
 
-        const handle = await this.backend.startRecording(helperConfig, {
-          signal: launchController.signal,
+        let resolveStartSettled!: () => void;
+        const startSettledPromise = new Promise<void>((resolve) => {
+          resolveStartSettled = resolve;
         });
+        this.pendingLaunchStartSettled = startSettledPromise;
+        let handle: RecordingSessionHandle;
+        try {
+          handle = await this.backend.startRecording(helperConfig, {
+            signal: launchController.signal,
+          });
+        } finally {
+          resolveStartSettled();
+          if (this.pendingLaunchStartSettled === startSettledPromise) {
+            this.pendingLaunchStartSettled = null;
+          }
+        }
         if (this.launchAbortController === launchController) {
           this.launchAbortController = null;
         }
@@ -5155,17 +5276,24 @@ export class RecordingManager {
             killFailedEvent ||
             !backendReaped ||
             (abortErr && exited.code !== null && exited.code !== 0 && exited.signal === null);
+          let cleanupFailed = false;
           if (killFailed) {
             this.registerLingeringSession(staging.stagingId, handle);
           } else {
             this.activeStagingIds.delete(staging.stagingId);
-            await this.libraryStore.discardStagingSession(staging.stagingId).catch(() => undefined);
+            const discardStatus = await this.runTrackedStagingDiscard(staging.stagingId);
+            cleanupFailed = discardStatus === "failed";
           }
           this.hideActiveRecordingUiIfUnowned();
           return {
             ok: false,
             ...(killFailed ? { killFailed: true } : {}),
-            error: killFailed ? "无法终止已取消的录屏子进程" : "录屏已取消",
+            ...(cleanupFailed ? { cleanupFailed: true } : {}),
+            error: killFailed
+              ? "无法终止已取消的录屏子进程"
+              : cleanupFailed
+                ? "录屏已取消，但清理暂存目录失败"
+                : "录屏已取消",
           };
         }
 
@@ -5217,6 +5345,7 @@ export class RecordingManager {
           : true;
         const killFailed = isChildKillFailedError(error) || !backendReaped;
         const message = error instanceof Error ? error.message : "启动原生录屏失败";
+        let cleanupFailed = false;
         if (staging) {
           if (killFailed) {
             this.registerLingeringSession(staging.stagingId);
@@ -5229,9 +5358,8 @@ export class RecordingManager {
                   .catch(() => false)));
             this.activeStagingIds.delete(staging.stagingId);
             if (!shouldPreserve) {
-              await this.libraryStore
-                .discardStagingSession(staging.stagingId)
-                .catch(() => undefined);
+              const discardStatus = await this.runTrackedStagingDiscard(staging.stagingId);
+              cleanupFailed = discardStatus === "failed";
             }
           }
         }
@@ -5240,7 +5368,12 @@ export class RecordingManager {
           return {
             ok: false,
             ...(killFailed ? { killFailed: true } : {}),
-            error: killFailed ? message : "录屏已取消",
+            ...(cleanupFailed ? { cleanupFailed: true } : {}),
+            error: killFailed
+              ? message
+              : cleanupFailed
+                ? "录屏已取消，但清理暂存目录失败"
+                : "录屏已取消",
           };
         }
         this.dispatch({ type: "FAIL", message });
@@ -5251,7 +5384,12 @@ export class RecordingManager {
           title: "启动录屏失败",
           detail: message,
         });
-        return { ok: false, ...(killFailed ? { killFailed: true } : {}), error: message };
+        return {
+          ok: false,
+          ...(killFailed ? { killFailed: true } : {}),
+          ...(cleanupFailed ? { cleanupFailed: true } : {}),
+          error: message,
+        };
       } finally {
         if (this.launchAbortController === launchController) {
           this.launchAbortController = null;
@@ -5936,6 +6074,7 @@ export class RecordingManager {
               currentItem.hasVideoEdits === true,
               hasVideoEdits(latestDoc.document),
               rawVideoPath,
+              latestDoc.document.exportPreset,
             );
             if (!verified) {
               return;

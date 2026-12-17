@@ -177,7 +177,7 @@ public enum EncodingMath {
     for seg in cutSegments ?? [] {
       let s = max(trimStart, min(trimEnd, seg.startMs))
       let e = max(trimStart, min(trimEnd, seg.endMs))
-      if e - s >= 1.0 {
+      if e > s {
         normalizedCuts.append((s, e))
       }
     }

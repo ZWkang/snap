@@ -811,4 +811,163 @@ describe("CaptureLibraryStore v2 (videos, refCount locks, independent LRU, stagi
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  it("closes Round-18 storage transaction, prune-lock, invalid-structure index, and hardlinked marker regressions (P1-4, P1-5, P1-7, P1-8)", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-storage-r18-"));
+    try {
+      // 1) P1-4: Concurrent deleteItem("A") + failing deleteItem("B") MUST NOT commit B's removal in A's write
+      const txBase = join(workDir, "r18-tx-base");
+      const txStore = new CaptureLibraryStore({ baseDir: txBase });
+      await txStore.init();
+      const itemA = await txStore.createItem({
+        width: 100,
+        height: 100,
+        scaleFactor: 1,
+        savedPath: null,
+        pngBuffer: Buffer.from("PNG-A"),
+      });
+      const itemB = await txStore.createItem({
+        width: 100,
+        height: 100,
+        scaleFactor: 1,
+        savedPath: null,
+        pngBuffer: Buffer.from("PNG-B"),
+      });
+
+      const txInternal = txStore as unknown as {
+        writeCurrentIndexToDisk: () => Promise<void>;
+      };
+      const origWriteDisk = txInternal.writeCurrentIndexToDisk.bind(txStore);
+      let diskWriteCount = 0;
+      txInternal.writeCurrentIndexToDisk = async () => {
+        diskWriteCount += 1;
+        if (diskWriteCount === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          return origWriteDisk();
+        }
+        const err = new Error("ENOSPC simulated index write failure") as NodeJS.ErrnoException;
+        err.code = "ENOSPC";
+        throw err;
+      };
+
+      const [resA, resB] = await Promise.allSettled([
+        txStore.deleteItem(itemA.id),
+        txStore.deleteItem(itemB.id),
+      ]);
+      assert.equal(resA.status, "fulfilled");
+      assert.equal(resB.status, "rejected");
+      assert.equal(txStore.getItem(itemA.id), null);
+      assert.ok(txStore.getItem(itemB.id), "Failed delete B MUST remain in memory");
+
+      const txReloaded = new CaptureLibraryStore({ baseDir: txBase });
+      await txReloaded.init();
+      assert.equal(txReloaded.getItem(itemA.id), null);
+      assert.ok(
+        txReloaded.getItem(itemB.id),
+        "Round-18 P1-4: Failed concurrent delete B MUST survive reload instead of being committed by A",
+      );
+
+      // 2) P1-5: pruneRecordings MUST skip items currently holding an active itemLock (e.g. saveVideoDocument)
+      const pruneBase = join(workDir, "r18-prune-lock");
+      const pruneSrcDir = join(workDir, "r18-prune-src");
+      await mkdir(pruneSrcDir, { recursive: true });
+      const pruneStore = new CaptureLibraryStore({ baseDir: pruneBase });
+      await pruneStore.init();
+      const vidFiles = await writeDummyVideoFiles(pruneSrcDir, "locked-vid", 4096);
+      const lockedItem = await pruneStore.createVideoItem({
+        sourceVideoPath: vidFiles.videoPath,
+        sourcePosterPath: vidFiles.posterPath,
+        moveSource: false,
+        width: 640,
+        height: 360,
+        durationMs: 2_000,
+        fps: 30,
+        codec: "h264",
+        hasSystemAudio: false,
+        hasMicAudio: false,
+      });
+      const loadedDoc = await pruneStore.getVideoDocument(lockedItem.id);
+      assert.ok(loadedDoc);
+
+      let releaseLock!: () => void;
+      let lockEntered!: () => void;
+      const lockEnteredPromise = new Promise<void>((resolve) => {
+        lockEntered = resolve;
+      });
+      const saveUnderLock = pruneStore.withItemLock(lockedItem.id, async (lockToken) => {
+        lockEntered();
+        await new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+        return pruneStore.saveVideoDocument(
+          lockedItem.id,
+          { ...loadedDoc.document, exportPreset: "mp4-pr-10mb" },
+          { lockToken },
+        );
+      });
+      await lockEnteredPromise;
+
+      const pruneRes = await pruneStore.pruneRecordings({ targetBytes: 0 });
+      assert.equal(
+        pruneRes.removedCount,
+        0,
+        "Round-18 P1-5: pruneRecordings MUST skip items with active itemLock",
+      );
+      releaseLock();
+      const savedAfterPrune = await saveUnderLock;
+      assert.ok(savedAfterPrune);
+      assert.ok(pruneStore.getItem(lockedItem.id));
+      assert.equal(existsSync(join(pruneBase, "captures", lockedItem.id, "raw.mp4")), true);
+
+      // 3) P1-7: Syntactically valid JSON with invalid top-level structure ({"version":2,"items":null})
+      // MUST enter corrupt-index backup + disk rebuild instead of wiping library to []
+      const structBase = join(workDir, "r18-struct-corrupt");
+      const structStore = new CaptureLibraryStore({ baseDir: structBase });
+      await structStore.init();
+      const keptItem = await structStore.createItem({
+        width: 120,
+        height: 80,
+        scaleFactor: 1,
+        savedPath: null,
+        pngBuffer: Buffer.from("KEEP-STRUCTURE"),
+      });
+      await writeFile(
+        join(structBase, "index.json"),
+        JSON.stringify({ version: 2, items: null }),
+        "utf8",
+      );
+      await structStore.init();
+      assert.ok(
+        structStore.getItem(keptItem.id),
+        "Round-18 P1-7: Invalid index structure MUST rebuild existing capture from disk instead of wiping",
+      );
+      const reloadedStruct = new CaptureLibraryStore({ baseDir: structBase });
+      await reloadedStruct.init();
+      assert.ok(reloadedStruct.getItem(keptItem.id));
+
+      // 4) P1-8: Hardlinked .discarded marker (nlink === 2) MUST NOT trigger deletion of valid staging media
+      const hardlinkBase = join(workDir, "r18-hardlink-read");
+      const hardlinkStore = new CaptureLibraryStore({ baseDir: hardlinkBase });
+      await hardlinkStore.init();
+      const hlStaging = await hardlinkStore.createStagingSession("r18-hl-keep");
+      await writeFile(hlStaging.rawVideoPath, Buffer.from("VALID-STAGING-MEDIA"));
+      const externalDecoy = join(workDir, "r18-hardlink-decoy.txt");
+      await writeFile(externalDecoy, "1", "utf8");
+      await link(externalDecoy, join(hlStaging.dirPath, ".discarded"));
+
+      const listed = await hardlinkStore.listRecoverableStagingDirs();
+      assert.equal(
+        existsSync(hlStaging.rawVideoPath),
+        true,
+        "Round-18 P1-8: Hardlinked .discarded (nlink=2) MUST NOT delete valid raw.mp4",
+      );
+      assert.equal(
+        listed.some((entry) => entry.id === hlStaging.stagingId),
+        true,
+        "Round-18 P1-8: Staging session with hardlinked .discarded MUST stay recoverable",
+      );
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

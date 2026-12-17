@@ -1331,7 +1331,8 @@ final class SnapHelperTests: XCTestCase {
     fps: Int,
     durationSeconds: Double,
     includeAudio: Bool,
-    silentAudio: Bool
+    silentAudio: Bool,
+    audioDurationSeconds: Double? = nil
   ) async throws {
     let sink = try FragmentedMp4FileSink(outputURL: url)
     let writer = AVAssetWriter(contentType: .mpeg4Movie)
@@ -1378,7 +1379,10 @@ final class SnapHelperTests: XCTestCase {
     let totalFrames = max(1, Int((durationSeconds * Double(fps)).rounded()))
     let sampleRate = 48_000
     let chunkFrames = 960
-    let totalAudioFrames = max(chunkFrames, Int(durationSeconds * Double(sampleRate)))
+    let totalAudioFrames = max(
+      chunkFrames,
+      Int((audioDurationSeconds ?? durationSeconds) * Double(sampleRate))
+    )
 
     struct UncheckedBox<T>: @unchecked Sendable { let value: T }
     let vInBox = UncheckedBox(value: videoInput)
@@ -2262,5 +2266,127 @@ final class SnapHelperTests: XCTestCase {
     )
     XCTAssertGreaterThan(gifSummary.sizeBytes, 0)
     XCTAssertTrue(FileManager.default.fileExists(atPath: oneMsGif.path))
+  }
+
+  func testRound18SpeedEndRedactionPrecisionPostInsertOrphanCheckAndV1SubMsCutParity() async throws {
+    // 1) P1-2: 4x speed clip [0, 1001) has exact timeline duration 250.25ms (NOT rounded to 250ms),
+    // so the final 30fps frame interval covers [1000, 1001) and applies the 1ms trailing redaction.
+    let speedClips = [
+      TranscodeClipSpec(id: "fast-1", sourceStartMs: 0, sourceEndMs: 1001, speed: 4.0, mute: true)
+    ]
+    let speedSegments = VideoEffectsEvaluator.buildTimelineSegments(clips: speedClips)
+    XCTAssertEqual(speedSegments.count, 1)
+    XCTAssertEqual(speedSegments[0].timelineDurationMs, 250.25, accuracy: 1e-6)
+
+    let tailRedact = TranscodeEffectSpec(
+      id: "redact-tail-1ms",
+      kind: "redact",
+      clipId: "fast-1",
+      sourceStartMs: 1000,
+      sourceEndMs: 1001,
+      enabled: true,
+      rect: RectPayload(x: 0.1, y: 0.1, width: 0.5, height: 0.5),
+      mode: "solid"
+    )
+    let noBackdrop = TranscodeBackdropSpec(
+      preset: "none",
+      padding: 0,
+      outerRadius: 0,
+      innerRadius: 0,
+      background: "#000000",
+      shadow: false
+    )
+    let stage = VideoEffectsEvaluator.computeStageLayout(
+      sourceWidth: 640,
+      sourceHeight: 360,
+      backdrop: noBackdrop,
+      aspectRatio: "auto"
+    )
+    let global = TranscodeGlobalEffectsSpec(
+      preset: "raw",
+      backdrop: noBackdrop,
+      aspectRatio: "auto",
+      cursor: TranscodeCursorSpec(
+        mode: "hidden",
+        scale: 1,
+        smoothing: "none",
+        clickRipple: "none",
+        autoHideIdleMs: 0
+      )
+    )
+    let lastFrameAt30Fps = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 7.0 * (1000.0 / 30.0), // 233.333ms..266.667ms overlaps [250.0, 250.25) -> [1000, 1001)
+      segments: speedSegments,
+      stage: stage,
+      globalEffects: global,
+      effects: [tailRedact],
+      telemetry: .empty,
+      smoothedTrack: [],
+      frameDurationMs: 1000.0 / 30.0
+    )
+    XCTAssertEqual(
+      lastFrameAt30Fps.redacts.map { $0.block.id },
+      ["redact-tail-1ms"],
+      "Round-18 P1-2: 4x clip [0, 1001) MUST NOT drop trailing [1000, 1001) redaction due to ms rounding"
+    )
+
+    // 2) P2-4 parity: V1 sub-1ms cut-trim intersection MUST NOT be dropped before merging
+    let keptSubMsCuts = EncodingMath.computeKeptSegments(
+      durationMs: 2000.0,
+      trim: TimeRangeMs(startMs: 1000.0, endMs: 2000.0),
+      cutSegments: [
+        TimeRangeMs(startMs: 0.0, endMs: 1000.8),
+        TimeRangeMs(startMs: 1001.2, endMs: 2000.0),
+      ]
+    )
+    XCTAssertEqual(keptSubMsCuts.count, 0)
+
+    // 3) P2-6: Media with 1.0s video track + 2.0s audio track -> clip B [1000, 1001) gets dropped
+    // when intersecting with video track timeRange, so post-insert validation MUST throw orphanedRedaction.
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snap-r18-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let mismatchedTracksMp4 = dir.appendingPathComponent("short-video-long-audio.mp4")
+    try await generateSyntheticMp4Custom(
+      at: mismatchedTracksMp4,
+      width: 160,
+      height: 120,
+      fps: 30,
+      durationSeconds: 1.0,
+      includeAudio: true,
+      silentAudio: true,
+      audioDurationSeconds: 2.0
+    )
+
+    let droppedClipRedact = TranscodeEffectSpec(
+      id: "redact-on-dropped-clip-b",
+      kind: "redact",
+      clipId: "clip-b",
+      sourceStartMs: 1000,
+      sourceEndMs: 1001,
+      enabled: true,
+      rect: RectPayload(x: 0, y: 0, width: 1, height: 1),
+      mode: "solid"
+    )
+    let outMp4 = dir.appendingPathComponent("should-not-exist.mp4")
+    do {
+      _ = try await TranscodeCommand.run(
+        config: TranscodeHelperConfig(
+          inputPath: mismatchedTracksMp4.path,
+          outputPath: outMp4.path,
+          format: .mp4Original,
+          clips: [
+            TranscodeClipSpec(id: "clip-a", sourceStartMs: 0, sourceEndMs: 900, speed: 1.0, mute: false),
+            TranscodeClipSpec(id: "clip-b", sourceStartMs: 1000, sourceEndMs: 1001, speed: 1.0, mute: false),
+          ],
+          effects: [droppedClipRedact]
+        ),
+        onProgress: { _, _ in }
+      )
+      XCTFail("Round-18 P2-6: Expected TranscodeError.orphanedRedaction when video-track clamping drops clip-b")
+    } catch TranscodeError.orphanedRedaction {
+      XCTAssertFalse(FileManager.default.fileExists(atPath: outMp4.path))
+    }
   }
 }
