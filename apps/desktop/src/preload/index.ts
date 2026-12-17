@@ -22,6 +22,7 @@ import {
   type CaptureItemSummary,
   type CapturePermissions,
   type DesktopApi,
+  type ElementHitTestRequest,
   type ExtractVideoFrameOptions,
   type LastStillSelection,
   type OverlayClearSelectionPayload,
@@ -133,6 +134,8 @@ const desktopApi: DesktopApi = {
     claimActiveDisplay: (sessionId: string, displayId: number) => {
       ipcRenderer.send(IPC_CHANNELS.overlayClaimActiveDisplay, { sessionId, displayId });
     },
+    hitTestElement: (request: ElementHitTestRequest) =>
+      ipcRenderer.invoke(IPC_CHANNELS.overlayHitTestElement, request),
   },
   recording: {
     listAudioDevices: () => ipcRenderer.invoke(IPC_CHANNELS.recordingListAudioDevices),
@@ -351,12 +354,13 @@ const desktopApi: DesktopApi = {
     update: (patch: AppPreferencesPatch) => ipcRenderer.invoke(IPC_CHANNELS.settingsUpdate, patch),
     resetHotkeys: () => ipcRenderer.invoke(IPC_CHANNELS.settingsResetHotkeys),
     chooseSaveDir: () => ipcRenderer.invoke(IPC_CHANNELS.settingsChooseSaveDir),
-    openSystemPrivacy: (target: "screen" | "microphone" | "input-monitoring") =>
+    openSystemPrivacy: (target: "screen" | "microphone" | "input-monitoring" | "accessibility") =>
       ipcRenderer.invoke(IPC_CHANNELS.settingsOpenSystemPrivacy, target),
     revealPath: (target: "library" | "runtime-log" | "save-dir") =>
       ipcRenderer.invoke(IPC_CHANNELS.settingsRevealPath, target),
     setHotkeyCapturePaused: (paused: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.settingsSetHotkeyCapturePaused, paused),
+    testPostExportHook: () => ipcRenderer.invoke(IPC_CHANNELS.settingsTestPostExportHook),
     onChanged: (listener: (snapshot: SettingsStateSnapshot) => void) =>
       subscribeIpc(IPC_CHANNELS.settingsChanged, listener),
     onNavigate: (listener: (tab: SettingsTabId) => void) =>

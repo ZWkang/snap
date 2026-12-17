@@ -9,6 +9,8 @@ export interface HorizontalRange {
   readonly end: number;
 }
 
+export type ScrollHorizontalAlignMode = "crop" | "pad";
+
 export interface ScrollStitchOptions {
   readonly maxOutputHeightPx?: number;
   readonly maxFrames?: number;
@@ -18,6 +20,8 @@ export interface ScrollStitchOptions {
   readonly minConfidence?: number;
   readonly minScrollDeltaPx?: number;
   readonly seamFeatherRows?: number;
+  readonly maxHorizontalDriftPx?: number;
+  readonly horizontalAlignMode?: ScrollHorizontalAlignMode;
 }
 
 export interface ResolvedScrollStitchOptions {
@@ -29,6 +33,8 @@ export interface ResolvedScrollStitchOptions {
   readonly minConfidence: number;
   readonly minScrollDeltaPx: number;
   readonly seamFeatherRows: number;
+  readonly maxHorizontalDriftPx: number;
+  readonly horizontalAlignMode: ScrollHorizontalAlignMode;
 }
 
 export const DEFAULT_SCROLL_STITCH_OPTIONS: ResolvedScrollStitchOptions = {
@@ -40,6 +46,8 @@ export const DEFAULT_SCROLL_STITCH_OPTIONS: ResolvedScrollStitchOptions = {
   minConfidence: 0.78,
   minScrollDeltaPx: 4,
   seamFeatherRows: 3,
+  maxHorizontalDriftPx: 24,
+  horizontalAlignMode: "crop",
 };
 
 export type ScrollAlignmentStatus =
@@ -52,6 +60,7 @@ export type ScrollAlignmentStatus =
 export interface ScrollAlignmentResult {
   readonly status: ScrollAlignmentStatus;
   readonly deltaY: number;
+  readonly deltaX?: number;
   readonly confidence: number;
   readonly overlapRows: number;
   readonly stickyTopRows: number;
@@ -72,6 +81,7 @@ export type ScrollStitchStatus =
 export interface ScrollStitchAppendResult {
   readonly status: ScrollStitchStatus;
   readonly deltaY: number;
+  readonly deltaX?: number;
   readonly confidence: number;
   readonly stickyTopRows: number;
   readonly stickyBottomRows: number;
@@ -197,6 +207,17 @@ function resolveOptions(options?: ScrollStitchOptions): ResolvedScrollStitchOpti
       0,
       8,
     ),
+    maxHorizontalDriftPx: clamp(
+      Math.floor(
+        finiteOr(options?.maxHorizontalDriftPx, DEFAULT_SCROLL_STITCH_OPTIONS.maxHorizontalDriftPx),
+      ),
+      0,
+      128,
+    ),
+    horizontalAlignMode:
+      options?.horizontalAlignMode === "pad" || options?.horizontalAlignMode === "crop"
+        ? options.horizontalAlignMode
+        : DEFAULT_SCROLL_STITCH_OPTIONS.horizontalAlignMode,
   };
 }
 

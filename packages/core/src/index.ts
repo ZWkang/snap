@@ -303,8 +303,34 @@ export {
   type RgbaFrame,
   type ScrollAlignmentResult,
   type ScrollAlignmentStatus,
+  type ScrollHorizontalAlignMode,
   type ScrollStitchAppendResult,
   type ScrollStitchOptions,
   type ScrollStitchStats,
   type ScrollStitchStatus,
 } from "./scroll-stitch";
+
+export {
+  detectOcrTable,
+  formatOcrTableMarkdown,
+  formatOcrTableTsv,
+  type OcrTableData,
+  type OcrTableInputLine,
+} from "./ocr-table";
+
+export {
+  SAFE_CONTROL_ITEM_ID_PATTERN,
+  buildPostExportHookEnv,
+  expandPostExportHookArgs,
+  isSafeControlItemId,
+  parseSnapUrl,
+  type ControlCaptureMode,
+  type ControlItemSummary,
+  type ControlProtocolCommand,
+  type ControlProtocolRequest,
+  type ControlProtocolResponse,
+  type ControlStatusPayload,
+  type PostExportHookContext,
+  type SnapUrlAction,
+  type SnapUrlParseResult,
+} from "./integrations";

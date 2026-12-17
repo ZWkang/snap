@@ -16,6 +16,8 @@
     "desktop:win": "bun run desktop:build && bun scripts/package-win-app.ts",
     "desktop:preview": "bun --filter @snap/desktop preview",
     "helper:build": "bun scripts/build-macos-helper.ts",
+    "snap": "bun packages/cli/src/cli.ts",
+    "mcp": "bun packages/cli/src/mcp.ts",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "fmt": "oxfmt",

@@ -1,5 +1,5 @@
 import type { Rect } from "@snap/core";
-import type { OcrResult, WindowSnapTarget } from "../../shared/ipc";
+import type { ElementHitTestResult, OcrResult, WindowSnapTarget } from "../../shared/ipc";
 import { MacOsNativeBridge } from "../macos-native";
 import type { ClipboardFileHelperResult } from "../recording/backend";
 import { WindowsNativeBridge } from "./windows-native";
@@ -15,6 +15,10 @@ export interface PlatformNativeBridge {
   findWindowById(windowId: number): Promise<WindowSnapTarget | null | undefined>;
   recognizeImageBuffer(pngBuffer: Buffer, mode?: "smart" | "code"): Promise<OcrResult>;
   copyFileToClipboard?(filePath: string): Promise<ClipboardFileHelperResult>;
+  hitTestElementAtPoint?(
+    globalPoint: { readonly x: number; readonly y: number },
+    targetPid: number,
+  ): Promise<ElementHitTestResult>;
 }
 
 export class FallbackNativeBridge implements PlatformNativeBridge {

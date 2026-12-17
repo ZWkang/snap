@@ -6,6 +6,7 @@ import {
   type CaptureMode,
   type ImageExportFormat,
   type MediaKind,
+  type OcrTableData,
   type RecordingAudioConfig,
   type RecordingCountdownSeconds,
   type RecordingFormat,
@@ -52,6 +53,7 @@ export const IPC_CHANNELS = {
   overlayGetSessionFrame: "overlay:get-session-frame",
   overlayClaimActiveDisplay: "overlay:claim-active-display",
   overlayClearSelection: "overlay:clear-selection",
+  overlayHitTestElement: "overlay:hit-test-element",
   studioListRecent: "studio:list-recent",
   studioReadItemImageBytes: "studio:read-item-image-bytes",
   studioGetDocument: "studio:get-document",
@@ -172,6 +174,7 @@ export const IPC_CHANNELS = {
   settingsSetHotkeyCapturePaused: "settings:set-hotkey-capture-paused",
   settingsChanged: "settings:changed",
   settingsNavigate: "settings:navigate",
+  settingsTestPostExportHook: "settings:test-post-export-hook",
   scrollCaptureStart: "scroll-capture:start",
   scrollCaptureStep: "scroll-capture:step",
   scrollCaptureUndo: "scroll-capture:undo",
@@ -242,6 +245,7 @@ export interface NativeRecordingPermissions {
   readonly screen: ScreenPermissionState;
   readonly microphone: ScreenPermissionState;
   readonly inputMonitoring?: ScreenPermissionState;
+  readonly accessibility?: ScreenPermissionState;
   readonly macOsVersion: string;
   readonly supportsSystemAudio: boolean;
   readonly supportsNativeMicrophone: boolean;
@@ -249,10 +253,32 @@ export interface NativeRecordingPermissions {
 
 export interface WindowSnapTarget {
   readonly windowId: number;
+  readonly ownerPid?: number;
   readonly appName: string;
   readonly title: string;
   readonly bounds: Rect;
   readonly globalBounds?: Rect;
+}
+
+export interface ElementSnapCandidate {
+  readonly role: string;
+  readonly title: string;
+  /** Display-local logical bounds clamped to the display and window */
+  readonly bounds: Rect;
+  readonly globalBounds?: Rect;
+}
+
+export interface ElementHitTestRequest {
+  readonly sessionId: string;
+  readonly displayId: number;
+  readonly globalPoint: { readonly x: number; readonly y: number };
+  readonly targetPid: number;
+  readonly windowBounds?: Rect;
+}
+
+export interface ElementHitTestResult {
+  readonly trusted: boolean;
+  readonly elements: readonly ElementSnapCandidate[];
 }
 
 export interface ImageBytesPayload {
@@ -342,6 +368,8 @@ export interface OverlayPreparePayload {
   readonly lastRecordingSelection?: RecordingTarget | null;
   readonly bridgedFromFrozenStill?: boolean;
   readonly initialDowngradedFromWindow?: WindowSnapTarget | null;
+  readonly elementSnapEnabled?: boolean;
+  readonly accessibilityGranted?: boolean;
 }
 
 export type CaptureCommitAction = "copy" | "save" | "studio" | "pin" | "ocr";
@@ -417,6 +445,7 @@ export interface OcrResult {
   readonly fullText: string;
   readonly lines: readonly OcrTextLine[];
   readonly qrCodes?: readonly QrCodeDetection[];
+  readonly table?: OcrTableData;
   readonly error?: string;
 }
 
@@ -663,15 +692,26 @@ export type HotkeyRegistrationMap = Readonly<Record<AppHotkeyId, boolean>>;
 export interface SettingsSystemPermissions {
   readonly screen: ScreenPermissionState;
   readonly microphone: ScreenPermissionState;
+  readonly accessibility?: ScreenPermissionState;
   readonly nativeOcrAvailable: boolean;
   readonly isPackaged: boolean;
   readonly appName: string;
+  readonly urlSchemeRegistered?: boolean;
 }
 
 export interface SettingsPathsInfo {
   readonly libraryDir: string;
   readonly runtimeLogPath: string;
   readonly defaultSaveDir: string;
+  readonly controlSocketPath?: string;
+}
+
+export interface PostExportHookTestResult {
+  readonly ok: boolean;
+  readonly exitCode?: number | null;
+  readonly durationMs?: number;
+  readonly stderr?: string;
+  readonly error?: string;
 }
 
 export interface SettingsStateSnapshot {
@@ -725,6 +765,7 @@ export interface DesktopApi {
     notifyPrepareFailed(sessionId: string, displayId: number, error: string): void;
     getSessionFrame(sessionId: string, displayId: number): Promise<ImageBytesPayload | null>;
     claimActiveDisplay(sessionId: string, displayId: number): void;
+    hitTestElement(request: ElementHitTestRequest): Promise<ElementHitTestResult>;
   };
   recording: {
     listAudioDevices(): Promise<AudioDevicesSnapshot>;
@@ -974,9 +1015,12 @@ export interface DesktopApi {
     update(patch: AppPreferencesPatch): Promise<SettingsStateSnapshot>;
     resetHotkeys(): Promise<SettingsStateSnapshot>;
     chooseSaveDir(): Promise<{ cancelled: boolean; path: string | null }>;
-    openSystemPrivacy(target: "screen" | "microphone" | "input-monitoring"): Promise<void>;
+    openSystemPrivacy(
+      target: "screen" | "microphone" | "input-monitoring" | "accessibility",
+    ): Promise<void>;
     revealPath(target: "library" | "runtime-log" | "save-dir"): Promise<void>;
     setHotkeyCapturePaused(paused: boolean): Promise<void>;
+    testPostExportHook(): Promise<PostExportHookTestResult>;
     onChanged(listener: (snapshot: SettingsStateSnapshot) => void): () => void;
     onNavigate(listener: (tab: SettingsTabId) => void): () => void;
   };

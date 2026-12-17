@@ -210,5 +210,31 @@ describe("app-preferences", () => {
     expect(wave4.hotkeys.pinClipboard).toBe("Alt+CommandOrControl+P");
     const wave4Invalid = normalizeAppPreferences({ exportScale: "4x" });
     expect(wave4Invalid.exportScale).toBe("original");
+
+    // Wave 5: integrations & elementSnapEnabled normalization
+    expect(DEFAULT_APP_PREFERENCES.elementSnapEnabled).toBe(true);
+    expect(DEFAULT_APP_PREFERENCES.cliSocketEnabled).toBe(true);
+    expect(DEFAULT_APP_PREFERENCES.urlSchemeEnabled).toBe(true);
+    expect(DEFAULT_APP_PREFERENCES.postExportHookEnabled).toBe(false);
+    expect(DEFAULT_APP_PREFERENCES.postExportHookTimeoutMs).toBe(15_000);
+    const wave5 = normalizeAppPreferences({
+      elementSnapEnabled: false,
+      cliSocketEnabled: false,
+      urlSchemeEnabled: false,
+      postExportHookEnabled: true,
+      postExportHookCommand: "  /usr/local/bin/upload\u0000\n ",
+      postExportHookArgs: ["--file", "{path}\u0000", 123, "extra"],
+      postExportHookTimeoutMs: 999_999,
+    });
+    expect(wave5.elementSnapEnabled).toBe(false);
+    expect(wave5.cliSocketEnabled).toBe(false);
+    expect(wave5.urlSchemeEnabled).toBe(false);
+    expect(wave5.postExportHookEnabled).toBe(true);
+    expect(wave5.postExportHookCommand).toBe("/usr/local/bin/upload");
+    expect(wave5.postExportHookArgs).toEqual(["--file", "{path}", "extra"]);
+    expect(wave5.postExportHookTimeoutMs).toBe(60_000);
+    expect(normalizeAppPreferences({ postExportHookTimeoutMs: 10 }).postExportHookTimeoutMs).toBe(
+      1_000,
+    );
   });
 });

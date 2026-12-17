@@ -2,7 +2,13 @@ import type { SensitiveCategory } from "./privacy";
 import { FRAME_PRESETS, type FramePresetId } from "./scene";
 
 export type AppThemePreference = "light" | "dark" | "system";
-export type SettingsTabId = "general" | "shortcuts" | "capture" | "recording" | "storage";
+export type SettingsTabId =
+  | "general"
+  | "shortcuts"
+  | "capture"
+  | "recording"
+  | "storage"
+  | "integrations";
 export type OcrMode = "smart" | "code";
 export type RedactStyle = "solid" | "mosaic" | "blur";
 export type PinWheelMode = "zoom" | "opacity";
@@ -84,6 +90,13 @@ export interface AppPreferences {
   readonly defaultRedactStyle: RedactStyle;
   readonly remindBurnInRedactions: boolean;
   readonly enabledPrivacyCategories: readonly SensitiveCategory[];
+  readonly elementSnapEnabled: boolean;
+  readonly cliSocketEnabled: boolean;
+  readonly urlSchemeEnabled: boolean;
+  readonly postExportHookEnabled: boolean;
+  readonly postExportHookCommand: string;
+  readonly postExportHookArgs: readonly string[];
+  readonly postExportHookTimeoutMs: number;
 }
 
 export interface AppPreferencesPatch extends Partial<Omit<AppPreferences, "hotkeys">> {
@@ -113,6 +126,13 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   defaultRedactStyle: "solid",
   remindBurnInRedactions: true,
   enabledPrivacyCategories: [...DEFAULT_ENABLED_PRIVACY_CATEGORIES],
+  elementSnapEnabled: true,
+  cliSocketEnabled: true,
+  urlSchemeEnabled: true,
+  postExportHookEnabled: false,
+  postExportHookCommand: "",
+  postExportHookArgs: [],
+  postExportHookTimeoutMs: 15_000,
 };
 
 const VALID_MODIFIERS = new Set([
@@ -421,6 +441,31 @@ function normalizePrivacyCategories(
   return result;
 }
 
+function normalizePostExportHookCommand(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  return Array.from(stripControlChars(value).trim()).slice(0, 512).join("");
+}
+
+function normalizePostExportHookArgs(
+  value: unknown,
+  fallback: readonly string[],
+): readonly string[] {
+  if (!Array.isArray(value)) return fallback;
+  const out: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") continue;
+    const cleaned = Array.from(stripControlChars(entry)).slice(0, 256).join("");
+    out.push(cleaned);
+    if (out.length >= 32) break;
+  }
+  return out;
+}
+
+function normalizePostExportHookTimeoutMs(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(1_000, Math.min(60_000, Math.round(value)));
+}
+
 export function normalizeAppPreferences(
   raw: unknown,
   base: AppPreferences = DEFAULT_APP_PREFERENCES,
@@ -472,6 +517,30 @@ export function normalizeAppPreferences(
     enabledPrivacyCategories: normalizePrivacyCategories(
       raw.enabledPrivacyCategories,
       base.enabledPrivacyCategories,
+    ),
+    elementSnapEnabled:
+      typeof raw.elementSnapEnabled === "boolean"
+        ? raw.elementSnapEnabled
+        : base.elementSnapEnabled,
+    cliSocketEnabled:
+      typeof raw.cliSocketEnabled === "boolean" ? raw.cliSocketEnabled : base.cliSocketEnabled,
+    urlSchemeEnabled:
+      typeof raw.urlSchemeEnabled === "boolean" ? raw.urlSchemeEnabled : base.urlSchemeEnabled,
+    postExportHookEnabled:
+      typeof raw.postExportHookEnabled === "boolean"
+        ? raw.postExportHookEnabled
+        : base.postExportHookEnabled,
+    postExportHookCommand: normalizePostExportHookCommand(
+      raw.postExportHookCommand,
+      base.postExportHookCommand,
+    ),
+    postExportHookArgs: normalizePostExportHookArgs(
+      raw.postExportHookArgs,
+      base.postExportHookArgs,
+    ),
+    postExportHookTimeoutMs: normalizePostExportHookTimeoutMs(
+      raw.postExportHookTimeoutMs,
+      base.postExportHookTimeoutMs,
     ),
   };
 }

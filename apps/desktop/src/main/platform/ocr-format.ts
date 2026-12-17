@@ -1,4 +1,5 @@
-import type { OcrTextLine, QrCodeDetection, WindowSnapTarget } from "../../shared/ipc";
+import { detectOcrTable } from "@snap/core";
+import type { OcrResult, OcrTextLine, QrCodeDetection, WindowSnapTarget } from "../../shared/ipc";
 
 const CODE_LINE_NUMBER_PATTERN = /^(\s*\d+)(\s{2,})(.*)$/;
 const CODE_SINGLE_SPACE_NUMBER_PATTERN = /^(\s*)(\d+)(\s+)(.*)$/;
@@ -29,8 +30,11 @@ export function parseWindowTargets(raw: unknown): readonly WindowSnapTarget[] {
     ) {
       continue;
     }
+    const ownerPid =
+      isFiniteNumber(entry.ownerPid) && entry.ownerPid > 0 ? Math.round(entry.ownerPid) : undefined;
     results.push({
       windowId: Math.round(entry.windowId),
+      ...(ownerPid !== undefined ? { ownerPid } : {}),
       appName: entry.appName,
       title: entry.title,
       bounds: { x, y, width, height },
@@ -313,4 +317,25 @@ export function formatOcrText(
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
     .join("\n");
+}
+
+export function buildOcrResult(input: {
+  readonly engine: "macos-vision" | "windows-ocr";
+  readonly lines: readonly OcrTextLine[];
+  readonly mode: "smart" | "code";
+  readonly qrCodes?: readonly QrCodeDetection[];
+}): OcrResult {
+  const rows = groupLinesIntoRows(input.lines);
+  const orderedLines = rows.flat();
+  const fullText = formatOcrText(rows, input.mode);
+  const table = detectOcrTable(orderedLines);
+  const qrCodes = input.qrCodes && input.qrCodes.length > 0 ? input.qrCodes : undefined;
+  return {
+    ok: true,
+    engine: input.engine,
+    fullText,
+    lines: orderedLines,
+    ...(qrCodes ? { qrCodes } : {}),
+    ...(table ? { table } : {}),
+  };
 }

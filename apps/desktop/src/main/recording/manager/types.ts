@@ -98,6 +98,13 @@ export interface RecordingHost {
     redactions: readonly RedactEffectBlock[],
   ): Promise<Buffer>;
   showSaveVideoDialog(defaultFileName: string, extension: "mp4" | "gif"): Promise<string | null>;
+  onExportSaved?(event: {
+    readonly filePath: string;
+    readonly itemId: string;
+    readonly mediaKind: "video" | "gif";
+    readonly format: string;
+    readonly appName?: string;
+  }): void;
   openQuickLook(filePath: string): Promise<{ ok: boolean; error?: string }>;
   startMicTestMeter?(deviceId: string | null, onRms: (rms: number) => void): Promise<() => void>;
 }
