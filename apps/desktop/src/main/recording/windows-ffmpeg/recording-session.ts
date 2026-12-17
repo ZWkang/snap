@@ -235,6 +235,7 @@ export async function startWindowsRecordingSession(
     readonly abnormalStop?: boolean;
     readonly stopErrorDetail?: string;
     readonly pendingConfirmedPart?: string;
+    readonly getPendingSegmentMs?: () => number;
   }): WindowsPartsMeta => {
     const abnormalStop = Boolean(override?.abnormalStop || hadSegmentStopError);
     const detail = override?.stopErrorDetail ?? segmentStopErrorDetail;
@@ -246,9 +247,12 @@ export async function startWindowsRecordingSession(
       }
       unconfirmedSet.delete(override.pendingConfirmedPart);
     }
+    const activeSegmentMs = override?.getPendingSegmentMs
+      ? override.getPendingSegmentMs()
+      : currentSegmentMs;
     return {
       expectedSegmentCount: confirmedParts.length,
-      expectedDurationMs: Math.max(expectedDurationMs, segmentBaseMs + currentSegmentMs),
+      expectedDurationMs: Math.max(expectedDurationMs, segmentBaseMs + activeSegmentMs),
       confirmedParts,
       ...(unconfirmedSet.size > 0
         ? { unconfirmedParts: Array.from(unconfirmedSet).toSorted() }
@@ -262,6 +266,7 @@ export async function startWindowsRecordingSession(
     readonly abnormalStop?: boolean;
     readonly stopErrorDetail?: string;
     readonly pendingConfirmedPart?: string;
+    readonly getPendingSegmentMs?: () => number;
     readonly shouldCommit?: () => boolean;
   }): Promise<boolean> => {
     if (override?.abnormalStop) {
@@ -538,6 +543,9 @@ export async function startWindowsRecordingSession(
       };
       let preservePartOnLateClose = false;
       let startupAbortedByUser = false;
+      let segmentConfirmed = false;
+      let pendingSegmentMs = 0;
+      let pendingSegmentBytesApprox: number | undefined;
       activeChildEntry = childEntry;
       currentSegmentMs = 0;
       child.once("exit", () => {
@@ -714,6 +722,7 @@ export async function startWindowsRecordingSession(
           !finished;
         void persistPartsMeta({
           pendingConfirmedPart: partFileName,
+          getPendingSegmentMs: () => pendingSegmentMs,
           shouldCommit: canCommitSegment,
         }).then(async (confirmedPersisted) => {
           if (spawnSettled) {
@@ -802,6 +811,12 @@ export async function startWindowsRecordingSession(
           }
           cleanupStartupAbortListener();
           spawnSettled = true;
+          segmentConfirmed = true;
+          currentSegmentMs = pendingSegmentMs;
+          expectedDurationMs = Math.max(expectedDurationMs, segmentBaseMs + currentSegmentMs);
+          if (pendingSegmentBytesApprox !== undefined) {
+            totalBytesApprox = pendingSegmentBytesApprox;
+          }
           paused = false;
           activeGeometry = segmentGeometry;
           resolvedWidth = width;
@@ -851,11 +866,19 @@ export async function startWindowsRecordingSession(
         progressBuf = lines.pop() ?? "";
         const parsed = parseFfmpegProgressBlock(lines.join("\n"));
         if (parsed.outTimeMs !== undefined) {
-          currentSegmentMs = parsed.outTimeMs;
-          expectedDurationMs = Math.max(expectedDurationMs, segmentBaseMs + currentSegmentMs);
+          if (segmentConfirmed) {
+            currentSegmentMs = parsed.outTimeMs;
+            expectedDurationMs = Math.max(expectedDurationMs, segmentBaseMs + currentSegmentMs);
+          } else {
+            pendingSegmentMs = parsed.outTimeMs;
+          }
         }
         if (parsed.totalSizeBytes !== undefined) {
-          totalBytesApprox = parsed.totalSizeBytes;
+          if (segmentConfirmed) {
+            totalBytesApprox = parsed.totalSizeBytes;
+          } else {
+            pendingSegmentBytesApprox = parsed.totalSizeBytes;
+          }
         }
         const hasRealCaptureProgress =
           (parsed.frame !== undefined && parsed.frame > 0) ||
@@ -864,6 +887,7 @@ export async function startWindowsRecordingSession(
           confirmSegmentStarted();
         }
         if (
+          segmentConfirmed &&
           parsed.progress === "continue" &&
           !childEntry.stoppedByUs &&
           !stoppingSegment &&
@@ -892,15 +916,83 @@ export async function startWindowsRecordingSession(
         progressBuf = "";
         const parsed = parseFfmpegProgressBlock(trailing);
         if (parsed.outTimeMs !== undefined) {
-          currentSegmentMs = parsed.outTimeMs;
-          expectedDurationMs = Math.max(expectedDurationMs, segmentBaseMs + currentSegmentMs);
+          if (segmentConfirmed) {
+            currentSegmentMs = parsed.outTimeMs;
+            expectedDurationMs = Math.max(expectedDurationMs, segmentBaseMs + currentSegmentMs);
+          } else {
+            pendingSegmentMs = parsed.outTimeMs;
+          }
         }
         if (parsed.totalSizeBytes !== undefined) {
-          totalBytesApprox = parsed.totalSizeBytes;
+          if (segmentConfirmed) {
+            totalBytesApprox = parsed.totalSizeBytes;
+          } else {
+            pendingSegmentBytesApprox = parsed.totalSizeBytes;
+          }
         }
       };
       child.stdout?.once("end", flushTrailingProgress);
       child.stdout?.once("close", flushTrailingProgress);
+
+      const handleUnsettledSegmentFailure = (
+        baseError: Error,
+        nonEmptyDetail: string,
+        statFailDetail: string,
+      ): void => {
+        spawnSettled = true;
+        let preservedMedia = false;
+        try {
+          const st = statSync(partPath);
+          if (st.isFile() && st.size > 0) {
+            if (isResumeSegment) {
+              // Isolate unconfirmed failed-resume output without poisoning subsequent resumes
+              // or final stop of already-confirmed earlier segments.
+              preservePartOnLateClose = true;
+              isolateUnconfirmedResumePartSync();
+            } else {
+              preservedMedia = true;
+              preservePartOnLateClose = true;
+              hadSegmentStopError = true;
+              segmentStopErrorDetail = nonEmptyDetail;
+              persistPartsMetaSync(true, segmentStopErrorDetail);
+            }
+          } else {
+            void rm(partPath, { force: true }).catch(() => undefined);
+          }
+        } catch (statError) {
+          const errCode =
+            statError && typeof statError === "object" && "code" in statError
+              ? (statError as { code?: unknown }).code
+              : undefined;
+          if (errCode !== "ENOENT") {
+            if (isResumeSegment) {
+              preservePartOnLateClose = true;
+              isolateUnconfirmedResumePartSync();
+            } else {
+              preservedMedia = true;
+              preservePartOnLateClose = true;
+              hadSegmentStopError = true;
+              segmentStopErrorDetail = statFailDetail;
+              persistPartsMetaSync(true, segmentStopErrorDetail);
+            }
+          }
+        }
+        const rejection = preservedMedia
+          ? Object.assign(
+              Object.isExtensible(baseError) ? baseError : new Error(baseError.message),
+              { preserveStaging: true as const },
+            )
+          : baseError;
+        if (confirmingSegment) {
+          // Drain and overwrite any in-flight `pendingConfirmedPart` metadata write on the
+          // ordered queue BEFORE rejecting so callers never observe a confirmed unready part.
+          void persistPartsMeta().finally(() => {
+            rejectSpawn(rejection);
+          });
+          return;
+        }
+        rejectSpawn(rejection);
+      };
 
       child.once("error", (err) => {
         clearStartupTimer();
@@ -910,15 +1002,11 @@ export async function startWindowsRecordingSession(
           activeChildEntry = null;
         }
         if (!spawnSettled) {
-          spawnSettled = true;
-          void rm(partPath, { force: true }).catch(() => undefined);
-          if (confirmingSegment) {
-            void persistPartsMeta().finally(() => {
-              rejectSpawn(err);
-            });
-            return;
-          }
-          rejectSpawn(err);
+          handleUnsettledSegmentFailure(
+            err,
+            "ffmpeg 启动错误但已写入非空分段，已保留供恢复",
+            "ffmpeg 启动错误且无法探测分段状态，已保留供恢复",
+          );
           return;
         }
         if (isCurrentActive && !stoppingSegment && !finished && !paused) {
@@ -971,53 +1059,11 @@ export async function startWindowsRecordingSession(
           activeChildEntry = null;
         }
         if (!spawnSettled) {
-          spawnSettled = true;
-          let preservedMedia = false;
-          try {
-            const st = statSync(partPath);
-            if (st.isFile() && st.size > 0) {
-              if (isResumeSegment) {
-                // Isolate unconfirmed failed-resume output without poisoning subsequent resumes
-                // or final stop of already-confirmed earlier segments.
-                isolateUnconfirmedResumePartSync();
-              } else {
-                preservedMedia = true;
-                hadSegmentStopError = true;
-                segmentStopErrorDetail = "ffmpeg 启动异常退出但已写入非空分段，已保留供恢复";
-                persistPartsMetaSync(true, segmentStopErrorDetail);
-              }
-            } else {
-              void rm(partPath, { force: true }).catch(() => undefined);
-            }
-          } catch (statError) {
-            const errCode =
-              statError && typeof statError === "object" && "code" in statError
-                ? (statError as { code?: unknown }).code
-                : undefined;
-            if (errCode !== "ENOENT") {
-              if (isResumeSegment) {
-                isolateUnconfirmedResumePartSync();
-              } else {
-                preservedMedia = true;
-                hadSegmentStopError = true;
-                segmentStopErrorDetail = "ffmpeg 启动异常退出且无法探测分段状态，已保留供恢复";
-                persistPartsMetaSync(true, segmentStopErrorDetail);
-              }
-            }
-          }
-          const closeRejection = Object.assign(
+          handleUnsettledSegmentFailure(
             new Error(stderrTail.trim() || `ffmpeg 启动失败 (code=${code ?? -1})`),
-            preservedMedia ? { preserveStaging: true as const } : {},
+            "ffmpeg 启动异常退出但已写入非空分段，已保留供恢复",
+            "ffmpeg 启动异常退出且无法探测分段状态，已保留供恢复",
           );
-          if (confirmingSegment) {
-            // Drain and overwrite any in-flight `pendingConfirmedPart` metadata write on the
-            // ordered queue BEFORE rejecting so callers never observe a confirmed unready part.
-            void persistPartsMeta().finally(() => {
-              rejectSpawn(closeRejection);
-            });
-            return;
-          }
-          rejectSpawn(closeRejection);
           return;
         }
         if (!segmentPaths.includes(partPath)) {

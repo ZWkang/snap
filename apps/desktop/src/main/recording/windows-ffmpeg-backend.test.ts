@@ -6138,4 +6138,462 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       }
     },
   );
+
+  it(
+    "closes Round-20 trailing-segment GIF/PR redaction, cancelled-resume timing, error-branch preservation & unreadable win-parts guard (P0-1, P1-2..P1-4)",
+    { timeout: 30_000 },
+    async () => {
+      const workDir = await mkdtemp(join(tmpdir(), "snap-r20-win-"));
+      try {
+        // 1) P0-1: Real FFmpeg trailing 1ms redaction MUST survive GIF 10fps & PR 15fps downsampling
+        if (LOCAL_FFMPEG && LOCAL_FFPROBE) {
+          const backend = new WindowsFfmpegRecordingBackend({
+            platform: "win32",
+            ffmpegPath: LOCAL_FFMPEG,
+            ffprobePath: LOCAL_FFPROBE,
+          });
+          const decodeGrayFrames = (mediaPath: string, width: number, height: number): Buffer[] => {
+            const raw = execFileSync(
+              LOCAL_FFMPEG,
+              [
+                "-v",
+                "error",
+                "-i",
+                mediaPath,
+                "-vsync",
+                "0",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+              ],
+              { maxBuffer: 64 * 1024 * 1024 },
+            );
+            const frameSize = width * height;
+            const frames: Buffer[] = [];
+            for (let offset = 0; offset + frameSize <= raw.length; offset += frameSize) {
+              frames.push(raw.subarray(offset, offset + frameSize));
+            }
+            return frames;
+          };
+
+          for (const srcFps of [30, 60] as const) {
+            const whiteSrc = join(workDir, `r20-white-${srcFps}fps.mp4`);
+            execFileSync(LOCAL_FFMPEG, [
+              "-y",
+              "-v",
+              "error",
+              "-f",
+              "lavfi",
+              "-i",
+              `color=c=white:s=160x120:r=${srcFps}:d=1`,
+              "-c:v",
+              "libx264",
+              "-pix_fmt",
+              "yuv420p",
+              whiteSrc,
+            ]);
+
+            const gifOut = join(workDir, `r20-tail-${srcFps}fps.gif`);
+            await backend.startTranscode({
+              inputPath: whiteSrc,
+              outputPath: gifOut,
+              format: "gif-compact",
+              gifFps: 10,
+              gifMaxWidth: 160,
+              clips: [
+                { id: "c0", sourceStartMs: 0, sourceEndMs: 299, speed: 1, mute: true },
+                { id: "c1", sourceStartMs: 299, sourceEndMs: 300, speed: 1, mute: true },
+              ],
+              effects: [
+                {
+                  id: "red-tail",
+                  kind: "redact",
+                  clipId: "c1",
+                  sourceStartMs: 299,
+                  sourceEndMs: 300,
+                  enabled: true,
+                  origin: "manual",
+                  rect: { x: 0.2, y: 0.2, width: 0.6, height: 0.6 },
+                  mode: "solid",
+                  intensity: 1,
+                },
+              ],
+            }).done;
+
+            const gifFrames = decodeGrayFrames(gifOut, 160, 120);
+            assert.ok(gifFrames.length >= 3, `Expected >= 3 GIF frames, got ${gifFrames.length}`);
+            const firstLuma = readCenterLuma(gifFrames[0]!, 160, 120);
+            const lastLuma = readCenterLuma(gifFrames.at(-1)!, 160, 120);
+            assert.ok(firstLuma > 200, `${srcFps}fps GIF frame 0 should stay white (${firstLuma})`);
+            assert.ok(
+              lastLuma < 40,
+              `Round-20 P0-1 (${srcFps}fps [0,299)+[299,300) -> 10fps GIF): last retained frame MUST be redacted (luma=${lastLuma})`,
+            );
+
+            if (srcFps === 30) {
+              const prOut = join(workDir, "r20-tail-pr15.mp4");
+              await backend.startTranscode({
+                inputPath: whiteSrc,
+                outputPath: prOut,
+                format: "mp4-pr-10mb",
+                prMaxBytes: 30_000,
+                clips: [
+                  { id: "c0", sourceStartMs: 0, sourceEndMs: 999, speed: 1, mute: true },
+                  { id: "c1", sourceStartMs: 999, sourceEndMs: 1_000, speed: 1, mute: true },
+                ],
+                effects: [
+                  {
+                    id: "red-pr-tail",
+                    kind: "redact",
+                    clipId: "c1",
+                    sourceStartMs: 999,
+                    sourceEndMs: 1_000,
+                    enabled: true,
+                    origin: "manual",
+                    rect: { x: 0.2, y: 0.2, width: 0.6, height: 0.6 },
+                    mode: "solid",
+                    intensity: 1,
+                  },
+                ],
+              }).done;
+              const prFrames = decodeGrayFrames(prOut, 160, 120);
+              assert.ok(prFrames.length >= 10, `Expected PR frames, got ${prFrames.length}`);
+              const prLastLuma = readCenterLuma(prFrames.at(-1)!, 160, 120);
+              assert.ok(
+                prLastLuma < 40,
+                `Round-20 P0-1 (30fps [0,999)+[999,1000) -> PR 15fps): last retained frame MUST be redacted (luma=${prLastLuma})`,
+              );
+            }
+          }
+        }
+
+        // Also assert filter projection for long 600s PR 10MB 15fps case (`[0,599999)+[599999,600000)`)
+        const longPrBuilt = buildWindowsTranscodeArgs(
+          {
+            inputPath: "/in.mp4",
+            outputPath: "/out.mp4",
+            format: "mp4-pr-10mb",
+            clips: [
+              { id: "c0", sourceStartMs: 0, sourceEndMs: 599_999, speed: 1, mute: true },
+              { id: "c1", sourceStartMs: 599_999, sourceEndMs: 600_000, speed: 1, mute: true },
+            ],
+            effects: [
+              {
+                id: "red-long-pr",
+                kind: "redact",
+                clipId: "c1",
+                sourceStartMs: 599_999,
+                sourceEndMs: 600_000,
+                enabled: true,
+                origin: "manual",
+                rect: { x: 0.2, y: 0.2, width: 0.6, height: 0.6 },
+                mode: "solid",
+                intensity: 1,
+              },
+            ],
+          },
+          {
+            durationMs: 600_000,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            codec: "h264",
+            hasAudio: false,
+            sizeBytes: 1,
+          },
+        );
+        const longFilterComplex =
+          longPrBuilt.args[longPrBuilt.args.indexOf("-filter_complex") + 1] ?? "";
+        assert.equal(longPrBuilt.prPlan?.maxFps, 15);
+        assert.match(
+          longFilterComplex,
+          /v0_red0/,
+          "Round-20 P0-1: 600s PR 15fps trailing 1ms redaction MUST project into retained frame of clip 0",
+        );
+
+        // 2) P1-2: Cancelled resume after emitting progress MUST NOT inflate expectedDurationMs or emit meter
+        {
+          const r20P2Dir = join(workDir, "r20-p1-2-resume-cancel");
+          const r20P2Parts = join(r20P2Dir, WINDOWS_RECORDING_PARTS_DIR);
+          const mocks: MockChildHandle[] = [];
+          let resumeConfirmBlocked!: () => void;
+          const resumeConfirmBlockedGate = new Promise<void>((r) => {
+            resumeConfirmBlocked = r;
+          });
+          let releaseResumeConfirm!: () => void;
+          const releaseResumeConfirmGate = new Promise<void>((r) => {
+            releaseResumeConfirm = r;
+          });
+          let blockedPart1 = false;
+          const p2Backend = new WindowsFfmpegRecordingBackend({
+            platform: "win32",
+            ffmpegPath: "/fake/ffmpeg.exe",
+            ffprobePath: "/fake/ffprobe.exe",
+            startupTimeoutMs: 5_000,
+            searchOptions: { isExecutable: () => true },
+            resolveCaptureGeometry: async () => ({
+              logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+              physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+            }),
+            writeMetaFile: async (filePath, data) => {
+              if (!blockedPart1 && data.includes("part-001.mp4")) {
+                blockedPart1 = true;
+                resumeConfirmBlocked();
+                await releaseResumeConfirmGate;
+              }
+              await writeFile(filePath, data, "utf8");
+            },
+            execCommand: async (binary, args) => {
+              if (binary === "/fake/ffprobe.exe") {
+                return {
+                  stdout: JSON.stringify({
+                    format: { duration: "1.0", size: "1024" },
+                    streams: [
+                      {
+                        codec_type: "video",
+                        codec_name: "h264",
+                        width: 640,
+                        height: 360,
+                        avg_frame_rate: "30/1",
+                        nb_read_packets: "30",
+                      },
+                    ],
+                  }),
+                  stderr: "",
+                  exitCode: 0,
+                };
+              }
+              const outArg = args.at(-1);
+              if (outArg && (outArg.endsWith(".mp4") || outArg.endsWith(".jpg"))) {
+                await writeFile(outArg, Buffer.alloc(512, 0x44));
+              }
+              return { stdout: "", stderr: "", exitCode: 0 };
+            },
+            spawnProcess: ((_bin: string, args: readonly string[]) => {
+              const mock = createMockChild();
+              mocks.push(mock);
+              mock.child.kill = (() => {
+                queueMicrotask(() => mock.emitClose(1));
+                return true;
+              }) as unknown as ChildProcess["kill"];
+              queueMicrotask(async () => {
+                const outArg = args.at(-1);
+                if (outArg?.endsWith(".mp4")) {
+                  await writeFile(outArg, Buffer.alloc(1024, 0x33));
+                }
+                mock.emitSpawn();
+                mock.emitProgress(
+                  "frame=30\nout_time_us=1000000\ntotal_size=4096\nprogress=continue\n",
+                );
+              });
+              return mock.child;
+            }) as unknown as typeof spawn,
+          });
+          const handle = await p2Backend.startRecording({
+            sessionId: "r20-p1-2",
+            outputPath: join(r20P2Dir, "raw.mp4"),
+            posterPath: join(r20P2Dir, "poster.jpg"),
+            target: {
+              kind: "region",
+              displayId: 1,
+              localRect: { x: 0, y: 0, width: 640, height: 360 },
+              scaleFactor: 1,
+            },
+            excludeWindowIds: [],
+            fps: 30,
+            captureSystemAudio: false,
+            captureMicrophone: false,
+            microphoneDeviceId: null,
+            maxWidth: 1920,
+            maxHeight: 1080,
+          });
+          const events: RecordHelperEvent[] = [];
+          handle.onEvent((ev) => events.push(ev));
+
+          const pauseP = handle.sendCommand({ type: "pause" });
+          await new Promise((r) => setTimeout(r, 15));
+          mocks[0]!.emitClose(0);
+          await pauseP;
+
+          const metersBeforeResume = events.filter((e) => e.type === "meter").length;
+          const resumeP = handle.sendCommand({ type: "resume" });
+          await resumeConfirmBlockedGate;
+          assert.equal(
+            events.filter((e) => e.type === "meter").length,
+            metersBeforeResume,
+            "Round-20 P1-2: Unconfirmed resume MUST NOT emit meter events",
+          );
+          const stopP = handle.sendCommand({ type: "stop" });
+          releaseResumeConfirm();
+          await assert.rejects(() => resumeP, /录屏已取消/);
+          await stopP;
+          assert.equal(
+            events.some((e) => e.type === "stopped"),
+            true,
+            "Round-20 P1-2: Healthy part-000.mp4 MUST save cleanly instead of failing segment_incomplete",
+          );
+          assert.equal(
+            events.some((e) => e.type === "error"),
+            false,
+            `Round-20 P1-2: Unexpected errors: ${JSON.stringify(events.filter((e) => e.type === "error"))}`,
+          );
+          assert.equal(existsSync(join(r20P2Parts, "part-001.mp4")), false);
+        }
+
+        // 3) P1-3: Child `error` during initial confirmation MUST preserve non-empty media & set preserveStaging
+        {
+          const r20P3Dir = join(workDir, "r20-p1-3-error-confirm");
+          const r20P3Parts = join(r20P3Dir, WINDOWS_RECORDING_PARTS_DIR);
+          let errMock!: MockChildHandle;
+          let enteredConfirm!: () => void;
+          const enteredConfirmGate = new Promise<void>((r) => {
+            enteredConfirm = r;
+          });
+          let releaseConfirm!: () => void;
+          const releaseConfirmGate = new Promise<void>((r) => {
+            releaseConfirm = r;
+          });
+          let blockedOnce = false;
+          const p3Backend = new WindowsFfmpegRecordingBackend({
+            platform: "win32",
+            ffmpegPath: "/fake/ffmpeg.exe",
+            ffprobePath: "/fake/ffprobe.exe",
+            startupTimeoutMs: 5_000,
+            searchOptions: { isExecutable: () => true },
+            resolveCaptureGeometry: async () => ({
+              logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+              physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+            }),
+            writeMetaFile: async (filePath, data) => {
+              if (!blockedOnce && data.includes("part-000.mp4")) {
+                blockedOnce = true;
+                enteredConfirm();
+                await releaseConfirmGate;
+              }
+              await writeFile(filePath, data, "utf8");
+            },
+            spawnProcess: ((_bin: string, args: readonly string[]) => {
+              errMock = createMockChild();
+              queueMicrotask(async () => {
+                const outArg = args.at(-1);
+                if (outArg?.endsWith(".mp4")) {
+                  await writeFile(outArg, Buffer.from("NON_EMPTY_ERROR_BRANCH_MEDIA"));
+                }
+                errMock.emitSpawn();
+                errMock.emitProgress("frame=5\nout_time_us=100000\nprogress=continue\n");
+              });
+              return errMock.child;
+            }) as unknown as typeof spawn,
+          });
+          const startP = p3Backend.startRecording({
+            sessionId: "r20-p1-3",
+            outputPath: join(r20P3Dir, "raw.mp4"),
+            posterPath: join(r20P3Dir, "poster.jpg"),
+            target: {
+              kind: "region",
+              displayId: 1,
+              localRect: { x: 0, y: 0, width: 640, height: 360 },
+              scaleFactor: 1,
+            },
+            excludeWindowIds: [],
+            fps: 30,
+            captureSystemAudio: false,
+            captureMicrophone: false,
+            microphoneDeviceId: null,
+            maxWidth: 1920,
+            maxHeight: 1080,
+          });
+          await enteredConfirmGate;
+          errMock.child.emit("error", new Error("synthetic spawn stream error"));
+          errMock.emitClose(1);
+          releaseConfirm();
+          let errCaught: unknown = null;
+          try {
+            await startP;
+          } catch (err) {
+            errCaught = err;
+          }
+          assert.ok(errCaught instanceof Error);
+          assert.equal(
+            (errCaught as { preserveStaging?: boolean }).preserveStaging,
+            true,
+            "Round-20 P1-3: error branch with non-empty part-000.mp4 MUST set preserveStaging: true",
+          );
+          assert.equal(
+            existsSync(join(r20P3Parts, "part-000.mp4")),
+            true,
+            "Round-20 P1-3: error branch MUST NOT delete non-empty part-000.mp4",
+          );
+          const errMeta = JSON.parse(
+            await readFile(join(r20P3Parts, WINDOWS_RECORDING_PARTS_META_FILE), "utf8"),
+          ) as { confirmedParts?: string[]; abnormalStop?: boolean };
+          assert.deepEqual(errMeta.confirmedParts, []);
+          assert.equal(errMeta.abnormalStop, true);
+        }
+
+        // 4) P1-4: Unreadable sibling win-parts dir while raw.mp4 exists MUST mark partial: true
+        if (process.platform !== "win32") {
+          const r20P4Dir = join(workDir, "r20-p1-4-unreadable-parts");
+          const r20P4Parts = join(r20P4Dir, WINDOWS_RECORDING_PARTS_DIR);
+          await mkdir(r20P4Parts, { recursive: true });
+          await writeFile(join(r20P4Dir, "raw.mp4"), Buffer.alloc(1024, 0x55));
+          await writeFile(join(r20P4Parts, "part-000.mp4"), Buffer.alloc(1024, 0x55));
+          await writeFile(join(r20P4Parts, "part-001.mp4"), Buffer.alloc(1024, 0x66));
+          chmodSync(r20P4Parts, 0o000);
+          try {
+            const p4Backend = new WindowsFfmpegRecordingBackend({
+              platform: "win32",
+              ffmpegPath: "/fake/ffmpeg.exe",
+              ffprobePath: "/fake/ffprobe.exe",
+              searchOptions: { isExecutable: () => true },
+              execCommand: async (binary, args) => {
+                if (binary === "/fake/ffprobe.exe") {
+                  return {
+                    stdout: JSON.stringify({
+                      format: { duration: "1.0", size: "1024" },
+                      streams: [
+                        {
+                          codec_type: "video",
+                          codec_name: "h264",
+                          width: 640,
+                          height: 360,
+                          avg_frame_rate: "30/1",
+                          nb_read_packets: "30",
+                        },
+                      ],
+                    }),
+                    stderr: "",
+                    exitCode: 0,
+                  };
+                }
+                const outArg = args.at(-1);
+                if (outArg && (outArg.endsWith(".mp4") || outArg.endsWith(".jpg"))) {
+                  await writeFile(outArg, Buffer.alloc(512, 0x77));
+                }
+                return { stdout: "", stderr: "", exitCode: 0 };
+              },
+            });
+            const recRes = await p4Backend.recoverRecording(
+              join(r20P4Dir, "raw.mp4"),
+              join(r20P4Dir, "recovered.mp4"),
+              join(r20P4Dir, "poster.jpg"),
+            );
+            assert.equal(recRes.ok, true);
+            assert.equal(recRes.recovered, true);
+            assert.equal(
+              recRes.partial,
+              true,
+              "Round-20 P1-4: Unreadable sibling win-parts MUST return partial: true so staging is preserved",
+            );
+          } finally {
+            chmodSync(r20P4Parts, 0o755);
+          }
+        }
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

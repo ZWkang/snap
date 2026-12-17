@@ -170,21 +170,34 @@ export async function isGenuineRegularFileUnderParent(targetPath: string): Promi
   }
 }
 
-export async function isGenuineDirUnderParent(targetPath: string): Promise<boolean> {
+export async function probeGenuineDirUnderParent(
+  targetPath: string,
+): Promise<"ok" | "missing" | "unreadable_or_invalid"> {
   try {
     const st = await lstat(targetPath);
-    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (!st.isDirectory() || st.isSymbolicLink()) return "unreadable_or_invalid";
     const [resolvedTarget, resolvedParent] = await Promise.all([
       realpath(targetPath),
       realpath(dirname(targetPath)),
     ]);
-    return (
-      normalizeComparablePath(resolvedTarget, process.platform) ===
+    return normalizeComparablePath(resolvedTarget, process.platform) ===
       normalizeComparablePath(join(resolvedParent, basename(targetPath)), process.platform)
-    );
-  } catch {
-    return false;
+      ? "ok"
+      : "unreadable_or_invalid";
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") {
+      return "missing";
+    }
+    return "unreadable_or_invalid";
   }
+}
+
+export async function isGenuineDirUnderParent(targetPath: string): Promise<boolean> {
+  return (await probeGenuineDirUnderParent(targetPath)) === "ok";
 }
 
 export async function scanWinPartFiles(partsDir: string): Promise<{
@@ -192,15 +205,19 @@ export async function scanWinPartFiles(partsDir: string): Promise<{
   readonly hasMissingOrEmptySegments: boolean;
   readonly meta: WindowsPartsMeta | null;
 }> {
-  if (!(await isGenuineDirUnderParent(partsDir))) {
+  const dirProbe = await probeGenuineDirUnderParent(partsDir);
+  if (dirProbe === "missing") {
     return { files: [], hasMissingOrEmptySegments: false, meta: null };
+  }
+  if (dirProbe === "unreadable_or_invalid") {
+    return { files: [], hasMissingOrEmptySegments: true, meta: null };
   }
   const meta = await readWindowsPartsMeta(partsDir);
   let entries: string[];
   try {
     entries = await readdir(partsDir);
   } catch {
-    return { files: [], hasMissingOrEmptySegments: false, meta };
+    return { files: [], hasMissingOrEmptySegments: true, meta };
   }
   const unconfirmedLower = new Set(
     (meta?.unconfirmedParts ?? []).map((name) => name.toLowerCase()),

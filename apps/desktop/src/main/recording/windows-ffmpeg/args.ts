@@ -498,7 +498,10 @@ function buildClipRedactionFilters(
   outputGrid?: {
     readonly clipTimelineStartsSec: readonly number[];
     readonly clipTimelineEndsSec: readonly number[];
+    readonly clipLogicalStartsSec: readonly number[];
+    readonly clipLogicalEndsSec: readonly number[];
     readonly clipFirstFrameSourceSec: readonly number[];
+    readonly totalOutputSec: number;
     readonly outputFps: number;
   },
 ): { readonly filters: readonly string[]; readonly outLabel: string } {
@@ -523,26 +526,43 @@ function buildClipRedactionFilters(
     const ownerClip = owner?.clip ?? clip;
     const ownerIndex = owner?.index ?? clipIndex;
     const ownerTlStartSec = outputGrid.clipTimelineStartsSec[ownerIndex] ?? 0;
+    const ownerLogicalStartSec = outputGrid.clipLogicalStartsSec[ownerIndex] ?? ownerTlStartSec;
     const ownerFirstFrameSec =
       outputGrid.clipFirstFrameSourceSec[ownerIndex] ?? ownerClip.sourceStartMs / 1000;
     const ownerSpeed = ownerClip.speed > 0 ? ownerClip.speed : 1;
     const ownerStartMs = Math.max(ownerClip.sourceStartMs, block.sourceStartMs);
     const ownerEndMs = Math.min(ownerClip.sourceEndMs, block.sourceEndMs);
     if (ownerEndMs <= ownerStartMs) return null;
-    const rTlStartSec =
+    const rConcatStartSec =
       ownerTlStartSec + Math.max(0, ownerStartMs / 1000 - ownerFirstFrameSec) / ownerSpeed;
-    const rTlEndSec = Math.max(
-      rTlStartSec + 0.0005,
+    const rConcatEndSec = Math.max(
+      rConcatStartSec + 0.0005,
       ownerTlStartSec + Math.max(0, ownerEndMs / 1000 - ownerFirstFrameSec) / ownerSpeed,
     );
+    const rLogicalStartSec =
+      ownerLogicalStartSec +
+      Math.max(0, ownerStartMs - ownerClip.sourceStartMs) / 1000 / ownerSpeed;
+    const rLogicalEndSec = Math.max(
+      rLogicalStartSec + 0.0005,
+      ownerLogicalStartSec + Math.max(0, ownerEndMs - ownerClip.sourceStartMs) / 1000 / ownerSpeed,
+    );
     const outFps = Math.max(1, outputGrid.outputFps);
-    const kFirst = Math.floor(rTlStartSec * outFps);
-    const kLast = Math.max(kFirst, Math.ceil(rTlEndSec * outFps - 1e-9) - 1);
+    const maxRetainedK = Math.max(0, Math.ceil(outputGrid.totalOutputSec * outFps - 1e-5) - 1);
+    const concatKFirst = Math.floor(rConcatStartSec * outFps);
+    const concatKLast = Math.max(concatKFirst, Math.ceil(rConcatEndSec * outFps - 1e-9) - 1);
+    const logicalKFirst = Math.floor(rLogicalStartSec * outFps);
+    const logicalKLast = Math.max(logicalKFirst, Math.ceil(rLogicalEndSec * outFps - 1e-9) - 1);
+    // Combine actual `concat` PTS projection and logical timeline projection, and clamp `kFirst`
+    // to `maxRetainedK` so a trailing redaction quantized onto a frame dropped by `trim=end`
+    // (e.g. `[0,299)+[299,300)` at 30/60fps -> 10fps GIF or 15fps PR) still masks the last
+    // retained output frame instead of disappearing.
+    const kFirst = Math.min(concatKFirst, logicalKFirst, maxRetainedK);
+    const kLast = Math.max(concatKLast, logicalKLast);
     // Under downstream `fps=outFps:start_time=0:round=near`, output frame `k` (displayed over
     // `[k/outFps, (k+1)/outFps)`) samples from `[(k-0.5)/outFps, (k+0.5)/outFps)`. Expanding
     // redaction enable-windows across every sampled bin guarantees downsampled GIF/PR frames
-    // never drop an enabled redaction (including short 1ms clips adjacent to unredacted clips).
-    const binStartTlSec = Math.max(0, (kFirst - 0.5) / outFps - 0.001);
+    // never drop an enabled redaction (including trailing 1ms clips and non-aligned trims).
+    const binStartTlSec = (kFirst - 0.5) / outFps - 0.001;
     const binEndTlSec = (kLast + 0.5) / outFps + 0.001;
     if (binStartTlSec >= clipTlEndSec || binEndTlSec <= clipTlStartSec) {
       return null;
@@ -960,6 +980,8 @@ export function buildWindowsTranscodeArgs(
     : Math.max(1, Math.min(240, Math.round(source.fps > 0 ? source.fps : 30)));
   const clipTimelineStartsSec: number[] = [];
   const clipTimelineEndsSec: number[] = [];
+  const clipLogicalStartsSec: number[] = [];
+  const clipLogicalEndsSec: number[] = [];
   const clipFirstFrameSourceSec: number[] = [];
   let totalOutputSec = 0;
   let concatCursorSec = 0;
@@ -967,6 +989,7 @@ export function buildWindowsTranscodeArgs(
     const startSec = Math.max(0, Math.min(source.durationMs / 1000, clip.sourceStartMs / 1000));
     const endSec = Math.max(startSec, Math.min(source.durationMs / 1000, clip.sourceEndMs / 1000));
     const speed = clip.speed > 0 ? clip.speed : 1;
+    const clipLogicalDurSec = Math.max(0.001, (endSec - startSec) / speed);
     const firstGridIdx = Math.ceil(startSec * nominalFps - 1e-6);
     const hasGridFrame = firstGridIdx / nominalFps < endSec - 1e-6;
     const lastGridIdx = hasGridFrame ? Math.floor((endSec - 1e-6) * nominalFps) : firstGridIdx;
@@ -978,8 +1001,10 @@ export function buildWindowsTranscodeArgs(
     clipTimelineStartsSec.push(concatCursorSec);
     concatCursorSec += concatAdvanceSec;
     clipTimelineEndsSec.push(concatCursorSec);
+    clipLogicalStartsSec.push(totalOutputSec);
+    totalOutputSec += clipLogicalDurSec;
+    clipLogicalEndsSec.push(totalOutputSec);
     clipFirstFrameSourceSec.push(firstFrameSrcSec);
-    totalOutputSec += Math.max(0.001, (endSec - startSec) / speed);
   }
 
   let prPlan: Pr10MbEncodingPlan | undefined;
@@ -994,7 +1019,7 @@ export function buildWindowsTranscodeArgs(
   const outputDownsampleFps =
     config.format === "gif-compact"
       ? (config.gifFps ?? RECORDING_LIMITS.gifDefaultFps)
-      : prPlan?.maxFps !== null && prPlan !== undefined && prPlan.maxFps < nominalFps
+      : prPlan?.maxFps !== null && prPlan !== undefined
         ? prPlan.maxFps
         : null;
   const clipOutputGrid =
@@ -1002,7 +1027,10 @@ export function buildWindowsTranscodeArgs(
       ? {
           clipTimelineStartsSec,
           clipTimelineEndsSec,
+          clipLogicalStartsSec,
+          clipLogicalEndsSec,
           clipFirstFrameSourceSec,
+          totalOutputSec: Number(Math.max(0.001, totalOutputSec).toFixed(6)),
           outputFps: outputDownsampleFps,
         }
       : undefined;
@@ -1147,7 +1175,7 @@ export function buildWindowsTranscodeArgs(
     const gifEndSec = Math.max(0.001, totalOutputSec).toFixed(6);
     filterParts.push(
       `[${videoLabel}]settb=AVTB,tpad=stop_mode=clone:stop_duration=${gifPadSec},fps=${gifFps}:start_time=0:round=near:eof_action=pass,settb=AVTB,trim=start=0:end=${gifEndSec},scale='min(iw,${gifMaxWidth})':-2:flags=lanczos,split[gs0][gs1]`,
-      "[gs0]palettegen=stats_mode=diff[gpal]",
+      "[gs0]palettegen=stats_mode=full[gpal]",
       "[gs1][gpal]paletteuse=dither=bayer:bayer_scale=3[vout]",
     );
     return {
