@@ -217,9 +217,13 @@ export {
 
 export {
   ALL_SENSITIVE_CATEGORIES,
+  ALLOWED_EXPORT_QUALITIES,
+  ALLOWED_IMAGE_RETENTION_DAYS,
+  ALLOWED_IMAGE_RETENTION_MAX_ITEMS,
   DEFAULT_APP_HOTKEYS,
   DEFAULT_APP_PREFERENCES,
   DEFAULT_ENABLED_PRIVACY_CATEGORIES,
+  DEFAULT_EXPORT_QUALITY,
   formatAcceleratorMac,
   formatCaptureFileName,
   normalizeAccelerator,
@@ -230,6 +234,8 @@ export {
   type AppPreferences,
   type AppPreferencesPatch,
   type AppThemePreference,
+  type FormatCaptureFileNameOptions,
+  type ImageExportFormat,
   type OcrMode,
   type PinWheelMode,
   type RedactStyle,

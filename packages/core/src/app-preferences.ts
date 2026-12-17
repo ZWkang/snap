@@ -7,6 +7,12 @@ export type OcrMode = "smart" | "code";
 export type RedactStyle = "solid" | "mosaic" | "blur";
 export type PinWheelMode = "zoom" | "opacity";
 export type WindowSnapClickBehavior = "select" | "instant-copy";
+export type ImageExportFormat = "png" | "jpeg";
+
+export const ALLOWED_IMAGE_RETENTION_DAYS = [7, 30, 90, 0] as const;
+export const ALLOWED_IMAGE_RETENTION_MAX_ITEMS = [100, 300, 500, 1000] as const;
+export const ALLOWED_EXPORT_QUALITIES = [75, 85, 92] as const;
+export const DEFAULT_EXPORT_QUALITY = 92;
 
 export const ALL_SENSITIVE_CATEGORIES: readonly SensitiveCategory[] = [
   "api-key",
@@ -59,6 +65,10 @@ export interface AppPreferences {
   readonly autoSaveToFolder: boolean;
   readonly saveDirectory: string | null;
   readonly fileNameTemplate: string;
+  readonly exportFormat: ImageExportFormat;
+  readonly exportQuality: number;
+  readonly imageRetentionDays: number;
+  readonly imageRetentionMaxItems: number;
   readonly defaultFramePreset: FramePresetId;
   readonly defaultPinOpacity: number;
   readonly pinWheelMode: PinWheelMode;
@@ -83,6 +93,10 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   autoSaveToFolder: false,
   saveDirectory: null,
   fileNameTemplate: "snap-{yyyyMMdd}-{HHmmss}",
+  exportFormat: "png",
+  exportQuality: DEFAULT_EXPORT_QUALITY,
+  imageRetentionDays: 30,
+  imageRetentionMaxItems: 500,
   defaultFramePreset: "none",
   defaultPinOpacity: 1,
   pinWheelMode: "zoom",
@@ -303,6 +317,32 @@ function normalizeWindowSnapClickBehavior(
   return value === "select" || value === "instant-copy" ? value : fallback;
 }
 
+function normalizeImageExportFormat(
+  value: unknown,
+  fallback: ImageExportFormat,
+): ImageExportFormat {
+  return value === "png" || value === "jpeg" ? value : fallback;
+}
+
+function normalizeExportQuality(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(100, Math.max(60, Math.round(value)));
+}
+
+function normalizeImageRetentionDays(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  const rounded = Math.round(value);
+  return (ALLOWED_IMAGE_RETENTION_DAYS as readonly number[]).includes(rounded) ? rounded : fallback;
+}
+
+function normalizeImageRetentionMaxItems(value: unknown, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  const rounded = Math.round(value);
+  return (ALLOWED_IMAGE_RETENTION_MAX_ITEMS as readonly number[]).includes(rounded)
+    ? rounded
+    : fallback;
+}
+
 function normalizePinOpacity(value: unknown, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   let closest: number = ALLOWED_PIN_OPACITIES[0];
@@ -383,6 +423,16 @@ export function normalizeAppPreferences(
         ? normalizeSaveDirectory(raw.saveDirectory, base.saveDirectory)
         : base.saveDirectory,
     fileNameTemplate: normalizeFileNameTemplate(raw.fileNameTemplate, base.fileNameTemplate),
+    exportFormat: normalizeImageExportFormat(raw.exportFormat, base.exportFormat),
+    exportQuality: normalizeExportQuality(raw.exportQuality, base.exportQuality),
+    imageRetentionDays: normalizeImageRetentionDays(
+      raw.imageRetentionDays,
+      base.imageRetentionDays,
+    ),
+    imageRetentionMaxItems: normalizeImageRetentionMaxItems(
+      raw.imageRetentionMaxItems,
+      base.imageRetentionMaxItems,
+    ),
     defaultFramePreset: normalizeFramePreset(raw.defaultFramePreset, base.defaultFramePreset),
     defaultPinOpacity: normalizePinOpacity(raw.defaultPinOpacity, base.defaultPinOpacity),
     pinWheelMode: normalizePinWheelMode(raw.pinWheelMode, base.pinWheelMode),
@@ -403,23 +453,44 @@ function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
+export interface FormatCaptureFileNameOptions {
+  readonly appName?: string | null;
+  readonly format?: ImageExportFormat;
+}
+
+function sanitizeAppNameToken(appName: string | null | undefined): string {
+  if (typeof appName !== "string") return "";
+  return appName
+    .trim()
+    .replace(/[/\\:*?"<>|\s]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-._]+|[-._]+$/g, "")
+    .slice(0, 32);
+}
+
 /**
- * Expands `{yyyyMMdd}`, `{HHmmss}`, `{yyyy}`, `{MM}`, `{dd}`, `{HH}`, `{mm}`, `{ss}` tokens
- * and ensures a safe `.png` filename without path separators.
+ * Expands `{yyyyMMdd}`, `{HHmmss}`, `{yyyy}`, `{MM}`, `{dd}`, `{HH}`, `{mm}`, `{ss}`, and `{app}`
+ * tokens and ensures a safe `.png` / `.jpg` filename without path separators.
  */
-export function formatCaptureFileName(template: string, now: Date = new Date()): string {
+export function formatCaptureFileName(
+  template: string,
+  now: Date = new Date(),
+  options: FormatCaptureFileNameOptions = {},
+): string {
   const yyyy = String(now.getFullYear());
   const MM = pad2(now.getMonth() + 1);
   const dd = pad2(now.getDate());
   const HH = pad2(now.getHours());
   const mm = pad2(now.getMinutes());
   const ss = pad2(now.getSeconds());
+  const appSlug = sanitizeAppNameToken(options.appName);
+  const ext = options.format === "jpeg" ? "jpg" : "png";
 
   const safeTemplate = normalizeFileNameTemplate(
     template,
     DEFAULT_APP_PREFERENCES.fileNameTemplate,
   );
-  const expanded = safeTemplate
+  let expanded = safeTemplate
     .replaceAll("{yyyyMMdd}", `${yyyy}${MM}${dd}`)
     .replaceAll("{HHmmss}", `${HH}${mm}${ss}`)
     .replaceAll("{yyyy}", yyyy)
@@ -427,13 +498,30 @@ export function formatCaptureFileName(template: string, now: Date = new Date()):
     .replaceAll("{dd}", dd)
     .replaceAll("{HH}", HH)
     .replaceAll("{mm}", mm)
-    .replaceAll("{ss}", ss)
-    .replace(/[/\\:*?"<>|]/g, "-");
+    .replaceAll("{ss}", ss);
 
-  const trimmed = expanded.replace(/\.png$/i, "").trim();
+  if (appSlug) {
+    expanded = expanded.replaceAll("{app}", appSlug);
+  } else {
+    // Collapse dangling separators around an empty `{app}` token so `snap-{app}-{yyyyMMdd}` -> `snap-20261217`
+    expanded = expanded
+      .replace(/[-_\s]*\{app\}[-_\s]*/g, (match) => {
+        const hasLeading = /^[-_\s]/.test(match);
+        const hasTrailing = /[-_\s]$/.test(match);
+        if (hasLeading && hasTrailing) {
+          return match[0] ?? "-";
+        }
+        return "";
+      })
+      .replaceAll("{app}", "");
+  }
+
+  expanded = expanded.replace(/[/\\:*?"<>|]/g, "-");
+
+  const trimmed = expanded.replace(/\.(png|jpe?g)$/i, "").trim();
   const baseName =
     trimmed && trimmed !== "." && trimmed !== ".."
       ? trimmed
       : `snap-${yyyy}${MM}${dd}-${HH}${mm}${ss}`;
-  return `${baseName}.png`;
+  return `${baseName}.${ext}`;
 }

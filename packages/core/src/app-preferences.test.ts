@@ -127,5 +127,63 @@ describe("app-preferences", () => {
     expect(migrated.hotkeys.record).toBe("Control+Shift+S");
     expect(migrated.hotkeys.scroll).toBe(DEFAULT_APP_HOTKEYS.scroll);
     expect(migrated.hotkeys.repeatLast).toBe(DEFAULT_APP_HOTKEYS.repeatLast);
+    expect(migrated.exportFormat).toBe("png");
+    expect(migrated.exportQuality).toBe(92);
+    expect(migrated.imageRetentionDays).toBe(30);
+    expect(migrated.imageRetentionMaxItems).toBe(500);
+  });
+
+  it("normalizes Wave 3 exportFormat, exportQuality, image retention, and expands {app} + format extensions", () => {
+    const fixedDate = new Date(2026, 11, 17, 15, 20, 5);
+    const updated = normalizeAppPreferences({
+      exportFormat: "jpeg",
+      exportQuality: 85,
+      imageRetentionDays: 0,
+      imageRetentionMaxItems: 1000,
+    });
+    expect(updated.exportFormat).toBe("jpeg");
+    expect(updated.exportQuality).toBe(85);
+    expect(updated.imageRetentionDays).toBe(0);
+    expect(updated.imageRetentionMaxItems).toBe(1000);
+
+    // Out-of-range quality clamps to [60, 100]; invalid retention falls back to base
+    const clamped = normalizeAppPreferences(
+      {
+        exportFormat: "webp" as never,
+        exportQuality: 120,
+        imageRetentionDays: 45,
+        imageRetentionMaxItems: 9999,
+      },
+      updated,
+    );
+    expect(clamped.exportFormat).toBe("jpeg");
+    expect(clamped.exportQuality).toBe(100);
+    expect(clamped.imageRetentionDays).toBe(0);
+    expect(clamped.imageRetentionMaxItems).toBe(1000);
+
+    // {app} expansion with appName, missing appName, unsafe chars, and JPEG extension
+    expect(
+      formatCaptureFileName("snap-{app}-{yyyyMMdd}-{HHmmss}", fixedDate, {
+        appName: "Visual Studio Code",
+        format: "jpeg",
+      }),
+    ).toBe("snap-Visual-Studio-Code-20261217-152005.jpg");
+    expect(
+      formatCaptureFileName("snap-{app}-{yyyyMMdd}-{HHmmss}", fixedDate, {
+        appName: null,
+        format: "png",
+      }),
+    ).toBe("snap-20261217-152005.png");
+    expect(
+      formatCaptureFileName("{app}_{yyyyMMdd}", fixedDate, {
+        appName: undefined,
+        format: "jpeg",
+      }),
+    ).toBe("20261217.jpg");
+    expect(
+      formatCaptureFileName("shot.jpeg", fixedDate, {
+        format: "png",
+      }),
+    ).toBe("shot.png");
   });
 });

@@ -1422,4 +1422,52 @@ describe("scroll-stitch engine", () => {
     expect(res.overlapRows).toBe(90);
     expect(res.confidence).toBe(1);
   });
+
+  test("getTailPreviewFrame matches bottom rows of buildResult bit-for-bit across strips, footer, feather boundary, and undo", () => {
+    const width = 160;
+    const viewportHeight = 140;
+    const headerH = 20;
+    const footerH = 18;
+    const doc = createRichDocument(width, 600, 42);
+    const session = new ScrollStitchSession();
+
+    expect(session.getTailPreviewFrame(80)).toBeNull();
+
+    const f0 = captureViewportFrame(doc, 0, viewportHeight, {
+      stickyHeaderHeight: headerH,
+      stickyFooterHeight: footerH,
+    });
+    expect(session.appendFrame(f0).status).toBe("initialized");
+
+    for (const scrollY of [40, 80, 120, 160]) {
+      const f = captureViewportFrame(doc, scrollY, viewportHeight, {
+        stickyHeaderHeight: headerH,
+        stickyFooterHeight: footerH,
+      });
+      expect(session.appendFrame(f).status).toBe("appended");
+    }
+
+    const assertMatchesBuildResult = (maxRows: number) => {
+      const full = session.buildResult();
+      const tail = session.getTailPreviewFrame(maxRows);
+      expect(tail).not.toBeNull();
+      const expectedRows = Math.min(full.height, maxRows);
+      expect(tail!.width).toBe(full.width);
+      expect(tail!.height).toBe(expectedRows);
+      const rowBytes = full.width * 4;
+      const expectedSlice = full.data.subarray((full.height - expectedRows) * rowBytes);
+      expect(tail!.data).toEqual(expectedSlice);
+    };
+
+    // Test footer-only, mid-strip, right across feather boundary, multi-strip, and larger than total height
+    for (const maxRows of [10, 18, 25, 58, 59, 60, 100, 220, 1000]) {
+      assertMatchesBuildResult(maxRows);
+    }
+
+    // Also verify after undoLastFrame()
+    expect(session.undoLastFrame()).toBe(true);
+    for (const maxRows of [18, 58, 120, 400]) {
+      assertMatchesBuildResult(maxRows);
+    }
+  });
 });

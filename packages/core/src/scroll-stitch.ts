@@ -1890,6 +1890,89 @@ export class ScrollStitchSession {
     };
   }
 
+  /**
+   * Returns a pixel-exact bottom tail slice (up to `maxRows` rows) of the stitched canvas
+   * without allocating or copying earlier strips (O(tail) memory & time).
+   */
+  getTailPreviewFrame(maxRows = 160): RgbaFrame | null {
+    if (this.frameCount === 0 || this.baseFrame === null) {
+      return null;
+    }
+    const safeMaxRows = Number.isFinite(maxRows) ? Math.max(1, Math.floor(maxRows)) : 160;
+    const totalHeight = this.getCurrentTotalHeight();
+    const targetRows = Math.min(totalHeight, safeMaxRows);
+    const windowStart = totalHeight - targetRows;
+    const rowBytes = this.width * 4;
+    const out = new Uint8ClampedArray(targetRows * rowBytes);
+
+    // 1. Copy visible tail portion of base frame
+    const baseEnd = Math.min(this.baseCutBottom, totalHeight);
+    if (windowStart < baseEnd) {
+      out.set(this.baseFrame.subarray(windowStart * rowBytes, baseEnd * rowBytes), 0);
+    }
+
+    // 2. Apply only strips overlapping [windowStart, totalHeight) with exact seam feathering
+    let cursorRow = this.baseCutBottom;
+    for (let i = 0; i < this.strips.length; i++) {
+      const strip = this.strips[i];
+      if (!strip) continue;
+      const stripStart = cursorRow;
+      const stripEnd = stripStart + strip.rowCount;
+
+      if (stripEnd > windowStart) {
+        if (strip.featherLead > 0) {
+          const denom = strip.featherLead + 1;
+          for (let r = 0; r < strip.featherLead; r++) {
+            const globalRow = stripStart - strip.featherLead + r;
+            if (globalRow < windowStart || globalRow >= totalHeight) continue;
+            const weightNext = (r + 1) / denom;
+            const weightPrev = 1 - weightNext;
+            const dstRowOffset = (globalRow - windowStart) * rowBytes;
+            const srcRowOffset = r * rowBytes;
+            for (let b = 0; b < rowBytes; b++) {
+              const blended =
+                (out[dstRowOffset + b] ?? 0) * weightPrev +
+                (strip.data[srcRowOffset + b] ?? 0) * weightNext;
+              out[dstRowOffset + b] = Math.round(blended);
+            }
+          }
+        }
+
+        const payloadFrom = Math.max(windowStart, stripStart);
+        const payloadTo = Math.min(totalHeight, stripEnd);
+        if (payloadFrom < payloadTo) {
+          const srcStartRow = strip.featherLead + (payloadFrom - stripStart);
+          const copyRows = payloadTo - payloadFrom;
+          out.set(
+            strip.data.subarray(srcStartRow * rowBytes, (srcStartRow + copyRows) * rowBytes),
+            (payloadFrom - windowStart) * rowBytes,
+          );
+        }
+      }
+
+      cursorRow = stripEnd;
+    }
+
+    // 3. Copy visible tail portion of sticky footer
+    if (this.footerTail.byteLength > 0) {
+      const footerFrom = Math.max(windowStart, cursorRow);
+      if (footerFrom < totalHeight) {
+        const srcRow = footerFrom - cursorRow;
+        const copyRows = totalHeight - footerFrom;
+        out.set(
+          this.footerTail.subarray(srcRow * rowBytes, (srcRow + copyRows) * rowBytes),
+          (footerFrom - windowStart) * rowBytes,
+        );
+      }
+    }
+
+    return {
+      width: this.width,
+      height: targetRows,
+      data: out,
+    };
+  }
+
   buildResult(): RgbaFrame {
     if (this.frameCount === 0 || this.baseFrame === null) {
       throw new Error("Cannot build scroll stitch result before any frame has been appended.");
