@@ -805,11 +805,18 @@ export interface DesktopApi {
     ): Promise<{ ok: boolean; item?: CaptureItemSummary }>;
     toggleStar(itemId: string): Promise<{ ok: boolean; starred?: boolean }>;
     deleteItem(itemId: string): Promise<{ ok: boolean }>;
-    batchDelete(itemIds: readonly string[]): Promise<{ ok: boolean; deletedCount: number }>;
+    batchDelete(itemIds: readonly string[]): Promise<{
+      ok: boolean;
+      deletedCount: number;
+      deletedIds?: readonly string[];
+      failedCount?: number;
+    }>;
     batchExport(itemIds: readonly string[]): Promise<{
       ok: boolean;
       exportedCount: number;
+      skippedCount?: number;
       directory?: string | null;
+      firstExportedPath?: string | null;
       cancelled?: boolean;
       error?: string;
     }>;
