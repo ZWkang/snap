@@ -343,40 +343,71 @@ export function getHitTestOrder(doc: SnapDocument): readonly AnnotationNode[] {
   return ordered;
 }
 
+function normalizeRect(rect: Rect): Rect {
+  const x = rect.width < 0 ? rect.x + rect.width : rect.x;
+  const y = rect.height < 0 ? rect.y + rect.height : rect.y;
+  return {
+    x,
+    y,
+    width: Math.abs(rect.width),
+    height: Math.abs(rect.height),
+  };
+}
+
 function rectsIntersect(a: Rect, b: Rect, margin = 0): boolean {
+  const na = normalizeRect(a);
+  const nb = normalizeRect(b);
   return (
-    a.x - margin < b.x + b.width &&
-    a.x + a.width + margin > b.x &&
-    a.y - margin < b.y + b.height &&
-    a.y + a.height + margin > b.y
+    na.x - margin < nb.x + nb.width &&
+    na.x + na.width + margin > nb.x &&
+    na.y - margin < nb.y + nb.height &&
+    na.y + na.height + margin > nb.y
   );
 }
 
 /**
  * Collects all redact node IDs plus any earlier non-spotlight annotation nodes that transitively
- * overlap a later redaction, so burning redactions into `raw.png` never causes previously covered
- * annotations to jump back on top while leaving unrelated and post-redact annotations editable.
+ * overlap a later redaction, and any spotlight nodes when a post-spotlight node is burned, so
+ * burning redactions into `raw.png` never flips visual stacking order while leaving unrelated,
+ * post-redact, and pre-spotlight-only annotations/spotlights editable.
  */
 export function collectBurnInNodeIds(
   doc: SnapDocument,
   getBounds: (node: AnnotationNode) => Rect,
   overlapMargin = 4,
 ): ReadonlySet<string> {
+  const { preSpotlightNodes, spotlightNodes, postSpotlightNodes } = partitionSceneRenderLayers(doc);
+  const nonSpotlightNodes = [...preSpotlightNodes, ...postSpotlightNodes];
+  const postSpotlightIds = new Set(postSpotlightNodes.map((node) => node.id));
+
   const burnedIds = new Set<string>();
   const burnedRects: Rect[] = [];
+  let hasRenderedPostSpotlightBurn = false;
 
-  for (let i = doc.nodeOrder.length - 1; i >= 0; i -= 1) {
-    const id = doc.nodeOrder[i];
-    if (!id) continue;
-    const node = doc.nodes[id];
-    if (!node || node.type === "spotlight") continue;
-    const bounds = getBounds(node);
+  for (let i = nonSpotlightNodes.length - 1; i >= 0; i -= 1) {
+    const node = nonSpotlightNodes[i];
+    if (!node) continue;
+    const bounds = normalizeRect(getBounds(node));
     if (node.type === "redact") {
-      burnedIds.add(id);
-      burnedRects.push(bounds);
+      burnedIds.add(node.id);
+      if (bounds.width >= 1 && bounds.height >= 1) {
+        burnedRects.push(bounds);
+        if (postSpotlightIds.has(node.id)) {
+          hasRenderedPostSpotlightBurn = true;
+        }
+      }
     } else if (burnedRects.some((rect) => rectsIntersect(bounds, rect, overlapMargin))) {
-      burnedIds.add(id);
+      burnedIds.add(node.id);
       burnedRects.push(bounds);
+      if (postSpotlightIds.has(node.id)) {
+        hasRenderedPostSpotlightBurn = true;
+      }
+    }
+  }
+
+  if (spotlightNodes.length > 0 && hasRenderedPostSpotlightBurn) {
+    for (const spot of spotlightNodes) {
+      burnedIds.add(spot.id);
     }
   }
 
@@ -384,13 +415,24 @@ export function collectBurnInNodeIds(
 }
 
 export function stripBurnedNodes(doc: SnapDocument, burnedIds: ReadonlySet<string>): SnapDocument {
+  if (burnedIds.size === 0) {
+    return doc;
+  }
   const nextNodes: Record<string, AnnotationNode> = {};
   const nextOrder: string[] = [];
+  let strippedAny = false;
   for (const id of doc.nodeOrder) {
     const node = doc.nodes[id];
-    if (!node || burnedIds.has(id)) continue;
+    if (!node) continue;
+    if (burnedIds.has(id)) {
+      strippedAny = true;
+      continue;
+    }
     nextNodes[id] = node;
     nextOrder.push(id);
+  }
+  if (!strippedAny) {
+    return doc;
   }
   return {
     ...doc,

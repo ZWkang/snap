@@ -241,3 +241,19 @@ export {
   type RecordingTarget,
   type RecordingWindowTarget,
 } from "./recording-session";
+
+export {
+  DEFAULT_SCROLL_STITCH_OPTIONS,
+  ScrollStitchSession,
+  alignScrollFrames,
+  validateRgbaFrame,
+  type HorizontalRange,
+  type ResolvedScrollStitchOptions,
+  type RgbaFrame,
+  type ScrollAlignmentResult,
+  type ScrollAlignmentStatus,
+  type ScrollStitchAppendResult,
+  type ScrollStitchOptions,
+  type ScrollStitchStats,
+  type ScrollStitchStatus,
+} from "./scroll-stitch";

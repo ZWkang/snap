@@ -285,7 +285,7 @@ describe("@snap/core scene document", () => {
     ]);
   });
 
-  test("collectBurnInNodeIds and stripBurnedNodes bake only redactions and covered earlier nodes", () => {
+  test("collectBurnInNodeIds and stripBurnedNodes bake redactions, covered earlier nodes, and spotlights only when needed", () => {
     let doc = makeDoc("burn-order");
     const farArrow = makeArrowNode("arrow-far"); // [20..120, 20..120] -> adjusted to far away below
     const unrelatedArrow: ArrowAnnotationNode = {
@@ -304,16 +304,73 @@ describe("@snap/core scene document", () => {
     doc = addAnnotationNode(doc, topText);
     doc = addAnnotationNode(doc, spotlight);
 
+    // Post-spotlight redact/text must also bake spotlight so burned nodes never flip below the dim scrim
     const burnedIds = collectBurnInNodeIds(doc, approxNodeBounds);
-    expect([...burnedIds].toSorted()).toEqual(["redact-1", "text-under"]);
+    expect([...burnedIds].toSorted()).toEqual(["redact-1", "spot-1", "text-under"]);
 
     const stripped = stripBurnedNodes(doc, burnedIds);
     expect(stripped.burnedInRedactions).toBe(true);
-    expect(stripped.nodeOrder).toEqual(["arrow-far", "text-above", "spot-1"]);
+    expect(stripped.nodeOrder).toEqual(["arrow-far", "text-above"]);
     expect(stripped.nodes["text-under"]).toBeUndefined();
     expect(stripped.nodes["redact-1"]).toBeUndefined();
+    expect(stripped.nodes["spot-1"]).toBeUndefined();
     expect(stripped.nodes["text-above"]).toEqual(topText);
     expect(stripped.nodes["arrow-far"]).toEqual(unrelatedArrow);
+
+    // Pre-spotlight-only redactions keep spotlight live and editable
+    let preOnlyDoc = makeDoc("burn-pre-spotlight");
+    preOnlyDoc = addAnnotationNode(preOnlyDoc, redact);
+    preOnlyDoc = addAnnotationNode(preOnlyDoc, spotlight);
+    preOnlyDoc = addAnnotationNode(preOnlyDoc, unrelatedArrow);
+    const preOnlyBurned = collectBurnInNodeIds(preOnlyDoc, approxNodeBounds);
+    expect([...preOnlyBurned].toSorted()).toEqual(["redact-1"]);
+    const preOnlyStripped = stripBurnedNodes(preOnlyDoc, preOnlyBurned);
+    expect(preOnlyStripped.burnedInRedactions).toBe(true);
+    expect(preOnlyStripped.nodeOrder).toEqual(["spot-1", "arrow-far"]);
+  });
+
+  test("collectBurnInNodeIds normalizes negative rects and ignores zero-area redacts during overlap propagation", () => {
+    let negDoc = makeDoc("burn-neg");
+    const negRect: RectAnnotationNode = {
+      ...makeRectNode("rect-neg"),
+      rect: { x: 200, y: 200, width: -100, height: -100 },
+    };
+    const overRedact: RedactAnnotationNode = {
+      ...makeRedactNode("redact-over", "solid"),
+      rect: { x: 110, y: 110, width: 80, height: 80 },
+    };
+    negDoc = addAnnotationNode(negDoc, negRect);
+    negDoc = addAnnotationNode(negDoc, overRedact);
+    const burnedNeg = collectBurnInNodeIds(negDoc, (node) =>
+      node.type === "rect" || node.type === "redact" ? node.rect : approxNodeBounds(node),
+    );
+    expect([...burnedNeg].toSorted()).toEqual(["rect-neg", "redact-over"]);
+
+    // Zero-area unrendered redaction is stripped without burning nearby editable annotations or spotlights
+    let zeroDoc = makeDoc("burn-zero");
+    zeroDoc = addAnnotationNode(zeroDoc, makeSpotlightNode("spot-1"));
+    zeroDoc = addAnnotationNode(zeroDoc, makeTextNode("text-near"));
+    zeroDoc = addAnnotationNode(zeroDoc, {
+      ...makeRedactNode("redact-zero", "solid"),
+      rect: { x: 100, y: 100, width: 0, height: 0 },
+    });
+    const burnedZero = collectBurnInNodeIds(zeroDoc, approxNodeBounds);
+    expect([...burnedZero]).toEqual(["redact-zero"]);
+  });
+
+  test("stripBurnedNodes leaves document and burnedInRedactions unchanged when nothing is stripped", () => {
+    let cleanDoc = makeDoc("clean-doc");
+    cleanDoc = addAnnotationNode(cleanDoc, makeTextNode("text-1"));
+    const burnedIds = collectBurnInNodeIds(cleanDoc, approxNodeBounds);
+    expect(burnedIds.size).toBe(0);
+
+    const afterEmpty = stripBurnedNodes(cleanDoc, burnedIds);
+    expect(afterEmpty).toBe(cleanDoc);
+    expect(afterEmpty.burnedInRedactions).toBe(false);
+
+    const afterUnknown = stripBurnedNodes(cleanDoc, new Set(["missing-id"]));
+    expect(afterUnknown).toBe(cleanDoc);
+    expect(afterUnknown.burnedInRedactions).toBe(false);
   });
 });
 
