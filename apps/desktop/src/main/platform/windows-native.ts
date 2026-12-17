@@ -8,7 +8,8 @@ import type { Rect } from "@snap/core";
 import type { OcrResult, WindowSnapTarget } from "../../shared/ipc";
 import type { ClipboardFileHelperResult } from "../recording/backend";
 import type { PlatformNativeBridge } from "./native-bridge";
-import { formatOcrText, groupLinesIntoRows, parseOcrLines, parseWindowTargets } from "./ocr-format";
+import { buildOcrResult, parseOcrLines, parseWindowTargets } from "./ocr-format";
+import { detectQrCodesInPngBuffer } from "./windows-qr";
 
 const execFileAsync = promisify(execFile);
 
@@ -748,16 +749,13 @@ export class WindowsNativeBridge implements PlatformNativeBridge {
           error: "Windows OCR 返回了格式无效的识别行数据",
         };
       }
-      const rows = groupLinesIntoRows(parsedLines);
-      const orderedLines = rows.flat();
-      const fullText = formatOcrText(rows, mode);
-
-      return {
-        ok: true,
+      const qrCodes = detectQrCodesInPngBuffer(pngBuffer);
+      return buildOcrResult({
         engine: "windows-ocr",
-        fullText,
-        lines: orderedLines,
-      };
+        lines: parsedLines,
+        mode,
+        qrCodes,
+      });
     } catch (error) {
       return {
         ok: false,

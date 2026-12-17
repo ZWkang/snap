@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { deflateSync } from "node:zlib";
 import {
   WindowsNativeBridge,
   computeWin32EnumSourceHash,
@@ -12,6 +13,13 @@ import {
   resolveWin32EnumCacheDllPath,
   type PowerShellExecOptions,
 } from "./windows-native";
+
+function buildPngChunk(type: string, data: Buffer): Buffer {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.length, 0);
+  head.write(type, 4, 4, "ascii");
+  return Buffer.concat([head, data, Buffer.alloc(4)]);
+}
 
 describe("WindowsNativeBridge", () => {
   it("encodes PowerShell scripts as UTF-16LE base64 for -EncodedCommand", () => {
@@ -304,5 +312,94 @@ describe("WindowsNativeBridge", () => {
       "if (-not $loaded) {\n  Add-Type -TypeDefinition $snapEnumSource\n}",
     );
     assert.ok(fallbackIndex > 0);
+  });
+
+  it("detects offline QR codes in PNG buffers alongside WinRT OCR lines", async () => {
+    const qrRows = [
+      "#######...#....#..#######",
+      "#.....#..#....###.#.....#",
+      "#.###.#.#..#...#..#.###.#",
+      "#.###.#..#..#.#...#.###.#",
+      "#.###.#..#..#####.#.###.#",
+      "#.....#...####.#..#.....#",
+      "#######.#.#.#.#.#.#######",
+      "........#..#.##.#........",
+      "###.#####...##...##...#..",
+      ".#..##.#.#.##...###.....#",
+      "#####.#.#.####...#.#..###",
+      "#...##...##.##.#####...#.",
+      "..#..####.##..#.####.#.##",
+      ".###...##.##....###..#..#",
+      "#.###.##.....#..#.##..###",
+      ".##....#.#.#...##...#..#.",
+      "#..##.#.....#...######...",
+      "........##.###.##...##.##",
+      "#######.#####.###.#.##.##",
+      "#.....#.##..###.#...##.#.",
+      "#.###.#.#.##..#.######.##",
+      "#.###.#...##..###..####..",
+      "#.###.#.#.#..#.#.#..#...#",
+      "#.....#.#..#...###..##.#.",
+      "#######.##..#...#.##...##",
+    ];
+    const quiet = 4;
+    const modPx = 4;
+    const size = (qrRows.length + quiet * 2) * modPx;
+    const scanlines = Buffer.alloc(size * (1 + size));
+    for (let y = 0; y < size; y += 1) {
+      const rowOff = y * (1 + size);
+      scanlines[rowOff] = 0;
+      const my = Math.floor(y / modPx) - quiet;
+      for (let x = 0; x < size; x += 1) {
+        const mx = Math.floor(x / modPx) - quiet;
+        const dark =
+          my >= 0 && my < qrRows.length && mx >= 0 && mx < qrRows.length && qrRows[my]![mx] === "#";
+        scanlines[rowOff + 1 + x] = dark ? 0 : 255;
+      }
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(size, 0);
+    ihdr.writeUInt32BE(size, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 0;
+    const qrPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      buildPngChunk("IHDR", ihdr),
+      buildPngChunk("IDAT", deflateSync(scanlines)),
+      buildPngChunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const dir = await mkdtemp(join(tmpdir(), "snap-win-ocr-qr-"));
+    try {
+      const bridge = new WindowsNativeBridge({
+        platform: "win32",
+        tempDir: dir,
+        runPowerShell: async (_script, options) => {
+          if (!options.env?.SNAP_OCR_IMAGE_PATH) {
+            return JSON.stringify({ available: true });
+          }
+          return JSON.stringify({
+            lines: [
+              {
+                text: "Scan to open",
+                box: { x: 0.1, y: 0.05, width: 0.5, height: 0.08 },
+                confidence: 0.95,
+              },
+            ],
+          });
+        },
+      });
+
+      const result = await bridge.recognizeImageBuffer(qrPng, "smart");
+      assert.equal(result.ok, true);
+      assert.equal(result.engine, "windows-ocr");
+      assert.equal(result.fullText, "Scan to open");
+      assert.equal(result.qrCodes?.length, 1);
+      assert.equal(result.qrCodes?.[0]?.payload, "https://snap.dev/win");
+      assert.equal(result.qrCodes?.[0]?.symbology, "QR");
+      assert.equal(result.qrCodes?.[0]?.isUrl, true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

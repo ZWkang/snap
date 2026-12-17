@@ -1,4 +1,5 @@
 import {
+  EMPTY_VIDEO_TELEMETRY,
   FRAME_PRESETS,
   RECORDING_LIMITS,
   computeStageLayout,
@@ -7,9 +8,17 @@ import {
   type RedactEffectBlock,
   type VideoClip,
   type VideoEffectBlock,
+  type VideoTelemetryData,
 } from "@snap/core";
 import type { AudioDeviceInfo, AudioDevicesSnapshot } from "../../../shared/ipc";
 import type { RecordHelperTarget, TranscodeHelperConfig } from "../backend";
+import {
+  analyzeWindowsExtendedEffects,
+  buildWindowsEffectsOverlayPlan,
+  buildWindowsEffectsProjectDoc,
+  buildWindowsZoompanFilter,
+  type WindowsEffectsOverlayPlan,
+} from "./effects-filter";
 
 export const QUICK_TIMEOUT_MS = 10_000;
 export const EXTRACT_FRAME_TIMEOUT_MS = 25_000;
@@ -811,11 +820,15 @@ function resolveEffectiveClips(
 export function buildWindowsTranscodeArgs(
   config: TranscodeHelperConfig,
   source: ProbedMediaInfo,
-  options?: { readonly prTargetBytesOverride?: number },
+  options?: {
+    readonly prTargetBytesOverride?: number;
+    readonly telemetry?: VideoTelemetryData;
+  },
 ): {
   readonly args: readonly string[];
   readonly expectedDurationMs: number;
   readonly prPlan?: Pr10MbEncodingPlan;
+  readonly overlayPlan?: WindowsEffectsOverlayPlan;
 } {
   if (config.format === "faststart-remux") {
     if (
@@ -973,8 +986,10 @@ export function buildWindowsTranscodeArgs(
     }
   }
 
-  // shortcut: Windows ffmpeg transcode renders timeline clips, backdrop padding, per-clip redactions, PR budget & GIF palette;
-  // GPU vector callout / spring auto-zoom / click-ripple compositing (matching Swift VideoEffectsCompositor) is deferred to Phase 2.
+  const telemetry = options?.telemetry ?? EMPTY_VIDEO_TELEMETRY;
+  const effectsDoc = buildWindowsEffectsProjectDoc(config, source, clips);
+  const extendedEffects = analyzeWindowsExtendedEffects(effectsDoc, telemetry);
+
   const nominalFps = hasActiveRedactions
     ? redactionFps
     : Math.max(1, Math.min(240, Math.round(source.fps > 0 ? source.fps : 30)));
@@ -1022,8 +1037,11 @@ export function buildWindowsTranscodeArgs(
       : prPlan?.maxFps !== null && prPlan !== undefined
         ? prPlan.maxFps
         : null;
+  const effectsFps = outputDownsampleFps !== null ? outputDownsampleFps : Math.min(60, nominalFps);
+  const effectiveDownsampleFps =
+    outputDownsampleFps ?? (extendedEffects.hasAny && effectsFps < nominalFps ? effectsFps : null);
   const clipOutputGrid =
-    outputDownsampleFps !== null
+    effectiveDownsampleFps !== null
       ? {
           clipTimelineStartsSec,
           clipTimelineEndsSec,
@@ -1031,7 +1049,7 @@ export function buildWindowsTranscodeArgs(
           clipLogicalEndsSec,
           clipFirstFrameSourceSec,
           totalOutputSec: Number(Math.max(0.001, totalOutputSec).toFixed(6)),
-          outputFps: outputDownsampleFps,
+          outputFps: effectiveDownsampleFps,
         }
       : undefined;
 
@@ -1132,7 +1150,72 @@ export function buildWindowsTranscodeArgs(
 
   const backdrop = config.globalEffects?.backdrop ?? FRAME_PRESETS.none;
   const aspectRatio = config.globalEffects?.aspectRatio ?? "auto";
-  if (backdrop.preset !== "none" || aspectRatio !== "auto") {
+  let overlayPlan: WindowsEffectsOverlayPlan | undefined;
+
+  if (extendedEffects.hasAny) {
+    // Normalize timeline output to exact CFR at `effectsFps` AFTER per-clip redactions & concat
+    // so camera zoom and RGBA overlays stay 1:1 frame-locked without leaking any redacted pixel.
+    const cfrPadSec = (1 / Math.max(1, effectsFps) + 0.05).toFixed(3);
+    const cfrEndSec = Math.max(0.001, totalOutputSec).toFixed(6);
+    filterParts.push(
+      `[${videoLabel}]settb=AVTB,tpad=stop_mode=clone:stop_duration=${cfrPadSec},fps=${effectsFps}:start_time=0:round=near:eof_action=pass,settb=AVTB,trim=start=0:end=${cfrEndSec},setpts=PTS-STARTPTS[vcfr]`,
+    );
+    videoLabel = "vcfr";
+
+    const layout = computeStageLayout(source.width, source.height, backdrop, aspectRatio);
+    if (extendedEffects.hasZoom) {
+      const zoompan = buildWindowsZoompanFilter({
+        doc: effectsDoc,
+        telemetry,
+        fps: effectsFps,
+        totalOutputSec,
+        outWidth: layout.videoFrameRect.width,
+        outHeight: layout.videoFrameRect.height,
+      });
+      filterParts.push(`[${videoLabel}]${zoompan.filter},setsar=1[vzoom]`);
+      videoLabel = "vzoom";
+    }
+
+    const stageOps: string[] = [];
+    if (
+      !extendedEffects.hasZoom &&
+      (layout.videoFrameRect.width !== source.width ||
+        layout.videoFrameRect.height !== source.height)
+    ) {
+      stageOps.push(
+        `scale=${layout.videoFrameRect.width}:${layout.videoFrameRect.height}:flags=lanczos`,
+        "setsar=1",
+      );
+    }
+    if (
+      layout.stageWidth !== layout.videoFrameRect.width ||
+      layout.stageHeight !== layout.videoFrameRect.height
+    ) {
+      const color =
+        backdrop.preset !== "none" ? normalizeHexColorForFfmpeg(backdrop.background) : "0x000000";
+      stageOps.push(
+        `pad=${layout.stageWidth}:${layout.stageHeight}:${layout.videoFrameRect.x}:${layout.videoFrameRect.y}:color=${color}`,
+      );
+    }
+    if (stageOps.length > 0) {
+      if (!stageOps.includes("setsar=1")) {
+        stageOps.push("setsar=1");
+      }
+      filterParts.push(`[${videoLabel}]${stageOps.join(",")}[vstage]`);
+      videoLabel = "vstage";
+    }
+
+    if (extendedEffects.hasOverlay) {
+      overlayPlan = buildWindowsEffectsOverlayPlan({
+        doc: effectsDoc,
+        telemetry,
+        fps: effectsFps,
+        totalOutputSec,
+      });
+      filterParts.push(`[${videoLabel}][1:v]overlay=0:0:shortest=1:format=auto[vefx]`);
+      videoLabel = "vefx";
+    }
+  } else if (backdrop.preset !== "none" || aspectRatio !== "auto") {
     const layout = computeStageLayout(source.width, source.height, backdrop, aspectRatio);
     const color =
       backdrop.preset !== "none" ? normalizeHexColorForFfmpeg(backdrop.background) : "0x000000";
@@ -1163,21 +1246,44 @@ export function buildWindowsTranscodeArgs(
     }
   }
 
+  const overlayInputArgs: string[] = overlayPlan
+    ? [
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        `${overlayPlan.stage.stageWidth}x${overlayPlan.stage.stageHeight}`,
+        "-r",
+        String(overlayPlan.fps),
+        "-i",
+        "pipe:0",
+      ]
+    : [];
+
   const expectedDurationMs = Math.max(100, Math.round(totalOutputSec * 1000));
 
   if (config.format === "gif-compact") {
     const gifFps = config.gifFps ?? RECORDING_LIMITS.gifDefaultFps;
     const gifMaxWidth = config.gifMaxWidth ?? RECORDING_LIMITS.gifMaxWidth;
-    // Pad the final frame past 1/gifFps before downsampling so a valid single-frame / short
-    // timeline (e.g. [1, 2) or [1001, 1002)) is never dropped by `fps=${gifFps}`, while trimming
-    // back to `totalOutputSec` keeps longer GIFs at their exact intended duration.
-    const gifPadSec = (1 / Math.max(1, gifFps) + 0.05).toFixed(3);
-    const gifEndSec = Math.max(0.001, totalOutputSec).toFixed(6);
-    filterParts.push(
-      `[${videoLabel}]settb=AVTB,tpad=stop_mode=clone:stop_duration=${gifPadSec},fps=${gifFps}:start_time=0:round=near:eof_action=pass,settb=AVTB,trim=start=0:end=${gifEndSec},scale='min(iw,${gifMaxWidth})':-2:flags=lanczos,split[gs0][gs1]`,
-      "[gs0]palettegen=stats_mode=full[gpal]",
-      "[gs1][gpal]paletteuse=dither=bayer:bayer_scale=3[vout]",
-    );
+    if (extendedEffects.hasAny) {
+      filterParts.push(
+        `[${videoLabel}]scale='min(iw,${gifMaxWidth})':-2:flags=lanczos,split[gs0][gs1]`,
+        "[gs0]palettegen=stats_mode=full[gpal]",
+        "[gs1][gpal]paletteuse=dither=bayer:bayer_scale=3[vout]",
+      );
+    } else {
+      // Pad the final frame past 1/gifFps before downsampling so a valid single-frame / short
+      // timeline (e.g. [1, 2) or [1001, 1002)) is never dropped by `fps=${gifFps}`, while trimming
+      // back to `totalOutputSec` keeps longer GIFs at their exact intended duration.
+      const gifPadSec = (1 / Math.max(1, gifFps) + 0.05).toFixed(3);
+      const gifEndSec = Math.max(0.001, totalOutputSec).toFixed(6);
+      filterParts.push(
+        `[${videoLabel}]settb=AVTB,tpad=stop_mode=clone:stop_duration=${gifPadSec},fps=${gifFps}:start_time=0:round=near:eof_action=pass,settb=AVTB,trim=start=0:end=${gifEndSec},scale='min(iw,${gifMaxWidth})':-2:flags=lanczos,split[gs0][gs1]`,
+        "[gs0]palettegen=stats_mode=full[gpal]",
+        "[gs1][gpal]paletteuse=dither=bayer:bayer_scale=3[vout]",
+      );
+    }
     return {
       args: [
         "-hide_banner",
@@ -1186,6 +1292,7 @@ export function buildWindowsTranscodeArgs(
         "-y",
         "-i",
         config.inputPath,
+        ...overlayInputArgs,
         "-filter_complex",
         filterParts.join(";"),
         "-map",
@@ -1196,12 +1303,13 @@ export function buildWindowsTranscodeArgs(
         config.outputPath,
       ],
       expectedDurationMs,
+      ...(overlayPlan ? { overlayPlan } : {}),
     };
   }
 
   if (prPlan) {
     const prFilters: string[] = [];
-    if (prPlan.maxFps !== null) {
+    if (!extendedEffects.hasAny && prPlan.maxFps !== null) {
       const prPadSec = (1 / Math.max(1, prPlan.maxFps) + 0.05).toFixed(3);
       const prEndSec = Math.max(0.001, totalOutputSec).toFixed(6);
       prFilters.push(
@@ -1228,6 +1336,7 @@ export function buildWindowsTranscodeArgs(
     "-y",
     "-i",
     config.inputPath,
+    ...overlayInputArgs,
     "-filter_complex",
     filterParts.join(";"),
     "-map",
@@ -1262,7 +1371,12 @@ export function buildWindowsTranscodeArgs(
 
   args.push("-movflags", "+faststart", "-progress", "pipe:1", "-nostats", config.outputPath);
 
-  return { args, expectedDurationMs, ...(prPlan ? { prPlan } : {}) };
+  return {
+    args,
+    expectedDurationMs,
+    ...(prPlan ? { prPlan } : {}),
+    ...(overlayPlan ? { overlayPlan } : {}),
+  };
 }
 
 export function parseFrameRate(raw: string | undefined): number {

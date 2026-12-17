@@ -6,7 +6,9 @@ import { basename, dirname, join } from "node:path";
 import {
   RECORDING_LIMITS,
   serializeVideoTelemetryJsonl,
+  type VideoTelemetryClick,
   type VideoTelemetryCursorSample,
+  type VideoTelemetryKeystroke,
   type VideoTelemetryMark,
 } from "@snap/core";
 import type { AudioDevicesSnapshot } from "../../../shared/ipc";
@@ -30,6 +32,11 @@ import {
   type ProbedMediaInfo,
   type ResolvedWindowsCaptureGeometry,
 } from "./args";
+import {
+  startWindowsInputMonitor,
+  type WindowsInputMonitorHandle,
+  type WindowsKeystrokeMonitorSpawner,
+} from "./keystroke-monitor";
 import {
   WINDOWS_RECORDING_PARTS_ABNORMAL_FILE,
   WINDOWS_RECORDING_PARTS_DIR,
@@ -59,6 +66,7 @@ export interface WindowsRecordingSessionRuntime {
   ) => Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }>;
   readonly writeMetaFile: (filePath: string, data: string) => Promise<void>;
   readonly getCursorScreenPoint?: () => { readonly x: number; readonly y: number };
+  readonly spawnKeystrokeMonitor?: WindowsKeystrokeMonitorSpawner;
   requireFfmpegPath(): string;
   requireFfprobePath(): string;
   resolveTargetGeometry(target: RecordHelperTarget): Promise<ResolvedWindowsCaptureGeometry>;
@@ -352,8 +360,11 @@ export async function startWindowsRecordingSession(
   let lockedOutputSize: { readonly width: number; readonly height: number } | null = null;
 
   const cursorSamples: VideoTelemetryCursorSample[] = [];
+  const clicks: VideoTelemetryClick[] = [];
   const marks: VideoTelemetryMark[] = [];
+  const keystrokes: VideoTelemetryKeystroke[] = [];
   let telemetryTimer: ReturnType<typeof setInterval> | null = null;
+  let inputMonitor: WindowsInputMonitorHandle | null = null;
 
   const readNormalizedCursor = (): { x: number; y: number; inside: boolean } => {
     const pt = runtime.getCursorScreenPoint?.();
@@ -371,12 +382,7 @@ export async function startWindowsRecordingSession(
   };
 
   const startTelemetryPolling = (): void => {
-    if (
-      !config.hideSystemCursor ||
-      telemetryTimer ||
-      !config.telemetryPath ||
-      !runtime.getCursorScreenPoint
-    ) {
+    if (telemetryTimer || !config.telemetryPath || !runtime.getCursorScreenPoint) {
       return;
     }
     telemetryTimer = setInterval(() => {
@@ -396,6 +402,100 @@ export async function startWindowsRecordingSession(
     if (telemetryTimer) {
       clearInterval(telemetryTimer);
       telemetryTimer = null;
+    }
+  };
+
+  const startInputMonitor = (): void => {
+    if (inputMonitor || finished || !runtime.spawnKeystrokeMonitor) {
+      return;
+    }
+    const captureKeys = Boolean(config.captureKeystrokes);
+    const captureClicks = Boolean(config.telemetryPath);
+    if (!captureKeys && !captureClicks) {
+      return;
+    }
+    try {
+      const handle = startWindowsInputMonitor(
+        runtime.spawnKeystrokeMonitor,
+        { captureKeys, captureClicks },
+        (event) => {
+          if (paused || finished) return;
+          const elapsedMs = segmentBaseMs + currentSegmentMs;
+          if (event.type === "key") {
+            if (!captureKeys) return;
+            keystrokes.push({
+              tMs: elapsedMs,
+              label: event.key,
+              isShortcut: event.isShortcut,
+            });
+            emit({
+              type: "keystroke",
+              elapsedMs,
+              label: event.key,
+              isShortcut: event.isShortcut,
+            });
+            return;
+          }
+          if (!captureClicks) return;
+          const rect = activeGeometry.physicalRect;
+          if (rect.width <= 0 || rect.height <= 0) return;
+          const nx = (event.x - rect.x) / rect.width;
+          const ny = (event.y - rect.y) / rect.height;
+          if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
+          clicks.push({
+            tMs: elapsedMs,
+            x: Number(nx.toFixed(4)),
+            y: Number(ny.toFixed(4)),
+            button: event.button,
+          });
+        },
+      );
+      inputMonitor = handle;
+      handle.child.once("exit", () => {
+        runtime.closedChildren.add(handle.child);
+        if (inputMonitor === handle) {
+          inputMonitor = null;
+        }
+      });
+      handle.child.once("close", () => {
+        runtime.closedChildren.add(handle.child);
+        runtime.stdioClosedChildren.add(handle.child);
+        unterminatedChildren.delete(handle.child);
+        runtime.lingeringChildren.delete(handle.child);
+        if (inputMonitor === handle) {
+          inputMonitor = null;
+        }
+      });
+    } catch {
+      // Input monitor is best-effort; never fail screen recording if low-level hook fails to start.
+    }
+  };
+
+  const stopInputMonitorImmediate = (): void => {
+    const handle = inputMonitor;
+    if (!handle) return;
+    inputMonitor = null;
+    handle.stop();
+    if (!hasChildExited(handle.child)) {
+      sendKillSignal(handle.child);
+    }
+  };
+
+  const stopInputMonitorGracefully = async (): Promise<void> => {
+    const handle = inputMonitor;
+    if (!handle) return;
+    inputMonitor = null;
+    handle.stop();
+    if (hasChildExited(handle.child)) {
+      return;
+    }
+    const exited = await runtime.waitForChildProcessExit(
+      handle.child,
+      Math.min(150, escalationWaitMs),
+      unterminatedChildren,
+    );
+    if (!exited && !hasChildExited(handle.child)) {
+      sendKillSignal(handle.child);
     }
   };
 
@@ -827,6 +927,7 @@ export async function startWindowsRecordingSession(
           if (!startedEmitted) {
             startedEmitted = true;
             startTelemetryPolling();
+            startInputMonitor();
             emit({
               type: "started",
               sessionId: config.sessionId,
@@ -1014,6 +1115,7 @@ export async function startWindowsRecordingSession(
           hadSegmentStopError = true;
           segmentStopErrorDetail = err.message;
           stopTelemetryPolling();
+          stopInputMonitorImmediate();
           persistPartsMetaSync(true, err.message);
           resolveExitOnce({ code: 1, signal: null });
           emit({ type: "error", code: "ffmpeg_spawn_error", message: err.message });
@@ -1105,6 +1207,7 @@ export async function startWindowsRecordingSession(
           const detail = stderrTail.trim() || `ffmpeg 意外退出 (code=${code ?? -1})`;
           segmentStopErrorDetail = detail;
           stopTelemetryPolling();
+          stopInputMonitorImmediate();
           persistPartsMetaSync(true, detail);
           resolveExitOnce({ code: code ?? 1, signal: null });
           emit({
@@ -1342,6 +1445,7 @@ export async function startWindowsRecordingSession(
       if (finished) return;
       finished = true;
       stopTelemetryPolling();
+      await stopInputMonitorGracefully();
       await stopActiveSegment();
 
       if (killed) {
@@ -1586,12 +1690,19 @@ export async function startWindowsRecordingSession(
         await runtime.extractPoster(ffmpegPath, config.outputPath, config.posterPath);
 
         let wroteTelemetry = false;
-        if (config.telemetryPath && (cursorSamples.length > 0 || marks.length > 0)) {
+        if (
+          config.telemetryPath &&
+          (cursorSamples.length > 0 ||
+            clicks.length > 0 ||
+            marks.length > 0 ||
+            keystrokes.length > 0)
+        ) {
           const jsonl = serializeVideoTelemetryJsonl({
             version: 1,
             cursorSamples,
-            clicks: [],
+            clicks,
             marks,
+            ...(keystrokes.length > 0 ? { keystrokes } : {}),
           });
           await writeFile(config.telemetryPath, jsonl, "utf8")
             .then(() => {
@@ -1666,6 +1777,8 @@ export async function startWindowsRecordingSession(
         return enqueueTransition(async () => {
           if (!(await ensureUnterminatedExited())) {
             finished = true;
+            stopTelemetryPolling();
+            stopInputMonitorImmediate();
             const detail = "无法终止旧坐标录屏子进程，已中止封装并保留原始分段供恢复";
             await persistPartsMeta({ abnormalStop: true, stopErrorDetail: detail });
             resolveExitOnce({ code: 1, signal: null });
@@ -1684,6 +1797,8 @@ export async function startWindowsRecordingSession(
         return enqueueTransition(async () => {
           if (!(await ensureUnterminatedExited())) {
             finished = true;
+            stopTelemetryPolling();
+            stopInputMonitorImmediate();
             const detail = "无法终止旧坐标录屏子进程";
             await persistPartsMeta({ abnormalStop: true, stopErrorDetail: detail });
             resolveExitOnce({ code: 1, signal: null });
@@ -1777,6 +1892,7 @@ export async function startWindowsRecordingSession(
         finished = true;
         pendingResumeAbortController?.abort();
         stopTelemetryPolling();
+        stopInputMonitorImmediate();
         if (activeChildEntry) {
           activeChildEntry.stoppedByUs = true;
           sendKillSignal(activeChildEntry.child);

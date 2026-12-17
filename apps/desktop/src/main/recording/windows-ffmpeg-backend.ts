@@ -4,7 +4,12 @@ import { mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { RECORDING_LIMITS } from "@snap/core";
+import {
+  EMPTY_VIDEO_TELEMETRY,
+  RECORDING_LIMITS,
+  parseVideoTelemetryJsonl,
+  type VideoTelemetryData,
+} from "@snap/core";
 import type {
   AudioDevicesSnapshot,
   NativeRecordingPermissions,
@@ -59,6 +64,15 @@ import {
   type ResolvedWindowsCaptureGeometry,
 } from "./windows-ffmpeg/args";
 import {
+  FILTER_COMPLEX_SCRIPT_THRESHOLD_CHARS,
+  type WindowsEffectsOverlayPlan,
+} from "./windows-ffmpeg/effects-filter";
+import { streamEffectsOverlayToWritable } from "./windows-ffmpeg/effects-overlay";
+import {
+  createDefaultWindowsKeystrokeMonitorSpawner,
+  type WindowsKeystrokeMonitorSpawner,
+} from "./windows-ffmpeg/keystroke-monitor";
+import {
   WINDOWS_RECORDING_PARTS_ABNORMAL_FILE,
   WINDOWS_RECORDING_PARTS_DIR,
   WINDOWS_RECORDING_PARTS_META_FILE,
@@ -107,6 +121,7 @@ export interface WindowsFfmpegRecordingBackendOptions {
     target: RecordHelperTarget,
   ) => Promise<ResolvedWindowsCaptureGeometry | null>;
   readonly getCursorScreenPoint?: () => { readonly x: number; readonly y: number };
+  readonly spawnKeystrokeMonitor?: WindowsKeystrokeMonitorSpawner;
   readonly runPowerShell?: PowerShellRunner;
   readonly spawnProcess?: typeof spawn;
   readonly execCommand?: (
@@ -154,6 +169,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     target: RecordHelperTarget,
   ) => Promise<ResolvedWindowsCaptureGeometry | null>;
   private readonly getCursorScreenPoint?: () => { readonly x: number; readonly y: number };
+  private readonly spawnKeystrokeMonitor?: WindowsKeystrokeMonitorSpawner;
   private readonly runPowerShell?: PowerShellRunner;
   private readonly startupTimeoutMs: number;
   private readonly gracefulStopTimeoutMs: number;
@@ -182,6 +198,11 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     this.getCursorScreenPoint = options.getCursorScreenPoint;
     this.runPowerShell = options.runPowerShell;
     this.spawnProcess = options.spawnProcess ?? spawn;
+    this.spawnKeystrokeMonitor =
+      options.spawnKeystrokeMonitor ??
+      (this.platform === "win32" && process.platform === "win32" && !options.spawnProcess
+        ? createDefaultWindowsKeystrokeMonitorSpawner(this.spawnProcess)
+        : undefined);
     this.execCommand = options.execCommand ?? defaultExecCommand;
     this.writeMetaFile =
       options.writeMetaFile ?? ((filePath, data) => writeFile(filePath, data, "utf8"));
@@ -577,6 +598,7 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       execCommand: this.execCommand,
       writeMetaFile: this.writeMetaFile,
       getCursorScreenPoint: this.getCursorScreenPoint,
+      spawnKeystrokeMonitor: this.spawnKeystrokeMonitor,
       requireFfmpegPath: () => this.requireFfmpegPath(),
       requireFfprobePath: () => this.requireFfprobePath(),
       resolveTargetGeometry: (target) => this.resolveTargetGeometry(target),
@@ -660,65 +682,129 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
     };
 
     let activeChild: ChildProcess | null = null;
+    let activeOverlayAbort: AbortController | null = null;
     let cancelled = false;
 
     const runFfmpegPass = async (
       ffmpegPath: string,
-      args: readonly string[],
+      rawArgs: readonly string[],
       expectedDurationMs: number,
       progressStart: number,
       progressEnd: number,
+      overlayPlan?: WindowsEffectsOverlayPlan,
     ): Promise<void> => {
       if (cancelled) {
         throw new Error("导出已取消");
       }
 
-      await new Promise<void>((resolveExec, rejectExec) => {
-        const child = this.spawnProcess(ffmpegPath, [...args], {
-          stdio: ["ignore", "pipe", "pipe"],
-          windowsHide: true,
-        });
-        activeChild = child;
+      const args = [...rawArgs];
+      let filterScriptPath: string | null = null;
+      const fcIdx = args.indexOf("-filter_complex");
+      if (fcIdx >= 0 && fcIdx + 1 < args.length) {
+        const fcValue = args[fcIdx + 1]!;
+        if (fcValue.length > FILTER_COMPLEX_SCRIPT_THRESHOLD_CHARS) {
+          filterScriptPath = join(
+            dirname(config.outputPath),
+            `.snap-fc-${jobId}-${randomUUID().slice(0, 8)}.txt`,
+          );
+          await writeFile(filterScriptPath, fcValue, "utf8");
+          args[fcIdx] = "-filter_complex_script";
+          args[fcIdx + 1] = filterScriptPath;
+        }
+      }
 
-        let stderrTail = "";
-        child.stderr?.setEncoding("utf8");
-        child.stderr?.on("data", (chunk: string) => {
-          stderrTail = (stderrTail + chunk).slice(-2048);
-        });
+      try {
+        if (cancelled) {
+          throw new Error("导出已取消");
+        }
 
-        const rl = createInterface({ input: child.stdout! });
-        rl.on("line", (line) => {
-          const parsed = parseFfmpegProgressBlock(line);
-          if (parsed.outTimeMs !== undefined && expectedDurationMs > 0) {
-            const rawRatio = Math.max(0, Math.min(1, parsed.outTimeMs / expectedDurationMs));
-            const scaled = progressStart + rawRatio * (progressEnd - progressStart);
-            emit({ type: "progress", progress: Math.min(0.98, scaled), stage: "encoding" });
+        let overlayStreamPromise: Promise<unknown> | null = null;
+        await new Promise<void>((resolveExec, rejectExec) => {
+          const child = this.spawnProcess(ffmpegPath, args, {
+            stdio: [overlayPlan ? "pipe" : "ignore", "pipe", "pipe"],
+            windowsHide: true,
+          });
+          activeChild = child;
+
+          let overlayAbort: AbortController | null = null;
+          if (overlayPlan && child.stdin) {
+            overlayAbort = new AbortController();
+            activeOverlayAbort = overlayAbort;
+            overlayStreamPromise = streamEffectsOverlayToWritable(
+              child.stdin,
+              overlayPlan,
+              overlayAbort.signal,
+            ).catch(() => undefined);
           }
+
+          let stderrTail = "";
+          child.stderr?.setEncoding("utf8");
+          child.stderr?.on("data", (chunk: string) => {
+            stderrTail = (stderrTail + chunk).slice(-2048);
+          });
+
+          const rl = createInterface({ input: child.stdout! });
+          rl.on("line", (line) => {
+            const parsed = parseFfmpegProgressBlock(line);
+            if (parsed.outTimeMs !== undefined && expectedDurationMs > 0) {
+              const rawRatio = Math.max(0, Math.min(1, parsed.outTimeMs / expectedDurationMs));
+              const scaled = progressStart + rawRatio * (progressEnd - progressStart);
+              emit({ type: "progress", progress: Math.min(0.98, scaled), stage: "encoding" });
+            }
+          });
+
+          const stopOverlayStream = (): void => {
+            if (overlayAbort) {
+              overlayAbort.abort();
+              if (activeOverlayAbort === overlayAbort) {
+                activeOverlayAbort = null;
+              }
+            }
+          };
+
+          child.once("error", (err) => {
+            activeChild = null;
+            stopOverlayStream();
+            rl.close();
+            rejectExec(err);
+          });
+          child.once("close", (code) => {
+            activeChild = null;
+            stopOverlayStream();
+            rl.close();
+            if (cancelled) {
+              rejectExec(new Error("导出已取消"));
+            } else if (code === 0) {
+              resolveExec();
+            } else {
+              rejectExec(new Error(stderrTail.trim() || `ffmpeg 转码失败 (code=${code ?? -1})`));
+            }
+          });
         });
 
-        child.once("error", (err) => {
-          activeChild = null;
-          rl.close();
-          rejectExec(err);
-        });
-        child.once("close", (code) => {
-          activeChild = null;
-          rl.close();
-          if (cancelled) {
-            rejectExec(new Error("导出已取消"));
-          } else if (code === 0) {
-            resolveExec();
-          } else {
-            rejectExec(new Error(stderrTail.trim() || `ffmpeg 转码失败 (code=${code ?? -1})`));
-          }
-        });
-      });
+        if (overlayStreamPromise) {
+          await overlayStreamPromise;
+        }
+      } finally {
+        if (filterScriptPath) {
+          await rm(filterScriptPath, { force: true }).catch(() => undefined);
+        }
+      }
     };
 
     const done = (async (): Promise<Extract<TranscodeHelperEvent, { readonly type: "done" }>> => {
       const ffmpegPath = this.requireFfmpegPath();
       this.requireFfprobePath();
       const source = await this.probeMedia(config.inputPath);
+      let telemetry: VideoTelemetryData = EMPTY_VIDEO_TELEMETRY;
+      if (config.telemetryPath) {
+        try {
+          const rawJsonl = await readFile(config.telemetryPath, "utf8");
+          telemetry = parseVideoTelemetryJsonl(rawJsonl, source.durationMs);
+        } catch {
+          telemetry = EMPTY_VIDEO_TELEMETRY;
+        }
+      }
       const outputExt =
         extname(config.outputPath) || (config.format === "gif-compact" ? ".gif" : ".mp4");
       const workingOutputPath = join(
@@ -729,10 +815,17 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
         ...config,
         outputPath: workingOutputPath,
       };
-      const pass1 = buildWindowsTranscodeArgs(workingConfig, source);
+      const pass1 = buildWindowsTranscodeArgs(workingConfig, source, { telemetry });
 
       try {
-        await runFfmpegPass(ffmpegPath, pass1.args, pass1.expectedDurationMs, 0, 0.94);
+        await runFfmpegPass(
+          ffmpegPath,
+          pass1.args,
+          pass1.expectedDurationMs,
+          0,
+          0.94,
+          pass1.overlayPlan,
+        );
 
         let outInfo = await this.probeMedia(workingOutputPath, {
           allowZeroDuration: config.format === "gif-compact",
@@ -744,8 +837,16 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
           );
           const pass2 = buildWindowsTranscodeArgs(workingConfig, source, {
             prTargetBytesOverride: tightenedTargetBytes,
+            telemetry,
           });
-          await runFfmpegPass(ffmpegPath, pass2.args, pass2.expectedDurationMs, 0.5, 0.98);
+          await runFfmpegPass(
+            ffmpegPath,
+            pass2.args,
+            pass2.expectedDurationMs,
+            0.5,
+            0.98,
+            pass2.overlayPlan,
+          );
           outInfo = await this.probeMedia(workingOutputPath);
 
           if (outInfo.sizeBytes > pass1.prPlan.hardLimitBytes) {
@@ -817,6 +918,10 @@ export class WindowsFfmpegRecordingBackend implements RecordingBackend {
       },
       cancel(): void {
         cancelled = true;
+        if (activeOverlayAbort) {
+          activeOverlayAbort.abort();
+          activeOverlayAbort = null;
+        }
         if (activeChild) {
           try {
             activeChild.kill("SIGKILL");
