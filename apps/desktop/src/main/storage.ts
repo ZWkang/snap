@@ -126,8 +126,9 @@ export {
 
 export class CaptureLibraryStore implements MediaFileResolver {
   private readonly baseDirOption: string | (() => string) | null;
-  private readonly maxAgeMs: number;
-  private readonly maxItems: number;
+  private maxAgeDays: number;
+  private maxAgeMs: number;
+  private maxItems: number;
   private readonly recordingMaxAgeDays: number;
   private readonly recordingMaxAgeMs: number;
   private readonly recordingMaxBytes: number;
@@ -162,7 +163,12 @@ export class CaptureLibraryStore implements MediaFileResolver {
 
   constructor(options: CaptureLibraryStoreOptions = {}) {
     this.baseDirOption = options.baseDir ?? null;
-    this.maxAgeMs = Math.max(1, options.maxAgeDays ?? DEFAULT_MAX_AGE_DAYS) * MS_PER_DAY;
+    const resolvedMaxAgeDays =
+      options.maxAgeDays !== undefined && Number.isFinite(options.maxAgeDays)
+        ? Math.max(0, Math.round(options.maxAgeDays))
+        : DEFAULT_MAX_AGE_DAYS;
+    this.maxAgeDays = resolvedMaxAgeDays;
+    this.maxAgeMs = resolvedMaxAgeDays > 0 ? resolvedMaxAgeDays * MS_PER_DAY : 0;
     this.maxItems = Math.max(1, options.maxItems ?? DEFAULT_MAX_ITEMS);
     this.recordingMaxAgeDays = Math.max(
       1,
@@ -2302,6 +2308,8 @@ export class CaptureLibraryStore implements MediaFileResolver {
     return {
       imageCount,
       imageBytes,
+      imageRetentionDays: this.maxAgeDays,
+      imageRetentionMaxItems: this.maxItems,
       recordingCount,
       recordingBytes,
       recordingQuotaBytes: this.recordingMaxBytes,
@@ -2309,6 +2317,52 @@ export class CaptureLibraryStore implements MediaFileResolver {
       diskFreeBytes: disk.freeBytes,
       diskLowWarning: disk.lowSpaceWarning,
     };
+  }
+
+  /**
+   * Updates non-starred screenshot retention policy at runtime (`maxAgeDays === 0` disables age eviction)
+   * and immediately prunes items that exceed the new policy.
+   */
+  async updateImageRetentionPolicy(policy: {
+    readonly maxAgeDays?: number;
+    readonly maxItems?: number;
+  }): Promise<{ readonly removedCount: number }> {
+    let changed = false;
+    if (policy.maxAgeDays !== undefined && Number.isFinite(policy.maxAgeDays)) {
+      const nextDays = Math.max(0, Math.round(policy.maxAgeDays));
+      if (nextDays !== this.maxAgeDays) {
+        this.maxAgeDays = nextDays;
+        this.maxAgeMs = nextDays > 0 ? nextDays * MS_PER_DAY : 0;
+        changed = true;
+      }
+    }
+    if (policy.maxItems !== undefined && Number.isFinite(policy.maxItems)) {
+      const nextMax = Math.max(1, Math.round(policy.maxItems));
+      if (nextMax !== this.maxItems) {
+        this.maxItems = nextMax;
+        changed = true;
+      }
+    }
+    if (!changed || !this.canPersistIndexNow()) {
+      return { removedCount: 0 };
+    }
+    const { evictedIds } = await this.runIndexTransaction(
+      () => {
+        const toRemove = this.collectImagePruneIds();
+        const evicted = toRemove.size > 0 ? this.evictItemsFromMemory(toRemove) : [];
+        return { evictedIds: toRemove, evicted };
+      },
+      {
+        skipPersist: (plan) => plan.evictedIds.size === 0,
+        rollback: (plan) => {
+          this.restoreEvictedItemsToMemory(plan.evicted);
+        },
+      },
+    );
+    if (evictedIds.size > 0) {
+      await this.deleteEvictedItemDirs(evictedIds);
+    }
+    return { removedCount: evictedIds.size };
   }
 
   async pruneRecordings(options?: PruneRecordingsOptions): Promise<PruneRecordingsResult> {
@@ -2414,16 +2468,18 @@ export class CaptureLibraryStore implements MediaFileResolver {
     const images = Array.from(this.items.values())
       .filter((item) => !isVideoAsset(item))
       .toSorted(compareItemsNewestFirst);
-    const cutoffMs = this.now() - this.maxAgeMs;
     const toRemove = new Set<string>();
 
-    for (const item of images) {
-      if (item.starred || this.isItemProtectedFromRetention(item.id, protectedItemIds)) {
-        continue;
-      }
-      const createdMs = Date.parse(item.createdAt);
-      if (Number.isFinite(createdMs) && createdMs < cutoffMs) {
-        toRemove.add(item.id);
+    if (this.maxAgeMs > 0) {
+      const cutoffMs = this.now() - this.maxAgeMs;
+      for (const item of images) {
+        if (item.starred || this.isItemProtectedFromRetention(item.id, protectedItemIds)) {
+          continue;
+        }
+        const createdMs = Date.parse(item.createdAt);
+        if (Number.isFinite(createdMs) && createdMs < cutoffMs) {
+          toRemove.add(item.id);
+        }
       }
     }
 

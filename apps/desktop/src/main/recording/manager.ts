@@ -254,7 +254,8 @@ export class RecordingManager {
   }
 
   notifyScreenshotBlockedDuringRecording(): void {
-    const stopKey = formatShortcutLabel(DEFAULT_HOTKEYS.record, process.platform);
+    const recordAccel = this.host.getRecordHotkey?.() ?? DEFAULT_HOTKEYS.record;
+    const stopKey = formatShortcutLabel(recordAccel, process.platform);
     this.emitToast({
       tone: "info",
       title: "录屏进行中，已暂停截屏快捷键",
@@ -1471,11 +1472,13 @@ export class RecordingManager {
       const confirmExpiresAtMs = currentNow + RECORDING_LIMITS.discardConfirmWindowMs;
       this.dispatch({ type: "ARM_DISCARD_CONFIRM", expiresAtMs: confirmExpiresAtMs });
       this.broadcastState();
+      const discardAccel =
+        this.host.getDynamicHotkeys?.().discard ?? RECORDING_DYNAMIC_HOTKEYS.discard;
       this.emitToast({
         id: "discard-confirm",
         tone: "warning",
         title: "确认放弃本次录屏？",
-        detail: `不会保存本次内容 · 点击确认或再按 ${formatShortcutLabel(RECORDING_DYNAMIC_HOTKEYS.discard, process.platform)}`,
+        detail: `不会保存本次内容 · 点击确认或再按 ${formatShortcutLabel(discardAccel, process.platform)}`,
         action: { id: "confirm-discard", label: "确认放弃" },
         durationMs: RECORDING_LIMITS.discardConfirmWindowMs,
         ...(this.state.sessionId ? { sessionId: this.state.sessionId } : {}),

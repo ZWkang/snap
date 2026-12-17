@@ -74,6 +74,7 @@ export interface RecordingHost {
   dismissPreviewChip(): void;
   registerShortcut(accelerator: string, callback: () => void): boolean;
   unregisterShortcut(accelerator: string): void;
+  getRecordHotkey?(): string;
   getDynamicHotkeys?(): {
     readonly pauseResume: string;
     readonly discard: string;

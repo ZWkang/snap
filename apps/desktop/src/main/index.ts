@@ -87,6 +87,11 @@ import {
 import { CaptureDelayController } from "./capture/delay-countdown";
 import { createAppDragIcon } from "./icons";
 import {
+  buildImageSaveDialogFilters,
+  encodeImageForExport,
+  resolveExportFormatFromPath,
+} from "./image-export";
+import {
   BackgroundOcrQueue,
   isActiveRecordingPhase,
   selectOcrBackfillCandidates,
@@ -370,6 +375,12 @@ const scrollCaptureController = new ScrollCaptureController({
     const bgra = rgbaToBgra(frame);
     return nativeImage.createFromBitmap(bgra, { width: frame.width, height: frame.height }).toPNG();
   },
+  encodePreviewDataUrl: (previewFrame: RgbaFrame): string | null => {
+    const bgra = rgbaToBgra(previewFrame);
+    return nativeImage
+      .createFromBitmap(bgra, { width: previewFrame.width, height: previewFrame.height })
+      .toDataURL();
+  },
   onStateChanged: (snapshot: ScrollCaptureStateSnapshot) => {
     scrollCaptureHud.pushState(snapshot);
     if (snapshot.phase === "idle") {
@@ -578,13 +589,31 @@ function maybeShowPreviewChip(payload: Parameters<typeof previewChipManager.show
   previewChipManager.show(payload);
 }
 
-async function autoSavePngIfEnabled(pngBuffer: Buffer): Promise<string | null> {
-  if (!appPreferencesStore.get().autoSaveToFolder) return null;
+function encodePngBufferToJpeg(pngBuffer: Buffer, quality: number): Buffer {
+  const image = nativeImage.createFromBuffer(pngBuffer);
+  if (image.isEmpty()) {
+    throw new Error("无法解码待导出的图像");
+  }
+  return image.toJPEG(quality);
+}
+
+async function autoSavePngIfEnabled(
+  pngBuffer: Buffer,
+  appName?: string | null,
+): Promise<string | null> {
+  const prefs = appPreferencesStore.get();
+  if (!prefs.autoSaveToFolder) return null;
   try {
     const dir = resolveActiveSaveDirectory();
     await mkdir(dir, { recursive: true });
-    const targetPath = join(dir, formatDefaultFileName());
-    await writeFile(targetPath, pngBuffer);
+    const targetPath = join(dir, formatDefaultFileName(appName));
+    const outputBuffer = encodeImageForExport(
+      pngBuffer,
+      prefs.exportFormat,
+      prefs.exportQuality,
+      encodePngBufferToJpeg,
+    );
+    await writeFile(targetPath, outputBuffer);
     trustedExternalSavedPaths.add(targetPath);
     return targetPath;
   } catch {
@@ -715,6 +744,7 @@ const recordingHost: RecordingHost = {
       // Ignore unregister errors during teardown
     }
   },
+  getRecordHotkey: () => appPreferencesStore.get().hotkeys.record,
   getDynamicHotkeys: () => {
     const hk = appPreferencesStore.get().hotkeys;
     return {
@@ -904,8 +934,12 @@ function applyRedactionsToPngBuffer(
   applyRedactionsToBgraBitmap(bitmap, width, height, redactions);
   return nativeImage.createFromBitmap(bitmap, { width, height }).toPNG();
 }
-function formatDefaultFileName(): string {
-  return formatCaptureFileName(appPreferencesStore.get().fileNameTemplate, new Date());
+function formatDefaultFileName(appName?: string | null): string {
+  const prefs = appPreferencesStore.get();
+  return formatCaptureFileName(prefs.fileNameTemplate, new Date(), {
+    appName,
+    format: prefs.exportFormat,
+  });
 }
 
 function hasAnyVisibleAppWindow(): boolean {
@@ -1291,20 +1325,25 @@ function collectAllowedRevealPaths(): readonly string[] {
 async function savePngWithDialog(
   pngBuffer: Buffer,
   suggestedName?: string,
+  appName?: string | null,
+  parentWindow?: BrowserWindow,
 ): Promise<{ savedPath: string | null; cancelled: boolean }> {
+  const prefs = appPreferencesStore.get();
   const targetWindow =
-    studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()
-      ? studioWindow
-      : undefined;
+    parentWindow && !parentWindow.isDestroyed() && parentWindow.isVisible()
+      ? parentWindow
+      : studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()
+        ? studioWindow
+        : undefined;
   const safeName = typeof suggestedName === "string" ? basename(suggestedName.trim()) : "";
   const resolvedDefaultName =
-    safeName && safeName !== "." && safeName !== ".." ? safeName : formatDefaultFileName();
+    safeName && safeName !== "." && safeName !== ".." ? safeName : formatDefaultFileName(appName);
   const activeDir = resolveActiveSaveDirectory();
   await mkdir(activeDir, { recursive: true }).catch(() => undefined);
   const options: Electron.SaveDialogOptions = {
-    title: "保存截屏为 PNG",
+    title: prefs.exportFormat === "jpeg" ? "保存截屏为 JPEG / PNG" : "保存截屏为 PNG / JPEG",
     defaultPath: join(activeDir, resolvedDefaultName),
-    filters: [{ name: "PNG Image", extensions: ["png"] }],
+    filters: buildImageSaveDialogFilters(prefs.exportFormat),
   };
   const result = targetWindow
     ? await dialog.showSaveDialog(targetWindow, options)
@@ -1314,7 +1353,14 @@ async function savePngWithDialog(
     return { savedPath: null, cancelled: true };
   }
 
-  await writeFile(result.filePath, pngBuffer);
+  const chosenFormat = resolveExportFormatFromPath(result.filePath, prefs.exportFormat);
+  const outputBuffer = encodeImageForExport(
+    pngBuffer,
+    chosenFormat,
+    prefs.exportQuality,
+    encodePngBufferToJpeg,
+  );
+  await writeFile(result.filePath, outputBuffer);
   trustedExternalSavedPaths.add(result.filePath);
   return { savedPath: result.filePath, cancelled: false };
 }
@@ -1678,7 +1724,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
       if (prefs.autoCopyOnCapture) {
         await writePngToClipboard(pngBuffer);
       }
-      const autoSavedPath = await autoSavePngIfEnabled(pngBuffer);
+      const autoSavedPath = await autoSavePngIfEnabled(pngBuffer, request.appName);
       if (autoSavedPath) {
         savedPath = autoSavedPath;
         item = (await libraryStore.updateSavedPath(item.id, autoSavedPath)) ?? item;
@@ -1698,7 +1744,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
       });
       enqueueBackgroundOcr(item.id);
     } else if (request.action === "save") {
-      const saveResult = await savePngWithDialog(pngBuffer);
+      const saveResult = await savePngWithDialog(pngBuffer, undefined, request.appName);
       savedPath = saveResult.savedPath;
       cancelled = saveResult.cancelled;
       if (!cancelled && savedPath) {
@@ -1969,7 +2015,7 @@ async function repeatLastCapture(): Promise<{
     if (prefs.autoCopyOnCapture) {
       await writePngToClipboard(pngBuffer);
     }
-    const autoSavedPath = await autoSavePngIfEnabled(pngBuffer);
+    const autoSavedPath = await autoSavePngIfEnabled(pngBuffer, selection.appName);
     const item = await libraryStore.createItem({
       pngBuffer,
       width: resolved.localRect.width,
@@ -2174,7 +2220,10 @@ async function finishScrollCapture(action: ScrollCaptureCommitAction): Promise<{
       if (prefs.autoCopyOnCapture) {
         await writePngToClipboard(finishResult.pngBuffer);
       }
-      const autoSavedPath = await autoSavePngIfEnabled(finishResult.pngBuffer);
+      const autoSavedPath = await autoSavePngIfEnabled(
+        finishResult.pngBuffer,
+        finishResult.appName,
+      );
       if (autoSavedPath) {
         savedPath = autoSavedPath;
         item = (await libraryStore.updateSavedPath(item.id, autoSavedPath)) ?? item;
@@ -2193,7 +2242,11 @@ async function finishScrollCapture(action: ScrollCaptureCommitAction): Promise<{
         mediaKind: "image",
       });
     } else if (action === "save") {
-      const saveResult = await savePngWithDialog(finishResult.pngBuffer);
+      const saveResult = await savePngWithDialog(
+        finishResult.pngBuffer,
+        undefined,
+        finishResult.appName,
+      );
       cancelled = saveResult.cancelled;
       if (!saveResult.cancelled && saveResult.savedPath) {
         savedPath = saveResult.savedPath;
@@ -2228,6 +2281,29 @@ async function finishScrollCapture(action: ScrollCaptureCommitAction): Promise<{
     notifyScrollCaptureFailure(message);
     return { ok: false, error: message };
   }
+}
+
+async function savePinItemWithDialog(
+  pinId: string,
+): Promise<{ ok: boolean; savedPath?: string | null; cancelled?: boolean }> {
+  const entry = pinManager.getEntry(pinId);
+  if (!entry) return { ok: false };
+  const { window: pinWindow, state } = entry;
+  const item = libraryStore.getItem(state.itemId);
+  const buffer =
+    (await libraryStore.readImageBuffer(state.itemId, "rendered")) ??
+    (await libraryStore.readImageBuffer(state.itemId, "raw"));
+  if (!buffer) {
+    pinManager.sendActionFeedback(pinId, { label: "图像不可用" });
+    return { ok: false };
+  }
+  const result = await savePngWithDialog(buffer, undefined, item?.appName, pinWindow);
+  if (!result.cancelled && result.savedPath) {
+    await libraryStore.updateSavedPath(state.itemId, result.savedPath);
+    notifyStudioHistoryChanged();
+    pinManager.sendActionFeedback(pinId, { label: "已保存文件" });
+  }
+  return { ok: true, savedPath: result.savedPath, cancelled: result.cancelled };
 }
 
 function registerIpcHandlers(): void {
@@ -2922,7 +2998,7 @@ function registerIpcHandlers(): void {
 
     const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
     if (!buffer) return { ok: false };
-    const result = await savePngWithDialog(buffer);
+    const result = await savePngWithDialog(buffer, undefined, item.appName);
     if (!result.cancelled && result.savedPath) {
       await libraryStore.updateSavedPath(itemId, result.savedPath);
       notifyStudioHistoryChanged();
@@ -2932,11 +3008,12 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.studioSaveBytes,
-    async (_event, pngBytes: Uint8Array, suggestedName?: string) => {
+    async (_event, pngBytes: Uint8Array, suggestedName?: string, appName?: string) => {
       if (!isByteArray(pngBytes)) {
         return { ok: false, savedPath: null, cancelled: false };
       }
-      const result = await savePngWithDialog(Buffer.from(pngBytes), suggestedName);
+      const safeAppName = typeof appName === "string" ? appName : undefined;
+      const result = await savePngWithDialog(Buffer.from(pngBytes), suggestedName, safeAppName);
       return { ok: true, savedPath: result.savedPath, cancelled: result.cancelled };
     },
   );
@@ -3002,11 +3079,14 @@ function registerIpcHandlers(): void {
     pinManager.endDrag(event.sender);
   });
 
+  ipcMain.handle(IPC_CHANNELS.pinSaveItem, (_event, pinId: string) =>
+    typeof pinId === "string" ? savePinItemWithDialog(pinId) : { ok: false },
+  );
+
   ipcMain.handle(IPC_CHANNELS.pinShowContextMenu, (_event, pinId: string) => {
     const entry = pinManager.getEntry(pinId);
     if (!entry) return;
     const { window: pinWindow, state } = entry;
-    const nextOpacity = state.opacity > 0.85 ? 0.7 : state.opacity > 0.55 ? 0.45 : 1;
 
     const menu = Menu.buildFromTemplate([
       {
@@ -3019,6 +3099,13 @@ function registerIpcHandlers(): void {
             await writePngToClipboard(buffer);
             pinManager.sendActionFeedback(pinId, { label: "已复制图片", copied: true });
           })().catch(() => undefined);
+        },
+      },
+      {
+        label: "另存为…",
+        accelerator: "CommandOrControl+S",
+        click: () => {
+          void savePinItemWithDialog(pinId).catch(() => undefined);
         },
       },
       {
@@ -3064,19 +3151,58 @@ function registerIpcHandlers(): void {
       },
       { type: "separator" },
       {
-        label: "重置 1:1 原始大小",
-        accelerator: "0",
-        click: () => {
-          pinManager.updatePin(pinId, { zoom: 1 });
-          pinManager.sendActionFeedback(pinId, { label: "100%" });
-        },
+        label: "缩放比例",
+        submenu: [
+          {
+            label: "50%",
+            type: "radio",
+            checked: Math.abs(state.zoom - 0.5) < 0.03,
+            click: () => {
+              pinManager.updatePin(pinId, { zoom: 0.5 });
+              pinManager.sendActionFeedback(pinId, { label: "50%" });
+            },
+          },
+          {
+            label: "100%（1:1 原始大小）",
+            accelerator: "0",
+            type: "radio",
+            checked: Math.abs(state.zoom - 1) < 0.03,
+            click: () => {
+              pinManager.updatePin(pinId, { zoom: 1 });
+              pinManager.sendActionFeedback(pinId, { label: "100%" });
+            },
+          },
+          {
+            label: "150%",
+            type: "radio",
+            checked: Math.abs(state.zoom - 1.5) < 0.03,
+            click: () => {
+              pinManager.updatePin(pinId, { zoom: 1.5 });
+              pinManager.sendActionFeedback(pinId, { label: "150%" });
+            },
+          },
+          {
+            label: "200%",
+            type: "radio",
+            checked: Math.abs(state.zoom - 2) < 0.03,
+            click: () => {
+              pinManager.updatePin(pinId, { zoom: 2 });
+              pinManager.sendActionFeedback(pinId, { label: "200%" });
+            },
+          },
+        ],
       },
       {
-        label: `切换透明度 (${Math.round(nextOpacity * 100)}%)`,
-        click: () => {
-          pinManager.updatePin(pinId, { opacity: nextOpacity });
-          pinManager.sendActionFeedback(pinId, { label: `${Math.round(nextOpacity * 100)}%` });
-        },
+        label: `透明度 (${Math.round(state.opacity * 100)}%)`,
+        submenu: [1, 0.85, 0.7, 0.5, 0.3].map((level) => ({
+          label: `${Math.round(level * 100)}%`,
+          type: "radio" as const,
+          checked: Math.abs(state.opacity - level) < 0.03,
+          click: () => {
+            pinManager.updatePin(pinId, { opacity: level });
+            pinManager.sendActionFeedback(pinId, { label: `α ${Math.round(level * 100)}%` });
+          },
+        })),
       },
       {
         label: state.clickThrough ? "关闭鼠标穿透" : "锁定鼠标穿透",
@@ -3311,6 +3437,18 @@ function registerIpcHandlers(): void {
       }
       if (next.launchAtLogin !== prev.launchAtLogin) {
         applyLoginItemPreference(next.launchAtLogin);
+      }
+      if (
+        next.imageRetentionDays !== prev.imageRetentionDays ||
+        next.imageRetentionMaxItems !== prev.imageRetentionMaxItems
+      ) {
+        const pruneRes = await libraryStore.updateImageRetentionPolicy({
+          maxAgeDays: next.imageRetentionDays,
+          maxItems: next.imageRetentionMaxItems,
+        });
+        if (pruneRes.removedCount > 0) {
+          notifyStudioHistoryChanged();
+        }
       }
       const hotkeysChanged = (Object.keys(DEFAULT_APP_HOTKEYS) as AppHotkeyId[]).some(
         (key) => prev.hotkeys[key] !== next.hotkeys[key],
@@ -3660,6 +3798,10 @@ void app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return;
   await Promise.all([libraryStore.init(), recordingManager.init(), appPreferencesStore.load()]);
   const initialAppPrefs = appPreferencesStore.get();
+  await libraryStore.updateImageRetentionPolicy({
+    maxAgeDays: initialAppPrefs.imageRetentionDays,
+    maxItems: initialAppPrefs.imageRetentionMaxItems,
+  });
   applyThemePreference(initialAppPrefs.theme);
   installApplicationMenu();
   installMediaProtocol(sessionFrameStore, libraryStore);

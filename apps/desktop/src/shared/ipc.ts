@@ -130,6 +130,7 @@ export const IPC_CHANNELS = {
   pinDragMove: "pin:drag-move",
   pinDragEnd: "pin:drag-end",
   pinShowContextMenu: "pin:show-context-menu",
+  pinSaveItem: "pin:save-item",
   pinActionFeedback: "pin:action-feedback",
   pinToggleAll: "pin:toggle-all",
   pinEditInStudio: "pin:edit-in-studio",
@@ -599,6 +600,8 @@ export interface VideoTimelinePreview {
 export interface StorageQuotaStats {
   readonly imageCount: number;
   readonly imageBytes: number;
+  readonly imageRetentionDays: number;
+  readonly imageRetentionMaxItems: number;
   readonly recordingCount: number;
   readonly recordingBytes: number;
   readonly recordingQuotaBytes: number;
@@ -789,6 +792,7 @@ export interface DesktopApi {
     saveBytes(
       pngBytes: Uint8Array,
       suggestedName?: string,
+      appName?: string,
     ): Promise<{ ok: boolean; savedPath?: string | null; cancelled?: boolean }>;
     revealPath(filePath: string): Promise<void>;
     revealItem(itemId: string, variant?: StudioMediaDragVariant): Promise<{ ok: boolean }>;
@@ -855,6 +859,9 @@ export interface DesktopApi {
     dragMove(): void;
     endDrag(): void;
     showContextMenu(pinId: string): Promise<void>;
+    saveItem(
+      pinId: string,
+    ): Promise<{ ok: boolean; savedPath?: string | null; cancelled?: boolean }>;
     toggleAll(): Promise<void>;
     editInStudio(itemId: string): Promise<void>;
     onInit(listener: (state: PinWindowState) => void): () => void;

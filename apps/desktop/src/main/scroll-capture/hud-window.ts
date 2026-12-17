@@ -11,7 +11,7 @@ export { computeScrollBorderBounds };
 const EDGE_MARGIN_PX = 12;
 const HUD_GAP_PX = 10;
 
-export const SCROLL_HUD_SIZE: Size = { width: 600, height: 48 };
+export const SCROLL_HUD_SIZE: Size = { width: 648, height: 48 };
 
 const BORDER_HTML = `<!doctype html>
 <html>

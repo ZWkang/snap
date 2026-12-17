@@ -218,9 +218,8 @@ export class ScrollCaptureController {
     this.session = stitchSession;
     this.activeRequest = request;
     this.scaleFactor = safeScale;
-    this.previewDataUrl = this.buildPreviewDataUrl(initialFrame);
-
     const stats = stitchSession.getStats();
+    this.previewDataUrl = this.buildSessionTailPreviewDataUrl(stitchSession);
     this.updateState({
       phase: "capturing",
       sessionId,
@@ -284,13 +283,7 @@ export class ScrollCaptureController {
     this.inFlightStep = null;
 
     const stats = this.session.getStats();
-    if (this.options.encodePreviewDataUrl) {
-      try {
-        this.previewDataUrl = this.buildPreviewDataUrl(this.session.buildResult());
-      } catch {
-        // Keep previous preview if thumbnail generation fails
-      }
-    }
+    this.previewDataUrl = this.buildSessionTailPreviewDataUrl(this.session);
 
     this.updateState({
       ...this.state,
@@ -510,7 +503,7 @@ export class ScrollCaptureController {
       const reachedLimit = mapped.lastStatus === "max-height-reached";
 
       if (appendRes.status === "appended") {
-        this.previewDataUrl = this.buildPreviewDataUrl(frame);
+        this.previewDataUrl = this.buildSessionTailPreviewDataUrl(session);
       }
 
       if (reachedLimit) {
@@ -550,12 +543,16 @@ export class ScrollCaptureController {
     return task;
   }
 
-  private buildPreviewDataUrl(frame: RgbaFrame): string | null {
+  private buildSessionTailPreviewDataUrl(session: ScrollStitchSession): string | null {
     if (!this.options.encodePreviewDataUrl) {
       return null;
     }
     try {
-      const previewFrame = makeDownscaledTailPreviewRgba(frame);
+      const tailFrame = session.getTailPreviewFrame(180);
+      if (!tailFrame) {
+        return this.previewDataUrl;
+      }
+      const previewFrame = makeDownscaledTailPreviewRgba(tailFrame, 96, 68);
       return this.options.encodePreviewDataUrl(previewFrame);
     } catch {
       return this.previewDataUrl;

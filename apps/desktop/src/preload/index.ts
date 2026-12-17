@@ -222,8 +222,8 @@ const desktopApi: DesktopApi = {
       variant?: StudioMediaDragVariant,
     ) => ipcRenderer.invoke(IPC_CHANNELS.studioCopyPath, itemId, format, pngBytes, variant),
     saveItem: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.studioSaveItem, itemId),
-    saveBytes: (pngBytes: Uint8Array, suggestedName?: string) =>
-      ipcRenderer.invoke(IPC_CHANNELS.studioSaveBytes, pngBytes, suggestedName),
+    saveBytes: (pngBytes: Uint8Array, suggestedName?: string, appName?: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.studioSaveBytes, pngBytes, suggestedName, appName),
     revealPath: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.studioRevealPath, filePath),
     revealItem: (itemId: string, variant?: StudioMediaDragVariant) =>
       ipcRenderer.invoke(IPC_CHANNELS.studioRevealItem, itemId, variant),
@@ -287,6 +287,7 @@ const desktopApi: DesktopApi = {
       ipcRenderer.send(IPC_CHANNELS.pinDragEnd);
     },
     showContextMenu: (pinId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinShowContextMenu, pinId),
+    saveItem: (pinId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinSaveItem, pinId),
     toggleAll: () => ipcRenderer.invoke(IPC_CHANNELS.pinToggleAll),
     editInStudio: (itemId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinEditInStudio, itemId),
     onInit: (listener: (state: PinWindowState) => void) =>
