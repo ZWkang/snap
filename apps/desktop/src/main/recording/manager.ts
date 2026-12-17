@@ -1,42 +1,21 @@
 import { randomUUID } from "node:crypto";
-import {
-  access,
-  copyFile,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  realpath,
-  rename,
-  rm,
-  stat,
-  writeFile,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
+import { readFile } from "node:fs/promises";
 import {
   EMPTY_VIDEO_TELEMETRY,
   INITIAL_RECORDING_SESSION,
   RECORDING_LIMITS,
-  computeEffectiveDurationMs,
   hasVideoEdits,
   isDiscardConfirmationActive,
-  isVideoAsset,
-  migrateVideoDocumentToV2,
-  needsVideoCompositeExport,
   parseVideoTelemetryJsonl,
   requiresDiscardConfirmation,
-  serializeVideoTelemetryJsonl,
   shouldDebounceStopHotkey,
   synthesizeInitialVideoDocument,
   transitionRecordingSession,
-  truncateVideoTelemetry,
   type RecordingPreferences,
   type RecordingSessionEvent,
   type RecordingSessionState,
   type RecordingTarget,
   type Rect,
-  type RedactEffectBlock,
   type VideoExportPreset,
   type VideoProjectDocument,
   type VideoProjectSource,
@@ -51,391 +30,55 @@ import {
   type CaptureItemSummary,
   type ExtractVideoFrameOptions,
   type OverlayPreparePayload,
-  type PreviewChipPayload,
   type RecordingDiscardConfirmContext,
-  type RecordingMeterPayload,
   type RecordingStateSnapshot,
   type RecordingToastPayload,
   type RecoverableRecordingInfo,
-  type ScreenPermissionState,
   type StartRecordingSelectionOptions,
   type StudioMediaDragVariant,
-  type VideoExportProgressPayload,
   type VideoExportRequest,
   type VideoExportResult,
   type VideoTimelinePreview,
   type WindowSnapTarget,
 } from "../../shared/ipc";
-import {
-  formatShortcutLabel,
-  getPlatformLabels,
-  normalizeComparablePath,
-} from "../../shared/platform";
-import {
-  computeFileSha256,
-  computeVideoDocumentDigest,
-  isValidVideoProjectDocument,
-  type CaptureLibraryStore,
-  type StagingSessionPaths,
-} from "../storage";
-import { resolveVideoMediaVariantPath } from "../studio-window-helpers";
+import { formatShortcutLabel } from "../../shared/platform";
+import { computeVideoDocumentDigest, type CaptureLibraryStore } from "../storage";
 import type {
   RecordHelperConfig,
   RecordHelperEvent,
-  RecordHelperTarget,
   RecordingBackend,
   RecordingSessionHandle,
-  TranscodeHelperConfig,
-  TranscodeHelperFormat,
   TranscodeJobHandle,
 } from "./backend";
+import { VideoExportService } from "./manager/export-service";
+import {
+  COUNTDOWN_TICK_MS,
+  DEFAULT_TIMER_ADAPTER,
+  DISK_CHECK_INTERVAL_MS,
+  HELPER_STOP_TIMEOUT_MS,
+  buildPlaceholderFinalizingItem,
+  clampLocalRectToDisplay,
+  isChildKillFailedError,
+  isMacOs15PermissionRevokeError,
+  isPreserveStagingError,
+  isRecordingHandleExited,
+  isSafeIdentifier,
+  mapWindowsToDisplay,
+  toRecordHelperTarget,
+} from "./manager/helpers";
+import { RecordingRecoveryService } from "./manager/recovery-service";
+import type {
+  ActiveHelperSession,
+  LingeringRecordingEntry,
+  RecordingDisplayInfo,
+  RecordingHost,
+  RecordingManagerDeps,
+  RecordingTimerAdapter,
+  StoppedRecordEvent,
+} from "./manager/types";
 import type { RecordingPreferencesStore } from "./preferences";
 
-const DISK_CHECK_INTERVAL_MS = 5_000;
-const HELPER_STOP_TIMEOUT_MS = 8_000;
-const COUNTDOWN_TICK_MS = 1_000;
-
-export interface RecordingDisplayInfo {
-  readonly id: number;
-  readonly bounds: Rect;
-  readonly workArea: Rect;
-  readonly scaleFactor: number;
-  readonly isFocused?: boolean;
-}
-
-export interface RecordingTimerAdapter {
-  setTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout>;
-  clearTimeout(handle: ReturnType<typeof setTimeout>): void;
-  setInterval(callback: () => void, ms: number): ReturnType<typeof setInterval>;
-  clearInterval(handle: ReturnType<typeof setInterval>): void;
-}
-
-const DEFAULT_TIMER_ADAPTER: RecordingTimerAdapter = {
-  setTimeout: (cb, ms) => setTimeout(cb, ms),
-  clearTimeout: (handle) => clearTimeout(handle),
-  setInterval: (cb, ms) => setInterval(cb, ms),
-  clearInterval: (handle) => clearInterval(handle),
-};
-
-export interface RecordingHost {
-  getDisplays(): readonly RecordingDisplayInfo[];
-  getCursorScreenPoint(): { readonly x: number; readonly y: number };
-  listWindows(): Promise<readonly WindowSnapTarget[]>;
-  findWindowById?(windowId: number): Promise<WindowSnapTarget | null | undefined>;
-  cancelActiveStillCapture?(): void;
-  getScreenPermission(): ScreenPermissionState;
-  openScreenPermissionGuide(): void;
-  requestMicrophoneAccess(): Promise<ScreenPermissionState>;
-  showMotionOverlay(
-    payloads: readonly OverlayPreparePayload[],
-    focusedDisplayId: number,
-  ): Promise<void>;
-  hideOverlay(expectedSessionId?: string): void;
-  bridgeOverlayFromScreenshot(
-    request: BridgeFromScreenshotRequest,
-    prefs: RecordingPreferences,
-    lastSelection: RecordingTarget | null,
-    downgradedFromWindow?: WindowSnapTarget | null,
-  ): Promise<boolean>;
-  revertOverlayToScreenshot(): Promise<boolean>;
-  releaseBridgedScreenshotFrames(): void;
-  showBorderWindow(globalRect: Rect, snapshot: RecordingStateSnapshot): void;
-  hideBorderWindow(): void;
-  showHudForArranging(snapshot: RecordingStateSnapshot, displayWorkArea: Rect): void;
-  showHudForRecording(
-    snapshot: RecordingStateSnapshot,
-    targetGlobalRect: Rect | null,
-    displayWorkArea: Rect,
-    resetPosition?: boolean,
-  ): void;
-  updateHudCollapsed(
-    collapsed: boolean,
-    snapshot: RecordingStateSnapshot,
-    targetGlobalRect: Rect | null,
-    displayWorkArea: Rect,
-  ): void;
-  moveHudBy(dx: number, dy: number): void;
-  hideHud(): void;
-  collectExclusionWindowIds(excludePins: boolean): readonly number[];
-  showPreviewChip(payload: PreviewChipPayload): void;
-  dismissPreviewChip(): void;
-  registerShortcut(accelerator: string, callback: () => void): boolean;
-  unregisterShortcut(accelerator: string): void;
-  broadcastState(snapshot: RecordingStateSnapshot): void;
-  broadcastMeter(meter: RecordingMeterPayload): void;
-  broadcastToast(toast: RecordingToastPayload): void;
-  broadcastExportProgress(event: VideoExportProgressPayload): void;
-  notifyCaptureCreated(item: CaptureItemSummary): void;
-  notifyHistoryChanged(): void;
-  openItemInStudio(itemId: string): void;
-  openRecordingReview?(itemId: string, preferredDisplayId?: number): void;
-  hideRecordingReview?(): void | Promise<void>;
-  createPinForImageItem(itemId: string): Promise<{ ok: boolean; pinId?: string }>;
-  writePngToClipboard(pngBuffer: Buffer): Promise<void>;
-  applyImageRedactions?(
-    pngBuffer: Buffer,
-    redactions: readonly RedactEffectBlock[],
-  ): Promise<Buffer>;
-  showSaveVideoDialog(defaultFileName: string, extension: "mp4" | "gif"): Promise<string | null>;
-  openQuickLook(filePath: string): Promise<{ ok: boolean; error?: string }>;
-  startMicTestMeter?(deviceId: string | null, onRms: (rms: number) => void): Promise<() => void>;
-}
-
-export interface RecordingManagerDeps {
-  readonly backend: RecordingBackend;
-  readonly libraryStore: CaptureLibraryStore;
-  readonly preferencesStore: RecordingPreferencesStore;
-  readonly host: RecordingHost;
-  readonly now?: () => number;
-  readonly timers?: RecordingTimerAdapter;
-  readonly diskCheckIntervalMs?: number;
-}
-
-type StoppedRecordEvent = Extract<RecordHelperEvent, { readonly type: "stopped" }>;
-
-async function isRecordingHandleExited(handle: RecordingSessionHandle): Promise<boolean> {
-  let resolved = false;
-  await Promise.race([
-    handle.waitForExit().then(() => {
-      resolved = true;
-    }),
-    new Promise<void>((resolve) => {
-      queueMicrotask(resolve);
-    }),
-  ]);
-  return resolved;
-}
-
-function isChildKillFailedError(error: unknown): boolean {
-  if (typeof error === "object" && error !== null && "code" in error) {
-    return (error as { code?: unknown }).code === "SNAP_CHILD_KILL_FAILED";
-  }
-  return false;
-}
-
-function isPreserveStagingError(error: unknown): boolean {
-  if (typeof error === "object" && error !== null && "preserveStaging" in error) {
-    return (error as { preserveStaging?: unknown }).preserveStaging === true;
-  }
-  return false;
-}
-
-interface LingeringRecordingEntry {
-  readonly stagingId: string;
-  readonly checkExited: (timeoutMs: number) => Promise<boolean>;
-}
-
-interface ActiveHelperSession {
-  readonly sessionId: string;
-  readonly staging: StagingSessionPaths;
-  readonly target: RecordingTarget;
-  readonly format: "mp4" | "gif";
-  readonly handle: RecordingSessionHandle;
-  targetDisplaySnapshot: {
-    readonly id: number;
-    readonly bounds: Rect;
-    readonly scaleFactor: number;
-  } | null;
-  topologyRevision: number;
-  unsubscribe: () => void;
-  stopping: boolean;
-  aborting: boolean;
-  resolvedStop: boolean;
-  pauseResumeInFlight: boolean;
-  pendingPauseReason: "user" | "space-changed" | null;
-  stopWaiters: Array<(event: StoppedRecordEvent | null) => void>;
-}
-
-const SAFE_IDENTIFIER_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
-
-function isSafeIdentifier(value: unknown): value is string {
-  return typeof value === "string" && SAFE_IDENTIFIER_PATTERN.test(value);
-}
-
-function pad2(value: number): string {
-  return String(value).padStart(2, "0");
-}
-
-function formatDefaultVideoName(extension: "mp4" | "gif", nowMs: number): string {
-  const date = new Date(nowMs);
-  const stamp = `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}-${pad2(date.getHours())}${pad2(date.getMinutes())}${pad2(date.getSeconds())}`;
-  return `snap-recording-${stamp}.${extension}`;
-}
-
-function mapWindowsToDisplay(
-  windows: readonly WindowSnapTarget[],
-  display: RecordingDisplayInfo,
-): readonly WindowSnapTarget[] {
-  const dx = display.bounds.x;
-  const dy = display.bounds.y;
-  const dw = display.bounds.width;
-  const dh = display.bounds.height;
-  const mapped: WindowSnapTarget[] = [];
-
-  for (const target of windows) {
-    const left = Math.max(target.bounds.x, dx);
-    const top = Math.max(target.bounds.y, dy);
-    const right = Math.min(target.bounds.x + target.bounds.width, dx + dw);
-    const bottom = Math.min(target.bounds.y + target.bounds.height, dy + dh);
-    const width = Math.round(right - left);
-    const height = Math.round(bottom - top);
-    if (width < 40 || height < 40) continue;
-
-    mapped.push({
-      windowId: target.windowId,
-      appName: target.appName,
-      title: target.title,
-      bounds: {
-        x: Math.round(left - dx),
-        y: Math.round(top - dy),
-        width,
-        height,
-      },
-      globalBounds: {
-        x: Math.round(target.bounds.x),
-        y: Math.round(target.bounds.y),
-        width: Math.round(target.bounds.width),
-        height: Math.round(target.bounds.height),
-      },
-    });
-  }
-
-  return mapped;
-}
-
-function clampLocalRectToDisplay(
-  rect: Rect,
-  displayWidth: number,
-  displayHeight: number,
-): Rect | null {
-  const maxW = Math.max(0, Math.round(displayWidth));
-  const maxH = Math.max(0, Math.round(displayHeight));
-  const left = Math.max(0, Math.min(maxW, Math.round(rect.x)));
-  const top = Math.max(0, Math.min(maxH, Math.round(rect.y)));
-  const right = Math.max(left, Math.min(maxW, Math.round(rect.x + rect.width)));
-  const bottom = Math.max(top, Math.min(maxH, Math.round(rect.y + rect.height)));
-  const width = right - left;
-  const height = bottom - top;
-  if (width < RECORDING_LIMITS.minDimensionPx || height < RECORDING_LIMITS.minDimensionPx) {
-    return null;
-  }
-  return { x: left, y: top, width, height };
-}
-
-function collectRedactionsForTime(
-  doc: VideoProjectDocument,
-  targetMs: number,
-  leadMarginMs: number,
-  trailMarginMs: number,
-): RedactEffectBlock[] {
-  const matchingClipIds = new Set(
-    doc.clips
-      .filter(
-        (clip) =>
-          clip.sourceStartMs <= targetMs + leadMarginMs &&
-          clip.sourceEndMs >= targetMs - trailMarginMs,
-      )
-      .map((clip) => clip.id),
-  );
-  const matched: RedactEffectBlock[] = [];
-  for (const effect of doc.effects) {
-    if (!effect.enabled || effect.kind !== "redact") continue;
-    if (matchingClipIds.size > 0 && !matchingClipIds.has(effect.clipId)) continue;
-    if (
-      effect.sourceStartMs <= targetMs + leadMarginMs &&
-      effect.sourceEndMs >= targetMs - trailMarginMs
-    ) {
-      matched.push(effect);
-    }
-  }
-  return matched;
-}
-
-function isMacOs15PermissionRevokeError(code: string, message: string): boolean {
-  const lowerCode = code.toLowerCase();
-  const lowerMsg = message.toLowerCase();
-  return (
-    lowerCode.includes("3801") ||
-    lowerCode.includes("permission") ||
-    lowerMsg.includes("-3801") ||
-    lowerMsg.includes("declined tcc") ||
-    lowerMsg.includes("screen recording permission")
-  );
-}
-
-function toRecordHelperTarget(target: RecordingTarget): RecordHelperTarget {
-  switch (target.kind) {
-    case "region":
-      return {
-        kind: "region",
-        displayId: target.displayId,
-        localRect: target.localRect,
-        scaleFactor: target.scaleFactor,
-      };
-    case "fullscreen":
-      return {
-        kind: "fullscreen",
-        displayId: target.displayId,
-        scaleFactor: target.scaleFactor,
-      };
-    case "window":
-      return {
-        kind: "window",
-        windowId: target.windowId,
-        displayId: target.displayId,
-        scaleFactor: target.scaleFactor,
-      };
-  }
-}
-
-function buildPlaceholderFinalizingItem(
-  sessionId: string,
-  format: "mp4" | "gif",
-  width: number,
-  height: number,
-  nowMs: number,
-): CaptureItemSummary {
-  const iso = new Date(nowMs).toISOString();
-  return {
-    id: sessionId,
-    createdAt: iso,
-    updatedAt: iso,
-    width: Math.max(1, Math.round(width)),
-    height: Math.max(1, Math.round(height)),
-    scaleFactor: 1,
-    byteSize: 0,
-    imageUrl: "",
-    rawImageUrl: "",
-    savedPath: null,
-    starred: false,
-    hasAnnotations: false,
-    burnedInRedactions: false,
-    tags: [],
-    mediaKind: format === "gif" ? "gif" : "video",
-  };
-}
-
-const SNAP_CLIPBOARD_SNAPSHOT_PATTERN =
-  /^snap-clip-[a-zA-Z0-9_-]+-[0-9a-f-]{36}\.(mp4|gif|mov|webm)$/i;
-
-async function isGenuineDirectChildDir(dirPath: string): Promise<boolean> {
-  try {
-    const st = await lstat(dirPath);
-    if (!st.isDirectory() || st.isSymbolicLink()) {
-      return false;
-    }
-    const [resolvedDir, resolvedParent] = await Promise.all([
-      realpath(dirPath),
-      realpath(dirname(dirPath)),
-    ]);
-    return (
-      normalizeComparablePath(resolvedDir, process.platform) ===
-      normalizeComparablePath(join(resolvedParent, basename(dirPath)), process.platform)
-    );
-  } catch {
-    return false;
-  }
-}
+export type { RecordingDisplayInfo, RecordingHost, RecordingManagerDeps, RecordingTimerAdapter };
 
 export class RecordingManager {
   private readonly backend: RecordingBackend;
@@ -450,23 +93,8 @@ export class RecordingManager {
   private activeSession: ActiveHelperSession | null = null;
   private readonly activeStagingIds = new Set<string>();
   private readonly quarantinedStagingIds = new Set<string>();
-  private readonly activeExportJobs = new Map<string, TranscodeJobHandle>();
-  private readonly cancelledExportJobIds = new Set<string>();
-  private nextExportSeq = 0;
-  private readonly itemLatestExportSeq = new Map<string, number>();
-  private readonly itemCommittedExportSeq = new Map<string, number>();
-  private readonly itemDocSaveSeq = new Map<string, number>();
-  private readonly itemLatestSaveDigest = new Map<string, string>();
-  private readonly itemExportCommitChains = new Map<string, Promise<void>>();
-  private readonly externalPathLockChains = new Map<string, Promise<void>>();
-  private readonly caseInsensitiveDeviceCache = new Map<number | bigint, boolean>();
-  private readonly activeItemExportJobIds = new Map<string, string>();
-  private readonly timelinePreviewCache = new Map<string, VideoTimelinePreview>();
-  private readonly timelinePreviewInFlight = new Map<string, Promise<VideoTimelinePreview>>();
-  private readonly latestExportedPaths = new Map<string, string>();
-  private readonly latestExportedDigests = new Map<string, string>();
-  private readonly latestExportedFileHashes = new Map<string, string>();
-  private readonly latestExportedPresets = new Map<string, VideoExportPreset>();
+  private readonly exportService: VideoExportService;
+  private readonly recoveryService: RecordingRecoveryService;
   private pendingDowngradedWindow: WindowSnapTarget | null = null;
   private beginInFlight = false;
   private selectionInFlight = false;
@@ -528,6 +156,36 @@ export class RecordingManager {
     this.now = deps.now ?? (() => Date.now());
     this.timers = deps.timers ?? DEFAULT_TIMER_ADAPTER;
     this.diskCheckIntervalMs = deps.diskCheckIntervalMs ?? DISK_CHECK_INTERVAL_MS;
+    this.exportService = new VideoExportService({
+      backend: this.backend,
+      libraryStore: this.libraryStore,
+      preferencesStore: this.preferencesStore,
+      host: this.host,
+      now: this.now,
+      emitToast: (toast) => this.emitToast(toast),
+      getBackendUnavailableMessage: (fallback) => this.getBackendUnavailableMessage(fallback),
+      cancelFinalizingJobIfMatching: (jobId) => {
+        if (this.activeFinalizingJob && this.activeFinalizingJob.jobId === jobId) {
+          this.activeFinalizingJob.cancel();
+          return true;
+        }
+        return false;
+      },
+    });
+    this.recoveryService = new RecordingRecoveryService({
+      backend: this.backend,
+      libraryStore: this.libraryStore,
+      preferencesStore: this.preferencesStore,
+      host: this.host,
+      activeStagingIds: this.activeStagingIds,
+      quarantinedStagingIds: this.quarantinedStagingIds,
+      lingeringSessions: this.lingeringSessions,
+      pendingStagingCleanups: this.pendingStagingCleanups,
+      failedStagingCleanups: this.failedStagingCleanups,
+      getActiveSessionStagingId: () => this.activeSession?.staging.stagingId ?? null,
+      getBackendUnavailableMessage: (fallback) => this.getBackendUnavailableMessage(fallback),
+      raceWithTimeout: (promise, timeoutMs) => this.raceWithTimeout(promise, timeoutMs),
+    });
   }
 
   async init(): Promise<void> {
@@ -2557,867 +2215,33 @@ export class RecordingManager {
     verifiedExportPreset?: VideoExportPreset;
     verifiedExportStale?: boolean;
   } | null> {
-    return this.libraryStore.withItemLock(itemId, async (lockToken) => {
-      const loaded = await this.libraryStore.getVideoDocument(itemId, {
-        ...options,
-        lockToken,
-      });
-      if (!loaded) {
-        return null;
-      }
-      const verifiedExport = await this.resolveVerifiedVideoExportLocked(itemId, lockToken, {
-        allowPresetMismatchForHydration: true,
-      }).catch(() => null);
-      let hasStaleExportArtifact = Boolean(verifiedExport?.staleLegacyDigest);
-      if (!verifiedExport && !hasStaleExportArtifact) {
-        const [exportedLibraryPath, trustedSavedPath] = await Promise.all([
-          this.libraryStore.resolveExportedFilePath(itemId, lockToken),
-          this.libraryStore.getTrustedSavedPath(itemId, lockToken),
-        ]);
-        if (
-          Boolean(exportedLibraryPath) ||
-          Boolean(trustedSavedPath) ||
-          Boolean(this.getLatestExportedPath(itemId))
-        ) {
-          hasStaleExportArtifact = true;
-        }
-      }
-      return {
-        ...loaded,
-        ...(verifiedExport && !verifiedExport.staleLegacyDigest
-          ? { verifiedExportPath: verifiedExport.path }
-          : {}),
-        ...(verifiedExport?.preset && !verifiedExport.staleLegacyDigest
-          ? { verifiedExportPreset: verifiedExport.preset }
-          : {}),
-        ...(hasStaleExportArtifact ? { verifiedExportStale: true } : {}),
-      };
-    });
+    return this.exportService.getVideoDocument(itemId, options);
   }
 
   async saveVideoDocument(
     itemId: string,
     document: VideoProjectDocument,
   ): Promise<{ ok: boolean; item?: CaptureItemSummary }> {
-    if (isValidVideoProjectDocument(document)) {
-      const nextDigest = computeVideoDocumentDigest(migrateVideoDocumentToV2(document));
-      this.itemDocSaveSeq.set(itemId, (this.itemDocSaveSeq.get(itemId) ?? 0) + 1);
-      this.itemLatestSaveDigest.set(itemId, nextDigest);
-    }
-    const item = await this.libraryStore.saveVideoDocument(itemId, document);
-    if (!item) {
-      return { ok: false };
-    }
-    this.host.notifyHistoryChanged();
-    return { ok: true, item };
+    return this.exportService.saveVideoDocument(itemId, document);
   }
 
-  private runItemExportCommit<T>(itemId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.itemExportCommitChains.get(itemId) ?? Promise.resolve();
-    const resultPromise = prev.then(fn, fn);
-    const tail = resultPromise.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.itemExportCommitChains.set(itemId, tail);
-    void tail.finally(() => {
-      if (this.itemExportCommitChains.get(itemId) === tail) {
-        this.itemExportCommitChains.delete(itemId);
-      }
-    });
-    return resultPromise;
-  }
-
-  private async isDirCaseInsensitive(dirPath: string): Promise<boolean> {
-    if (process.platform === "win32") return true;
-    if (process.platform !== "darwin") return false;
-    let probeDir = await realpath(dirPath).catch(() => resolvePath(dirPath));
-    let dirStat: Awaited<ReturnType<typeof stat>> | null = null;
-    for (;;) {
-      try {
-        dirStat = await stat(probeDir);
-        break;
-      } catch {
-        const parent = dirname(probeDir);
-        if (parent === probeDir) return true;
-        probeDir = parent;
-      }
-    }
-    const cached = this.caseInsensitiveDeviceCache.get(dirStat.dev);
-    if (cached !== undefined) {
-      return cached;
-    }
-    let cur = probeDir;
-    let curStat = dirStat;
-    for (;;) {
-      const base = basename(cur);
-      const parent = dirname(cur);
-      if (parent === cur) {
-        this.caseInsensitiveDeviceCache.set(dirStat.dev, true);
-        return true;
-      }
-      const parentStat = await stat(parent).catch(() => null);
-      if (parentStat && parentStat.dev === curStat.dev && /[a-zA-Z]/.test(base)) {
-        const flipped = base.replace(/[a-zA-Z]/, (ch) =>
-          ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase(),
-        );
-        const result = await stat(join(parent, flipped))
-          .then((flipSt) => flipSt.dev === curStat.dev && flipSt.ino === curStat.ino)
-          .catch(() => false);
-        this.caseInsensitiveDeviceCache.set(dirStat.dev, result);
-        return result;
-      }
-      if (!parentStat || parentStat.dev !== curStat.dev) {
-        // Reached a mount boundary on macOS: probe any entry with an ASCII letter inside `cur`.
-        const entries = await readdir(cur).catch(() => [] as string[]);
-        const sample = entries.find((name) => /[a-zA-Z]/.test(name));
-        if (sample) {
-          const flipped = sample.replace(/[a-zA-Z]/, (ch) =>
-            ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase(),
-          );
-          const result = await Promise.all([lstat(join(cur, sample)), lstat(join(cur, flipped))])
-            .then(([a, b]) => a.dev === b.dev && a.ino === b.ino)
-            .catch(() => false);
-          this.caseInsensitiveDeviceCache.set(dirStat.dev, result);
-          return result;
-        }
-        this.caseInsensitiveDeviceCache.set(dirStat.dev, true);
-        return true;
-      }
-      cur = parent;
-      curStat = parentStat;
-    }
-  }
-
-  private async normalizeDirEntryPathKey(filePath: string): Promise<string> {
-    const absPath = resolvePath(filePath);
-    const parentReal = await realpath(dirname(absPath)).catch(() => dirname(absPath));
-    const entryPath = join(parentReal, basename(absPath));
-    let normalized = normalizeComparablePath(entryPath, process.platform);
-    if (process.platform === "darwin") {
-      normalized = normalized.normalize("NFC");
-    }
-    return (await this.isDirCaseInsensitive(parentReal)) ? normalized.toLowerCase() : normalized;
-  }
-
-  private async normalizeExternalPathLockKey(filePath: string): Promise<string> {
-    const absPath = resolvePath(filePath);
-    const resolved = await realpath(absPath).catch(async () => {
-      const parentReal = await realpath(dirname(absPath)).catch(() => dirname(absPath));
-      return join(parentReal, basename(absPath));
-    });
-    const resolvedAbs = resolvePath(resolved);
-    let normalized = normalizeComparablePath(resolvedAbs, process.platform);
-    if (process.platform === "darwin") {
-      normalized = normalized.normalize("NFC");
-    }
-    return (await this.isDirCaseInsensitive(dirname(resolvedAbs)))
-      ? normalized.toLowerCase()
-      : normalized;
-  }
-
-  private async isGenuineRawVideoFile(
-    candidatePath: string,
-    rawVideoPath: string | null,
-  ): Promise<boolean> {
-    if (!rawVideoPath) return false;
-    try {
-      const candidateStat = await lstat(candidatePath);
-      if (!candidateStat.isFile() || candidateStat.isSymbolicLink()) {
-        return false;
-      }
-      const rawStat = await lstat(rawVideoPath);
-      if (!rawStat.isFile() || rawStat.isSymbolicLink()) {
-        return false;
-      }
-      const [candidateEntryKey, rawEntryKey] = await Promise.all([
-        this.normalizeDirEntryPathKey(candidatePath),
-        this.normalizeDirEntryPathKey(rawVideoPath),
-      ]);
-      return candidateEntryKey === rawEntryKey;
-    } catch {
-      return false;
-    }
-  }
-
-  private withExternalLockKey<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.externalPathLockChains.get(key) ?? Promise.resolve();
-    const resultPromise = prev.then(fn, fn);
-    const tail = resultPromise.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.externalPathLockChains.set(key, tail);
-    void tail.finally(() => {
-      if (this.externalPathLockChains.get(key) === tail) {
-        this.externalPathLockChains.delete(key);
-      }
-    });
-    return resultPromise;
-  }
-
-  private async withExternalPathLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
-    // Always lock the stable directory-entry key (`realpath(dirname) + basename`) so replacing a
-    // symlink target via `rename()` NEVER changes the lock key mid-flight. If `filePath` currently
-    // resolves to a different symlink target, lock both keys in sorted lexicographical order.
-    const [entryKey, realKey] = await Promise.all([
-      this.normalizeDirEntryPathKey(filePath),
-      this.normalizeExternalPathLockKey(filePath),
-    ]);
-    const keys = realKey !== entryKey ? [entryKey, realKey].toSorted() : [entryKey];
-    const acquireAt = (index: number): Promise<T> => {
-      const currentKey = keys[index];
-      if (currentKey === undefined) {
-        return fn();
-      }
-      return this.withExternalLockKey(currentKey, () => acquireAt(index + 1));
-    };
-    return acquireAt(0);
+  withExternalPathLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+    return this.exportService.withExternalPathLock(filePath, fn);
   }
 
   async exportVideo(request: VideoExportRequest): Promise<VideoExportResult> {
-    const item = this.libraryStore.getItem(request.itemId);
-    if (!item || !isVideoAsset(item)) {
-      return { ok: false, error: "找不到可导出的视频资产" };
-    }
-    if (!this.backend.isAvailable()) {
-      return { ok: false, error: this.getBackendUnavailableMessage("视频转码组件不可用") };
-    }
-
-    const videoPath = this.libraryStore.getVideoFilePath(request.itemId);
-    if (!videoPath) {
-      return { ok: false, error: "视频源文件不存在" };
-    }
-
-    if (request.jobId !== undefined && !isSafeIdentifier(request.jobId)) {
-      return { ok: false, error: "无效的导出任务 ID" };
-    }
-    const plannedJobId = request.jobId ?? randomUUID();
-    if (this.activeExportJobs.has(plannedJobId)) {
-      return { ok: false, jobId: plannedJobId, error: "该导出任务已在进行中" };
-    }
-    if (request.document !== undefined && !isValidVideoProjectDocument(request.document)) {
-      return {
-        ok: false,
-        error: "视频编辑工程数据无效，已中止导出以避免泄露未脱敏内容",
-      };
-    }
-
-    const exportSeq = ++this.nextExportSeq;
-    const docSaveSeqAtStart = this.itemDocSaveSeq.get(request.itemId) ?? 0;
-    const requestDocDigest =
-      request.document !== undefined
-        ? computeVideoDocumentDigest(migrateVideoDocumentToV2(request.document))
-        : undefined;
-    const isStaleRequestDocument = (): boolean => {
-      if (requestDocDigest === undefined) {
-        return false;
-      }
-      if ((this.itemDocSaveSeq.get(request.itemId) ?? 0) === docSaveSeqAtStart) {
-        return false;
-      }
-      // Same-content autosaves that raced while waiting on `itemLock` MUST NOT spuriously cancel
-      // the export; only reject when a newer save actually changed the document content.
-      return this.itemLatestSaveDigest.get(request.itemId) !== requestDocDigest;
-    };
-    const isSuperseded = (): boolean =>
-      (this.itemLatestExportSeq.get(request.itemId) ?? 0) > exportSeq;
-
-    // For dialog-free `copy` exports, record superseding sequence BEFORE awaiting `getVideoDocument`
-    // (which waits on `withItemLock`) so an older export paused inside atomic `copyFileToClipboard`
-    // sees `isSuperseded() === true` immediately instead of deadlocking or emitting a late `done`.
-    if (request.mode === "copy") {
-      this.itemLatestExportSeq.set(request.itemId, exportSeq);
-    }
-
-    this.libraryStore.acquireItemRef(request.itemId);
-    let userSavePath: string | null = null;
-    let tempOutputPath = "";
-    let jobId = "";
-    let unsub: (() => void) | null = null;
-    let cancelled = false;
-
-    try {
-      type InitialDocOutcome =
-        | { readonly ok: true; readonly document: VideoProjectDocument }
-        | {
-            readonly ok: false;
-            readonly cancelled?: true;
-            readonly staleDocument?: true;
-            readonly error?: string;
-          };
-
-      const initialDocOutcome = await this.libraryStore.withItemLock<InitialDocOutcome>(
-        request.itemId,
-        async (lockToken) => {
-          if (isSuperseded()) {
-            return { ok: false, cancelled: true };
-          }
-          if (isStaleRequestDocument()) {
-            return { ok: false, staleDocument: true, error: "工程已更新，请重新导出" };
-          }
-          const onDiskDoc = await this.libraryStore.getVideoDocument(request.itemId, {
-            strict: true,
-            lockToken,
-          });
-          if (!onDiskDoc) {
-            return {
-              ok: false,
-              error: "无法读取视频编辑工程文件，已中止导出以避免泄露未脱敏内容",
-            };
-          }
-          let resolvedDoc = onDiskDoc.document;
-          if (request.document !== undefined) {
-            if (isSuperseded()) {
-              return { ok: false, cancelled: true };
-            }
-            if (isStaleRequestDocument()) {
-              return { ok: false, staleDocument: true, error: "工程已更新，请重新导出" };
-            }
-            const saved = await this.libraryStore.saveVideoDocument(
-              request.itemId,
-              request.document,
-              { lockToken },
-            );
-            if (!saved) {
-              return {
-                ok: false,
-                error: "保存视频编辑工程失败，已中止导出",
-              };
-            }
-            resolvedDoc = migrateVideoDocumentToV2(request.document);
-          }
-          return { ok: true, document: resolvedDoc };
-        },
-      );
-      if (!initialDocOutcome.ok) {
-        if (initialDocOutcome.cancelled) {
-          return { ok: false, cancelled: true };
-        }
-        return {
-          ok: false,
-          ...(initialDocOutcome.staleDocument ? { staleDocument: true } : {}),
-          error: initialDocOutcome.error ?? "视频导出失败",
-        };
-      }
-      const document = initialDocOutcome.document;
-      const docDigest = computeVideoDocumentDigest(document);
-      const exportedDocDigest = computeVideoDocumentDigest({
-        ...document,
-        exportPreset: request.preset,
-      });
-
-      if (request.preset === "gif-compact" && document) {
-        const effectiveMs = computeEffectiveDurationMs(document);
-        if (effectiveMs > RECORDING_LIMITS.gifHardDurationMs) {
-          return {
-            ok: false,
-            error: "GIF 导出上限为 30 秒，请先在时间轴裁短后再导出",
-          };
-        }
-      }
-
-      const extension: "mp4" | "gif" = request.preset === "gif-compact" ? "gif" : "mp4";
-      if (request.mode === "save") {
-        userSavePath = await this.host.showSaveVideoDialog(
-          formatDefaultVideoName(extension, this.now()),
-          extension,
-        );
-        if (!userSavePath) {
-          return { ok: false, cancelled: true };
-        }
-      }
-
-      jobId = plannedJobId;
-      if (this.activeExportJobs.has(jobId)) {
-        return { ok: false, jobId, error: "该导出任务已在进行中" };
-      }
-      // If a newer export for this item already started while we awaited saveVideoDocument or
-      // the Save-As dialog, abort immediately so stale pre-edit snapshots can never overwrite it.
-      if (isSuperseded()) {
-        return { ok: false, jobId, cancelled: true };
-      }
-      // Supersede any older in-flight export on the same item so an older unredacted export
-      // finishing late can never overwrite latestExportedPaths or library exported.* variants.
-      this.itemLatestExportSeq.set(request.itemId, exportSeq);
-      const previousItemJobId = this.activeItemExportJobIds.get(request.itemId);
-      if (previousItemJobId && previousItemJobId !== jobId) {
-        this.cancelExport(previousItemJobId);
-      }
-      this.activeItemExportJobIds.set(request.itemId, jobId);
-
-      tempOutputPath = userSavePath
-        ? join(dirname(userSavePath), `.${basename(userSavePath)}.snap-tmp-${jobId}.${extension}`)
-        : join(tmpdir(), `snap-export-${item.id}-${jobId}.${extension}`);
-
-      const edited = document ? hasVideoEdits(document) : false;
-      const needsComposite = document ? needsVideoCompositeExport(document) : false;
-      const explicitlyMuted = Boolean(
-        document && (document.audio.mute || document.clips.some((clip) => clip.mute)),
-      );
-      const format: TranscodeHelperFormat =
-        request.preset === "mp4-original" && !edited && !needsComposite && !explicitlyMuted
-          ? "faststart-remux"
-          : request.preset;
-
-      const candidateTelemetryPath = this.libraryStore.getTelemetryFilePath(request.itemId);
-      let existingTelemetryPath: string | undefined;
-      if (candidateTelemetryPath) {
-        try {
-          await access(candidateTelemetryPath);
-          existingTelemetryPath = candidateTelemetryPath;
-        } catch {
-          existingTelemetryPath = undefined;
-        }
-      }
-
-      const config: TranscodeHelperConfig = {
-        inputPath: videoPath,
-        outputPath: tempOutputPath,
-        format,
-        ...(document &&
-        (edited || needsComposite || explicitlyMuted || request.preset !== "mp4-original")
-          ? {
-              clips: document.clips,
-              globalEffects: document.globalEffects,
-              effects: document.effects,
-              muteAudio: document.audio.mute,
-              ...(existingTelemetryPath ? { telemetryPath: existingTelemetryPath } : {}),
-            }
-          : {}),
-        ...(request.preset === "gif-compact"
-          ? {
-              gifMaxWidth: RECORDING_LIMITS.gifMaxWidth,
-              gifFps: RECORDING_LIMITS.gifDefaultFps,
-            }
-          : {}),
-        ...(request.preset === "mp4-pr-10mb"
-          ? {
-              prMaxBytes: RECORDING_LIMITS.prMaxBytes,
-            }
-          : {}),
-      };
-
-      const job = this.backend.startTranscode(config, jobId);
-      this.activeExportJobs.set(jobId, job);
-
-      unsub = job.onEvent((event) => {
-        if (event.type === "progress") {
-          this.host.broadcastExportProgress({
-            jobId,
-            itemId: request.itemId,
-            preset: request.preset,
-            progress: event.progress,
-            ...(event.stage ? { stage: event.stage } : {}),
-            status: "running",
-          });
-        } else if (event.type === "error" && event.code === "cancelled") {
-          cancelled = true;
-        }
-      });
-
-      const doneEvent = await job.done;
-      if (cancelled || this.cancelledExportJobIds.has(jobId) || isSuperseded()) {
-        cancelled = true;
-        throw new Error("导出已取消");
-      }
-
-      // Serialize per-item commit (rename + library update + latestExportedPaths) so concurrent
-      // exports for the same item can never interleave or overwrite a newer export's share path
-      // or library variant with an older unredacted output.
-      const commitOutcome = await this.runItemExportCommit(request.itemId, async () => {
-        if (cancelled || this.cancelledExportJobIds.has(jobId) || isSuperseded()) {
-          cancelled = true;
-          throw new Error("导出已取消");
-        }
-        // Once atomic commit begins (renaming to userSavePath or moving into the library),
-        // unregister the job so concurrent cancelExport() honestly returns { ok: false }.
-        this.activeExportJobs.delete(jobId);
-        const diskCommit = await this.libraryStore.withItemLock(
-          request.itemId,
-          async (lockToken) => {
-            // Re-validate video.json strictly inside itemLock before committing any external file
-            // or library variant so concurrent edits saved during transcode (e.g. adding redaction C
-            // while B was transcoding) can NEVER be overwritten or delivered with stale B output.
-            const latestDiskDoc = await this.libraryStore.getVideoDocument(request.itemId, {
-              strict: true,
-              lockToken,
-            });
-            if (
-              !latestDiskDoc ||
-              computeVideoDocumentDigest(latestDiskDoc.document) !== docDigest
-            ) {
-              await rm(doneEvent.outputPath, { force: true }).catch(() => undefined);
-              throw Object.assign(new Error("工程已更新，请重新导出"), { staleDocument: true });
-            }
-
-            const exportedFileHash = await computeFileSha256(doneEvent.outputPath);
-            if (!exportedFileHash) {
-              await rm(doneEvent.outputPath, { force: true }).catch(() => undefined);
-              throw new Error("无法校验导出文件完整性，已中止导出");
-            }
-
-            let renamedToUserSavePath = false;
-            let recorded: Awaited<ReturnType<typeof this.libraryStore.recordExportedVariant>> =
-              null;
-            let refreshedItem: CaptureItemSummary | undefined;
-            let exportWarning: string | undefined;
-
-            if (userSavePath !== null) {
-              const targetUserSavePath = userSavePath;
-              // Hold the external path lock across BOTH the external rename/eviction AND copying
-              // into the library so another video's concurrent Save-As to the same external path
-              // can never swap bytes before recordExportedVariant stages & hashes them.
-              await this.withExternalPathLock(targetUserSavePath, async () => {
-                if (isSuperseded()) {
-                  await rm(doneEvent.outputPath, { force: true }).catch(() => undefined);
-                  cancelled = true;
-                  throw new Error("导出已被更新的导出任务替代");
-                }
-                await this.libraryStore.prepareExportTargetForOverwrite(
-                  request.itemId,
-                  targetUserSavePath,
-                  lockToken,
-                );
-                await rename(doneEvent.outputPath, targetUserSavePath);
-                renamedToUserSavePath = true;
-                // Evict any OTHER item whose latestExportedPaths pointed to this external Save-As
-                // path, since its bytes now belong to this item (not the previous item).
-                const [writtenEntryKey, writtenRealKey] = await Promise.all([
-                  this.normalizeDirEntryPathKey(targetUserSavePath),
-                  this.normalizeExternalPathLockKey(targetUserSavePath),
-                ]);
-                for (const [otherItemId, otherPath] of Array.from(
-                  this.latestExportedPaths.entries(),
-                )) {
-                  if (otherItemId === request.itemId) continue;
-                  const [otherEntryKey, otherRealKey] = await Promise.all([
-                    this.normalizeDirEntryPathKey(otherPath),
-                    this.normalizeExternalPathLockKey(otherPath),
-                  ]);
-                  if (
-                    otherEntryKey === writtenEntryKey ||
-                    otherRealKey === writtenRealKey ||
-                    otherEntryKey === writtenRealKey ||
-                    otherRealKey === writtenEntryKey
-                  ) {
-                    this.latestExportedPaths.delete(otherItemId);
-                    this.latestExportedDigests.delete(otherItemId);
-                    this.latestExportedFileHashes.delete(otherItemId);
-                    this.latestExportedPresets.delete(otherItemId);
-                  }
-                }
-
-                if (isSuperseded()) {
-                  if ((this.itemCommittedExportSeq.get(request.itemId) ?? 0) < exportSeq) {
-                    this.latestExportedPaths.set(request.itemId, targetUserSavePath);
-                    this.latestExportedDigests.set(request.itemId, exportedDocDigest);
-                    this.latestExportedFileHashes.set(request.itemId, exportedFileHash);
-                    this.latestExportedPresets.set(request.itemId, request.preset);
-                    this.itemCommittedExportSeq.set(request.itemId, exportSeq);
-                  }
-                  cancelled = true;
-                  throw new Error("导出已被更新的导出任务替代");
-                }
-
-                try {
-                  recorded = await this.libraryStore.recordExportedVariant(
-                    request.itemId,
-                    targetUserSavePath,
-                    {
-                      mediaKind: extension === "gif" ? "gif" : "video",
-                      exportPreset: request.preset,
-                      savedPath: targetUserSavePath,
-                      moveSource: false,
-                      documentDigest: exportedDocDigest,
-                      fileHash: exportedFileHash,
-                      lockToken,
-                    },
-                  );
-                } catch (recordError) {
-                  const newerAlreadyCommitted =
-                    (this.itemCommittedExportSeq.get(request.itemId) ?? 0) > exportSeq;
-                  let invalidateDetail = "";
-                  if (!newerAlreadyCommitted) {
-                    try {
-                      await this.libraryStore.invalidateExportedVariant(request.itemId, {
-                        preservePaths: [targetUserSavePath],
-                        exportPreset: request.preset,
-                        documentDigest: exportedDocDigest,
-                        fileHash: exportedFileHash,
-                        lockToken,
-                      });
-                    } catch (invalidateError) {
-                      invalidateDetail =
-                        invalidateError instanceof Error
-                          ? `（清理旧成片缓存也失败：${invalidateError.message}）`
-                          : "（清理旧成片缓存也失败）";
-                    }
-                    refreshedItem = this.libraryStore.getItem(request.itemId) ?? undefined;
-                  }
-                  const detail =
-                    recordError instanceof Error
-                      ? recordError.message
-                      : "请前往目标目录查看导出文件";
-                  exportWarning = `文件已保存，但更新历史库记录失败：${detail}${invalidateDetail}`;
-                }
-              });
-            } else {
-              if (isSuperseded()) {
-                await rm(doneEvent.outputPath, { force: true }).catch(() => undefined);
-                cancelled = true;
-                throw new Error("导出已被更新的导出任务替代");
-              }
-              recorded = await this.libraryStore.recordExportedVariant(
-                request.itemId,
-                doneEvent.outputPath,
-                {
-                  mediaKind: extension === "gif" ? "gif" : "video",
-                  exportPreset: request.preset,
-                  savedPath: null,
-                  moveSource: true,
-                  documentDigest: exportedDocDigest,
-                  fileHash: exportedFileHash,
-                  lockToken,
-                },
-              );
-            }
-
-            // Immediately sync latestExportedPaths / latestExportedDigests / latestExportedFileHashes
-            // once disk commit succeeds (BEFORE async clipboard writes or post-commit supersede checks)
-            // so a later failed export can never fall back to an older unredacted external Save-As file.
-            const committedOutputPath = userSavePath ?? recorded?.exportedPath ?? null;
-            if (
-              committedOutputPath &&
-              (recorded || renamedToUserSavePath) &&
-              (this.itemCommittedExportSeq.get(request.itemId) ?? 0) < exportSeq
-            ) {
-              this.latestExportedPaths.set(request.itemId, committedOutputPath);
-              this.latestExportedDigests.set(request.itemId, exportedDocDigest);
-              this.latestExportedFileHashes.set(request.itemId, exportedFileHash);
-              this.latestExportedPresets.set(request.itemId, request.preset);
-              this.itemCommittedExportSeq.set(request.itemId, exportSeq);
-            }
-
-            // Execute clipboard snapshot materialization and delivery INSIDE `withItemLock` so
-            // `saveVideoDocument()` cannot commit a newer redaction mid-clipboard-write, and delayed
-            // OS file-URL pastes always read an immutable snapshot instead of mutable `exported.mp4`.
-            let copiedToClipboard: boolean | undefined;
-            let clipboardError: string | undefined;
-            if (request.mode === "copy" && recorded && !isSuperseded()) {
-              const isolatedCopyPath = await this.materializeClipboardCopyPath(
-                request.itemId,
-                recorded.exportedPath,
-                exportedFileHash,
-              );
-              if (!isolatedCopyPath) {
-                copiedToClipboard = false;
-                clipboardError = "无法创建安全的剪贴板快照文件";
-                this.emitToast({
-                  tone: "warning",
-                  title: "文件已导出，但写入剪贴板失败",
-                  detail: clipboardError,
-                });
-              } else {
-                const clip = await this.backend
-                  .copyFileToClipboard(isolatedCopyPath)
-                  .catch((clipError: unknown) => ({
-                    ok: false as const,
-                    error: clipError instanceof Error ? clipError.message : "写入剪贴板失败",
-                  }));
-                copiedToClipboard = clip.ok;
-                if (!clip.ok && !isSuperseded()) {
-                  clipboardError =
-                    clip.error ?? getPlatformLabels(process.platform).fallbackRevealHint;
-                  this.emitToast({
-                    tone: "warning",
-                    title: "文件已导出，但写入剪贴板失败",
-                    detail: clipboardError,
-                  });
-                }
-              }
-            }
-
-            return {
-              recorded,
-              refreshedItem,
-              exportWarning,
-              renamedToUserSavePath,
-              copiedToClipboard,
-              clipboardError,
-            };
-          },
-        );
-
-        const { recorded, refreshedItem, exportWarning, copiedToClipboard, clipboardError } =
-          diskCommit;
-
-        if (!recorded && userSavePath === null) {
-          await rm(tempOutputPath, { force: true }).catch(() => undefined);
-          const errorMessage = "原视频已被删除，无法保存导出文件";
-          this.host.broadcastExportProgress({
-            jobId,
-            itemId: request.itemId,
-            preset: request.preset,
-            progress: 0,
-            status: "error",
-            error: errorMessage,
-          });
-          return {
-            kind: "error" as const,
-            result: { ok: false, jobId, error: errorMessage } as VideoExportResult,
-          };
-        }
-
-        if (isSuperseded()) {
-          cancelled = true;
-          throw new Error("导出已被更新的导出任务替代");
-        }
-
-        const finalOutputPath = userSavePath ?? recorded?.exportedPath ?? doneEvent.outputPath;
-
-        this.host.broadcastExportProgress({
-          jobId,
-          itemId: request.itemId,
-          preset: request.preset,
-          progress: 1,
-          status: "done",
-          outputPath: finalOutputPath,
-        });
-        this.host.notifyHistoryChanged();
-
-        const returnedItem = recorded?.item ?? refreshedItem;
-        return {
-          kind: "ok" as const,
-          result: {
-            ok: true,
-            jobId,
-            ...(returnedItem ? { item: returnedItem } : {}),
-            outputPath: finalOutputPath,
-            byteSize: doneEvent.sizeBytes,
-            ...(copiedToClipboard !== undefined ? { copiedToClipboard } : {}),
-            ...(clipboardError ? { clipboardError } : {}),
-            ...(exportWarning ? { warning: exportWarning } : {}),
-          } as VideoExportResult,
-        };
-      });
-
-      return commitOutcome.result;
-    } catch (error) {
-      if (tempOutputPath) {
-        await rm(tempOutputPath, { force: true }).catch(() => undefined);
-      }
-      const message = error instanceof Error ? error.message : "视频导出失败";
-      const isCancelled =
-        cancelled ||
-        (jobId !== null && this.cancelledExportJobIds.has(jobId)) ||
-        message.toLowerCase().includes("cancel") ||
-        message.includes("取消");
-      if (jobId) {
-        this.host.broadcastExportProgress({
-          jobId,
-          itemId: request.itemId,
-          preset: request.preset,
-          progress: 0,
-          status: isCancelled ? "cancelled" : "error",
-          ...(isCancelled ? {} : { error: message }),
-        });
-      }
-      const isStaleDocument = Boolean(
-        error &&
-        typeof error === "object" &&
-        "staleDocument" in error &&
-        (error as { staleDocument?: unknown }).staleDocument === true,
-      );
-      if (isCancelled) {
-        return { ok: false, ...(jobId ? { jobId } : {}), cancelled: true };
-      }
-      return {
-        ok: false,
-        ...(jobId ? { jobId } : {}),
-        ...(isStaleDocument ? { staleDocument: true } : {}),
-        error: message,
-      };
-    } finally {
-      unsub?.();
-      if (jobId) {
-        this.activeExportJobs.delete(jobId);
-        this.cancelledExportJobIds.delete(jobId);
-        if (this.activeItemExportJobIds.get(request.itemId) === jobId) {
-          this.activeItemExportJobIds.delete(request.itemId);
-        }
-      }
-      this.libraryStore.releaseItemRef(request.itemId);
-    }
+    return this.exportService.exportVideo(request);
   }
 
   cancelExport(jobId: string): { ok: boolean } {
-    const activeJob = this.activeExportJobs.get(jobId);
-    if (activeJob) {
-      this.cancelledExportJobIds.add(jobId);
-      activeJob.cancel();
-      return { ok: true };
-    }
-    if (this.activeFinalizingJob && this.activeFinalizingJob.jobId === jobId) {
-      this.activeFinalizingJob.cancel();
-      return { ok: true };
-    }
-    return { ok: false };
+    return this.exportService.cancelExport(jobId);
   }
 
   async runPreviewQuickExport(
     itemId: string,
-    preset: Extract<VideoExportPreset, "mp4-pr-10mb" | "gif-compact">,
+    preset: "mp4-pr-10mb" | "gif-compact",
   ): Promise<void> {
-    const item = this.libraryStore.getItem(itemId);
-    if (!item || !isVideoAsset(item)) return;
-
-    const jobId = randomUUID();
-    const label = preset === "gif-compact" ? "正在转换 GIF…" : "正在压缩至 <10MB…";
-    this.host.showPreviewChip({
-      item,
-      badgeText: label,
-      mediaKind: item.mediaKind ?? "video",
-      posterUrl: item.posterUrl,
-      mediaUrl: item.mediaUrl,
-      durationMs: item.durationMs,
-      finalizingJob: {
-        jobId,
-        label,
-        progress: 0,
-        cancellable: true,
-      },
-    });
-
-    const result = await this.exportVideo({
-      itemId,
-      preset,
-      mode: "copy",
-      jobId,
-    });
-
-    if (result.ok && result.item) {
-      this.host.showPreviewChip({
-        item: result.item,
-        badgeText:
-          preset === "gif-compact" ? "GIF 已存 · 可粘贴/拖出" : "已压缩 <10MB · 可粘贴/拖出",
-        mediaKind: result.item.mediaKind ?? (preset === "gif-compact" ? "gif" : "video"),
-        posterUrl: result.item.posterUrl,
-        mediaUrl: result.item.mediaUrl,
-        durationMs: result.item.durationMs,
-        finalizingJob: null,
-      });
-      return;
-    }
-
-    this.host.dismissPreviewChip();
-    if (!result.cancelled && result.error) {
-      this.emitToast({
-        tone: "error",
-        title: preset === "gif-compact" ? "转换 GIF 失败" : "压缩失败",
-        detail: result.error,
-      });
-    }
+    return this.exportService.runPreviewQuickExport(itemId, preset);
   }
 
   refreshExclusions(): void {
@@ -3438,1095 +2262,58 @@ export class RecordingManager {
     timeMs: number,
     options: ExtractVideoFrameOptions = {},
   ): Promise<{ ok: boolean; item?: CaptureItemSummary; error?: string }> {
-    const item = this.libraryStore.getItem(itemId);
-    if (!item || !isVideoAsset(item)) {
-      return { ok: false, error: "找不到待抽帧的视频资产" };
-    }
-    if (!this.backend.isAvailable()) {
-      return { ok: false, error: this.getBackendUnavailableMessage("视频抽帧组件不可用") };
-    }
-    const videoPath = this.libraryStore.getVideoFilePath(itemId);
-    if (!videoPath) {
-      return { ok: false, error: "视频源文件不存在" };
-    }
-
-    const tempPngPath = join(tmpdir(), `snap-frame-${itemId}-${randomUUID()}.png`);
-    this.libraryStore.acquireItemRef(itemId);
-    try {
-      const loadedDoc = await this.libraryStore.getVideoDocument(itemId, { strict: true });
-      if (!loadedDoc) {
-        return { ok: false, error: "无法读取视频编辑工程文件，已中止抽帧以避免泄露未脱敏画面" };
-      }
-      let activeDoc = loadedDoc.document;
-      if (options.document !== undefined) {
-        if (!isValidVideoProjectDocument(options.document)) {
-          return { ok: false, error: "视频编辑工程数据无效，已中止抽帧以避免泄露未脱敏画面" };
-        }
-        activeDoc = migrateVideoDocumentToV2(options.document);
-      }
-
-      const fps = activeDoc && activeDoc.source.fps > 0 ? activeDoc.source.fps : 30;
-      const frameDurationMs = 1000 / fps;
-      // Input-seeking decoders (e.g. FFmpeg `-ss`) may advance to the next frame (+1 frame)
-      // whose display interval spans another +1 frame, while macOS EOF fallback steps back up
-      // to 34ms even at 60fps+, so widen both lead (2 frames) and trail (max(40ms, 1 frame)).
-      const trailMarginMs = Math.max(40, frameDurationMs + 1);
-      const initialRedactions = activeDoc
-        ? collectRedactionsForTime(activeDoc, timeMs, frameDurationMs * 2 + 1, trailMarginMs)
-        : [];
-
-      const extracted = await this.backend.extractFrame(
-        videoPath,
-        timeMs,
-        tempPngPath,
-        initialRedactions.length > 0 ? { redactions: initialRedactions } : undefined,
-      );
-      if (!extracted.ok) {
-        return { ok: false, error: extracted.error ?? "视频抽帧失败" };
-      }
-
-      // Deduplicate by exact RedactEffectBlock reference (never by block.id alone) so distinct
-      // redaction regions are never silently dropped even if a legacy document shared an ID.
-      const appliedBlocks = new Set<RedactEffectBlock>(
-        extracted.redactionsApplied ? initialRedactions : [],
-      );
-      const pendingRedactions: RedactEffectBlock[] = [];
-      const pendingBlockSet = new Set<RedactEffectBlock>();
-      const pushPending = (blocks: readonly RedactEffectBlock[]): void => {
-        for (const block of blocks) {
-          if (appliedBlocks.has(block) || pendingBlockSet.has(block)) continue;
-          pendingBlockSet.add(block);
-          pendingRedactions.push(block);
-        }
-      };
-
-      if (!extracted.redactionsApplied) {
-        pushPending(initialRedactions);
-      }
-      if (extracted.actualTimeMs !== undefined && activeDoc) {
-        // Also verify against the ACTUAL decoded frame display interval
-        // `[actualTimeMs, actualTimeMs + actualFrameDurationMs)` so both VFR gaps and
-        // long held VFR frames can never leak a redaction starting mid-frame.
-        const actualLeadMs =
-          extracted.actualFrameDurationMs !== undefined && extracted.actualFrameDurationMs > 0
-            ? Math.max(frameDurationMs, extracted.actualFrameDurationMs) + 1
-            : frameDurationMs + 1;
-        pushPending(collectRedactionsForTime(activeDoc, extracted.actualTimeMs, actualLeadMs, 1));
-      }
-
-      // Fail closed if the backend could not determine the actual display duration of this
-      // decoded frame (e.g. AVAssetReader demux failure on a VFR clip) while uncovered active
-      // redactions still exist at or after the decoded frame's timestamp.
-      const anchorFrameMs = extracted.actualTimeMs ?? timeMs;
-      const hasUncoveredFutureRedaction =
-        activeDoc !== null &&
-        (extracted.actualFrameDurationMs === undefined || extracted.actualFrameDurationMs <= 0) &&
-        activeDoc.effects.some(
-          (effect) =>
-            effect.enabled &&
-            effect.kind === "redact" &&
-            !appliedBlocks.has(effect) &&
-            !pendingBlockSet.has(effect) &&
-            (extracted.actualTimeMs === undefined || effect.sourceEndMs >= anchorFrameMs),
-        );
-      if (hasUncoveredFutureRedaction) {
-        return {
-          ok: false,
-          error: "无法确认当前视频帧的精确持续时长，为防止隐私遮罩遗漏，请先导出成片后再抽帧",
-        };
-      }
-
-      let pngBuffer: Buffer = await readFile(extracted.outputPath);
-      if (pendingRedactions.length > 0) {
-        if (!this.host.applyImageRedactions) {
-          return {
-            ok: false,
-            error: "当前帧包含隐私遮罩，无法直接抽取未脱敏原帧，请先导出成片",
-          };
-        }
-        pngBuffer = await this.host.applyImageRedactions(pngBuffer, pendingRedactions);
-      }
-      const safeScale = item.scaleFactor > 0 ? item.scaleFactor : 1;
-      const physicalWidth = extracted.width || item.width;
-      const physicalHeight = extracted.height || item.height;
-      const logicalWidth = Math.max(1, Math.round(physicalWidth / safeScale));
-      const logicalHeight = Math.max(1, Math.round(physicalHeight / safeScale));
-      const frameItem = await this.libraryStore.createItem({
-        pngBuffer,
-        width: logicalWidth,
-        height: logicalHeight,
-        scaleFactor: safeScale,
-        savedPath: null,
-        appName: item.appName,
-        windowTitle: item.windowTitle,
-      });
-      this.host.notifyCaptureCreated(frameItem);
-
-      const action = options.action ?? "studio";
-      if (action === "studio") {
-        this.host.openItemInStudio(frameItem.id);
-      } else if (action === "pin") {
-        await this.host.createPinForImageItem(frameItem.id);
-      } else if (action === "copy") {
-        await this.host.writePngToClipboard(pngBuffer);
-        this.host.showPreviewChip({
-          item: frameItem,
-          badgeText: "视频帧已复制",
-          mediaKind: "image",
-        });
-      }
-
-      return { ok: true, item: frameItem };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "视频抽帧失败";
-      return { ok: false, error: message };
-    } finally {
-      this.libraryStore.releaseItemRef(itemId);
-      await rm(tempPngPath, { force: true }).catch(() => undefined);
-    }
+    return this.exportService.extractVideoFrame(itemId, timeMs, options);
   }
 
   async openQuickLook(itemId: string): Promise<{ ok: boolean; error?: string }> {
-    const filePath = await this.libraryStore.getPrimaryMediaFilePath(itemId);
-    if (!filePath) {
-      return { ok: false, error: "找不到可预览的媒体文件" };
-    }
-    return this.host.openQuickLook(filePath);
+    return this.exportService.openQuickLook(itemId);
   }
 
   getLatestExportedPath(itemId: string): string | null {
-    if (this.libraryStore.getItem(itemId) === null) {
-      this.latestExportedPaths.delete(itemId);
-      this.latestExportedDigests.delete(itemId);
-      this.latestExportedFileHashes.delete(itemId);
-      this.latestExportedPresets.delete(itemId);
-      return null;
-    }
-    return this.latestExportedPaths.get(itemId) ?? null;
+    return this.exportService.getLatestExportedPath(itemId);
   }
 
   getLatestExportedDigest(itemId: string): string | undefined {
-    if (this.libraryStore.getItem(itemId) === null) {
-      this.latestExportedPaths.delete(itemId);
-      this.latestExportedDigests.delete(itemId);
-      this.latestExportedFileHashes.delete(itemId);
-      this.latestExportedPresets.delete(itemId);
-      return undefined;
-    }
-    return this.latestExportedDigests.get(itemId);
+    return this.exportService.getLatestExportedDigest(itemId);
   }
 
   getLatestExportedFileHash(itemId: string): string | undefined {
-    if (this.libraryStore.getItem(itemId) === null) {
-      this.latestExportedPaths.delete(itemId);
-      this.latestExportedDigests.delete(itemId);
-      this.latestExportedFileHashes.delete(itemId);
-      this.latestExportedPresets.delete(itemId);
-      return undefined;
-    }
-    return this.latestExportedFileHashes.get(itemId);
+    return this.exportService.getLatestExportedFileHash(itemId);
   }
 
   getLatestExportedPreset(itemId: string): VideoExportPreset | undefined {
-    if (this.libraryStore.getItem(itemId) === null) {
-      this.latestExportedPaths.delete(itemId);
-      this.latestExportedDigests.delete(itemId);
-      this.latestExportedFileHashes.delete(itemId);
-      this.latestExportedPresets.delete(itemId);
-      return undefined;
-    }
-    return this.latestExportedPresets.get(itemId);
+    return this.exportService.getLatestExportedPreset(itemId);
   }
 
-  private resolveExportPresetCompatibility(
-    candidatePath: string,
-    recordedPreset: VideoExportPreset | undefined,
-    targetPreset: VideoExportPreset,
-  ): {
-    readonly effectivePreset: VideoExportPreset | undefined;
-    readonly matchesTarget: boolean;
-  } | null {
-    const isGifPath = candidatePath.toLowerCase().endsWith(".gif");
-    const effectivePreset: VideoExportPreset | undefined =
-      recordedPreset ?? (isGifPath ? "gif-compact" : undefined);
-    if (effectivePreset !== undefined) {
-      if (
-        (isGifPath && effectivePreset !== "gif-compact") ||
-        (!isGifPath && effectivePreset === "gif-compact")
-      ) {
-        return null;
-      }
-      return { effectivePreset, matchesTarget: effectivePreset === targetPreset };
-    }
-    return {
-      effectivePreset: undefined,
-      matchesTarget: !isGifPath && targetPreset !== "gif-compact",
-    };
-  }
-
-  private async verifyExportedMediaCandidate(
-    candidatePath: string | null | undefined,
-    expectedDigest: string | undefined,
-    expectedHash: string | undefined,
-    currentDigest: string,
-    itemHasVideoEdits: boolean,
-    docHasEdits: boolean,
-    rawVideoPath: string | null,
-    expectedExportPreset: VideoExportPreset,
-  ): Promise<{ readonly path: string; readonly expectedHash: string } | null> {
-    if (!candidatePath || expectedHash === undefined) return null;
-    const resolved = await resolveVideoMediaVariantPath({
-      variant: "exported",
-      latestExportedPath: candidatePath,
-      rawVideoPath,
-    });
-    if (!resolved) return null;
-    const digestMatches =
-      expectedDigest === currentDigest ||
-      (expectedDigest === undefined &&
-        !itemHasVideoEdits &&
-        !docHasEdits &&
-        expectedExportPreset === "mp4-original");
-    if (!digestMatches) return null;
-    const actualHash = await computeFileSha256(resolved);
-    return actualHash === expectedHash ? { path: resolved, expectedHash } : null;
-  }
-
-  /**
-   * Resolves a verified share/drag/reveal media path for a video/GIF item:
-   * - Validates `video.json` strictly and verifies digest + SHA-256 hash on every exported file.
-   * - Always prefers the item-locked library `exported.*` copy over external Save-As paths.
-   * - Never falls back to unredacted `raw.mp4` when edits exist, GIF mode is active, or an
-   *   exported/saved variant fails verification.
-   */
   async resolveVerifiedVideoMediaPath(
     itemId: string,
     variant?: StudioMediaDragVariant,
   ): Promise<string | null> {
-    const item = this.libraryStore.getItem(itemId);
-    if (!item || !isVideoAsset(item)) {
-      return null;
-    }
-    return this.libraryStore.withItemLock(itemId, (lockToken) =>
-      this.resolveVerifiedVideoMediaPathLocked(itemId, variant, lockToken),
-    );
-  }
-
-  private async resolveVerifiedVideoExportLocked(
-    itemId: string,
-    lockToken: symbol,
-    options?: { readonly allowPresetMismatchForHydration?: boolean },
-  ): Promise<{
-    readonly path: string;
-    readonly preset?: VideoExportPreset;
-    readonly staleLegacyDigest?: boolean;
-  } | null> {
-    const currentItem = this.libraryStore.getItem(itemId);
-    if (!currentItem || !isVideoAsset(currentItem)) {
-      return null;
-    }
-    const loadedDoc = await this.libraryStore.getVideoDocument(itemId, {
-      strict: true,
-      lockToken,
-    });
-    if (!loadedDoc) {
-      return null;
-    }
-    const currentDigest = computeVideoDocumentDigest(loadedDoc.document);
-    const docHasEdits = hasVideoEdits(loadedDoc.document);
-    const allowPresetMismatchForHydration = options?.allowPresetMismatchForHydration === true;
-    const [exportedLibraryPath, trustedSavedPath, rawVideoPath] = await Promise.all([
-      this.libraryStore.resolveExportedFilePath(itemId, lockToken),
-      this.libraryStore.getTrustedSavedPath(itemId, lockToken),
-      this.libraryStore.resolveMediaFilePath(itemId, "raw"),
-    ]);
-    const latestExportedPath = this.getLatestExportedPath(itemId);
-    const latestDigest = this.getLatestExportedDigest(itemId);
-    const latestHash = this.getLatestExportedFileHash(itemId);
-    const latestPreset = this.getLatestExportedPreset(itemId);
-    const libraryDigest = this.libraryStore.getExportedDocumentDigest(itemId);
-    const libraryHash = this.libraryStore.getExportedFileHash(itemId);
-    const libraryPreset = this.libraryStore.getExportedPreset(itemId);
-
-    const verifyCandidateForExport = async (
-      candidatePath: string,
-      recordedDigest: string | undefined,
-      recordedHash: string | undefined,
-      recordedPreset: VideoExportPreset | undefined,
-    ): Promise<{
-      readonly path: string;
-      readonly preset?: VideoExportPreset;
-      readonly staleLegacyDigest?: boolean;
-    } | null> => {
-      const compat = this.resolveExportPresetCompatibility(
-        candidatePath,
-        recordedPreset,
-        loadedDoc.document.exportPreset,
-      );
-      if (!compat) {
-        return null;
-      }
-      const { effectivePreset, matchesTarget } = compat;
-      if (matchesTarget) {
-        const verifiedExact = await this.verifyExportedMediaCandidate(
-          candidatePath,
-          recordedDigest,
-          recordedHash,
-          currentDigest,
-          currentItem.hasVideoEdits === true,
-          docHasEdits,
-          rawVideoPath,
-          loadedDoc.document.exportPreset,
-        );
-        if (verifiedExact) {
-          return {
-            path: verifiedExact.path,
-            ...(effectivePreset ? { preset: effectivePreset } : {}),
-          };
-        }
-      }
-      if (
-        allowPresetMismatchForHydration &&
-        effectivePreset !== undefined &&
-        effectivePreset !== loadedDoc.document.exportPreset
-      ) {
-        const presetDigest = computeVideoDocumentDigest({
-          ...loadedDoc.document,
-          exportPreset: effectivePreset,
-        });
-        const verifiedOtherPreset = await this.verifyExportedMediaCandidate(
-          candidatePath,
-          recordedDigest,
-          recordedHash,
-          presetDigest,
-          currentItem.hasVideoEdits === true,
-          docHasEdits,
-          rawVideoPath,
-          effectivePreset,
-        );
-        if (verifiedOtherPreset) {
-          return { path: verifiedOtherPreset.path, preset: effectivePreset };
-        }
-        // Legacy cross-preset exports recorded `recordedDigest` with the document's original
-        // preset while setting `exportedPresets` to the exported preset: flag stale so Studio
-        // forces re-export consistently with drag & copy instead of leaving `needsExportSync=false`.
-        const verifiedLegacyCrossPreset = await this.verifyExportedMediaCandidate(
-          candidatePath,
-          recordedDigest,
-          recordedHash,
-          currentDigest,
-          currentItem.hasVideoEdits === true,
-          docHasEdits,
-          rawVideoPath,
-          loadedDoc.document.exportPreset,
-        );
-        if (verifiedLegacyCrossPreset) {
-          return {
-            path: verifiedLegacyCrossPreset.path,
-            preset: effectivePreset,
-            staleLegacyDigest: true,
-          };
-        }
-      }
-      return null;
-    };
-
-    if (
-      exportedLibraryPath &&
-      (!latestExportedPath || (latestHash !== undefined && libraryHash === latestHash))
-    ) {
-      const libCandidatePreset =
-        libraryPreset ??
-        (latestHash !== undefined && libraryHash === latestHash ? latestPreset : undefined);
-      const verifiedLib = await verifyCandidateForExport(
-        exportedLibraryPath,
-        libraryDigest,
-        libraryHash,
-        libCandidatePreset,
-      );
-      if (verifiedLib) {
-        return verifiedLib;
-      }
-    }
-    if (latestExportedPath) {
-      return this.withExternalPathLock(latestExportedPath, async () => {
-        if (this.getLatestExportedPath(itemId) !== latestExportedPath) {
-          return null;
-        }
-        return verifyCandidateForExport(latestExportedPath, latestDigest, latestHash, latestPreset);
-      });
-    }
-    if (trustedSavedPath) {
-      return this.withExternalPathLock(trustedSavedPath, async () => {
-        return verifyCandidateForExport(
-          trustedSavedPath,
-          libraryDigest,
-          libraryHash,
-          libraryPreset,
-        );
-      });
-    }
-    return null;
-  }
-
-  private async resolveVerifiedVideoMediaPathLocked(
-    itemId: string,
-    variant: StudioMediaDragVariant | undefined,
-    lockToken: symbol,
-  ): Promise<string | null> {
-    if (variant === "exported") {
-      const verified = await this.resolveVerifiedVideoExportLocked(itemId, lockToken);
-      return verified?.path ?? null;
-    }
-
-    const currentItem = this.libraryStore.getItem(itemId);
-    if (!currentItem || !isVideoAsset(currentItem)) {
-      return null;
-    }
-    const loadedDoc = await this.libraryStore.getVideoDocument(itemId, {
-      strict: true,
-      lockToken,
-    });
-    if (!loadedDoc) {
-      return null;
-    }
-    const currentDigest = computeVideoDocumentDigest(loadedDoc.document);
-    const docHasEdits = hasVideoEdits(loadedDoc.document);
-    const [exportedLibraryPath, trustedSavedPath, primaryPath, rawVideoPath] = await Promise.all([
-      this.libraryStore.resolveExportedFilePath(itemId, lockToken),
-      this.libraryStore.getTrustedSavedPath(itemId, lockToken),
-      this.libraryStore.getPrimaryMediaFilePath(itemId, lockToken),
-      this.libraryStore.resolveMediaFilePath(itemId, "raw"),
-    ]);
-    const latestExportedPath = this.getLatestExportedPath(itemId);
-    const libraryDigest = this.libraryStore.getExportedDocumentDigest(itemId);
-    const libraryHash = this.libraryStore.getExportedFileHash(itemId);
-
-    if (variant === "primary") {
-      if (currentItem.mediaKind === "gif") {
-        const verified = await this.resolveVerifiedVideoExportLocked(itemId, lockToken);
-        return verified?.path ?? null;
-      }
-      if (currentItem.hasVideoEdits || docHasEdits) {
-        return null;
-      }
-      if (!primaryPath) {
-        return null;
-      }
-      // When `.exported-invalidated` pins or preserves an exported file (`pin:` / `preserve:`),
-      // `getPrimaryMediaFilePath()` returns that exported file rather than `raw.mp4`. Any
-      // non-raw target (including a symlink `exported.mp4 -> raw.mp4`) MUST undergo digest + SHA-256
-      // verification instead of receiving raw-file exemption.
-      if (!(await this.isGenuineRawVideoFile(primaryPath, rawVideoPath))) {
-        const verifiedPinned = await this.verifyExportedMediaCandidate(
-          primaryPath,
-          libraryDigest,
-          libraryHash,
-          currentDigest,
-          false,
-          docHasEdits,
-          rawVideoPath,
-          loadedDoc.document.exportPreset,
-        );
-        return verifiedPinned?.path ?? null;
-      }
-      return resolveVideoMediaVariantPath({
-        variant: "primary",
-        primaryPath,
-      });
-    }
-
-    const verifiedExport = await this.resolveVerifiedVideoExportLocked(itemId, lockToken);
-    if (verifiedExport) {
-      return verifiedExport.path;
-    }
-    if (
-      currentItem.hasVideoEdits ||
-      docHasEdits ||
-      currentItem.mediaKind === "gif" ||
-      Boolean(exportedLibraryPath) ||
-      Boolean(trustedSavedPath) ||
-      Boolean(latestExportedPath)
-    ) {
-      return null;
-    }
-    if (!primaryPath) {
-      return null;
-    }
-    if (!(await this.isGenuineRawVideoFile(primaryPath, rawVideoPath))) {
-      return null;
-    }
-    return resolveVideoMediaVariantPath({
-      variant: "primary",
-      primaryPath,
-    });
-  }
-
-  /**
-   * Copies a verified media file into an immutable Snap-owned per-copy snapshot so OS file-URL
-   * clipboards (macOS NSURL / Windows FileDropList) remain safe for delayed paste even if a later
-   * export or Save-As overwrites either an external path or the in-library `exported.mp4`.
-   */
-  private async materializeClipboardCopyPath(
-    itemId: string,
-    sourcePath: string,
-    expectedHash: string,
-  ): Promise<string | null> {
-    const rawExt = extname(sourcePath).toLowerCase();
-    const ext =
-      rawExt === ".gif" || rawExt === ".mov" || rawExt === ".webm" || rawExt === ".mp4"
-        ? rawExt
-        : ".mp4";
-    const candidateDirs = [
-      join(this.libraryStore.getBaseDir(), ".clipboard-cache"),
-      join(tmpdir(), "snap-clipboard-cache"),
-    ];
-    for (const cacheDir of candidateDirs) {
-      try {
-        let existingStat: Awaited<ReturnType<typeof lstat>> | null = null;
-        try {
-          existingStat = await lstat(cacheDir);
-        } catch (error) {
-          const code =
-            error && typeof error === "object" && "code" in error
-              ? (error as { code?: unknown }).code
-              : undefined;
-          if (code !== "ENOENT") {
-            continue;
-          }
-        }
-        if (existingStat && (!existingStat.isDirectory() || existingStat.isSymbolicLink())) {
-          continue;
-        }
-        if (!existingStat) {
-          await mkdir(cacheDir, { recursive: true });
-        }
-        if (!(await isGenuineDirectChildDir(cacheDir))) {
-          continue;
-        }
-        const safeItemId = itemId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "item";
-        const targetPath = join(cacheDir, `snap-clip-${safeItemId}-${randomUUID()}${ext}`);
-        await copyFile(sourcePath, targetPath);
-        const copiedStat = await lstat(targetPath).catch(() => null);
-        if (!copiedStat || !copiedStat.isFile() || copiedStat.isSymbolicLink()) {
-          await rm(targetPath, { force: true }).catch(() => undefined);
-          return null;
-        }
-        const actualHash = await computeFileSha256(targetPath);
-        if (actualHash !== expectedHash) {
-          await rm(targetPath, { force: true }).catch(() => undefined);
-          return null;
-        }
-        // Best-effort cap Snap-owned snapshot count at 16 most recent files — NEVER prune
-        // unrelated files, symlinks, or non-owned entries inside cacheDir.
-        void (async () => {
-          if (!(await isGenuineDirectChildDir(cacheDir))) return;
-          const entries = await readdir(cacheDir);
-          const ownedNames = entries.filter((name) => SNAP_CLIPBOARD_SNAPSHOT_PATTERN.test(name));
-          if (ownedNames.length <= 16) return;
-          const stamped: Array<{ readonly full: string; readonly mtimeMs: number }> = [];
-          for (const name of ownedNames) {
-            const full = join(cacheDir, name);
-            const st = await lstat(full).catch(() => null);
-            if (!st || !st.isFile() || st.isSymbolicLink()) continue;
-            stamped.push({ full, mtimeMs: st.mtimeMs });
-          }
-          if (stamped.length <= 16) return;
-          stamped.sort((a, b) => b.mtimeMs - a.mtimeMs);
-          for (const stale of stamped.slice(16)) {
-            if (stale.full === targetPath) continue;
-            await rm(stale.full, { force: true }).catch(() => undefined);
-          }
-        })().catch(() => undefined);
-        return targetPath;
-      } catch {
-        // Try fallback cache directory
-      }
-    }
-    return null;
+    return this.exportService.resolveVerifiedVideoMediaPath(itemId, variant);
   }
 
   async copyVideoItem(itemId: string): Promise<{ ok: boolean }> {
-    const item = this.libraryStore.getItem(itemId);
-    if (!item || !isVideoAsset(item)) {
-      return { ok: false };
-    }
-    // Phase 1 (unlocked pre-check): validate video.json strictly and inspect candidate files so
-    // any concurrent document save or external-path replacement settles before locked delivery.
-    const initialLoadedDoc = await this.libraryStore.getVideoDocument(itemId, { strict: true });
-    if (!initialLoadedDoc) {
-      return { ok: false };
-    }
-    const initialDigest = computeVideoDocumentDigest(initialLoadedDoc.document);
-    const initialDocHasEdits = hasVideoEdits(initialLoadedDoc.document);
-    const [initialExportedLibraryPath, initialTrustedSavedPath, initialRawVideoPath] =
-      await Promise.all([
-        this.libraryStore.resolveMediaFilePath(itemId, "exported"),
-        this.libraryStore.getTrustedSavedPath(itemId),
-        this.libraryStore.resolveMediaFilePath(itemId, "raw"),
-      ]);
-    const initialLatestExportedPath = this.getLatestExportedPath(itemId);
-    const initialLatestDigest = this.getLatestExportedDigest(itemId);
-    const initialLatestHash = this.getLatestExportedFileHash(itemId);
-    const initialLatestPreset = this.getLatestExportedPreset(itemId);
-    const initialLibraryDigest = this.libraryStore.getExportedDocumentDigest(itemId);
-    const initialLibraryHash = this.libraryStore.getExportedFileHash(itemId);
-    const initialLibraryPreset = this.libraryStore.getExportedPreset(itemId);
-
-    let preCheckedCandidate: {
-      readonly source: "library" | "latest" | "saved";
-      readonly path: string;
-      readonly expectedHash: string;
-    } | null = null;
-    if (
-      initialExportedLibraryPath &&
-      (!initialLatestExportedPath ||
-        (initialLatestHash !== undefined && initialLibraryHash === initialLatestHash))
-    ) {
-      const libPreset =
-        initialLibraryPreset ??
-        (initialLatestHash !== undefined && initialLibraryHash === initialLatestHash
-          ? initialLatestPreset
-          : undefined);
-      const compat = this.resolveExportPresetCompatibility(
-        initialExportedLibraryPath,
-        libPreset,
-        initialLoadedDoc.document.exportPreset,
-      );
-      if (compat?.matchesTarget) {
-        const verified = await this.verifyExportedMediaCandidate(
-          initialExportedLibraryPath,
-          initialLibraryDigest,
-          initialLibraryHash,
-          initialDigest,
-          item.hasVideoEdits === true,
-          initialDocHasEdits,
-          initialRawVideoPath,
-          initialLoadedDoc.document.exportPreset,
-        );
-        if (verified) {
-          preCheckedCandidate = { source: "library", ...verified };
-        }
-      }
-    }
-    if (!preCheckedCandidate && initialLatestExportedPath) {
-      const compat = this.resolveExportPresetCompatibility(
-        initialLatestExportedPath,
-        initialLatestPreset,
-        initialLoadedDoc.document.exportPreset,
-      );
-      if (compat?.matchesTarget) {
-        const verified = await this.verifyExportedMediaCandidate(
-          initialLatestExportedPath,
-          initialLatestDigest,
-          initialLatestHash,
-          initialDigest,
-          item.hasVideoEdits === true,
-          initialDocHasEdits,
-          initialRawVideoPath,
-          initialLoadedDoc.document.exportPreset,
-        );
-        if (verified) {
-          preCheckedCandidate = { source: "latest", ...verified };
-        }
-      }
-    }
-    if (!preCheckedCandidate && !initialLatestExportedPath && initialTrustedSavedPath) {
-      const compat = this.resolveExportPresetCompatibility(
-        initialTrustedSavedPath,
-        initialLibraryPreset,
-        initialLoadedDoc.document.exportPreset,
-      );
-      if (compat?.matchesTarget) {
-        const verified = await this.verifyExportedMediaCandidate(
-          initialTrustedSavedPath,
-          initialLibraryDigest,
-          initialLibraryHash,
-          initialDigest,
-          item.hasVideoEdits === true,
-          initialDocHasEdits,
-          initialRawVideoPath,
-          initialLoadedDoc.document.exportPreset,
-        );
-        if (verified) {
-          preCheckedCandidate = { source: "saved", ...verified };
-        }
-      }
-    }
-
-    // Phase 2 (serialized commit + itemLock + externalPathLock): re-read strict video.json,
-    // re-verify digest and SHA-256 hash, and execute clipboard delivery atomically against
-    // concurrent saveVideoDocument() saves and external exportVideo() renames.
-    type LockedCopyOutcome =
-      | { readonly status: "done"; readonly ok: boolean }
-      | { readonly status: "re-export"; readonly preset: VideoExportPreset };
-
-    const outcome: LockedCopyOutcome = await this.runItemExportCommit(itemId, async () =>
-      this.libraryStore.withItemLock(itemId, async (lockToken): Promise<LockedCopyOutcome> => {
-        const latestItem = this.libraryStore.getItem(itemId);
-        if (!latestItem || !isVideoAsset(latestItem)) {
-          return { status: "done", ok: false };
-        }
-        const loadedDoc = await this.libraryStore.getVideoDocument(itemId, {
-          strict: true,
-          lockToken,
-        });
-        if (!loadedDoc) {
-          return { status: "done", ok: false };
-        }
-        const currentDigest = computeVideoDocumentDigest(loadedDoc.document);
-        const docHasEdits = hasVideoEdits(loadedDoc.document);
-        const preset =
-          loadedDoc.document.exportPreset ??
-          (latestItem.mediaKind === "gif" ? "gif-compact" : "mp4-original");
-
-        const [exportedLibraryPath, trustedSavedPath, primaryPath, rawVideoPath] =
-          await Promise.all([
-            this.libraryStore.resolveExportedFilePath(itemId, lockToken),
-            this.libraryStore.getTrustedSavedPath(itemId, lockToken),
-            this.libraryStore.getPrimaryMediaFilePath(itemId, lockToken),
-            this.libraryStore.resolveMediaFilePath(itemId, "raw"),
-          ]);
-        const latestExportedPath = this.getLatestExportedPath(itemId);
-        const latestDigest = this.getLatestExportedDigest(itemId);
-        const latestHash = this.getLatestExportedFileHash(itemId);
-        const latestPreset = this.getLatestExportedPreset(itemId);
-        const libraryDigest = this.libraryStore.getExportedDocumentDigest(itemId);
-        const libraryHash = this.libraryStore.getExportedFileHash(itemId);
-        const libraryPreset = this.libraryStore.getExportedPreset(itemId);
-
-        if (
-          exportedLibraryPath &&
-          (!latestExportedPath || (latestHash !== undefined && libraryHash === latestHash))
-        ) {
-          const libPreset =
-            libraryPreset ??
-            (latestHash !== undefined && libraryHash === latestHash ? latestPreset : undefined);
-          const libCompat = this.resolveExportPresetCompatibility(
-            exportedLibraryPath,
-            libPreset,
-            loadedDoc.document.exportPreset,
-          );
-          const verifiedLib = libCompat?.matchesTarget
-            ? await this.verifyExportedMediaCandidate(
-                exportedLibraryPath,
-                libraryDigest,
-                libraryHash,
-                currentDigest,
-                latestItem.hasVideoEdits === true,
-                docHasEdits,
-                rawVideoPath,
-                loadedDoc.document.exportPreset,
-              )
-            : null;
-          if (verifiedLib) {
-            const isolatedLibPath = await this.materializeClipboardCopyPath(
-              itemId,
-              verifiedLib.path,
-              verifiedLib.expectedHash,
-            );
-            if (!isolatedLibPath) {
-              return { status: "done", ok: false };
-            }
-            try {
-              const res = await this.backend.copyFileToClipboard(isolatedLibPath);
-              return { status: "done", ok: res.ok };
-            } catch {
-              return { status: "done", ok: false };
-            }
-          }
-        }
-
-        const externalCandidate = latestExportedPath
-          ? {
-              source: "latest" as const,
-              path: latestExportedPath,
-              expectedDigest: latestDigest,
-              expectedHash: latestHash,
-              recordedPreset: latestPreset,
-            }
-          : trustedSavedPath
-            ? {
-                source: "saved" as const,
-                path: trustedSavedPath,
-                expectedDigest: libraryDigest,
-                expectedHash: libraryHash,
-                recordedPreset: libraryPreset,
-              }
-            : null;
-
-        if (externalCandidate && externalCandidate.expectedHash !== undefined) {
-          const extCompat = this.resolveExportPresetCompatibility(
-            externalCandidate.path,
-            externalCandidate.recordedPreset,
-            loadedDoc.document.exportPreset,
-          );
-          const externalCopied = extCompat?.matchesTarget
-            ? await this.withExternalPathLock(
-                externalCandidate.path,
-                async (): Promise<{ readonly ok: boolean } | null> => {
-                  if (
-                    externalCandidate.source === "latest" &&
-                    this.getLatestExportedPath(itemId) !== externalCandidate.path
-                  ) {
-                    return null;
-                  }
-                  const verifiedExt = await this.verifyExportedMediaCandidate(
-                    externalCandidate.path,
-                    externalCandidate.expectedDigest,
-                    externalCandidate.expectedHash,
-                    currentDigest,
-                    latestItem.hasVideoEdits === true,
-                    docHasEdits,
-                    rawVideoPath,
-                    loadedDoc.document.exportPreset,
-                  );
-                  if (!verifiedExt) {
-                    return null;
-                  }
-                  // Materialize an immutable private snapshot while holding the external path lock so
-                  // delayed OS clipboard pastes are never affected if another video later overwrites
-                  // the shared external Save-As path.
-                  const isolatedCopyPath = await this.materializeClipboardCopyPath(
-                    itemId,
-                    verifiedExt.path,
-                    verifiedExt.expectedHash,
-                  );
-                  if (!isolatedCopyPath) {
-                    return null;
-                  }
-                  try {
-                    const res = await this.backend.copyFileToClipboard(isolatedCopyPath);
-                    return { ok: res.ok };
-                  } catch {
-                    return { ok: false };
-                  }
-                },
-              )
-            : null;
-          if (externalCopied !== null) {
-            return { status: "done", ok: externalCopied.ok };
-          }
-        }
-
-        if (
-          latestItem.hasVideoEdits ||
-          docHasEdits ||
-          latestItem.mediaKind === "gif" ||
-          Boolean(exportedLibraryPath) ||
-          Boolean(trustedSavedPath) ||
-          Boolean(latestExportedPath) ||
-          preCheckedCandidate !== null ||
-          currentDigest !== initialDigest
-        ) {
-          return { status: "re-export", preset };
-        }
-
-        if (!primaryPath) {
-          return { status: "done", ok: false };
-        }
-        if (!(await this.isGenuineRawVideoFile(primaryPath, rawVideoPath))) {
-          return { status: "re-export", preset };
-        }
-        const rawHash = await computeFileSha256(primaryPath);
-        if (!rawHash) {
-          return { status: "done", ok: false };
-        }
-        const isolatedPrimaryPath = await this.materializeClipboardCopyPath(
-          itemId,
-          primaryPath,
-          rawHash,
-        );
-        if (!isolatedPrimaryPath) {
-          return { status: "done", ok: false };
-        }
-        try {
-          const res = await this.backend.copyFileToClipboard(isolatedPrimaryPath);
-          return { status: "done", ok: res.ok };
-        } catch {
-          return { status: "done", ok: false };
-        }
-      }),
-    );
-
-    if (outcome.status === "done") {
-      return { ok: outcome.ok };
-    }
-
-    // Never pass the pre-await document snapshot back into exportVideo(): exportVideo() strictly
-    // reloads the latest video.json from disk and will not overwrite concurrent redacted saves.
-    // Retry automatically if video.json was edited concurrently during transcode (`staleDocument`).
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const latestDoc = await this.libraryStore.getVideoDocument(itemId, { strict: true });
-      const latestItem = this.libraryStore.getItem(itemId);
-      if (!latestDoc || !latestItem || !isVideoAsset(latestItem)) {
-        return { ok: false };
-      }
-      const preset =
-        latestDoc.document.exportPreset ??
-        (latestItem.mediaKind === "gif" ? "gif-compact" : "mp4-original");
-      const exported = await this.exportVideo({
-        itemId,
-        preset,
-        mode: "copy",
-      });
-      if (exported.ok) {
-        return { ok: exported.copiedToClipboard !== false };
-      }
-      if (!exported.staleDocument) {
-        return { ok: false };
-      }
-    }
-    return { ok: false };
+    return this.exportService.copyVideoItem(itemId);
   }
 
   getTrackedExportPaths(): readonly string[] {
-    const paths: string[] = [];
-    for (const [itemId, filePath] of this.latestExportedPaths.entries()) {
-      if (this.libraryStore.getItem(itemId) !== null) {
-        paths.push(filePath);
-      }
-    }
-    return paths;
+    return this.exportService.getTrackedExportPaths();
   }
 
   invalidateTimelinePreview(itemId: string): void {
-    this.timelinePreviewCache.delete(itemId);
-    this.timelinePreviewInFlight.delete(itemId);
+    this.exportService.invalidateTimelinePreview(itemId);
   }
 
   pruneStaleCaches(): void {
-    for (const key of Array.from(this.timelinePreviewCache.keys())) {
-      if (this.libraryStore.getItem(key) === null) {
-        this.timelinePreviewCache.delete(key);
-      }
-    }
-    for (const key of Array.from(this.latestExportedPaths.keys())) {
-      if (this.libraryStore.getItem(key) === null) {
-        this.latestExportedPaths.delete(key);
-        this.latestExportedDigests.delete(key);
-        this.latestExportedFileHashes.delete(key);
-      }
-    }
-    for (const key of Array.from(this.latestExportedDigests.keys())) {
-      if (this.libraryStore.getItem(key) === null) {
-        this.latestExportedDigests.delete(key);
-      }
-    }
-    for (const key of Array.from(this.latestExportedFileHashes.keys())) {
-      if (this.libraryStore.getItem(key) === null) {
-        this.latestExportedFileHashes.delete(key);
-      }
-    }
+    this.exportService.pruneStaleCaches();
   }
 
   async getVideoTimelinePreview(itemId: string): Promise<VideoTimelinePreview> {
-    const cached = this.timelinePreviewCache.get(itemId);
-    if (cached) {
-      if (this.libraryStore.getItem(itemId) === null) {
-        this.timelinePreviewCache.delete(itemId);
-      } else {
-        // Refresh true LRU recency
-        this.timelinePreviewCache.delete(itemId);
-        this.timelinePreviewCache.set(itemId, cached);
-        return cached;
-      }
-    }
-
-    const inFlight = this.timelinePreviewInFlight.get(itemId);
-    if (inFlight) {
-      return inFlight;
-    }
-
-    const item = this.libraryStore.getItem(itemId);
-    if (!item || !isVideoAsset(item)) {
-      return {
-        ok: false,
-        durationMs: 0,
-        hasAudio: false,
-        thumbnails: [],
-        waveformPeaks: [],
-        error: "找不到视频资产",
-      };
-    }
-    if (!this.backend.isAvailable() || !this.backend.getTimelinePreview) {
-      return {
-        ok: false,
-        durationMs: item.durationMs ?? 0,
-        hasAudio: Boolean(item.hasSystemAudio || item.hasMicAudio),
-        thumbnails: [],
-        waveformPeaks: [],
-        error: "原生胶片与波形预览不可用",
-      };
-    }
-    const videoPath = this.libraryStore.getVideoFilePath(itemId);
-    if (!videoPath) {
-      return {
-        ok: false,
-        durationMs: item.durationMs ?? 0,
-        hasAudio: Boolean(item.hasSystemAudio || item.hasMicAudio),
-        thumbnails: [],
-        waveformPeaks: [],
-        error: "视频源文件不存在",
-      };
-    }
-
-    const getTimelinePreviewFn = this.backend.getTimelinePreview.bind(this.backend);
-    let loadPromise!: Promise<VideoTimelinePreview>;
-    loadPromise = (async (): Promise<VideoTimelinePreview> => {
-      this.libraryStore.acquireItemRef(itemId);
-      try {
-        const preview = await getTimelinePreviewFn(videoPath, {
-          frameCount: 12,
-          peakCount: 80,
-          thumbWidth: 180,
-        });
-        const isCurrentFlight = this.timelinePreviewInFlight.get(itemId) === loadPromise;
-        const isCacheable =
-          isCurrentFlight &&
-          preview.ok &&
-          (preview.thumbnails.length > 0 || preview.durationMs === 0) &&
-          this.libraryStore.getItem(itemId) !== null;
-        if (isCacheable) {
-          if (this.timelinePreviewCache.has(itemId)) {
-            this.timelinePreviewCache.delete(itemId);
-          } else if (this.timelinePreviewCache.size >= 32) {
-            const oldestKey = this.timelinePreviewCache.keys().next().value;
-            if (oldestKey) {
-              this.timelinePreviewCache.delete(oldestKey);
-            }
-          }
-          this.timelinePreviewCache.set(itemId, preview);
-        }
-        return preview;
-      } catch (error) {
-        return {
-          ok: false,
-          durationMs: item.durationMs ?? 0,
-          hasAudio: Boolean(item.hasSystemAudio || item.hasMicAudio),
-          thumbnails: [],
-          waveformPeaks: [],
-          error: error instanceof Error ? error.message : "生成时间轴缩略图失败",
-        };
-      } finally {
-        this.libraryStore.releaseItemRef(itemId);
-        if (this.timelinePreviewInFlight.get(itemId) === loadPromise) {
-          this.timelinePreviewInFlight.delete(itemId);
-        }
-      }
-    })();
-
-    this.timelinePreviewInFlight.set(itemId, loadPromise);
-    return loadPromise;
+    return this.exportService.getVideoTimelinePreview(itemId);
   }
 
   async listRecoverableRecordings(): Promise<readonly RecoverableRecordingInfo[]> {
-    const noLingering = await this.reapLingeringSessions();
-    if (!noLingering) {
-      return [];
-    }
-    const excluded = new Set<string>([...this.activeStagingIds, ...this.quarantinedStagingIds]);
-    return this.libraryStore.listRecoverableStagingDirs(excluded);
+    return this.recoveryService.listRecoverableRecordings();
   }
 
   async recoverRecording(recoverableId: string): Promise<{
@@ -4536,168 +2323,11 @@ export class RecordingManager {
     quarantinedPath?: string;
     error?: string;
   }> {
-    if (this.hasCaseInsensitiveId(this.activeStagingIds, recoverableId)) {
-      return { ok: false, error: "该录屏会话仍在运行或处理中" };
-    }
-    if (this.hasCaseInsensitiveId(this.quarantinedStagingIds, recoverableId)) {
-      return { ok: false, error: "该受损录屏已完成部分恢复，原始素材已隔离保留" };
-    }
-    if (!this.backend.isAvailable()) {
-      return { ok: false, error: this.getBackendUnavailableMessage("录屏恢复组件不可用") };
-    }
-
-    const stagingDir = this.libraryStore.getStagingDir(recoverableId);
-    if (!stagingDir) {
-      return { ok: false, error: "无效的待恢复会话 ID" };
-    }
-
-    // Claim the staging directory synchronously BEFORE any async check so a concurrent
-    // discardRecoverableRecording() / recoverRecording() can never interleave.
-    this.activeStagingIds.add(recoverableId);
-    try {
-      const noLingering = await this.reapLingeringSessions();
-      if (!noLingering) {
-        return { ok: false, error: "上一次录屏子进程尚未退出，暂无法恢复暂存录屏" };
-      }
-      if (this.libraryStore.isStagingQuarantined(recoverableId)) {
-        this.quarantinedStagingIds.add(recoverableId);
-        return { ok: false, error: "该受损录屏已完成部分恢复，原始素材已隔离保留" };
-      }
-
-      const validatedSource =
-        await this.libraryStore.resolveRecoverableStagingSource(recoverableId);
-      if (!validatedSource) {
-        return { ok: false, error: "录屏片段无效或已损坏，无法恢复" };
-      }
-
-      const recoveredMp4Path = join(validatedSource.stagingDir, "recovered.mp4");
-      const recoveredPosterPath = join(validatedSource.stagingDir, "recovered-poster.jpg");
-      const res = await this.backend.recoverRecording(
-        validatedSource.sourcePath,
-        recoveredMp4Path,
-        recoveredPosterPath,
-      );
-      if (!res.ok || !res.recovered) {
-        return { ok: false, error: res.reason ?? "录屏片段已损坏，无法恢复" };
-      }
-
-      let recoveredTelemetryPath: string | null = null;
-      let recoveredTelemetry: VideoTelemetryData = EMPTY_VIDEO_TELEMETRY;
-      if (validatedSource.telemetryPath) {
-        try {
-          const rawTelemetry = await readFile(validatedSource.telemetryPath, "utf8");
-          recoveredTelemetry = truncateVideoTelemetry(
-            parseVideoTelemetryJsonl(rawTelemetry, res.durationMs ?? 0),
-            res.durationMs ?? 0,
-          );
-          const truncatedPath = join(validatedSource.stagingDir, "recovered-telemetry.jsonl");
-          await writeFile(truncatedPath, serializeVideoTelemetryJsonl(recoveredTelemetry), "utf8");
-          recoveredTelemetryPath = truncatedPath;
-        } catch {
-          recoveredTelemetryPath = null;
-        }
-      }
-
-      const hidesCursorInRaw = this.backend.getCapabilities?.().hidesCursorInRaw ?? true;
-      const recoveredHasAudio = res.hasAudio === true;
-      const recoveredFps = res.fps && res.fps > 0 ? res.fps : 30;
-      const recoveredCodec = res.codec || "h264";
-      const recoveredSource: VideoProjectSource = {
-        durationMs: res.durationMs ?? 0,
-        width: res.width ?? 1280,
-        height: res.height ?? 720,
-        fps: recoveredFps,
-        codec: recoveredCodec,
-        hasSystemAudio: recoveredHasAudio,
-        hasMicAudio: false,
-        byteSize: res.sizeBytes,
-        cursorHiddenInRaw: hidesCursorInRaw && Boolean(recoveredTelemetryPath),
-      };
-      const recoveredInitialDoc = recoveredTelemetryPath
-        ? synthesizeInitialVideoDocument(
-            recoveredSource,
-            recoveredTelemetry,
-            this.preferencesStore.get().defaultEffects,
-            {
-              exportPreset: "mp4-original",
-              telemetryRef: "telemetry.jsonl",
-            },
-          )
-        : undefined;
-
-      const item = await this.libraryStore.createVideoItem({
-        mediaKind: "video",
-        sourceVideoPath: recoveredMp4Path,
-        sourcePosterPath: recoveredPosterPath,
-        sourceTelemetryPath: recoveredTelemetryPath,
-        ...(recoveredInitialDoc ? { initialDocument: recoveredInitialDoc } : {}),
-        moveSource: true,
-        width: res.width ?? 1280,
-        height: res.height ?? 720,
-        durationMs: res.durationMs ?? 0,
-        fps: recoveredFps,
-        codec: recoveredCodec,
-        hasSystemAudio: recoveredHasAudio,
-        hasMicAudio: false,
-        byteSize: res.sizeBytes,
-        autoStarIfOverQuota: true,
-      });
-
-      if (!this.libraryStore.getItem(item.id)) {
-        return { ok: false, error: "恢复后的视频入库校验失败，已保留原始暂存素材" };
-      }
-
-      let quarantinedPath: string | null = null;
-      if (res.partial) {
-        this.quarantinedStagingIds.add(recoverableId);
-        quarantinedPath = await this.libraryStore
-          .quarantineStagingSession(recoverableId)
-          .catch(() => null);
-      } else {
-        await this.trackStagingDiscardCleanup(recoverableId);
-      }
-      this.host.notifyCaptureCreated(item);
-      return {
-        ok: true,
-        item,
-        partial: Boolean(res.partial),
-        ...(quarantinedPath ? { quarantinedPath } : {}),
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "恢复录屏失败";
-      return { ok: false, error: message };
-    } finally {
-      this.activeStagingIds.delete(recoverableId);
-    }
+    return this.recoveryService.recoverRecording(recoverableId);
   }
 
   async discardRecoverableRecording(recoverableId: string): Promise<{ ok: boolean }> {
-    if (!this.libraryStore.getStagingDir(recoverableId)) {
-      return { ok: false };
-    }
-    if (this.hasCaseInsensitiveId(this.activeStagingIds, recoverableId)) {
-      return { ok: false };
-    }
-    if (this.hasCaseInsensitiveId(this.quarantinedStagingIds, recoverableId)) {
-      return { ok: false };
-    }
-    // Claim the staging directory synchronously BEFORE any async check so a concurrent
-    // recoverRecording() cannot start reading files while discard is waiting on checks.
-    this.activeStagingIds.add(recoverableId);
-    try {
-      const noLingering = await this.reapLingeringSessions();
-      if (!noLingering) {
-        return { ok: false };
-      }
-      if (this.libraryStore.isStagingQuarantined(recoverableId)) {
-        this.quarantinedStagingIds.add(recoverableId);
-        return { ok: false };
-      }
-      const status = await this.trackStagingDiscardCleanup(recoverableId);
-      return { ok: status === "deleted" || status === "missing" };
-    } finally {
-      this.activeStagingIds.delete(recoverableId);
-    }
+    return this.recoveryService.discardRecoverableRecording(recoverableId);
   }
 
   async flushForQuit(
@@ -4720,10 +2350,7 @@ export class RecordingManager {
     this.unregisterCountdownEscape();
     await this.testMicStop();
 
-    for (const job of this.activeExportJobs.values()) {
-      job.cancel();
-    }
-    this.activeExportJobs.clear();
+    this.exportService.cancelAllExports();
 
     if (this.activeFinalizingJob) {
       this.activeFinalizingJob.cancel();
@@ -5008,10 +2635,7 @@ export class RecordingManager {
       this.activeSession.handle.kill();
       this.activeSession = null;
     }
-    for (const job of this.activeExportJobs.values()) {
-      job.cancel();
-    }
-    this.activeExportJobs.clear();
+    this.exportService.cancelAllExports();
     if (this.activeFinalizingJob) {
       this.activeFinalizingJob.cancel();
       this.activeFinalizingJob = null;
@@ -6168,50 +3792,52 @@ export class RecordingManager {
       // GIF recordings are already composited above, so copying the final GIF is safe ONLY after
       // verifying inside `itemLock` that `video.json` was not concurrently modified (e.g. redaction).
       if (mediaKind === "gif" && sourceExportedPath) {
-        await this.runItemExportCommit(item.id, async () => {
-          await this.libraryStore.withItemLock(item.id, async (lockToken) => {
-            if (this.quitting || this.disposed) {
-              return;
-            }
-            const currentItem = this.libraryStore.getItem(item.id);
-            if (!currentItem || currentItem.mediaKind !== "gif") {
-              return;
-            }
-            const latestDoc = await this.libraryStore.getVideoDocument(item.id, {
-              strict: true,
-              lockToken,
+        await this.exportService
+          .runItemExportCommit(item.id, async () => {
+            await this.libraryStore.withItemLock(item.id, async (lockToken) => {
+              if (this.quitting || this.disposed) {
+                return;
+              }
+              const currentItem = this.libraryStore.getItem(item.id);
+              if (!currentItem || currentItem.mediaKind !== "gif") {
+                return;
+              }
+              const latestDoc = await this.libraryStore.getVideoDocument(item.id, {
+                strict: true,
+                lockToken,
+              });
+              if (!latestDoc) {
+                return;
+              }
+              const currentDigest = computeVideoDocumentDigest(latestDoc.document);
+              const [exportedLibraryPath, rawVideoPath] = await Promise.all([
+                this.libraryStore.resolveExportedFilePath(item.id, lockToken),
+                this.libraryStore.resolveMediaFilePath(item.id, "raw"),
+              ]);
+              const verified = await this.exportService.verifyExportedMediaCandidate(
+                exportedLibraryPath,
+                this.libraryStore.getExportedDocumentDigest(item.id),
+                this.libraryStore.getExportedFileHash(item.id),
+                currentDigest,
+                currentItem.hasVideoEdits === true,
+                hasVideoEdits(latestDoc.document),
+                rawVideoPath,
+                latestDoc.document.exportPreset,
+              );
+              if (!verified) {
+                return;
+              }
+              const isolatedGifPath = await this.exportService.materializeClipboardCopyPath(
+                item.id,
+                verified.path,
+                verified.expectedHash,
+              );
+              if (isolatedGifPath && !this.quitting && !this.disposed) {
+                await this.backend.copyFileToClipboard(isolatedGifPath).catch(() => undefined);
+              }
             });
-            if (!latestDoc) {
-              return;
-            }
-            const currentDigest = computeVideoDocumentDigest(latestDoc.document);
-            const [exportedLibraryPath, rawVideoPath] = await Promise.all([
-              this.libraryStore.resolveExportedFilePath(item.id, lockToken),
-              this.libraryStore.resolveMediaFilePath(item.id, "raw"),
-            ]);
-            const verified = await this.verifyExportedMediaCandidate(
-              exportedLibraryPath,
-              this.libraryStore.getExportedDocumentDigest(item.id),
-              this.libraryStore.getExportedFileHash(item.id),
-              currentDigest,
-              currentItem.hasVideoEdits === true,
-              hasVideoEdits(latestDoc.document),
-              rawVideoPath,
-              latestDoc.document.exportPreset,
-            );
-            if (!verified) {
-              return;
-            }
-            const isolatedGifPath = await this.materializeClipboardCopyPath(
-              item.id,
-              verified.path,
-              verified.expectedHash,
-            );
-            if (isolatedGifPath && !this.quitting && !this.disposed) {
-              await this.backend.copyFileToClipboard(isolatedGifPath).catch(() => undefined);
-            }
-          });
-        }).catch(() => undefined);
+          })
+          .catch(() => undefined);
       }
 
       if (this.host.openRecordingReview) {
@@ -6252,16 +3878,6 @@ export class RecordingManager {
       });
       return null;
     }
-  }
-
-  private hasCaseInsensitiveId(set: ReadonlySet<string>, candidate: string): boolean {
-    const lower = candidate.toLowerCase();
-    for (const existing of set) {
-      if (existing.toLowerCase() === lower) {
-        return true;
-      }
-    }
-    return false;
   }
 
   private async handleCommandKillFailure(
@@ -6308,127 +3924,13 @@ export class RecordingManager {
     handle: RecordingSessionHandle,
     initialKillFailed: boolean,
   ): void {
-    let killFailed = initialKillFailed;
-    const unsubErrKill = handle.onEvent((ev) => {
-      if (ev.type === "error" && (ev.code === "segment_kill_failed" || ev.code === "kill_failed")) {
-        killFailed = true;
-      }
-    });
-    handle.kill();
-    if (killFailed) {
-      unsubErrKill();
-      this.registerLingeringSession(stagingId, handle, {
-        autoReapOnExit: Boolean(this.backend.reapLingeringProcesses),
-      });
-      return;
-    }
-    this.activeStagingIds.add(stagingId);
-    const hasBackendReaper = Boolean(this.backend.reapLingeringProcesses);
-    const entry: LingeringRecordingEntry = {
-      stagingId,
-      checkExited: async (timeoutMs: number): Promise<boolean> => {
-        const waitMs = Math.max(0, timeoutMs);
-        let handleExited = await isRecordingHandleExited(handle);
-        let probeKillFailed = false;
-        if (!handleExited || (!hasBackendReaper && killFailed)) {
-          const unsubProbe = handle.onEvent((ev) => {
-            if (
-              ev.type === "error" &&
-              (ev.code === "segment_kill_failed" || ev.code === "kill_failed")
-            ) {
-              probeKillFailed = true;
-            }
-          });
-          try {
-            handle.kill();
-            handleExited =
-              waitMs > 0
-                ? Boolean(await this.raceWithTimeout(handle.waitForExit(), waitMs))
-                : await isRecordingHandleExited(handle);
-          } finally {
-            unsubProbe();
-          }
-        }
-        const backendReaped = this.backend.reapLingeringProcesses
-          ? await this.backend.reapLingeringProcesses(handleExited ? 0 : waitMs)
-          : true;
-        // Once the process actually exits AND the backend confirms no live children remain,
-        // an earlier historical kill_failed (e.g. delayed SIGKILL EPERM) MUST NOT block forever.
-        return handleExited && backendReaped && (hasBackendReaper || !probeKillFailed);
-      },
-    };
-    this.lingeringSessions.add(entry);
-    void handle.waitForExit().then(async () => {
-      unsubErrKill();
-      const backendReaped = this.backend.reapLingeringProcesses
-        ? await this.backend.reapLingeringProcesses(0).catch(() => false)
-        : true;
-      if (backendReaped && (hasBackendReaper || !killFailed)) {
-        this.lingeringSessions.delete(entry);
-        if (this.activeSession?.staging.stagingId !== stagingId) {
-          this.activeStagingIds.delete(stagingId);
-        }
-      }
-    });
-  }
-
-  private async runTrackedStagingDiscard(
-    stagingId: string,
-  ): Promise<"deleted" | "missing" | "persisted" | "failed"> {
-    const seqBefore = this.libraryStore.getLastStagingDiscardSeq(stagingId);
-    try {
-      const removed = await this.libraryStore.discardStagingSession(stagingId);
-      if (removed) {
-        this.failedStagingCleanups.delete(stagingId);
-        return "deleted";
-      }
-      const status = this.libraryStore.getLastStagingDiscardStatus(stagingId, seqBefore);
-      if (status === "deleted" || status === "missing" || status === "persisted") {
-        this.failedStagingCleanups.delete(stagingId);
-        return status;
-      }
-      const persisted = await this.libraryStore.markStagingDiscarded(stagingId).catch(() => false);
-      if (persisted) {
-        this.failedStagingCleanups.delete(stagingId);
-        return "persisted";
-      }
-      this.failedStagingCleanups.add(stagingId);
-      return "failed";
-    } catch {
-      const persisted = await this.libraryStore.markStagingDiscarded(stagingId).catch(() => false);
-      if (persisted) {
-        this.failedStagingCleanups.delete(stagingId);
-        return "persisted";
-      }
-      this.failedStagingCleanups.add(stagingId);
-      return "failed";
-    }
+    this.recoveryService.releaseStagingAfterForceKill(stagingId, handle, initialKillFailed);
   }
 
   private trackStagingDiscardCleanup(
     stagingId: string,
   ): Promise<"deleted" | "missing" | "persisted" | "failed"> {
-    if (!this.libraryStore.getStagingDir(stagingId)) {
-      return Promise.resolve("missing");
-    }
-    const existing = this.pendingStagingCleanups.get(stagingId);
-    if (existing) {
-      return existing;
-    }
-    const ownedActive = !this.activeStagingIds.has(stagingId);
-    if (ownedActive) {
-      this.activeStagingIds.add(stagingId);
-    }
-    const work = this.runTrackedStagingDiscard(stagingId).finally(() => {
-      if (this.pendingStagingCleanups.get(stagingId) === work) {
-        this.pendingStagingCleanups.delete(stagingId);
-      }
-      if (ownedActive && this.activeSession?.staging.stagingId !== stagingId) {
-        this.activeStagingIds.delete(stagingId);
-      }
-    });
-    this.pendingStagingCleanups.set(stagingId, work);
-    return work;
+    return this.recoveryService.trackStagingDiscardCleanup(stagingId);
   }
 
   private registerLingeringSession(
@@ -6439,128 +3941,15 @@ export class RecordingManager {
       readonly autoReapOnExit?: boolean;
     },
   ): void {
-    this.activeStagingIds.add(stagingId);
-    const hasBackendReaper = Boolean(this.backend.reapLingeringProcesses);
-    const entry: LingeringRecordingEntry = {
-      stagingId,
-      checkExited: async (timeoutMs: number): Promise<boolean> => {
-        const waitMs = Math.max(0, timeoutMs);
-        let handleExited = true;
-        // Start backend process reaping in parallel with handle.kill() / waitForExit() so a
-        // lingering process terminated by backend.reapLingeringProcesses() resolves immediately
-        // instead of burning the entire waitMs on waitForExit() before reaping even starts.
-        const backendReapPromise = this.backend.reapLingeringProcesses
-          ? this.backend.reapLingeringProcesses(waitMs).catch(() => false)
-          : Promise.resolve(true);
-        if (handle) {
-          const alreadyExited = await isRecordingHandleExited(handle);
-          if (alreadyExited && hasBackendReaper) {
-            handleExited = true;
-          } else {
-            let failed = false;
-            const unsub = handle.onEvent((ev) => {
-              if (
-                ev.type === "error" &&
-                (ev.code === "segment_kill_failed" || ev.code === "kill_failed")
-              ) {
-                failed = true;
-              }
-            });
-            try {
-              handle.kill();
-              const exited =
-                waitMs > 0
-                  ? await this.raceWithTimeout(handle.waitForExit(), waitMs)
-                  : (await isRecordingHandleExited(handle))
-                    ? { code: 0, signal: null }
-                    : null;
-              handleExited = Boolean(exited) && (hasBackendReaper || !failed);
-            } finally {
-              unsub();
-            }
-          }
-        }
-        const backendReaped = await backendReapPromise;
-        const done = handleExited && backendReaped;
-        if (done && options?.discardStagingOnExit) {
-          // Register pending disk cleanup immediately WITHOUT consuming the short process-reap
-          // budget; `flushForQuit()` awaits `pendingStagingCleanups` with its full remaining budget.
-          void this.trackStagingDiscardCleanup(stagingId);
-        }
-        return done;
-      },
-    };
-    this.lingeringSessions.add(entry);
-    if (handle && (options?.autoReapOnExit || hasBackendReaper)) {
-      let failed = false;
-      const unsub = handle.onEvent((ev) => {
-        if (
-          ev.type === "error" &&
-          (ev.code === "segment_kill_failed" || ev.code === "kill_failed")
-        ) {
-          failed = true;
-        }
-      });
-      void handle.waitForExit().then(async () => {
-        unsub();
-        const backendReaped = this.backend.reapLingeringProcesses
-          ? await this.backend.reapLingeringProcesses(0).catch(() => false)
-          : true;
-        if (backendReaped && (hasBackendReaper || !failed) && this.lingeringSessions.has(entry)) {
-          // Register pending staging cleanup BEFORE deleting the lingering entry so `isBusy()`
-          // and `flushForQuit()` never observe a window where both are empty while disk cleanup runs.
-          const cleanup = options?.discardStagingOnExit
-            ? this.trackStagingDiscardCleanup(stagingId)
-            : null;
-          this.lingeringSessions.delete(entry);
-          if (cleanup) {
-            await cleanup;
-          } else if (this.activeSession?.staging.stagingId !== stagingId) {
-            this.activeStagingIds.delete(stagingId);
-          }
-        }
-      });
-    }
+    this.recoveryService.registerLingeringSession(stagingId, handle, options);
   }
 
   private async reapLingeringSessions(timeoutMs = 200): Promise<boolean> {
-    const waitBudget = Math.max(0, timeoutMs);
-    if (this.lingeringSessions.size > 0) {
-      const deadlineMs = Date.now() + waitBudget;
-      for (const entry of Array.from(this.lingeringSessions)) {
-        const left = Math.max(0, deadlineMs - Date.now());
-        const exited = await entry.checkExited(left).catch(() => false);
-        if (exited) {
-          this.lingeringSessions.delete(entry);
-          if (
-            this.activeSession?.staging.stagingId !== entry.stagingId &&
-            !this.pendingStagingCleanups.has(entry.stagingId)
-          ) {
-            this.activeStagingIds.delete(entry.stagingId);
-          }
-        }
-      }
-    }
-    if (this.lingeringSessions.size > 0) {
-      return false;
-    }
-    if (this.backend.reapLingeringProcesses) {
-      return this.backend.reapLingeringProcesses(waitBudget);
-    }
-    return true;
+    return this.recoveryService.reapLingeringSessions(timeoutMs);
   }
 
-  private async ensureNoLingeringProcesses(): Promise<{
-    readonly ok: boolean;
-    readonly error?: string;
-  }> {
-    if (await this.reapLingeringSessions()) {
-      return { ok: true };
-    }
-    return {
-      ok: false,
-      error: "上一次录屏子进程尚未退出，暂无法开始新的录制，请稍后重试",
-    };
+  private async ensureNoLingeringProcesses(): Promise<{ ok: boolean; error?: string }> {
+    return this.recoveryService.ensureNoLingeringProcesses();
   }
 
   private async abortHelperSession(session: ActiveHelperSession): Promise<{
