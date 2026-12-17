@@ -24,6 +24,7 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
   Empty,
   EmptyDescription,
@@ -47,6 +48,8 @@ import {
   ArrowLeftIcon,
   CameraIcon,
   ChevronDownIcon,
+  ChevronsDownIcon,
+  ClockIcon,
   CrosshairIcon,
   Loader2Icon,
   Maximize2Icon,
@@ -54,6 +57,7 @@ import {
   PanelLeftOpenIcon,
   PlusIcon,
   RefreshCwIcon,
+  RotateCcwIcon,
   ScanTextIcon,
   SettingsIcon,
   ShieldAlertIcon,
@@ -64,8 +68,11 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import type {
+  CaptureDelaySeconds,
+  CaptureDelayStateSnapshot,
   CaptureItemSummary,
   CapturePermissions,
+  LastStillSelection,
   RecoverableRecordingInfo,
   StorageQuotaStats,
   StudioWindowMode,
@@ -133,6 +140,8 @@ export function App() {
   const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspaceState | null>(null);
   const [loadingDoc, setLoadingDoc] = useState(false);
   const [capturing, setCapturing] = useState(false);
+  const [lastStillSelection, setLastStillSelection] = useState<LastStillSelection | null>(null);
+  const [delayState, setDelayState] = useState<CaptureDelayStateSnapshot | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [windowMode, setWindowMode] = useState<StudioWindowMode>("standard");
   const [commandOpen, setCommandOpen] = useState(false);
@@ -234,6 +243,8 @@ export function App() {
     let cancelled = false;
     let receivedLiveMode = false;
     let receivedLiveOpen = false;
+    let receivedLiveDelay = false;
+    let receivedLiveSelection = false;
 
     const unsubCreated = desktop.studio.onCaptureCreated((item) => {
       receivedLiveOpen = true;
@@ -244,6 +255,14 @@ export function App() {
       setItems((prev) => [item, ...prev.filter((existing) => existing.id !== item.id)]);
       setActiveId(item.id);
       void refreshStorageAndRecovery();
+      void desktop.capture
+        .getLastSelection()
+        .then((sel) => {
+          if (!cancelled) {
+            setLastStillSelection(sel);
+          }
+        })
+        .catch(() => undefined);
     });
 
     const unsubHistory = desktop.studio.onHistoryChanged(() => {
@@ -284,10 +303,42 @@ export function App() {
       void desktop.guide.open("intro");
     });
 
+    const unsubDelay = desktop.capture.onDelayStateChanged((next) => {
+      receivedLiveDelay = true;
+      setDelayState(next);
+    });
+
+    const unsubLastSelection = desktop.capture.onLastSelectionChanged((sel) => {
+      receivedLiveSelection = true;
+      setLastStillSelection(sel);
+    });
+
     const unsubSettings = desktop.settings.onChanged((snapshot) => {
       setAppPreferences(snapshot.preferences);
       setPreference(snapshot.preferences.theme);
     });
+
+    void desktop.capture
+      .getDelayState()
+      .then((state) => {
+        if (!cancelled && !receivedLiveDelay && state) {
+          setDelayState(state);
+        }
+      })
+      .catch(() => {
+        // Ignore if delay state query is unavailable in browser preview
+      });
+
+    void desktop.capture
+      .getLastSelection()
+      .then((sel) => {
+        if (!cancelled && !receivedLiveSelection) {
+          setLastStillSelection(sel);
+        }
+      })
+      .catch(() => {
+        // Ignore if last selection query is unavailable in browser preview
+      });
 
     void desktop.settings
       .getState()
@@ -332,6 +383,8 @@ export function App() {
       unsubOpen();
       unsubWindowMode();
       unsubPermission();
+      unsubDelay();
+      unsubLastSelection();
       unsubSettings();
     };
   }, [refreshLibrary, refreshStorageAndRecovery, setPreference]);
@@ -497,7 +550,7 @@ export function App() {
   }, []);
 
   const handleStartCapture = useCallback(
-    async (mode: "area" | "fullscreen" | "ocr") => {
+    async (mode: "area" | "fullscreen" | "ocr" | "scroll") => {
       if (!window.desktop) {
         toast.error("请在 Electron 桌面端中触发屏幕捕获");
         return;
@@ -507,7 +560,9 @@ export function App() {
         const result =
           mode === "ocr"
             ? await window.desktop.capture.start("area", "ocr")
-            : await window.desktop.capture.start(mode, "default");
+            : mode === "scroll"
+              ? await window.desktop.capture.start("area", "scroll")
+              : await window.desktop.capture.start(mode, "default");
         if (result.needsPermission) {
           void window.desktop.guide.open("intro");
         } else if (!result.ok && result.error) {
@@ -522,6 +577,44 @@ export function App() {
     },
     [refreshLibrary],
   );
+
+  const handleRepeatLastCapture = useCallback(async () => {
+    if (!window.desktop) {
+      toast.error("请在 Electron 桌面端中重复上次截屏");
+      return;
+    }
+    setCapturing(true);
+    try {
+      const result = await window.desktop.capture.repeatLast();
+      if (result.needsPermission) {
+        void window.desktop.guide.open("intro");
+      } else if (!result.ok && result.error) {
+        toast.error(result.error);
+      } else if (result.ok && !appPreferences.showPreviewChip) {
+        toast.success("已重复上次选区截屏");
+      }
+      await refreshLibrary();
+    } finally {
+      setCapturing(false);
+    }
+  }, [appPreferences.showPreviewChip, refreshLibrary]);
+
+  const handleStartDelayedCapture = useCallback(async (delaySeconds: CaptureDelaySeconds) => {
+    if (!window.desktop) {
+      toast.error("请在 Electron 桌面端中启动延时截屏");
+      return;
+    }
+    const result = await window.desktop.capture.startDelayed(delaySeconds, "area", "default");
+    if (result.needsPermission) {
+      void window.desktop.guide.open("intro");
+    } else if (!result.ok && result.error) {
+      toast.error(result.error);
+    }
+  }, []);
+
+  const handleCancelDelayedCapture = useCallback(() => {
+    void window.desktop?.capture.cancelDelayed();
+  }, []);
 
   const handleStartRecording = useCallback(async (format: "mp4" | "gif" = "mp4") => {
     if (!window.desktop) {
@@ -714,6 +807,12 @@ export function App() {
         case "capture":
           void handleStartCapture(action.mode);
           break;
+        case "capture-repeat-last":
+          void handleRepeatLastCapture();
+          break;
+        case "capture-delayed":
+          void handleStartDelayedCapture(action.delaySeconds);
+          break;
         case "record":
           void handleStartRecording(action.format);
           break;
@@ -816,8 +915,10 @@ export function App() {
       handleOpenPermissionGuide,
       handleOpenSettings,
       handlePruneRecordings,
+      handleRepeatLastCapture,
       handleRetakeLastRecording,
       handleStartCapture,
+      handleStartDelayedCapture,
       handleStartRecording,
       handleThemePreferenceChange,
       resolved,
@@ -1084,7 +1185,7 @@ export function App() {
                       />
                       <TooltipContent>
                         <span>区域 / 窗口截屏</span>
-                        <Kbd>{formatKey("Control+Shift+A")}</Kbd>
+                        <Kbd>{formatKey(appPreferences.hotkeys.area)}</Kbd>
                       </TooltipContent>
                     </Tooltip>
 
@@ -1102,28 +1203,61 @@ export function App() {
                           </Button>
                         }
                       />
-                      <DropdownMenuContent align="start" className="w-56">
+                      <DropdownMenuContent align="start" className="w-60">
                         <DropdownMenuGroup>
                           <DropdownMenuLabel>新建屏幕捕获</DropdownMenuLabel>
                           <DropdownMenuItem onClick={() => void handleStartCapture("area")}>
                             <CrosshairIcon className="size-3.5" />
                             <span>区域 / 窗口截屏</span>
-                            <Kbd className="ml-auto">{formatKey("Control+Shift+A")}</Kbd>
+                            <Kbd className="ml-auto">{formatKey(appPreferences.hotkeys.area)}</Kbd>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => void handleStartCapture("scroll")}>
+                            <ChevronsDownIcon className="size-3.5" />
+                            <span>滚动长截图</span>
+                            <Kbd className="ml-auto">
+                              {formatKey(appPreferences.hotkeys.scroll)}
+                            </Kbd>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={!lastStillSelection}
+                            onClick={() => void handleRepeatLastCapture()}
+                          >
+                            <RotateCcwIcon className="size-3.5" />
+                            <span>重复上次截屏区域</span>
+                            <Kbd className="ml-auto">
+                              {formatKey(appPreferences.hotkeys.repeatLast)}
+                            </Kbd>
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => void handleStartRecording("mp4")}>
                             <VideoIcon className="size-3.5 text-destructive" />
                             <span>{IS_MAC ? "区域 / 窗口录屏" : "区域 / 全屏录屏"}</span>
-                            <Kbd className="ml-auto">{formatKey("Control+Shift+V")}</Kbd>
+                            <Kbd className="ml-auto">
+                              {formatKey(appPreferences.hotkeys.record)}
+                            </Kbd>
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => void handleStartCapture("ocr")}>
                             <ScanTextIcon className="size-3.5" />
                             <span>框选屏幕 OCR 识字</span>
-                            <Kbd className="ml-auto">{formatKey("Control+Shift+O")}</Kbd>
+                            <Kbd className="ml-auto">{formatKey(appPreferences.hotkeys.ocr)}</Kbd>
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => void handleStartCapture("fullscreen")}>
                             <Maximize2Icon className="size-3.5" />
                             <span>全屏直复剪贴板</span>
-                            <Kbd className="ml-auto">{formatKey("Control+Shift+F")}</Kbd>
+                            <Kbd className="ml-auto">
+                              {formatKey(appPreferences.hotkeys.fullscreen)}
+                            </Kbd>
+                          </DropdownMenuItem>
+                        </DropdownMenuGroup>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuGroup>
+                          <DropdownMenuLabel>延时截屏</DropdownMenuLabel>
+                          <DropdownMenuItem onClick={() => void handleStartDelayedCapture(3)}>
+                            <ClockIcon className="size-3.5" />
+                            <span>延时 3 秒截屏</span>
+                          </DropdownMenuItem>
+                          <DropdownMenuItem onClick={() => void handleStartDelayedCapture(5)}>
+                            <ClockIcon className="size-3.5" />
+                            <span>延时 5 秒截屏</span>
                           </DropdownMenuItem>
                         </DropdownMenuGroup>
                       </DropdownMenuContent>
@@ -1264,6 +1398,29 @@ export function App() {
             </div>
           </header>
 
+          {/* Delayed Capture Active Countdown Banner */}
+          {delayState?.active ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b bg-card px-4 py-2 text-xs"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <ClockIcon className="size-4 shrink-0 text-primary" />
+                <span className="min-w-0 text-foreground">
+                  延时截屏倒计时中：将在{" "}
+                  <span className="font-mono font-semibold tabular-nums">
+                    {delayState.remainingSeconds}
+                  </span>{" "}
+                  秒后开始截屏
+                </span>
+              </div>
+              <Button size="xs" variant="outline" onClick={handleCancelDelayedCapture}>
+                取消延时
+              </Button>
+            </div>
+          ) : null}
+
           {/* macOS Screen Recording Permission Guard Banner */}
           {needsScreenPermission ? (
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b bg-card px-4 py-2.5 text-xs">
@@ -1393,7 +1550,7 @@ export function App() {
                             <EmptyTitle className="text-sm">尚无捕获画面</EmptyTitle>
                             <EmptyDescription>
                               {isElectron
-                                ? `按 ${formatKey("Control+Shift+A")} 冻屏截屏（Tab 切窗口 · R 标尺 · C 取色 · P 贴图 · O OCR），或按 ${formatKey("Control+Shift+V")} 启动${IS_MAC ? "区域/窗口录屏" : "区域/全屏录屏"}。`
+                                ? `按 ${formatKey(appPreferences.hotkeys.area)} 冻屏截屏（Tab 切窗口 · L 长截图 · R 标尺 · C 取色 · P 贴图 · O OCR），或按 ${formatKey(appPreferences.hotkeys.record)} 启动${IS_MAC ? "区域/窗口录屏" : "区域/全屏录屏"}。`
                                 : "当前处于浏览器预览模式，请通过 bun run desktop:dev 启动 Electron 桌面端。"}
                             </EmptyDescription>
                           </EmptyHeader>
@@ -1404,6 +1561,14 @@ export function App() {
                             {
                               label: "区域 / 智能窗口截屏",
                               key: formatKey(appPreferences.hotkeys.area),
+                            },
+                            {
+                              label: "滚动长截图",
+                              key: formatKey(appPreferences.hotkeys.scroll),
+                            },
+                            {
+                              label: "重复上次截屏区域",
+                              key: formatKey(appPreferences.hotkeys.repeatLast),
                             },
                             {
                               label: IS_MAC ? "区域 / 窗口录屏" : "区域 / 全屏录屏",
@@ -1473,6 +1638,8 @@ export function App() {
             hasCutAnchor={videoMeta.hasCutAnchor}
             windowMode={windowMode}
             resolvedTheme={resolved}
+            hotkeys={appPreferences.hotkeys}
+            hasLastStillSelection={Boolean(lastStillSelection)}
             onExecute={handleExecuteCommand}
           />
 

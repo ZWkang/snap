@@ -20,6 +20,7 @@ import {
   type RedactStyle,
   type SensitiveCategory,
   type SettingsTabId,
+  type WindowSnapClickBehavior,
 } from "@snap/core";
 import {
   AudioLevelMeter,
@@ -49,7 +50,6 @@ import {
 import {
   AlertTriangleIcon,
   CameraIcon,
-  CheckCircle2Icon,
   CheckIcon,
   FolderOpenIcon,
   HardDriveIcon,
@@ -79,6 +79,7 @@ import {
   startMicLevelMonitor,
   type MicLevelMonitorHandle,
 } from "../lib/mic-level-monitor";
+import { IS_MAC } from "../lib/platform";
 import {
   SegmentedControl,
   SettingsRow,
@@ -98,26 +99,26 @@ const NAV_ITEMS: readonly NavItemDef[] = [
   {
     id: "general",
     label: "通用",
-    subtitle: "外观主题、启动行为、预览芯片与 macOS 权限",
+    subtitle: "外观主题、启动行为、预览浮卡与 macOS 权限",
     icon: SettingsIcon,
     keywords:
-      "外观 主题 theme dark light system 浅色 深色 跟随系统 开机 自动启动 菜单栏 静默 预览 芯片 preview chip 权限 屏幕录制 麦克风 Vision OCR",
+      "外观 主题 theme dark light system 浅色 深色 跟随系统 开机 自动启动 菜单栏 静默 预览 浮卡 芯片 preview chip card 权限 屏幕录制 麦克风 Vision OCR",
   },
   {
     id: "shortcuts",
     label: "快捷键",
-    subtitle: "7 组常驻全局热键与 3 组录屏态动态热键",
+    subtitle: "9 组常驻全局热键与 3 组录屏态动态热键",
     icon: KeyboardIcon,
     keywords:
-      "快捷键 热键 hotkey shortcut 冲突 截屏 录屏 全屏 OCR 贴图 pin 穿透 历史库 暂停 高光 放弃 重置 reset",
+      "快捷键 热键 hotkey shortcut 冲突 截屏 录屏 全屏 OCR 长截图 滚动 scroll long 重复 repeat repeatLast 贴图 pin 穿透 历史库 暂停 高光 放弃 重置 reset",
   },
   {
     id: "capture",
     label: "捕获与隐私",
-    subtitle: "剪贴板、保存目录、画框、悬浮贴图、OCR 与 7 类脱敏",
+    subtitle: "窗口吸附、剪贴板、保存目录、画框、悬浮贴图、OCR 与 7 类脱敏",
     icon: CameraIcon,
     keywords:
-      "捕获 截屏 png 剪贴板 保存 目录 save 命名 模板 template 画框 frame 悬浮贴图 pin 透明度 opacity 滚轮 OCR code smart 脱敏 redact 隐私 API Key JWT 私钥 邮箱 手机 IPv4 烧录 burn-in",
+      "捕获 截屏 png 剪贴板 窗口吸附 单击 直接复制 window snap click select direct instant-copy 保存 目录 save 命名 模板 template 画框 frame 悬浮贴图 pin 透明度 opacity 滚轮 OCR code smart 脱敏 redact 隐私 API Key JWT 私钥 邮箱 手机 IPv4 烧录 burn-in",
   },
   {
     id: "recording",
@@ -162,6 +163,18 @@ const SHORTCUT_DEFS: readonly ShortcutMetaDef[] = [
     group: "global",
     label: "框选离线 OCR 识字",
     description: "调用 macOS Vision 本地识别选区文字",
+  },
+  {
+    id: "scroll",
+    group: "global",
+    label: "滚动长截图",
+    description: "框选滚动区域并自动向下拼接整页长图",
+  },
+  {
+    id: "repeatLast",
+    group: "global",
+    label: "重复上次截屏区域",
+    description: "按上一次截屏选区直接抓取，无需重新拉框",
   },
   {
     id: "record",
@@ -246,6 +259,8 @@ const DEFAULT_HOTKEY_STATUS: HotkeyRegistrationMap = {
   area: true,
   fullscreen: true,
   ocr: true,
+  scroll: true,
+  repeatLast: true,
   record: true,
   togglePins: true,
   togglePinClickThrough: true,
@@ -429,12 +444,25 @@ export function SettingsApp() {
     void window.desktop?.settings.setHotkeyCapturePaused(Boolean(recordingShortcutId));
   }, [recordingShortcutId]);
 
-  // Stop mic test when switching away from recording tab or switching format to GIF
+  const matchedNavTabs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return null;
+    return NAV_ITEMS.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.subtitle.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q),
+    );
+  }, [searchQuery]);
+
+  // Stop mic test when switching away from recording tab (unless shown via search) or switching format to GIF
   useEffect(() => {
-    if (micTesting && (activeTab !== "recording" || recordingPrefs.format === "gif")) {
+    const recordingVisible =
+      activeTab === "recording" || Boolean(matchedNavTabs?.some((t) => t.id === "recording"));
+    if (micTesting && (!recordingVisible || recordingPrefs.format === "gif")) {
       stopMicTest();
     }
-  }, [activeTab, micTesting, recordingPrefs.format, stopMicTest]);
+  }, [activeTab, matchedNavTabs, micTesting, recordingPrefs.format, stopMicTest]);
 
   const updateAppPrefs = useCallback(
     async (
@@ -667,7 +695,14 @@ export function SettingsApp() {
     }
     const next = await window.desktop.settings.resetHotkeys();
     setSettingsSnap(next);
-    toast.success("全部快捷键已恢复默认并重新注册");
+    const failedCount = (Object.keys(DEFAULT_APP_HOTKEYS) as AppHotkeyId[]).filter(
+      (id) => next.hotkeyStatus[id] === false,
+    ).length;
+    if (failedCount > 0) {
+      toast.warning(`已恢复默认，但有 ${failedCount} 项快捷键与其他应用冲突`);
+    } else {
+      toast.success("全部快捷键已恢复默认并重新注册");
+    }
   }, [updateAppPrefs]);
 
   const handleChooseSaveDir = useCallback(async () => {
@@ -769,14 +804,14 @@ export function SettingsApp() {
           />
         </SettingsSection>
 
-        <SettingsSection title="浮动预览芯片 (Preview Chip)">
+        <SettingsSection title="浮动预览浮卡">
           <SettingsRow
-            label="捕获完成后显示快捷预览芯片"
+            label="捕获完成后显示快捷预览浮卡"
             description={`截图停留 4 秒、录屏停留 ${Math.round(RECORDING_LIMITS.previewChipDurationMs / 1000)} 秒，悬停自动暂停；支持拖拽至网页或一键贴图、OCR`}
             control={
               <Switch
                 checked={prefs.showPreviewChip}
-                aria-label="捕获完成后显示快捷预览芯片"
+                aria-label="捕获完成后显示快捷预览浮卡"
                 onCheckedChange={(checked) => void updateAppPrefs({ showPreviewChip: checked })}
               />
             }
@@ -900,12 +935,30 @@ export function SettingsApp() {
                       variant="ghost"
                       className="size-7 text-muted-foreground hover:text-foreground"
                       aria-label={`恢复 ${def.label} 默认快捷键`}
-                      onClick={() =>
-                        void updateAppPrefs(
-                          { hotkeys: { [def.id]: defaultAccel } },
-                          `已恢复默认 ${formatAcceleratorMac(defaultAccel)}`,
-                        )
-                      }
+                      onClick={() => {
+                        const resetDuplicateOwner = findDuplicateHotkeyOwner(
+                          prefs.hotkeys,
+                          def.id,
+                          defaultAccel,
+                        );
+                        if (resetDuplicateOwner) {
+                          toast.warning(
+                            `${formatAcceleratorMac(defaultAccel)} 已被「${resetDuplicateOwner.label}」占用，请先调整该快捷键`,
+                          );
+                          return;
+                        }
+                        void updateAppPrefs({ hotkeys: { [def.id]: defaultAccel } }).then(
+                          (next) => {
+                            if (next && !next.hotkeyStatus[def.id]) {
+                              toast.warning(
+                                `已恢复默认 ${formatAcceleratorMac(defaultAccel)}，但与其他应用冲突`,
+                              );
+                            } else {
+                              toast.success(`已恢复默认 ${formatAcceleratorMac(defaultAccel)}`);
+                            }
+                          },
+                        );
+                      }}
                     >
                       <RotateCcwIcon className="size-3" />
                     </Button>
@@ -941,28 +994,15 @@ export function SettingsApp() {
 
     return (
       <div className="flex flex-col gap-4">
-        <div
-          className={cn(
-            "flex items-center gap-2 rounded-lg border px-3 py-2 text-xs",
-            conflictIds.length > 0
-              ? "border-warning/30 bg-warning-soft text-warning"
-              : "border-positive/25 bg-positive-soft text-positive",
-          )}
-        >
-          {conflictIds.length > 0 ? (
+        {conflictIds.length > 0 ? (
+          <div className="flex items-center gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
             <AlertTriangleIcon className="size-3.5 shrink-0" />
-          ) : (
-            <CheckCircle2Icon className="size-3.5 shrink-0" />
-          )}
-          <span>
-            {conflictIds.length > 0
-              ? `检测到 ${conflictIds.length} 项快捷键注册冲突，点击对应键帽即可重新录制。`
-              : "全部 7 项常驻全局快捷键注册正常，无键位冲突。"}
-          </span>
-        </div>
+            <span>检测到 {conflictIds.length} 项快捷键注册冲突，点击对应键帽即可重新录制。</span>
+          </div>
+        ) : null}
 
         <SettingsSection
-          title="常驻全局快捷键 (7)"
+          title={`常驻全局快捷键 (${globalDefs.length})`}
           action={
             <Button size="xs" variant="ghost" onClick={() => void handleResetAllHotkeys()}>
               <RotateCcwIcon data-icon="inline-start" className="size-3" />
@@ -974,7 +1014,7 @@ export function SettingsApp() {
         </SettingsSection>
 
         <SettingsSection
-          title="录屏态动态热键 (3)"
+          title={`录屏态动态热键 (${dynamicDefs.length})`}
           action={
             <span className="text-[11px] text-muted-foreground">
               仅录屏或暂停期间临时接管，结束后释放
@@ -1002,6 +1042,25 @@ export function SettingsApp() {
     return (
       <div className="flex flex-col gap-4">
         <SettingsSection title="截屏后动作与保存路径">
+          <SettingsRow
+            label="窗口吸附单击行为"
+            description={
+              prefs.windowSnapClickBehavior === "instant-copy"
+                ? `单击高亮窗口直接复制，按住 ${IS_MAC ? "⌘" : "Ctrl"} 单击则进入选中微调`
+                : `单击高亮窗口先选中再选动作，按住 ${IS_MAC ? "⌘" : "Ctrl"} 单击可极速直复`
+            }
+            control={
+              <SegmentedControl<WindowSnapClickBehavior>
+                ariaLabel="窗口吸附单击行为"
+                value={prefs.windowSnapClickBehavior}
+                options={[
+                  { value: "select", label: "先选中再操作" },
+                  { value: "instant-copy", label: "单击直接复制" },
+                ]}
+                onValueChange={(val) => void updateAppPrefs({ windowSnapClickBehavior: val })}
+              />
+            }
+          />
           <SettingsRow
             label="自动复制到剪贴板"
             description="截屏确认后立即写入 PNG 图像，可直接 ⌘V 粘贴"
@@ -1297,9 +1356,7 @@ export function SettingsApp() {
         <SettingsSection
           title="默认录制参数"
           action={
-            <span className="text-[11px] text-muted-foreground">
-              与录前悬浮条 (PreRecordDock) 双向同步
-            </span>
+            <span className="text-[11px] text-muted-foreground">与录前悬浮控制条双向同步</span>
           }
         >
           <SettingsRow
@@ -1781,17 +1838,6 @@ export function SettingsApp() {
     }
   };
 
-  const matchedNavTabs = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return null;
-    return NAV_ITEMS.filter(
-      (item) =>
-        item.label.toLowerCase().includes(q) ||
-        item.subtitle.toLowerCase().includes(q) ||
-        item.keywords.toLowerCase().includes(q),
-    );
-  }, [searchQuery]);
-
   const activeNavMeta = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0]!;
   const allPermsReady =
     (settingsSnap?.permissions.screen ?? "granted") === "granted" &&
@@ -1842,7 +1888,7 @@ export function SettingsApp() {
 
             {/* 5 Grouped Nav Items */}
             <nav
-              className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2"
+              className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
               aria-label="设置分组"
             >
               {NAV_ITEMS.map((item) => {
@@ -1920,7 +1966,7 @@ export function SettingsApp() {
               </div>
             </header>
 
-            <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-5 py-4.5">
+            <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-5 py-4.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {matchedNavTabs ? (
                 matchedNavTabs.length > 0 ? (
                   matchedNavTabs.map((tab) => (

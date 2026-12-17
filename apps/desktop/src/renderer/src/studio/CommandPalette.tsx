@@ -1,5 +1,7 @@
 import {
+  DEFAULT_APP_HOTKEYS,
   isVideoAsset,
+  type AppHotkeysConfig,
   type FramePresetId,
   type MediaKind,
   type RecordingDefaultEffectsPreset,
@@ -23,6 +25,8 @@ import {
   BotIcon,
   CameraIcon,
   CheckIcon,
+  ChevronsDownIcon,
+  ClockIcon,
   Code2Icon,
   CopyIcon,
   CrosshairIcon,
@@ -63,7 +67,9 @@ import type { StudioWindowMode } from "../../../shared/ipc";
 import { IS_MAC, PLATFORM_LABELS, formatKey } from "../lib/platform";
 
 export type StudioCommandAction =
-  | { readonly type: "capture"; readonly mode: "area" | "fullscreen" | "ocr" }
+  | { readonly type: "capture"; readonly mode: "area" | "fullscreen" | "ocr" | "scroll" }
+  | { readonly type: "capture-repeat-last" }
+  | { readonly type: "capture-delayed"; readonly delaySeconds: 3 | 5 }
   | { readonly type: "record"; readonly format: "mp4" | "gif" }
   | { readonly type: "record-retake-last" }
   | { readonly type: "auto-redact" }
@@ -115,6 +121,8 @@ export interface CommandPaletteProps {
   readonly hasCutAnchor?: boolean;
   readonly windowMode?: StudioWindowMode;
   readonly resolvedTheme?: "light" | "dark";
+  readonly hotkeys?: AppHotkeysConfig;
+  readonly hasLastStillSelection?: boolean;
   readonly onExecute: (action: StudioCommandAction) => void;
 }
 
@@ -154,6 +162,8 @@ export function CommandPalette({
   hasCutAnchor = false,
   windowMode = "standard",
   resolvedTheme = "dark",
+  hotkeys = DEFAULT_APP_HOTKEYS,
+  hasLastStillSelection = false,
   onExecute,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
@@ -195,8 +205,46 @@ export function CommandPalette({
             <CrosshairIcon />
             <CommandLabel title="区域冻屏捕获" />
             <CommandShortcut>
-              <Kbd>{formatKey("Control+Shift+A")}</Kbd>
+              <Kbd>{formatKey(hotkeys.area)}</Kbd>
             </CommandShortcut>
+          </CommandItem>
+          <CommandItem
+            value="capture-scroll 滚动长截图 长图 拼接 scroll capture long screenshot"
+            onSelect={() => runAction({ type: "capture", mode: "scroll" })}
+          >
+            <ChevronsDownIcon />
+            <CommandLabel title="滚动长截图" hint="自动拼接整页" />
+            <CommandShortcut>
+              <Kbd>{formatKey(hotkeys.scroll)}</Kbd>
+            </CommandShortcut>
+          </CommandItem>
+          <CommandItem
+            value="capture-repeat-last 重复上次截屏区域 repeat last region"
+            disabled={!hasLastStillSelection}
+            onSelect={() => runAction({ type: "capture-repeat-last" })}
+          >
+            <RotateCcwIcon />
+            <CommandLabel
+              title="重复上次截屏区域"
+              hint={hasLastStillSelection ? "一键直抓" : "尚无上次选区"}
+            />
+            <CommandShortcut>
+              <Kbd>{formatKey(hotkeys.repeatLast)}</Kbd>
+            </CommandShortcut>
+          </CommandItem>
+          <CommandItem
+            value="capture-delay-3 延时 延迟 3 秒截屏 倒计时 timer delay 3s"
+            onSelect={() => runAction({ type: "capture-delayed", delaySeconds: 3 })}
+          >
+            <ClockIcon />
+            <CommandLabel title="延时 3 秒截屏" hint="捕获悬停/右键菜单" />
+          </CommandItem>
+          <CommandItem
+            value="capture-delay-5 延时 延迟 5 秒截屏 倒计时 timer delay 5s"
+            onSelect={() => runAction({ type: "capture-delayed", delaySeconds: 5 })}
+          >
+            <ClockIcon />
+            <CommandLabel title="延时 5 秒截屏" hint="预留操作窗口" />
           </CommandItem>
           <CommandItem
             value="capture-record-video 区域窗口录屏 screen recording mp4 video"
@@ -205,7 +253,7 @@ export function CommandPalette({
             <VideoIcon />
             <CommandLabel title={IS_MAC ? "区域 / 窗口录屏" : "区域 / 全屏录屏"} />
             <CommandShortcut>
-              <Kbd>{formatKey("Control+Shift+V")}</Kbd>
+              <Kbd>{formatKey(hotkeys.record)}</Kbd>
             </CommandShortcut>
           </CommandItem>
           <CommandItem
@@ -229,7 +277,7 @@ export function CommandPalette({
             <Maximize2Icon />
             <CommandLabel title="全屏捕获并复制" />
             <CommandShortcut>
-              <Kbd>{formatKey("Control+Shift+F")}</Kbd>
+              <Kbd>{formatKey(hotkeys.fullscreen)}</Kbd>
             </CommandShortcut>
           </CommandItem>
           <CommandItem
@@ -239,7 +287,7 @@ export function CommandPalette({
             <ScanTextIcon />
             <CommandLabel title="框选屏幕识字" hint="OCR" />
             <CommandShortcut>
-              <Kbd>{formatKey("Control+Shift+O")}</Kbd>
+              <Kbd>{formatKey(hotkeys.ocr)}</Kbd>
             </CommandShortcut>
           </CommandItem>
         </CommandGroup>
@@ -616,7 +664,7 @@ export function CommandPalette({
             <PinIcon />
             <CommandLabel title="切换全部贴图显隐" />
             <CommandShortcut>
-              <Kbd>{formatKey("Control+Shift+H")}</Kbd>
+              <Kbd>{formatKey(hotkeys.togglePins)}</Kbd>
             </CommandShortcut>
           </CommandItem>
           <CommandItem
