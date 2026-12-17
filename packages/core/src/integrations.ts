@@ -120,6 +120,29 @@ const ALLOWED_URL_SETTINGS_TABS = new Set<SettingsTabId>([
   "integrations",
 ]);
 
+const ALLOWED_ACTION_QUERY_PARAMS: Readonly<Record<string, ReadonlySet<string>>> = {
+  capture: new Set(["mode", "action"]),
+  ocr: new Set(["id", "mode"]),
+  open: new Set(["id"]),
+  pin: new Set(["id"]),
+  settings: new Set(["tab"]),
+};
+
+function validateSnapUrlQueryParams(
+  searchParams: URLSearchParams,
+  allowedKeys: ReadonlySet<string>,
+): string | null {
+  for (const key of searchParams.keys()) {
+    if (!allowedKeys.has(key)) {
+      return `不支持的查询参数：${key}`;
+    }
+    if (searchParams.getAll(key).length > 1) {
+      return `不允许重复的查询参数：${key}`;
+    }
+  }
+  return null;
+}
+
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
@@ -156,36 +179,50 @@ export function parseSnapUrl(rawUrl: string): SnapUrlParseResult {
     return { ok: false, error: "不支持的路径结构" };
   }
 
+  const allowedParams = ALLOWED_ACTION_QUERY_PARAMS[actionName];
+  if (!allowedParams) {
+    return { ok: false, error: `不允许的 snap:// 动作：${actionName}` };
+  }
+  const queryError = validateSnapUrlQueryParams(parsed.searchParams, allowedParams);
+  if (queryError) {
+    return { ok: false, error: queryError };
+  }
+
   switch (actionName) {
     case "capture": {
-      const rawMode = (parsed.searchParams.get("mode") ?? "area").toLowerCase();
-      if (
-        rawMode !== "area" &&
-        rawMode !== "fullscreen" &&
-        rawMode !== "window" &&
-        rawMode !== "scroll" &&
-        rawMode !== "repeat-last"
-      ) {
-        return { ok: false, error: `不支持的捕获模式：${rawMode}` };
+      const rawModeParam = parsed.searchParams.get("mode");
+      let mode: ControlCaptureMode = "area";
+      if (rawModeParam !== null) {
+        const normalizedMode = rawModeParam.trim().toLowerCase();
+        if (
+          normalizedMode !== "area" &&
+          normalizedMode !== "fullscreen" &&
+          normalizedMode !== "window" &&
+          normalizedMode !== "scroll" &&
+          normalizedMode !== "repeat-last"
+        ) {
+          return { ok: false, error: `不支持的捕获模式：${rawModeParam}` };
+        }
+        mode = normalizedMode;
       }
-      const rawInitial = parsed.searchParams.get("action")?.trim().toLowerCase();
-      if (
-        rawInitial &&
-        rawInitial !== "ocr" &&
-        rawInitial !== "scroll" &&
-        rawInitial !== "default"
-      ) {
-        return { ok: false, error: `不支持的捕获动作：${rawInitial}` };
+      const rawInitialParam = parsed.searchParams.get("action");
+      let initialAction: "default" | "ocr" | "scroll" | undefined;
+      if (rawInitialParam !== null) {
+        const normalizedInitial = rawInitialParam.trim().toLowerCase();
+        if (
+          normalizedInitial !== "ocr" &&
+          normalizedInitial !== "scroll" &&
+          normalizedInitial !== "default"
+        ) {
+          return { ok: false, error: `不支持的捕获动作：${rawInitialParam}` };
+        }
+        initialAction = normalizedInitial;
       }
-      const initialAction =
-        rawInitial === "ocr" || rawInitial === "scroll" || rawInitial === "default"
-          ? rawInitial
-          : undefined;
       return {
         ok: true,
         action: {
           kind: "capture",
-          mode: rawMode,
+          mode,
           ...(initialAction ? { initialAction } : {}),
         },
       };
@@ -195,11 +232,15 @@ export function parseSnapUrl(rawUrl: string): SnapUrlParseResult {
       if (rawId !== null && !isSafeControlItemId(rawId)) {
         return { ok: false, error: "无效的素材 ID" };
       }
-      const rawMode = parsed.searchParams.get("mode")?.trim().toLowerCase();
-      if (rawMode && rawMode !== "code" && rawMode !== "smart") {
-        return { ok: false, error: `不支持的 OCR 模式：${rawMode}` };
+      const rawModeParam = parsed.searchParams.get("mode");
+      let mode: "smart" | "code" | undefined;
+      if (rawModeParam !== null) {
+        const normalizedMode = rawModeParam.trim().toLowerCase();
+        if (normalizedMode !== "code" && normalizedMode !== "smart") {
+          return { ok: false, error: `不支持的 OCR 模式：${rawModeParam}` };
+        }
+        mode = normalizedMode;
       }
-      const mode = rawMode === "code" || rawMode === "smart" ? rawMode : undefined;
       return {
         ok: true,
         action: {
@@ -224,15 +265,20 @@ export function parseSnapUrl(rawUrl: string): SnapUrlParseResult {
       return { ok: true, action: { kind: "pin", itemId: rawId } };
     }
     case "settings": {
-      const rawTab = parsed.searchParams.get("tab")?.toLowerCase();
-      if (rawTab !== undefined && !ALLOWED_URL_SETTINGS_TABS.has(rawTab as SettingsTabId)) {
-        return { ok: false, error: `未知的设置分组：${rawTab}` };
+      const rawTabParam = parsed.searchParams.get("tab");
+      let tab: SettingsTabId | undefined;
+      if (rawTabParam !== null) {
+        const normalizedTab = rawTabParam.trim().toLowerCase();
+        if (!ALLOWED_URL_SETTINGS_TABS.has(normalizedTab as SettingsTabId)) {
+          return { ok: false, error: `未知的设置分组：${rawTabParam}` };
+        }
+        tab = normalizedTab as SettingsTabId;
       }
       return {
         ok: true,
         action: {
           kind: "settings",
-          ...(rawTab ? { tab: rawTab as SettingsTabId } : {}),
+          ...(tab ? { tab } : {}),
         },
       };
     }

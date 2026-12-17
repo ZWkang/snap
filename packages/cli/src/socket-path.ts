@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 
 export const SNAP_CONTROL_SOCKET_ENV = "SNAP_CONTROL_SOCKET";
 export const SNAP_LIBRARY_DIR_ENV = "SNAP_LIBRARY_DIR";
@@ -40,7 +40,11 @@ export function resolveControlSocketPath(options: ResolvePathsOptions = {}): str
   const platform = options.platform ?? process.platform;
   const userData = options.userDataDir?.trim() || resolveDefaultUserDataDir(options);
   if (platform === "win32") {
-    const digest = createHash("sha256").update(userData).digest("hex").slice(0, 16);
+    const normalized = win32
+      .normalize(userData)
+      .replace(/[\\/]+$/, "")
+      .toLowerCase();
+    const digest = createHash("sha256").update(normalized).digest("hex").slice(0, 16);
     return `\\\\.\\pipe\\snap-control-${digest}`;
   }
   return join(userData, "control.sock");

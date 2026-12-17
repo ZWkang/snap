@@ -15,6 +15,7 @@ import { isWindowsPipePath } from "./socket-path";
 
 export const MAX_CONTROL_LINE_BYTES = 64 * 1024;
 const STALE_PROBE_TIMEOUT_MS = 250;
+const OVERFLOW_CLOSE_FALLBACK_MS = 1_000;
 const NEWLINE_BYTE = 0x0a;
 const MAX_REQUEST_ID_LENGTH = 128;
 const MAX_QUERY_LENGTH = 256;
@@ -241,6 +242,10 @@ export function validateControlProtocolRequest(raw: unknown): ControlRequestVali
   };
 }
 
+function isWindowsNamedPipe(socketPath: string): boolean {
+  return process.platform === "win32" && isWindowsPipePath(socketPath);
+}
+
 type SocketProbeOutcome = "alive" | "stale" | "error";
 
 function probeUnixSocket(socketPath: string, timeoutMs: number): Promise<SocketProbeOutcome> {
@@ -251,6 +256,7 @@ function probeUnixSocket(socketPath: string, timeoutMs: number): Promise<SocketP
       settled = true;
       clearTimeout(timer);
       conn.removeAllListeners();
+      conn.on("error", () => undefined);
       conn.destroy();
       resolve(outcome);
     };
@@ -343,10 +349,10 @@ export class ControlServer {
     }
 
     const socketPath = this.getSocketPathFn();
-    const isPipe = isWindowsPipePath(socketPath);
+    const isPipe = isWindowsNamedPipe(socketPath);
 
     if (!isPipe) {
-      await mkdir(dirname(socketPath), { recursive: true });
+      await mkdir(dirname(socketPath), { recursive: true, mode: 0o700 });
       let existingStat: Awaited<ReturnType<typeof lstat>> | null = null;
       try {
         existingStat = await lstat(socketPath);
@@ -404,7 +410,16 @@ export class ControlServer {
         };
         server.once("error", onError);
         server.once("listening", onListening);
-        server.listen(socketPath);
+        if (!isPipe && process.platform !== "win32") {
+          const prevUmask = process.umask(0o177);
+          try {
+            server.listen(socketPath);
+          } finally {
+            process.umask(prevUmask);
+          }
+        } else {
+          server.listen(socketPath);
+        }
       });
     } catch (error) {
       server.close();
@@ -418,7 +433,14 @@ export class ControlServer {
 
     if (!isPipe) {
       try {
-        await chmod(socketPath, 0o600);
+        const boundStat = await lstat(socketPath);
+        if (!boundStat.isSocket()) {
+          this.ownedSocket = false;
+          throw new Error("bound path is not a Unix socket");
+        }
+        if ((boundStat.mode & 0o777) !== 0o600) {
+          await chmod(socketPath, 0o600);
+        }
       } catch (error) {
         this.log("error", `control-server chmod 0600 failed on ${socketPath}: ${String(error)}`);
         await this.stopInternal();
@@ -453,7 +475,7 @@ export class ControlServer {
       });
     }
 
-    if (owned && socketPath && !isWindowsPipePath(socketPath)) {
+    if (owned && socketPath && !isWindowsNamedPipe(socketPath)) {
       await unlink(socketPath).catch(() => undefined);
     }
   }
@@ -472,6 +494,34 @@ export class ControlServer {
       });
     };
 
+    const enqueueOverflowAndClose = (): void => {
+      if (closedForOverflow) return;
+      closedForOverflow = true;
+      buffer = Buffer.alloc(0);
+      processingChain = processingChain.then(() => {
+        if (socket.destroyed) return;
+        writeJsonLine(socket, { ok: false, error: "请求体超过 64 KB 限制" });
+        let destroyed = false;
+        const destroySocket = (): void => {
+          if (destroyed) return;
+          destroyed = true;
+          clearTimeout(fallbackTimer);
+          if (!socket.destroyed) {
+            socket.destroy();
+          }
+        };
+        const fallbackTimer = setTimeout(destroySocket, OVERFLOW_CLOSE_FALLBACK_MS);
+        fallbackTimer.unref?.();
+        socket.once("close", () => clearTimeout(fallbackTimer));
+        socket.once("finish", destroySocket);
+        if (socket.writable) {
+          socket.end();
+        } else {
+          destroySocket();
+        }
+      });
+    };
+
     socket.on("data", (chunk: Buffer | string) => {
       if (closedForOverflow) return;
       const incoming = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
@@ -481,10 +531,7 @@ export class ControlServer {
         const newlineIdx = buffer.indexOf(NEWLINE_BYTE);
         if (newlineIdx === -1) {
           if (buffer.length > MAX_CONTROL_LINE_BYTES) {
-            closedForOverflow = true;
-            buffer = Buffer.alloc(0);
-            writeJsonLine(socket, { ok: false, error: "请求体超过 64 KB 限制" });
-            socket.end();
+            enqueueOverflowAndClose();
           }
           return;
         }
@@ -493,10 +540,7 @@ export class ControlServer {
         buffer = buffer.subarray(newlineIdx + 1);
 
         if (lineBytes.length > MAX_CONTROL_LINE_BYTES) {
-          closedForOverflow = true;
-          buffer = Buffer.alloc(0);
-          writeJsonLine(socket, { ok: false, error: "请求体超过 64 KB 限制" });
-          socket.end();
+          enqueueOverflowAndClose();
           return;
         }
 
@@ -510,7 +554,7 @@ export class ControlServer {
     socket.on("end", () => {
       if (!closedForOverflow && buffer.length > 0) {
         if (buffer.length > MAX_CONTROL_LINE_BYTES) {
-          writeJsonLine(socket, { ok: false, error: "请求体超过 64 KB 限制" });
+          enqueueOverflowAndClose();
         } else {
           const trailing = buffer.toString("utf8").trim();
           buffer = Buffer.alloc(0);

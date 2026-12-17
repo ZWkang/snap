@@ -3,7 +3,12 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { MAX_MCP_IMAGE_BYTES, SnapMcpServer, type JsonRpcResponse } from "./mcp";
+import {
+  MAX_MCP_IMAGE_BYTES,
+  MAX_RPC_MESSAGE_BYTES,
+  SnapMcpServer,
+  type JsonRpcResponse,
+} from "./mcp";
 
 const SAMPLE_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
@@ -339,5 +344,137 @@ describe("SnapMcpServer", () => {
 
     // Must never overwrite or delete corrupt index.json
     expect(await readFile(join(libraryDir, "index.json"), "utf8")).toBe(corruptContent);
+  });
+
+  test("processes coalesced valid NDJSON lines whose combined size exceeds 1 MB", async () => {
+    const libraryDir = await makeTempDir();
+    await seedLibrary(libraryDir);
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const errors: string[] = [];
+    let stdoutText = "";
+    output.on("data", (chunk) => {
+      stdoutText += chunk.toString("utf8");
+    });
+
+    const server = new SnapMcpServer({
+      libraryDir,
+      logError: (msg) => errors.push(msg),
+    });
+    const done = server.serveStreams(input, output);
+
+    const pad = "a".repeat(600 * 1024);
+    const line1 = `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: { pad } })}\n`;
+    const line2 = `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping", params: { pad } })}\n`;
+    const combined = Buffer.from(line1 + line2, "utf8");
+    expect(combined.byteLength).toBeGreaterThan(MAX_RPC_MESSAGE_BYTES);
+
+    input.write(combined);
+    input.end();
+    await done;
+
+    const responses = stdoutText
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as JsonRpcResponse);
+
+    expect(errors).toEqual([]);
+    expect(responses).toEqual([
+      { jsonrpc: "2.0", id: 1, result: {} },
+      { jsonrpc: "2.0", id: 2, result: {} },
+    ]);
+  });
+
+  test("recovers cleanly from multi-chunk oversized lines without spurious -32700 parse errors", async () => {
+    const libraryDir = await makeTempDir();
+    await seedLibrary(libraryDir);
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const errors: string[] = [];
+    let stdoutText = "";
+    output.on("data", (chunk) => {
+      stdoutText += chunk.toString("utf8");
+    });
+
+    const server = new SnapMcpServer({
+      libraryDir,
+      logError: (msg) => errors.push(msg),
+    });
+    const done = server.serveStreams(input, output);
+
+    // Oversized line split across 3 chunks, followed immediately by a valid ping in chunk 3
+    input.write("x".repeat(600 * 1024));
+    input.write("y".repeat(600 * 1024));
+    input.write(
+      `${"z".repeat(200 * 1024)}\n${JSON.stringify({ jsonrpc: "2.0", id: 42, method: "ping" })}\n`,
+    );
+    // Trailing unterminated oversized line cut off at EOF (must emit one -32600 and drop remainder on end)
+    input.write("p".repeat(600 * 1024));
+    input.write("q".repeat(600 * 1024));
+    input.write("r".repeat(100 * 1024));
+    input.end();
+    await done;
+
+    const responses = stdoutText
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as JsonRpcResponse);
+
+    expect(responses).toHaveLength(3);
+    expect(responses[0]?.id).toBeNull();
+    expect(responses[0]?.error?.code).toBe(-32600);
+    expect(responses[1]).toEqual({ jsonrpc: "2.0", id: 42, result: {} });
+    expect(responses[2]?.id).toBeNull();
+    expect(responses[2]?.error?.code).toBe(-32600);
+    expect(responses.some((r) => r.error?.code === -32700)).toBe(false);
+    expect(errors).toHaveLength(2);
+  });
+
+  test("preserves strict response ordering for -32600 behind an in-flight async tool call", async () => {
+    const libraryDir = await makeTempDir();
+    await seedLibrary(libraryDir);
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let stdoutText = "";
+    output.on("data", (chunk) => {
+      stdoutText += chunk.toString("utf8");
+    });
+
+    const server = new SnapMcpServer({
+      libraryDir,
+      logError: () => undefined,
+    });
+    const done = server.serveStreams(input, output);
+
+    const asyncToolCall = JSON.stringify({
+      jsonrpc: "2.0",
+      id: "async-1",
+      method: "tools/call",
+      params: { name: "read_capture_image", arguments: { itemId: "cap_img1" } },
+    });
+    const oversized = "m".repeat(MAX_RPC_MESSAGE_BYTES + 256);
+    const trailingPing = JSON.stringify({ jsonrpc: "2.0", id: "after-2", method: "ping" });
+
+    input.write(`${asyncToolCall}\n${oversized}\n${trailingPing}\n`);
+    input.end();
+    await done;
+
+    const responses = stdoutText
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as JsonRpcResponse);
+
+    expect(responses).toHaveLength(3);
+    expect(responses[0]?.id).toBe("async-1");
+    expect(responses[0]?.error).toBeUndefined();
+    expect(responses[1]?.id).toBeNull();
+    expect(responses[1]?.error?.code).toBe(-32600);
+    expect(responses[2]).toEqual({ jsonrpc: "2.0", id: "after-2", result: {} });
   });
 });

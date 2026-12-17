@@ -74,7 +74,7 @@ function consumeFlagValue(
   const eqIndex = token.indexOf("=");
   if (eqIndex !== -1) {
     const value = token.slice(eqIndex + 1);
-    if (!value) {
+    if (value.length === 0) {
       return { error: `参数 ${flagName} 不能为空` };
     }
     return { value, nextIndex: index };
@@ -83,6 +83,9 @@ function consumeFlagValue(
   if (next === undefined) {
     return { error: `参数 ${flagName} 缺少取值` };
   }
+  if (next.length === 0) {
+    return { error: `参数 ${flagName} 不能为空` };
+  }
   return { value: next, nextIndex: index + 1 };
 }
 
@@ -90,52 +93,88 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let json = false;
   let socketPath: string | undefined;
   let showHelp = false;
-  const remaining: string[] = [];
+  let firstError: string | null = null;
 
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i]!;
+  const recordError = (message: string): void => {
+    if (firstError === null) {
+      firstError = message;
+    }
+  };
+
+  const tryConsumeGlobalFlag = (
+    tokens: readonly string[],
+    index: number,
+  ): { readonly handled: true; readonly nextIndex: number } | { readonly handled: false } => {
+    const token = tokens[index]!;
     if (token === "--json") {
       json = true;
-      continue;
+      return { handled: true, nextIndex: index };
     }
     if (token === "-h" || token === "--help") {
       showHelp = true;
-      continue;
+      return { handled: true, nextIndex: index };
     }
     if (token === "--socket" || token.startsWith("--socket=")) {
-      const consumed = consumeFlagValue(argv, i, "--socket");
+      const consumed = consumeFlagValue(tokens, index, "--socket");
       if ("error" in consumed) {
-        return { ok: false, json, error: consumed.error };
+        recordError(consumed.error);
+        return {
+          handled: true,
+          nextIndex: token === "--socket" && tokens[index + 1] !== undefined ? index + 1 : index,
+        };
       }
-      socketPath = consumed.value;
-      i = consumed.nextIndex;
+      if (consumed.value.trim().length === 0) {
+        recordError("参数 --socket 不能为空");
+      } else {
+        socketPath = consumed.value;
+      }
+      return { handled: true, nextIndex: consumed.nextIndex };
+    }
+    return { handled: false };
+  };
+
+  let subcommand: string | undefined;
+  let subArgsStart = argv.length;
+  for (let i = 0; i < argv.length; i += 1) {
+    const globalResult = tryConsumeGlobalFlag(argv, i);
+    if (globalResult.handled) {
+      i = globalResult.nextIndex;
       continue;
     }
-    remaining.push(token);
+    subcommand = argv[i]!;
+    subArgsStart = i + 1;
+    break;
   }
 
-  if (showHelp || remaining.length === 0) {
+  if (subcommand === undefined) {
+    if (showHelp) {
+      return { ok: true, kind: "help" };
+    }
+    if (firstError !== null) {
+      return { ok: false, json, error: firstError };
+    }
     return { ok: true, kind: "help" };
   }
 
-  const subcommand = remaining[0]!;
-  const args = remaining.slice(1);
+  if (subcommand === "help") {
+    return { ok: true, kind: "help" };
+  }
+
+  const args = argv.slice(subArgsStart);
+  let command: ControlProtocolCommand | undefined;
 
   switch (subcommand) {
-    case "help":
-      return { ok: true, kind: "help" };
-
     case "status": {
-      if (args.length > 0) {
-        return { ok: false, json, error: `status 不接受额外参数：${args[0]}` };
+      for (let i = 0; i < args.length; i += 1) {
+        const globalResult = tryConsumeGlobalFlag(args, i);
+        if (globalResult.handled) {
+          i = globalResult.nextIndex;
+          continue;
+        }
+        recordError(`status 不接受额外参数：${args[i]!}`);
       }
-      return {
-        ok: true,
-        kind: "command",
-        json,
-        ...(socketPath ? { socketPath } : {}),
-        command: { action: "status" },
-      };
+      command = { action: "status" };
+      break;
     }
 
     case "capture": {
@@ -145,35 +184,47 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         const token = args[i]!;
         if (token === "--mode" || token.startsWith("--mode=")) {
           const consumed = consumeFlagValue(args, i, "--mode");
-          if ("error" in consumed) return { ok: false, json, error: consumed.error };
+          if ("error" in consumed) {
+            recordError(consumed.error);
+            if (token === "--mode" && args[i + 1] !== undefined) i += 1;
+            continue;
+          }
           if (!VALID_CAPTURE_MODES.has(consumed.value as ControlCaptureMode)) {
-            return { ok: false, json, error: `不支持的捕获模式：${consumed.value}` };
+            recordError(`不支持的捕获模式：${consumed.value}`);
+          } else {
+            mode = consumed.value as ControlCaptureMode;
           }
-          mode = consumed.value as ControlCaptureMode;
           i = consumed.nextIndex;
-        } else if (token === "--action" || token.startsWith("--action=")) {
-          const consumed = consumeFlagValue(args, i, "--action");
-          if ("error" in consumed) return { ok: false, json, error: consumed.error };
-          if (!VALID_CAPTURE_ACTIONS.has(consumed.value)) {
-            return { ok: false, json, error: `不支持的捕获动作：${consumed.value}` };
-          }
-          initialAction = consumed.value as "default" | "ocr" | "scroll";
-          i = consumed.nextIndex;
-        } else {
-          return { ok: false, json, error: `capture 不支持的参数：${token}` };
+          continue;
         }
+        if (token === "--action" || token.startsWith("--action=")) {
+          const consumed = consumeFlagValue(args, i, "--action");
+          if ("error" in consumed) {
+            recordError(consumed.error);
+            if (token === "--action" && args[i + 1] !== undefined) i += 1;
+            continue;
+          }
+          if (!VALID_CAPTURE_ACTIONS.has(consumed.value)) {
+            recordError(`不支持的捕获动作：${consumed.value}`);
+          } else {
+            initialAction = consumed.value as "default" | "ocr" | "scroll";
+          }
+          i = consumed.nextIndex;
+          continue;
+        }
+        const globalResult = tryConsumeGlobalFlag(args, i);
+        if (globalResult.handled) {
+          i = globalResult.nextIndex;
+          continue;
+        }
+        recordError(`capture 不支持的参数：${token}`);
       }
-      return {
-        ok: true,
-        kind: "command",
-        json,
-        ...(socketPath ? { socketPath } : {}),
-        command: {
-          action: "capture",
-          ...(mode ? { mode } : {}),
-          ...(initialAction ? { initialAction } : {}),
-        },
+      command = {
+        action: "capture",
+        ...(mode ? { mode } : {}),
+        ...(initialAction ? { initialAction } : {}),
       };
+      break;
     }
 
     case "ocr": {
@@ -183,34 +234,42 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         const token = args[i]!;
         if (token === "--mode" || token.startsWith("--mode=")) {
           const consumed = consumeFlagValue(args, i, "--mode");
-          if ("error" in consumed) return { ok: false, json, error: consumed.error };
-          if (!VALID_OCR_MODES.has(consumed.value)) {
-            return { ok: false, json, error: `不支持的 OCR 模式：${consumed.value}` };
+          if ("error" in consumed) {
+            recordError(consumed.error);
+            if (token === "--mode" && args[i + 1] !== undefined) i += 1;
+            continue;
           }
-          mode = consumed.value as "smart" | "code";
+          if (!VALID_OCR_MODES.has(consumed.value)) {
+            recordError(`不支持的 OCR 模式：${consumed.value}`);
+          } else {
+            mode = consumed.value as "smart" | "code";
+          }
           i = consumed.nextIndex;
-        } else if (token.startsWith("-")) {
-          return { ok: false, json, error: `ocr 不支持的参数：${token}` };
+          continue;
+        }
+        const globalResult = tryConsumeGlobalFlag(args, i);
+        if (globalResult.handled) {
+          i = globalResult.nextIndex;
+          continue;
+        }
+        if (token.startsWith("-")) {
+          recordError(`ocr 不支持的参数：${token}`);
         } else if (itemId === undefined) {
           if (!isSafeControlItemId(token)) {
-            return { ok: false, json, error: `无效的素材 ID：${token}` };
+            recordError(`无效的素材 ID：${token}`);
+          } else {
+            itemId = token;
           }
-          itemId = token;
         } else {
-          return { ok: false, json, error: `ocr 不接受多余的位置参数：${token}` };
+          recordError(`ocr 不接受多余的位置参数：${token}`);
         }
       }
-      return {
-        ok: true,
-        kind: "command",
-        json,
-        ...(socketPath ? { socketPath } : {}),
-        command: {
-          action: "ocr",
-          ...(itemId ? { itemId } : {}),
-          ...(mode ? { mode } : {}),
-        },
+      command = {
+        action: "ocr",
+        ...(itemId ? { itemId } : {}),
+        ...(mode ? { mode } : {}),
       };
+      break;
     }
 
     case "list": {
@@ -221,70 +280,112 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
         const token = args[i]!;
         if (token === "--query" || token.startsWith("--query=")) {
           const consumed = consumeFlagValue(args, i, "--query");
-          if ("error" in consumed) return { ok: false, json, error: consumed.error };
+          if ("error" in consumed) {
+            recordError(consumed.error);
+            if (token === "--query" && args[i + 1] !== undefined) i += 1;
+            continue;
+          }
           query = consumed.value;
           i = consumed.nextIndex;
-        } else if (token === "--limit" || token.startsWith("--limit=")) {
+          continue;
+        }
+        if (token === "--limit" || token.startsWith("--limit=")) {
           const consumed = consumeFlagValue(args, i, "--limit");
-          if ("error" in consumed) return { ok: false, json, error: consumed.error };
+          if ("error" in consumed) {
+            recordError(consumed.error);
+            if (token === "--limit" && args[i + 1] !== undefined) i += 1;
+            continue;
+          }
           const parsedNum = Number(consumed.value);
           if (!Number.isInteger(parsedNum) || parsedNum <= 0) {
-            return { ok: false, json, error: `--limit 必须是正整数：${consumed.value}` };
+            recordError(`--limit 必须是正整数：${consumed.value}`);
+          } else {
+            limit = parsedNum;
           }
-          limit = parsedNum;
           i = consumed.nextIndex;
-        } else if (token === "--kind" || token.startsWith("--kind=")) {
-          const consumed = consumeFlagValue(args, i, "--kind");
-          if ("error" in consumed) return { ok: false, json, error: consumed.error };
-          if (!VALID_LIST_KINDS.has(consumed.value as MediaKind | "all")) {
-            return { ok: false, json, error: `不支持的素材类型：${consumed.value}` };
-          }
-          kind = consumed.value as MediaKind | "all";
-          i = consumed.nextIndex;
-        } else {
-          return { ok: false, json, error: `list 不支持的参数：${token}` };
+          continue;
         }
+        if (token === "--kind" || token.startsWith("--kind=")) {
+          const consumed = consumeFlagValue(args, i, "--kind");
+          if ("error" in consumed) {
+            recordError(consumed.error);
+            if (token === "--kind" && args[i + 1] !== undefined) i += 1;
+            continue;
+          }
+          if (!VALID_LIST_KINDS.has(consumed.value as MediaKind | "all")) {
+            recordError(`不支持的素材类型：${consumed.value}`);
+          } else {
+            kind = consumed.value as MediaKind | "all";
+          }
+          i = consumed.nextIndex;
+          continue;
+        }
+        const globalResult = tryConsumeGlobalFlag(args, i);
+        if (globalResult.handled) {
+          i = globalResult.nextIndex;
+          continue;
+        }
+        recordError(`list 不支持的参数：${token}`);
       }
-      return {
-        ok: true,
-        kind: "command",
-        json,
-        ...(socketPath ? { socketPath } : {}),
-        command: {
-          action: "list",
-          ...(query !== undefined ? { query } : {}),
-          ...(limit !== undefined ? { limit } : {}),
-          ...(kind ? { kind } : {}),
-        },
+      command = {
+        action: "list",
+        ...(query !== undefined ? { query } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(kind ? { kind } : {}),
       };
+      break;
     }
 
     case "get":
     case "open":
     case "pin": {
-      if (args.length !== 1) {
-        return { ok: false, json, error: `用法：snap ${subcommand} <itemId>` };
+      const positionals: string[] = [];
+      for (let i = 0; i < args.length; i += 1) {
+        const globalResult = tryConsumeGlobalFlag(args, i);
+        if (globalResult.handled) {
+          i = globalResult.nextIndex;
+          continue;
+        }
+        positionals.push(args[i]!);
       }
-      const itemId = args[0]!;
-      if (!isSafeControlItemId(itemId)) {
-        return { ok: false, json, error: `无效的素材 ID：${itemId}` };
+      if (positionals.length !== 1) {
+        recordError(`用法：snap ${subcommand} <itemId>`);
+      } else {
+        const itemId = positionals[0]!;
+        if (!isSafeControlItemId(itemId)) {
+          recordError(`无效的素材 ID：${itemId}`);
+        } else {
+          command = { action: subcommand, itemId };
+        }
       }
-      return {
-        ok: true,
-        kind: "command",
-        json,
-        ...(socketPath ? { socketPath } : {}),
-        command: { action: subcommand, itemId },
-      };
+      break;
     }
 
-    default:
-      return {
-        ok: false,
-        json,
-        error: `未知命令：${subcommand}（运行 \`snap --help\` 查看可用子命令）`,
-      };
+    default: {
+      for (let i = 0; i < args.length; i += 1) {
+        const globalResult = tryConsumeGlobalFlag(args, i);
+        if (globalResult.handled) {
+          i = globalResult.nextIndex;
+        }
+      }
+      recordError(`未知命令：${subcommand}（运行 \`snap --help\` 查看可用子命令）`);
+      break;
+    }
   }
+
+  if (showHelp) {
+    return { ok: true, kind: "help" };
+  }
+  if (firstError !== null || !command) {
+    return { ok: false, json, error: firstError ?? "无效命令" };
+  }
+  return {
+    ok: true,
+    kind: "command",
+    json,
+    ...(socketPath ? { socketPath } : {}),
+    command,
+  };
 }
 
 export function sendControlRequest(

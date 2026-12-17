@@ -12,7 +12,7 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-0
 
 export const MAX_MCP_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_INDEX_FILE_BYTES = 32 * 1024 * 1024;
-const MAX_RPC_MESSAGE_BYTES = 1024 * 1024;
+export const MAX_RPC_MESSAGE_BYTES = 1024 * 1024;
 const MAX_OCR_TEXT_CHARS = 32_768;
 const MAX_LIST_LIMIT = 100;
 const DEFAULT_LIST_LIMIT = 20;
@@ -801,6 +801,7 @@ export class SnapMcpServer {
   serveStreams(input: Readable, output: Writable): Promise<void> {
     return new Promise((resolve) => {
       let buffer: Buffer = Buffer.alloc(0);
+      let discardingLine = false;
       let processingChain: Promise<void> = Promise.resolve();
 
       const enqueuePayload = (rawJson: string): void => {
@@ -824,25 +825,50 @@ export class SnapMcpServer {
         });
       };
 
+      const enqueueOversizedError = (): void => {
+        this.logError("incoming JSON-RPC message exceeded 1 MB limit; dropping line");
+        processingChain = processingChain.then(() => {
+          const errResp: JsonRpcResponse = {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Message exceeds maximum size limit" },
+          };
+          output.write(`${JSON.stringify(errResp)}\n`);
+        });
+      };
+
       const processBuffer = (): void => {
         for (;;) {
-          if (buffer.length > MAX_RPC_MESSAGE_BYTES) {
-            this.logError("incoming JSON-RPC message exceeded 1 MB limit; dropping buffer");
-            buffer = Buffer.alloc(0);
-            const errResp: JsonRpcResponse = {
-              jsonrpc: "2.0",
-              id: null,
-              error: { code: -32600, message: "Message exceeds maximum size limit" },
-            };
-            output.write(`${JSON.stringify(errResp)}\n`);
-            return;
+          if (discardingLine) {
+            const newlineIdx = buffer.indexOf(0x0a);
+            if (newlineIdx === -1) {
+              buffer = Buffer.alloc(0);
+              return;
+            }
+            buffer = buffer.subarray(newlineIdx + 1);
+            discardingLine = false;
+            continue;
           }
 
           const newlineIdx = buffer.indexOf(0x0a);
-          if (newlineIdx === -1) return;
+          if (newlineIdx === -1) {
+            if (buffer.length > MAX_RPC_MESSAGE_BYTES) {
+              buffer = Buffer.alloc(0);
+              discardingLine = true;
+              enqueueOversizedError();
+            }
+            return;
+          }
 
-          const line = buffer.subarray(0, newlineIdx).toString("utf8").trim();
+          const lineBytes = buffer.subarray(0, newlineIdx);
           buffer = buffer.subarray(newlineIdx + 1);
+
+          if (lineBytes.length > MAX_RPC_MESSAGE_BYTES) {
+            enqueueOversizedError();
+            continue;
+          }
+
+          const line = lineBytes.toString("utf8").trim();
           if (line.length > 0) {
             enqueuePayload(line);
           }
@@ -851,15 +877,38 @@ export class SnapMcpServer {
 
       input.on("data", (chunk: Buffer | string) => {
         const incoming = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-        buffer = buffer.length === 0 ? incoming : Buffer.concat([buffer, incoming]);
+        if (discardingLine) {
+          const newlineIdx = incoming.indexOf(0x0a);
+          if (newlineIdx === -1) {
+            return;
+          }
+          discardingLine = false;
+          const rest = incoming.subarray(newlineIdx + 1);
+          if (rest.length === 0) {
+            return;
+          }
+          buffer = rest;
+        } else {
+          buffer = buffer.length === 0 ? incoming : Buffer.concat([buffer, incoming]);
+        }
         processBuffer();
       });
 
       input.on("end", () => {
-        const trailing = buffer.toString("utf8").trim();
-        buffer = Buffer.alloc(0);
-        if (trailing.length > 0) {
-          enqueuePayload(trailing);
+        if (discardingLine) {
+          buffer = Buffer.alloc(0);
+          discardingLine = false;
+        } else if (buffer.length > 0) {
+          if (buffer.length > MAX_RPC_MESSAGE_BYTES) {
+            buffer = Buffer.alloc(0);
+            enqueueOversizedError();
+          } else {
+            const trailing = buffer.toString("utf8").trim();
+            buffer = Buffer.alloc(0);
+            if (trailing.length > 0) {
+              enqueuePayload(trailing);
+            }
+          }
         }
         void processingChain.finally(() => resolve());
       });

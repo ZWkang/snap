@@ -104,6 +104,43 @@ describe("parseSnapUrl", () => {
       expect(parseSnapUrl(url).ok).toBe(false);
     }
   });
+
+  test("enforces strict per-action query param allowlist, rejects duplicates, and rejects empty values", () => {
+    const strictRejectUrls = [
+      // Unknown or wrong-action query parameters
+      "snap://capture?mode=area&extra=1",
+      "snap://capture?id=cap_1",
+      "snap://capture?Mode=area",
+      "snap://ocr?action=ocr",
+      "snap://ocr?tab=general",
+      "snap://open?id=cap_1&mode=code",
+      "snap://pin?id=cap_1&extra=true",
+      "snap://settings?tab=general&id=cap_1",
+      // Duplicate query parameter keys
+      "snap://capture?mode=area&mode=fullscreen",
+      "snap://capture?action=ocr&action=scroll",
+      "snap://ocr?id=cap_1&id=cap_2",
+      "snap://ocr?mode=smart&mode=code",
+      "snap://open?id=cap_1&id=cap_2",
+      "snap://pin?id=cap_1&id=cap_2",
+      "snap://settings?tab=general&tab=integrations",
+      // Empty / whitespace-only parameter values
+      "snap://capture?mode=",
+      "snap://capture?mode=%20",
+      "snap://capture?action=",
+      "snap://capture?action=%20",
+      "snap://capture?mode=area&action=",
+      "snap://ocr?mode=",
+      "snap://ocr?mode=%20",
+      "snap://open?id=",
+      "snap://pin?id=",
+      "snap://settings?tab=",
+      "snap://settings?tab=%20",
+    ];
+    for (const url of strictRejectUrls) {
+      expect(parseSnapUrl(url).ok, `expected rejection for ${url}`).toBe(false);
+    }
+  });
 });
 
 describe("post-export hook helpers", () => {

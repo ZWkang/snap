@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,6 +10,7 @@ import type {
   ControlProtocolResponse,
 } from "../../core/src/index";
 import { parseCliArgs, runCli } from "./cli";
+import { resolveControlSocketPath } from "./socket-path";
 
 const tempDirs: string[] = [];
 const servers: Server[] = [];
@@ -142,6 +144,106 @@ describe("parseCliArgs", () => {
     expect(parseCliArgs(["list", "--limit", "0"]).ok).toBe(false);
     expect(parseCliArgs(["ocr", "--mode", "bad"]).ok).toBe(false);
     expect(parseCliArgs(["pin"]).ok).toBe(false);
+  });
+
+  test("rejects empty --socket consistently for both --socket '' and --socket=", () => {
+    for (const argv of [
+      ["--socket", "", "status"],
+      ["--socket=", "status"],
+      ["--socket", "   ", "status"],
+      ["status", "--socket", ""],
+      ["status", "--socket="],
+      ["--socket", ""],
+    ]) {
+      const parsed = parseCliArgs(argv);
+      expect(parsed.ok, `expected rejection for ${JSON.stringify(argv)}`).toBe(false);
+    }
+
+    const withJson = parseCliArgs(["--socket", "", "status", "--json"]);
+    expect(withJson.ok).toBe(false);
+    if (!withJson.ok) {
+      expect(withJson.json).toBe(true);
+    }
+  });
+
+  test("does not let global flags steal values after --query/--mode/--action/--limit/--kind", () => {
+    expect(parseCliArgs(["list", "--query", "-h"])).toEqual({
+      ok: true,
+      kind: "command",
+      json: false,
+      command: { action: "list", query: "-h" },
+    });
+    expect(parseCliArgs(["list", "--query", "--help"])).toEqual({
+      ok: true,
+      kind: "command",
+      json: false,
+      command: { action: "list", query: "--help" },
+    });
+    expect(parseCliArgs(["list", "--query", "--json"])).toEqual({
+      ok: true,
+      kind: "command",
+      json: false,
+      command: { action: "list", query: "--json" },
+    });
+    expect(parseCliArgs(["list", "--query", "--socket"])).toEqual({
+      ok: true,
+      kind: "command",
+      json: false,
+      command: { action: "list", query: "--socket" },
+    });
+    expect(parseCliArgs(["list", "--query", "-h", "--json"])).toEqual({
+      ok: true,
+      kind: "command",
+      json: true,
+      command: { action: "list", query: "-h" },
+    });
+
+    const badCaptureMode = parseCliArgs(["capture", "--mode", "-h"]);
+    expect(badCaptureMode.ok).toBe(false);
+
+    const badCaptureAction = parseCliArgs(["capture", "--action", "--json"]);
+    expect(badCaptureAction.ok).toBe(false);
+    if (!badCaptureAction.ok) {
+      expect(badCaptureAction.json).toBe(false);
+    }
+
+    const badOcrMode = parseCliArgs(["ocr", "--mode", "-h"]);
+    expect(badOcrMode.ok).toBe(false);
+
+    const badLimit = parseCliArgs(["list", "--limit", "-h"]);
+    expect(badLimit.ok).toBe(false);
+
+    const badKind = parseCliArgs(["list", "--kind", "--json"]);
+    expect(badKind.ok).toBe(false);
+    if (!badKind.ok) {
+      expect(badKind.json).toBe(false);
+    }
+  });
+});
+
+describe("resolveControlSocketPath (CLI)", () => {
+  test("normalizes Windows userDataDir case, slashes, and trailing backslashes identically", () => {
+    const expectedDigest = createHash("sha256")
+      .update("c:\\users\\alice\\appdata\\roaming\\snap")
+      .digest("hex")
+      .slice(0, 16);
+    const expectedPipe = `\\\\.\\pipe\\snap-control-${expectedDigest}`;
+
+    for (const variant of [
+      "C:\\Users\\Alice\\AppData\\Roaming\\snap",
+      "c:/users/alice/appdata/roaming/snap/",
+      "C:\\Users\\ALICE\\AppData\\Roaming\\snap\\\\",
+      "C:/Users/Alice/AppData/Roaming\\snap\\",
+      "C:\\Users\\Alice\\AppData\\Roaming/snap",
+    ]) {
+      expect(
+        resolveControlSocketPath({
+          platform: "win32",
+          userDataDir: variant,
+          env: {},
+        }),
+      ).toBe(expectedPipe);
+    }
   });
 });
 

@@ -2,7 +2,6 @@ import type { AppPreferences, AppPreferencesPatch } from "@snap/core";
 import {
   Badge,
   Button,
-  CopyButton,
   Field,
   FieldDescription,
   FieldError,
@@ -17,11 +16,12 @@ import {
 import {
   AlertTriangleIcon,
   CheckIcon,
+  CopyIcon,
   PlayIcon,
   ShieldCheckIcon,
   TerminalIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { PostExportHookTestResult, SettingsStateSnapshot } from "../../../shared/ipc";
 import { SettingsRow, SettingsSection } from "./SettingsPrimitives";
 
@@ -91,30 +91,119 @@ function areStringArraysEqual(a: readonly string[], b: readonly string[]): boole
   return true;
 }
 
+interface DesktopCopyButtonProps {
+  readonly text: string;
+  readonly label?: string;
+  readonly copiedLabel?: string;
+  readonly variant?: "outline" | "ghost";
+  readonly size?: "xs" | "sm" | "default";
+  readonly className?: string;
+}
+
+function DesktopCopyButton({
+  text,
+  label = "复制",
+  copiedLabel = "已复制",
+  variant = "outline",
+  size = "xs",
+  className,
+}: DesktopCopyButtonProps) {
+  const [copied, setCopied] = useState(false);
+  const resetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(async () => {
+    try {
+      if (window.desktop?.clipboard?.writeText) {
+        try {
+          await window.desktop.clipboard.writeText(text);
+        } catch (desktopErr) {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+          } else {
+            throw desktopErr;
+          }
+        }
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        throw new Error("剪贴板不可用");
+      }
+
+      setCopied(true);
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current);
+      }
+      resetTimerRef.current = window.setTimeout(() => {
+        resetTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
+    } catch {
+      setCopied(false);
+      toast.error("复制失败，请手动选中复制");
+    }
+  }, [text]);
+
+  return (
+    <Button
+      type="button"
+      variant={variant}
+      size={size}
+      onClick={() => void handleCopy()}
+      className={className}
+      aria-live="polite"
+    >
+      <span className="relative inline-flex size-3.5 items-center justify-center">
+        {copied ? (
+          <CheckIcon className="size-3.5 text-positive" />
+        ) : (
+          <CopyIcon className="size-3.5" />
+        )}
+      </span>
+      <span>{copied ? copiedLabel : label}</span>
+    </Button>
+  );
+}
+
 export function IntegrationsSettingsTab({
   preferences,
   settingsSnap,
   onUpdatePreferences,
 }: IntegrationsSettingsTabProps) {
+  const persistedArgsText = preferences.postExportHookArgs.join("\n");
+  const persistedTimeoutSec = String(Math.round(preferences.postExportHookTimeoutMs / 1000));
+
+  const commandInputRef = useRef<HTMLInputElement | null>(null);
+  const argsTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const timeoutInputRef = useRef<HTMLInputElement | null>(null);
+
   const [commandDraft, setCommandDraft] = useState(preferences.postExportHookCommand);
-  const [argsDraft, setArgsDraft] = useState(preferences.postExportHookArgs.join("\n"));
-  const [timeoutSecDraft, setTimeoutSecDraft] = useState(
-    String(Math.round(preferences.postExportHookTimeoutMs / 1000)),
-  );
+  const [argsDraft, setArgsDraft] = useState(persistedArgsText);
+  const [timeoutSecDraft, setTimeoutSecDraft] = useState(persistedTimeoutSec);
   const [testingHook, setTestingHook] = useState(false);
   const [testResult, setTestResult] = useState<PostExportHookTestResult | null>(null);
 
   useEffect(() => {
+    if (commandInputRef.current && document.activeElement === commandInputRef.current) return;
     setCommandDraft(preferences.postExportHookCommand);
   }, [preferences.postExportHookCommand]);
 
   useEffect(() => {
-    setArgsDraft(preferences.postExportHookArgs.join("\n"));
-  }, [preferences.postExportHookArgs]);
+    if (argsTextareaRef.current && document.activeElement === argsTextareaRef.current) return;
+    setArgsDraft(persistedArgsText);
+  }, [persistedArgsText]);
 
   useEffect(() => {
-    setTimeoutSecDraft(String(Math.round(preferences.postExportHookTimeoutMs / 1000)));
-  }, [preferences.postExportHookTimeoutMs]);
+    if (timeoutInputRef.current && document.activeElement === timeoutInputRef.current) return;
+    setTimeoutSecDraft(persistedTimeoutSec);
+  }, [persistedTimeoutSec]);
 
   const socketPath =
     settingsSnap?.paths.controlSocketPath ?? "~/Library/Application Support/snap/control.sock";
@@ -268,7 +357,7 @@ export function IntegrationsSettingsTab({
                 <TerminalIcon className="size-3 shrink-0 text-muted-foreground" />
                 <span className="truncate">{socketPath}</span>
               </span>
-              <CopyButton
+              <DesktopCopyButton
                 size="xs"
                 variant="outline"
                 label="复制"
@@ -292,7 +381,7 @@ export function IntegrationsSettingsTab({
                   </code>
                   <span className="shrink-0 text-[11px] text-muted-foreground">{item.label}</span>
                 </div>
-                <CopyButton
+                <DesktopCopyButton
                   size="xs"
                   variant="ghost"
                   label="复制"
@@ -364,7 +453,7 @@ export function IntegrationsSettingsTab({
                   </div>
                   <span className="text-[11px] text-muted-foreground">{entry.description}</span>
                 </div>
-                <CopyButton
+                <DesktopCopyButton
                   size="xs"
                   variant="ghost"
                   label="复制"
@@ -414,6 +503,7 @@ export function IntegrationsSettingsTab({
                 可执行文件路径
               </FieldLabel>
               <Input
+                ref={commandInputRef}
                 id="snap-hook-command"
                 value={commandDraft}
                 aria-invalid={commandMissingWhileEnabled || undefined}
@@ -450,6 +540,7 @@ export function IntegrationsSettingsTab({
                       key={item.token}
                       type="button"
                       title={`插入 ${item.hint}`}
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => handleAppendToken(item.token)}
                       className="inline-flex h-5 items-center rounded-sm border border-border bg-secondary px-1.5 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 outline-none"
                     >
@@ -459,6 +550,7 @@ export function IntegrationsSettingsTab({
                 </div>
               </div>
               <Textarea
+                ref={argsTextareaRef}
                 id="snap-hook-args"
                 rows={3}
                 value={argsDraft}
@@ -481,6 +573,7 @@ export function IntegrationsSettingsTab({
             <div className="flex items-center gap-2">
               <div className="flex items-center gap-1">
                 <Input
+                  ref={timeoutInputRef}
                   type="number"
                   min={1}
                   max={60}
@@ -573,7 +666,7 @@ export function IntegrationsSettingsTab({
               <span className="font-mono text-[11px] text-muted-foreground">
                 入口：packages/cli/src/mcp.ts
               </span>
-              <CopyButton
+              <DesktopCopyButton
                 size="xs"
                 variant="outline"
                 label="复制配置"

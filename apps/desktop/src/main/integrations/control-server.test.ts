@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createConnection, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -144,6 +145,28 @@ describe("resolveControlSocketPath", () => {
       env: {},
     });
     assert.match(winPipe, /^\\\\\.\\pipe\\snap-control-[0-9a-f]{16}$/);
+
+    const expectedDigest = createHash("sha256")
+      .update("c:\\users\\alice\\appdata\\roaming\\snap")
+      .digest("hex")
+      .slice(0, 16);
+    assert.equal(winPipe, `\\\\.\\pipe\\snap-control-${expectedDigest}`);
+
+    for (const variant of [
+      "c:/users/alice/appdata/roaming/snap/",
+      "C:\\Users\\ALICE\\AppData\\Roaming\\snap\\\\",
+      "C:/Users/Alice/AppData/Roaming\\snap\\",
+      "C:\\Users\\Alice\\AppData\\Roaming/snap",
+    ]) {
+      assert.equal(
+        resolveControlSocketPath({
+          platform: "win32",
+          userDataDir: variant,
+          env: {},
+        }),
+        winPipe,
+      );
+    }
   });
 });
 
@@ -234,6 +257,84 @@ describe("ControlServer", () => {
     const parsed = JSON.parse(lines[0]!) as ControlProtocolResponse;
     assert.equal(parsed.ok, false);
     assert.match(parsed.error ?? "", /64 KB/);
+  });
+
+  it("creates missing parent directory with 0700 permissions on POSIX", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "snap-ctl-dir-"));
+    tempDirs.push(rootDir);
+    const nestedDir = join(rootDir, "private-sock-dir");
+    const socketPath = join(nestedDir, "c.sock");
+    const server = new ControlServer({ socketPath, handlers: createMockHandlers() });
+    activeServers.push(server);
+
+    assert.equal(await server.start(), true);
+    if (process.platform !== "win32") {
+      const dirInfo = await stat(nestedDir);
+      assert.equal(dirInfo.mode & 0o777, 0o700);
+      const sockInfo = await stat(socketPath);
+      assert.equal(sockInfo.mode & 0o777, 0o600);
+    }
+  });
+
+  it("preserves earlier async reply ordering before sending overflow error and closing half-open socket", async () => {
+    const socketPath = await makeTempSocketPath();
+    const baseHandlers = createMockHandlers();
+    const server = new ControlServer({
+      socketPath,
+      handlers: {
+        ...baseHandlers,
+        getStatus: async (path) => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return baseHandlers.getStatus(path);
+        },
+      },
+    });
+    activeServers.push(server);
+    assert.equal(await server.start(), true);
+
+    const payload =
+      `${JSON.stringify({ id: "slow-1", command: { action: "status" } })}\n` +
+      `${"x".repeat(MAX_CONTROL_LINE_BYTES + 128)}\n` +
+      `${JSON.stringify({ id: "dropped-after-overflow", command: { action: "status" } })}\n`;
+
+    const received = await new Promise<string[]>((resolve, reject) => {
+      const client = createConnection({ path: socketPath });
+      let data = "";
+      const timeout = setTimeout(() => {
+        client.destroy();
+        reject(new Error("timed out waiting for server to close half-open overflow socket"));
+      }, 3_000);
+
+      client.on("connect", () => {
+        // Deliberately keep client writable half open (no client.end()) to verify server destroys socket
+        client.write(payload);
+      });
+      client.on("data", (chunk) => {
+        data += chunk.toString("utf8");
+      });
+      client.on("error", (err) => {
+        if ((err as NodeJS.ErrnoException).code === "ECONNRESET") return;
+        clearTimeout(timeout);
+        reject(err);
+      });
+      client.on("close", () => {
+        clearTimeout(timeout);
+        resolve(
+          data
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean),
+        );
+      });
+    });
+
+    assert.equal(received.length, 2);
+    const first = JSON.parse(received[0]!) as ControlProtocolResponse;
+    const second = JSON.parse(received[1]!) as ControlProtocolResponse;
+    assert.equal(first.id, "slow-1");
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, false);
+    assert.match(second.error ?? "", /64 KB/);
   });
 
   it("refuses to unlink a live peer socket or a non-socket regular file", async () => {
