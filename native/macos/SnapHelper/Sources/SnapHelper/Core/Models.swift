@@ -109,11 +109,25 @@ public struct OcrLinePayload: Codable, Equatable, Sendable {
   }
 }
 
+public struct QrCodePayload: Codable, Equatable, Sendable {
+  public let payload: String
+  public let symbology: String
+  public let box: RectPayload
+
+  public init(payload: String, symbology: String, box: RectPayload) {
+    self.payload = payload
+    self.symbology = symbology
+    self.box = box
+  }
+}
+
 public struct OcrResponsePayload: Codable, Equatable, Sendable {
   public let lines: [OcrLinePayload]
+  public let qrCodes: [QrCodePayload]?
 
-  public init(lines: [OcrLinePayload]) {
+  public init(lines: [OcrLinePayload], qrCodes: [QrCodePayload]? = nil) {
     self.lines = lines
+    self.qrCodes = qrCodes
   }
 }
 
@@ -150,6 +164,7 @@ public struct AudioDevicesResponsePayload: Codable, Equatable, Sendable {
 public struct PermissionsResponsePayload: Codable, Equatable, Sendable {
   public let screen: String
   public let microphone: String
+  public let inputMonitoring: String?
   public let macOsVersion: String
   public let supportsSystemAudio: Bool
   public let supportsNativeMicrophone: Bool
@@ -157,12 +172,14 @@ public struct PermissionsResponsePayload: Codable, Equatable, Sendable {
   public init(
     screen: String,
     microphone: String,
+    inputMonitoring: String? = nil,
     macOsVersion: String,
     supportsSystemAudio: Bool,
     supportsNativeMicrophone: Bool
   ) {
     self.screen = screen
     self.microphone = microphone
+    self.inputMonitoring = inputMonitoring
     self.macOsVersion = macOsVersion
     self.supportsSystemAudio = supportsSystemAudio
     self.supportsNativeMicrophone = supportsNativeMicrophone
@@ -256,6 +273,7 @@ public struct RecordHelperConfig: Codable, Equatable, Sendable {
   public let maxHeight: Int
   public let telemetryPath: String?
   public let hideSystemCursor: Bool?
+  public let captureKeystrokes: Bool?
 
   private enum CodingKeys: String, CodingKey {
     case sessionId
@@ -271,6 +289,7 @@ public struct RecordHelperConfig: Codable, Equatable, Sendable {
     case maxHeight
     case telemetryPath
     case hideSystemCursor
+    case captureKeystrokes
   }
 
   public init(
@@ -286,7 +305,8 @@ public struct RecordHelperConfig: Codable, Equatable, Sendable {
     maxWidth: Int = 3840,
     maxHeight: Int = 2160,
     telemetryPath: String? = nil,
-    hideSystemCursor: Bool? = nil
+    hideSystemCursor: Bool? = nil,
+    captureKeystrokes: Bool? = nil
   ) {
     self.sessionId = sessionId
     self.outputPath = outputPath
@@ -301,6 +321,7 @@ public struct RecordHelperConfig: Codable, Equatable, Sendable {
     self.maxHeight = maxHeight
     self.telemetryPath = telemetryPath
     self.hideSystemCursor = hideSystemCursor
+    self.captureKeystrokes = captureKeystrokes
   }
 
   public init(from decoder: Decoder) throws {
@@ -319,6 +340,7 @@ public struct RecordHelperConfig: Codable, Equatable, Sendable {
     self.maxHeight = try c.decodeIfPresent(Int.self, forKey: .maxHeight) ?? 2160
     self.telemetryPath = try c.decodeIfPresent(String.self, forKey: .telemetryPath)
     self.hideSystemCursor = try c.decodeIfPresent(Bool.self, forKey: .hideSystemCursor)
+    self.captureKeystrokes = try c.decodeIfPresent(Bool.self, forKey: .captureKeystrokes)
   }
 }
 
@@ -411,6 +433,8 @@ public struct RecordEventPayload: Encodable, Sendable {
   public let code: String?
   public let message: String?
   public let aborted: Bool?
+  public let label: String?
+  public let isShortcut: Bool?
 
   private init(
     type: String,
@@ -433,7 +457,9 @@ public struct RecordEventPayload: Encodable, Sendable {
     windowId: UInt32? = nil,
     code: String? = nil,
     message: String? = nil,
-    aborted: Bool? = nil
+    aborted: Bool? = nil,
+    label: String? = nil,
+    isShortcut: Bool? = nil
   ) {
     self.type = type
     self.sessionId = sessionId
@@ -456,6 +482,8 @@ public struct RecordEventPayload: Encodable, Sendable {
     self.code = code
     self.message = message
     self.aborted = aborted
+    self.label = label
+    self.isShortcut = isShortcut
   }
 
   public static func started(
@@ -548,6 +576,15 @@ public struct RecordEventPayload: Encodable, Sendable {
       durationMs: max(0, durationMs),
       sizeBytes: max(0, sizeBytes),
       aborted: aborted
+    )
+  }
+
+  public static func keystroke(elapsedMs: Int, label: String, isShortcut: Bool) -> RecordEventPayload {
+    RecordEventPayload(
+      type: "keystroke",
+      elapsedMs: max(0, elapsedMs),
+      label: label,
+      isShortcut: isShortcut
     )
   }
 
@@ -667,22 +704,41 @@ public struct TranscodeCursorSpec: Codable, Equatable, Sendable {
   }
 }
 
+public struct TranscodeKeystrokeSpec: Codable, Equatable, Sendable {
+  public let enabled: Bool
+  public let scope: String
+  public let position: String
+
+  public init(
+    enabled: Bool = false,
+    scope: String = "shortcuts-only",
+    position: String = "bottom-center"
+  ) {
+    self.enabled = enabled
+    self.scope = scope
+    self.position = position
+  }
+}
+
 public struct TranscodeGlobalEffectsSpec: Codable, Equatable, Sendable {
   public let preset: String
   public let backdrop: TranscodeBackdropSpec
   public let aspectRatio: String
   public let cursor: TranscodeCursorSpec
+  public let keystrokes: TranscodeKeystrokeSpec?
 
   public init(
     preset: String = "raw",
     backdrop: TranscodeBackdropSpec = TranscodeBackdropSpec(),
     aspectRatio: String = "auto",
-    cursor: TranscodeCursorSpec = TranscodeCursorSpec()
+    cursor: TranscodeCursorSpec = TranscodeCursorSpec(),
+    keystrokes: TranscodeKeystrokeSpec? = nil
   ) {
     self.preset = preset
     self.backdrop = backdrop
     self.aspectRatio = aspectRatio
     self.cursor = cursor
+    self.keystrokes = keystrokes
   }
 }
 

@@ -29,12 +29,37 @@ public struct ParsedTelemetryMark: Equatable, Sendable {
   public let y: Double
 }
 
+public struct ParsedTelemetryKeystroke: Equatable, Sendable {
+  public let tMs: Double
+  public let label: String
+  public let isShortcut: Bool
+}
+
+public struct EvaluatedKeystrokePillSpec: Equatable, Sendable {
+  public let label: String
+  public let isShortcut: Bool
+  public let alpha: Double
+}
+
 public struct ParsedTelemetry: Equatable, Sendable {
   public let cursorSamples: [ParsedTelemetryCursorSample]
   public let clicks: [ParsedTelemetryClick]
   public let marks: [ParsedTelemetryMark]
+  public let keystrokes: [ParsedTelemetryKeystroke]
 
-  public static let empty = ParsedTelemetry(cursorSamples: [], clicks: [], marks: [])
+  public init(
+    cursorSamples: [ParsedTelemetryCursorSample],
+    clicks: [ParsedTelemetryClick],
+    marks: [ParsedTelemetryMark],
+    keystrokes: [ParsedTelemetryKeystroke] = []
+  ) {
+    self.cursorSamples = cursorSamples
+    self.clicks = clicks
+    self.marks = marks
+    self.keystrokes = keystrokes
+  }
+
+  public static let empty = ParsedTelemetry(cursorSamples: [], clicks: [], marks: [], keystrokes: [])
 
   public static func load(fromPath path: String?) -> ParsedTelemetry {
     guard let path, !path.isEmpty, FileManager.default.fileExists(atPath: path),
@@ -49,6 +74,7 @@ public struct ParsedTelemetry: Equatable, Sendable {
     var cursorSamples: [ParsedTelemetryCursorSample] = []
     var clicks: [ParsedTelemetryClick] = []
     var marks: [ParsedTelemetryMark] = []
+    var keystrokes: [ParsedTelemetryKeystroke] = []
 
     text.enumerateLines { rawLine, _ in
       let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -64,6 +90,23 @@ public struct ParsedTelemetry: Equatable, Sendable {
       }
       let tMs = rawT.rounded()
       if let maxDurationMs, tMs > maxDurationMs { return }
+      let kind = (obj["k"] as? String) ?? (obj["kind"] as? String) ?? ""
+      if kind == "key" || kind == "keystroke" {
+        if let rawLabel = (obj["label"] as? String) ?? (obj["l"] as? String) {
+          let trimmed = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmed.isEmpty {
+            let isShortcut = (obj["s"] as? Bool) ?? (obj["isShortcut"] as? Bool) ?? false
+            keystrokes.append(
+              ParsedTelemetryKeystroke(
+                tMs: tMs,
+                label: String(trimmed.prefix(24)),
+                isShortcut: isShortcut
+              )
+            )
+          }
+        }
+        return
+      }
       guard let rawX = (obj["x"] as? NSNumber)?.doubleValue,
             let rawY = (obj["y"] as? NSNumber)?.doubleValue,
             rawX.isFinite, rawY.isFinite
@@ -72,7 +115,6 @@ public struct ParsedTelemetry: Equatable, Sendable {
       }
       let x = min(max(rawX, 0.0), 1.0)
       let y = min(max(rawY, 0.0), 1.0)
-      let kind = (obj["k"] as? String) ?? (obj["kind"] as? String) ?? ""
 
       switch kind {
       case "c", "cursor":
@@ -94,7 +136,13 @@ public struct ParsedTelemetry: Equatable, Sendable {
     cursorSamples.sort { $0.tMs < $1.tMs }
     clicks.sort { $0.tMs < $1.tMs }
     marks.sort { $0.tMs < $1.tMs }
-    return ParsedTelemetry(cursorSamples: cursorSamples, clicks: clicks, marks: marks)
+    keystrokes.sort { $0.tMs < $1.tMs }
+    return ParsedTelemetry(
+      cursorSamples: cursorSamples,
+      clicks: clicks,
+      marks: marks,
+      keystrokes: keystrokes
+    )
   }
 }
 
@@ -163,6 +211,7 @@ public struct EvaluatedEffectFrame: Sendable {
   public let spotlights: [(block: TranscodeEffectSpec, opacity: Double)]
   public let callouts: [(block: TranscodeEffectSpec, opacity: Double)]
   public let cursor: EvaluatedCursorState
+  public let keystrokes: [EvaluatedKeystrokePillSpec]
 }
 
 public enum VideoEffectsEvaluator {
@@ -621,7 +670,8 @@ public enum VideoEffectsEvaluator {
         redacts: [],
         spotlights: [],
         callouts: [],
-        cursor: EvaluatedCursorState(visible: false, x: 0.5, y: 0.5, shape: "arrow", alpha: 0, scale: 1, ripples: [])
+        cursor: EvaluatedCursorState(visible: false, x: 0.5, y: 0.5, shape: "arrow", alpha: 0, scale: 1, ripples: []),
+        keystrokes: []
       )
     }
 
@@ -759,6 +809,35 @@ public enum VideoEffectsEvaluator {
       cursorPoint: followCursorPoint
     )
 
+    var activeKeystrokes: [EvaluatedKeystrokePillSpec] = []
+    if let ksCfg = globalEffects.keystrokes, ksCfg.enabled, !telemetry.keystrokes.isEmpty {
+      let holdMs = 1500.0
+      let fadeOutMs = 320.0
+      let shortcutsOnly = ksCfg.scope != "all"
+      let minT = sourceTimeMs - holdMs
+      for item in telemetry.keystrokes.reversed() {
+        if item.tMs > sourceTimeMs { continue }
+        if item.tMs < minT { break }
+        if shortcutsOnly && !item.isShortcut { continue }
+        let ageMs = sourceTimeMs - item.tMs
+        let remMs = holdMs - ageMs
+        let alpha: Double
+        if ageMs < 90.0 {
+          alpha = clamp(ageMs / 90.0, 0.25, 1.0)
+        } else if remMs < fadeOutMs {
+          alpha = clamp(remMs / fadeOutMs, 0.0, 1.0)
+        } else {
+          alpha = 1.0
+        }
+        if alpha <= 0.02 { continue }
+        activeKeystrokes.append(
+          EvaluatedKeystrokePillSpec(label: item.label, isShortcut: item.isShortcut, alpha: alpha)
+        )
+        if activeKeystrokes.count >= 3 { break }
+      }
+      activeKeystrokes.reverse()
+    }
+
     return EvaluatedEffectFrame(
       timelineMs: clampedMs,
       clip: clip,
@@ -769,7 +848,8 @@ public enum VideoEffectsEvaluator {
       redacts: redacts,
       spotlights: spotlights,
       callouts: callouts,
-      cursor: cursor
+      cursor: cursor,
+      keystrokes: activeKeystrokes
     )
   }
 }
@@ -1181,11 +1261,12 @@ public final class VideoEffectsCompositor: NSObject, AVVideoCompositing, @unchec
       stageImage = framedVideo.composited(over: plan.backdropImage)
     }
 
-    // 4. Layers 4, 5, 6: Spotlight, Callouts, Vector Cursor & Click Ripples via top-left CGContext
+    // 4. Layers 4, 5, 6, 7: Spotlight, Callouts, Vector Cursor, Click Ripples & Keystroke Pills
     let hasVectorOverlays =
       !evaluated.spotlights.isEmpty ||
       !evaluated.callouts.isEmpty ||
-      evaluated.cursor.visible
+      evaluated.cursor.visible ||
+      !evaluated.keystrokes.isEmpty
 
     if hasVectorOverlays,
        let overlayCI = renderVectorOverlay(evaluated: evaluated, plan: plan)
@@ -1344,6 +1425,56 @@ public final class VideoEffectsCompositor: NSObject, AVVideoCompositing, @unchec
           alpha: CGFloat(evaluated.cursor.alpha),
           colorSpace: plan.colorSpace
         )
+      }
+    }
+
+    // Layer 7: Keystroke Overlay Pills anchored to bottom of stage video frame
+    if !evaluated.keystrokes.isEmpty {
+      let unit = CGFloat(max(0.75, min(2.0, Double(vr.width) / 1280.0)))
+      let fontSize = 14.0 * unit
+      let padX = 11.0 * unit
+      let pillH = 28.0 * unit
+      let gap = 7.0 * unit
+      let margin = 18.0 * unit
+      let measurements = evaluated.keystrokes.map { item -> (EvaluatedKeystrokePillSpec, CGFloat) in
+        let sz = measureText(text: item.label, fontSize: fontSize, bold: true, mono: true)
+        return (item, max(pillH, sz.width + padX * 2.0))
+      }
+      let totalW = measurements.reduce(CGFloat(0)) { $0 + $1.1 } + gap * CGFloat(max(0, measurements.count - 1))
+      let pos = plan.globalEffects.keystrokes?.position ?? "bottom-center"
+      var curX: CGFloat
+      if pos == "bottom-left" {
+        curX = vr.minX + margin
+      } else if pos == "bottom-right" {
+        curX = vr.maxX - margin - totalW
+      } else {
+        curX = vr.midX - totalW / 2.0
+      }
+      let pillY = vr.maxY - margin - pillH
+
+      for (item, pillW) in measurements {
+        let pillRect = CGRect(x: curX, y: pillY, width: pillW, height: pillH)
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 7.5 * unit, cornerHeight: 7.5 * unit, transform: nil)
+        ctx.saveGState()
+        ctx.setAlpha(CGFloat(item.alpha))
+        ctx.addPath(pillPath)
+        ctx.setFillColor(red: 0.06, green: 0.06, blue: 0.07, alpha: 0.88)
+        ctx.fillPath()
+        ctx.addPath(pillPath)
+        ctx.setStrokeColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.22)
+        ctx.setLineWidth(1.0 * unit)
+        ctx.strokePath()
+        drawCenteredText(
+          ctx: ctx,
+          text: item.label,
+          center: CGPoint(x: pillRect.midX, y: pillRect.midY),
+          fontSize: fontSize,
+          bold: true,
+          mono: true,
+          color: CGColor(red: 0.98, green: 0.98, blue: 0.99, alpha: 1.0)
+        )
+        ctx.restoreGState()
+        curX += pillW + gap
       }
     }
 

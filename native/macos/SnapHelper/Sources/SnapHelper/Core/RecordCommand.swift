@@ -731,6 +731,16 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
         captureRectProvider: { [weak self] in
           guard let self else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
           return self.stateLock.withLock { self.captureQuartzBounds }
+        },
+        captureKeystrokes: config.captureKeystrokes ?? false,
+        onKeystroke: { elapsedMs, label, isShortcut in
+          ThreadSafeIO.shared.emitNDJSON(
+            RecordEventPayload.keystroke(
+              elapsedMs: elapsedMs,
+              label: label,
+              isShortcut: isShortcut
+            )
+          )
         }
       )
       self.telemetryRecorder = recorder

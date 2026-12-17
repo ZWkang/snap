@@ -30,9 +30,12 @@ public enum OcrCommand {
     }
     request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
 
+    let barcodeRequest = VNDetectBarcodesRequest()
+    barcodeRequest.symbologies = [.qr, .aztec, .pdf417, .dataMatrix, .ean13, .code128]
+
     let handler = VNImageRequestHandler(url: url, options: [:])
     do {
-      try handler.perform([request])
+      try handler.perform([request, barcodeRequest])
     } catch {
       throw OcrCommandError.visionFailed(error.localizedDescription)
     }
@@ -66,6 +69,33 @@ public enum OcrCommand {
       )
     }
 
-    return OcrResponsePayload(lines: lines)
+    var qrCodes: [QrCodePayload] = []
+    var seenPayloads: Set<String> = []
+    for barcode in barcodeRequest.results ?? [] {
+      guard let rawPayload = barcode.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !rawPayload.isEmpty,
+            !seenPayloads.contains(rawPayload)
+      else {
+        continue
+      }
+      seenPayloads.insert(rawPayload)
+      let rect = barcode.boundingBox
+      let topLeftY = clampFinite01(1.0 - Double(rect.origin.y) - Double(rect.size.height))
+      let box = RectPayload(
+        x: clampFinite01(Double(rect.origin.x)),
+        y: topLeftY,
+        width: clampFinite01(Double(rect.size.width)),
+        height: clampFinite01(Double(rect.size.height))
+      )
+      qrCodes.append(
+        QrCodePayload(
+          payload: rawPayload,
+          symbology: barcode.symbology.rawValue,
+          box: box
+        )
+      )
+    }
+
+    return OcrResponsePayload(lines: lines, qrCodes: qrCodes.isEmpty ? nil : qrCodes)
   }
 }
