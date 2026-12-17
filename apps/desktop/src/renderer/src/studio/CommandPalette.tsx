@@ -59,6 +59,7 @@ import {
   SkipForwardIcon,
   SquareIcon,
   SunIcon,
+  Table2Icon,
   VideoIcon,
   Volume2Icon,
   VolumeXIcon,
@@ -79,6 +80,7 @@ export type StudioCommandAction =
   | { readonly type: "auto-redact" }
   | { readonly type: "burn-in" }
   | { readonly type: "ocr"; readonly mode: "smart" | "code" }
+  | { readonly type: "ocr-table"; readonly format: "markdown" | "tsv" }
   | { readonly type: "frame"; readonly preset: FramePresetId }
   | { readonly type: "copy" }
   | { readonly type: "copy-ai" }
@@ -542,6 +544,22 @@ export function CommandPalette({
               >
                 <Code2Icon />
                 <CommandLabel title="代码块 OCR 识字" hint="保留缩进与符号" />
+              </CommandItem>
+              <CommandItem
+                disabled={!hasActiveItem}
+                value="ocr-table-markdown 复制识别表格 markdown table ocr 表格"
+                onSelect={() => runAction({ type: "ocr-table", format: "markdown" })}
+              >
+                <Table2Icon />
+                <CommandLabel title="复制识别表格 (Markdown)" hint="自动识别结构化表格" />
+              </CommandItem>
+              <CommandItem
+                disabled={!hasActiveItem}
+                value="ocr-table-tsv 复制识别表格 tsv excel spreadsheet table ocr 表格"
+                onSelect={() => runAction({ type: "ocr-table", format: "tsv" })}
+              >
+                <Table2Icon />
+                <CommandLabel title="复制识别表格 (TSV)" hint="可直接粘贴至电子表格" />
               </CommandItem>
             </CommandGroup>
 

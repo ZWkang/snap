@@ -119,6 +119,8 @@ interface StitchStrip {
   readonly data: Uint8Array;
   readonly rowCount: number;
   readonly featherLead: number;
+  readonly deltaX: number;
+  readonly prevCumulativeDeltaX: number;
   readonly prevBaseCutBottom: number;
   readonly prevCutBottom: number;
   readonly prevStickyTop: number;
@@ -154,6 +156,12 @@ const MIN_RELIABLE_OVERLAP_RATIO = 0.2;
 const MAX_OVERLAP_SUPPORT_ROWS = 120;
 const OVERLAP_RANK_BONUS = 0.08;
 const REVERSE_AMBIGUITY_MARGIN = 0.02;
+const FAST_PATH_1D_CONFIDENCE = 0.86;
+const HORIZONTAL_DRIFT_HYSTERESIS = 0.03;
+const HORIZONTAL_COARSE_STEP_PX = 4;
+const HORIZONTAL_COARSE_TOP_K = 3;
+const MIN_CROP_OVERLAP_WIDTH_PX = 16;
+const MIN_SHIFTED_MATCH_WIDTH_PX = 16;
 
 function clamp(value: number, min: number, max: number): number {
   if (value < min) return min;
@@ -516,27 +524,35 @@ function isRowScrolledMatch(
   next: RgbaFrame,
   nextY: number,
   sampleCols: readonly number[],
+  deltaX = 0,
 ): boolean {
   if (sampleCols.length === 0) return false;
   const prevRowBase = prevY * prev.width;
   const nextRowBase = nextY * next.width;
   let inlierDiffSum = 0;
   let changed = 0;
+  let validCount = 0;
   const outlierThreshold = PIXEL_CHANGE_THRESHOLD * 2;
   for (let i = 0; i < sampleCols.length; i++) {
     const x = sampleCols[i] ?? 0;
-    const d = rgbaPixelDiff(prev.data, (prevRowBase + x) * 4, next.data, (nextRowBase + x) * 4);
+    const nextX = x - deltaX;
+    if (x < 0 || x >= prev.width || nextX < 0 || nextX >= next.width) {
+      continue;
+    }
+    validCount++;
+    const d = rgbaPixelDiff(prev.data, (prevRowBase + x) * 4, next.data, (nextRowBase + nextX) * 4);
     if (d > outlierThreshold) {
       changed++;
     } else {
       inlierDiffSum += d;
     }
   }
-  const changedRatio = changed / sampleCols.length;
+  if (validCount === 0) return false;
+  const changedRatio = changed / validCount;
   if (changedRatio > SCROLLED_ROW_CHANGED_RATIO) {
     return false;
   }
-  const inlierCount = sampleCols.length - changed;
+  const inlierCount = validCount - changed;
   const inlierMeanDiff = inlierCount === 0 ? 255 : inlierDiffSum / inlierCount;
   return inlierMeanDiff <= SCROLLED_ROW_DIFF_THRESHOLD;
 }
@@ -848,11 +864,15 @@ function findCoarseCandidates(
   maxDeltaY: number,
   minOverlapRows: number,
   minDeltaY = 0,
-): { readonly candidates: number[]; readonly searchRadius: number } {
-  // shortcut: 1D row-signature scan assumes vertical-only scroll without horizontal pan; upgrade to 2D phase correlation if horizontal drift is needed
+): {
+  readonly candidates: number[];
+  readonly searchRadius: number;
+  readonly bestScore: number;
+  readonly bestMad: number;
+} {
   const count = maxDeltaY - minDeltaY + 1;
   if (count <= 0) {
-    return { candidates: [], searchRadius: 1 };
+    return { candidates: [], searchRadius: 1, bestScore: 0, bestMad: 255 };
   }
 
   const deltas = new Int32Array(count);
@@ -860,6 +880,8 @@ function findCoarseCandidates(
   const scores = new Float32Array(count);
 
   let activeEnd = activeNextRows.length;
+  let bestScore = 0;
+  let bestMad = 255;
   for (let idx = 0; idx < count; idx++) {
     const d = minDeltaY + idx;
     const overlap = roiHeight - d;
@@ -888,9 +910,12 @@ function findCoarseCandidates(
     const mad = sampleCount === 0 ? 255 : diffSum / sampleCount;
     const sadProxy = 1 / (1 + mad / 16);
     const support = computeOverlapSupport(overlap, roiHeight, minOverlapRows);
+    const rankScore = computeCandidateRankScore(sadProxy * support, overlap, roiHeight);
     deltas[idx] = d;
     mads[idx] = mad;
-    scores[idx] = computeCandidateRankScore(sadProxy * support, overlap, roiHeight);
+    scores[idx] = rankScore;
+    if (rankScore > bestScore) bestScore = rankScore;
+    if (mad < bestMad) bestMad = mad;
   }
 
   const selected: number[] = [];
@@ -917,7 +942,7 @@ function findCoarseCandidates(
   order.sort((a, b) => (mads[a] ?? 255) - (mads[b] ?? 255));
   addDistinct(selected.length + COARSE_RAW_TOP_CANDIDATES);
 
-  return { candidates: selected, searchRadius: 1 };
+  return { candidates: selected, searchRadius: 1, bestScore, bestMad };
 }
 
 function signatureRowDiff(
@@ -954,6 +979,7 @@ function scorePixelSpan(
   activePrevRows: Int32Array,
   activeNextRows: Int32Array,
   sigMad: number,
+  deltaX = 0,
 ): number {
   const sampleRows = buildFeatureAwareSampleRows(
     spanStartRow,
@@ -999,8 +1025,12 @@ function scorePixelSpan(
     const nextRowBase = (roiTop + r) * width;
     for (let c = 0; c < colCount; c++) {
       const x = sampleCols[c] ?? 0;
+      const nextX = x - deltaX;
+      if (x < 0 || x >= width || nextX < 0 || nextX >= width) {
+        continue;
+      }
       const pIdx = (prevRowBase + x) * 4;
-      const qIdx = (nextRowBase + x) * 4;
+      const qIdx = (nextRowBase + nextX) * 4;
       const p0 = prevData[pIdx] ?? 0;
       const p1 = prevData[pIdx + 1] ?? 0;
       const p2 = prevData[pIdx + 2] ?? 0;
@@ -1075,6 +1105,7 @@ function evaluateCandidateFine(
   activeNextRows: Int32Array,
   deltaY: number,
   minOverlapRows: number,
+  deltaX = 0,
 ): CandidateEvaluation {
   const overlap = roiHeight - deltaY;
   const prevVertStd = computeSignatureVerticalStdDev(sigPrev, deltaY, overlap, activePrevRows);
@@ -1127,6 +1158,7 @@ function evaluateCandidateFine(
       activePrevRows,
       activeNextRows,
       fullSigMad,
+      deltaX,
     ) * computeOverlapSupport(overlap, roiHeight, minOverlapRows);
   let effectiveOverlap = overlap;
 
@@ -1162,6 +1194,7 @@ function evaluateCandidateFine(
           activePrevRows,
           activeNextRows,
           runSigMad,
+          deltaX,
         ) *
         (0.75 + 0.25 * runRatio) *
         computeOverlapSupport(bestRunLen, roiHeight, minOverlapRows);
@@ -1202,91 +1235,49 @@ function expandCandidateDeltas(
   return fineDeltaSet;
 }
 
-export function alignScrollFrames(
+function computeShiftedHorizontalRanges(
+  activeXRange: HorizontalRange,
+  frameWidth: number,
+  deltaX: number,
+): { readonly prevRange: HorizontalRange; readonly nextRange: HorizontalRange } | null {
+  if (deltaX === 0) {
+    return { prevRange: activeXRange, nextRange: activeXRange };
+  }
+  const prevStart = Math.max(0, activeXRange.start, deltaX, activeXRange.start + deltaX);
+  const prevEnd = Math.min(
+    frameWidth,
+    activeXRange.end,
+    frameWidth + deltaX,
+    activeXRange.end + deltaX,
+  );
+  const overlapWidth = prevEnd - prevStart;
+  const activeWidth = activeXRange.end - activeXRange.start;
+  const minRequiredWidth = Math.max(MIN_SHIFTED_MATCH_WIDTH_PX, Math.floor(activeWidth * 0.5));
+  if (overlapWidth < minRequiredWidth) {
+    return null;
+  }
+  return {
+    prevRange: { start: prevStart, end: prevEnd },
+    nextRange: { start: prevStart - deltaX, end: prevEnd - deltaX },
+  };
+}
+
+function evaluateAlignmentAtDeltaX(
   prev: RgbaFrame,
   next: RgbaFrame,
-  options?: ScrollStitchOptions,
+  roiTop: number,
+  roiHeight: number,
+  maxDeltaY: number,
+  prevRange: HorizontalRange,
+  nextRange: HorizontalRange,
+  stickyTopRows: number,
+  stickyBottomRows: number,
+  activeXRange: HorizontalRange,
+  resolved: ResolvedScrollStitchOptions,
+  deltaX: number,
 ): ScrollAlignmentResult {
-  const prevErr = validateRgbaFrame(prev);
-  if (prevErr !== null) {
-    return {
-      status: "invalid-frame",
-      deltaY: 0,
-      confidence: 0,
-      overlapRows: 0,
-      stickyTopRows: 0,
-      stickyBottomRows: 0,
-      activeXRange: { start: 0, end: 0 },
-      reason: `Invalid previous frame: ${prevErr}`,
-    };
-  }
-
-  const nextErr = validateRgbaFrame(next);
-  if (nextErr !== null) {
-    return {
-      status: "invalid-frame",
-      deltaY: 0,
-      confidence: 0,
-      overlapRows: 0,
-      stickyTopRows: 0,
-      stickyBottomRows: 0,
-      activeXRange: { start: 0, end: prev.width },
-      reason: `Invalid next frame: ${nextErr}`,
-    };
-  }
-
-  if (prev.width !== next.width || prev.height !== next.height) {
-    return {
-      status: "dimension-mismatch",
-      deltaY: 0,
-      confidence: 0,
-      overlapRows: 0,
-      stickyTopRows: 0,
-      stickyBottomRows: 0,
-      activeXRange: { start: 0, end: prev.width },
-      reason: `Frame dimensions changed from ${prev.width}x${prev.height} to ${next.width}x${next.height}.`,
-    };
-  }
-
-  const resolved = resolveOptions(options);
-  const band = detectActiveHorizontalBand(prev, next);
-  if (band.isStatic) {
-    return {
-      status: "duplicate-no-movement",
-      deltaY: 0,
-      confidence: clamp(1 - band.globalMad / 255, 0, 1),
-      overlapRows: prev.height,
-      stickyTopRows: 0,
-      stickyBottomRows: 0,
-      activeXRange: band.activeXRange,
-    };
-  }
-
-  const { stickyTopRows, stickyBottomRows } = detectStickyEdges(
-    prev,
-    next,
-    band.activeXRange,
-    resolved,
-  );
-  const roiTop = stickyTopRows;
-  const roiHeight = prev.height - stickyTopRows - stickyBottomRows;
-  const maxDeltaY = roiHeight - resolved.minOverlapRows;
-
-  if (maxDeltaY < resolved.minScrollDeltaPx) {
-    return {
-      status: "low-confidence-mismatch",
-      deltaY: 0,
-      confidence: 0,
-      overlapRows: Math.max(0, roiHeight),
-      stickyTopRows,
-      stickyBottomRows,
-      activeXRange: band.activeXRange,
-      reason: `Scrollable height (${roiHeight}px) is too small for minOverlapRows (${resolved.minOverlapRows}) and minScrollDeltaPx (${resolved.minScrollDeltaPx}).`,
-    };
-  }
-
-  const sigPrev = computeRowSignatures(prev, roiTop, roiHeight, band.activeXRange);
-  const sigNext = computeRowSignatures(next, roiTop, roiHeight, band.activeXRange);
+  const sigPrev = computeRowSignatures(prev, roiTop, roiHeight, prevRange);
+  const sigNext = computeRowSignatures(next, roiTop, roiHeight, nextRange);
   const activePrevRows = selectInformativeRows(sigPrev, roiHeight);
   const activeNextRows = selectInformativeRows(sigNext, roiHeight);
   const { candidates, searchRadius } = findCoarseCandidates(
@@ -1307,11 +1298,7 @@ export function alignScrollFrames(
     smallProbeLimit,
   );
 
-  const sampleCols = buildSampleIndices(
-    band.activeXRange.start,
-    band.activeXRange.end,
-    MAX_FINE_SAMPLE_COLS,
-  );
+  const sampleCols = buildSampleIndices(prevRange.start, prevRange.end, MAX_FINE_SAMPLE_COLS);
 
   let bestStatic: CandidateEvaluation | null = null;
   let bestMoving: CandidateEvaluation | null = null;
@@ -1330,6 +1317,7 @@ export function alignScrollFrames(
       activeNextRows,
       deltaY,
       resolved.minOverlapRows,
+      deltaX,
     );
     if (evaluated.hasVerticalTexture) {
       anyVerticalTexture = true;
@@ -1354,11 +1342,12 @@ export function alignScrollFrames(
     return {
       status: "duplicate-no-movement",
       deltaY: bestStatic.deltaY,
+      deltaX,
       confidence: staticConf,
       overlapRows: roiHeight - bestStatic.deltaY,
       stickyTopRows,
       stickyBottomRows,
-      activeXRange: band.activeXRange,
+      activeXRange,
     };
   }
 
@@ -1379,6 +1368,10 @@ export function alignScrollFrames(
       maxDeltaY,
       smallProbeLimit,
     );
+    const reverseSampleCols =
+      deltaX === 0
+        ? sampleCols
+        : buildSampleIndices(nextRange.start, nextRange.end, MAX_FINE_SAMPLE_COLS);
 
     let bestReverse: CandidateEvaluation | null = null;
     for (const revDeltaY of reverseFineDeltaSet) {
@@ -1387,13 +1380,14 @@ export function alignScrollFrames(
         prev,
         roiTop,
         roiHeight,
-        sampleCols,
+        reverseSampleCols,
         sigNext,
         sigPrev,
         activeNextRows,
         activePrevRows,
         revDeltaY,
         resolved.minOverlapRows,
+        -deltaX,
       );
       if (bestReverse === null || evaluated.rankScore > bestReverse.rankScore) {
         bestReverse = evaluated;
@@ -1408,11 +1402,12 @@ export function alignScrollFrames(
       return {
         status: "low-confidence-mismatch",
         deltaY: 0,
+        deltaX: 0,
         confidence: movingConf,
         overlapRows: 0,
         stickyTopRows,
         stickyBottomRows,
-        activeXRange: band.activeXRange,
+        activeXRange,
         reason: `Reverse or ambiguous scroll detected (best reverse deltaY=-${bestReverse.deltaY} conf=${bestReverse.confidence.toFixed(3)} vs forward deltaY=${bestMoving.deltaY} conf=${movingConf.toFixed(3)}).`,
       };
     }
@@ -1420,11 +1415,12 @@ export function alignScrollFrames(
     return {
       status: "matched",
       deltaY: bestMoving.deltaY,
+      deltaX,
       confidence: movingConf,
       overlapRows: roiHeight - bestMoving.deltaY,
       stickyTopRows,
       stickyBottomRows,
-      activeXRange: band.activeXRange,
+      activeXRange,
     };
   }
 
@@ -1432,15 +1428,283 @@ export function alignScrollFrames(
   return {
     status: "low-confidence-mismatch",
     deltaY: 0,
+    deltaX: 0,
     confidence: bestOverall,
     overlapRows: 0,
     stickyTopRows,
     stickyBottomRows,
-    activeXRange: band.activeXRange,
+    activeXRange,
     reason: anyVerticalTexture
       ? `Alignment confidence (${bestOverall.toFixed(3)}) is below minConfidence (${resolved.minConfidence.toFixed(3)}).`
       : "Insufficient vertical texture in overlap region to determine scroll displacement.",
   };
+}
+
+export function alignScrollFrames(
+  prev: RgbaFrame,
+  next: RgbaFrame,
+  options?: ScrollStitchOptions,
+): ScrollAlignmentResult {
+  return alignScrollFramesInternal(prev, next, options, null);
+}
+
+function alignScrollFramesInternal(
+  prev: RgbaFrame,
+  next: RgbaFrame,
+  options: ScrollStitchOptions | undefined,
+  prevObservedXRange: HorizontalRange | null,
+): ScrollAlignmentResult {
+  const prevErr = validateRgbaFrame(prev);
+  if (prevErr !== null) {
+    return {
+      status: "invalid-frame",
+      deltaY: 0,
+      deltaX: 0,
+      confidence: 0,
+      overlapRows: 0,
+      stickyTopRows: 0,
+      stickyBottomRows: 0,
+      activeXRange: { start: 0, end: 0 },
+      reason: `Invalid previous frame: ${prevErr}`,
+    };
+  }
+
+  const nextErr = validateRgbaFrame(next);
+  if (nextErr !== null) {
+    return {
+      status: "invalid-frame",
+      deltaY: 0,
+      deltaX: 0,
+      confidence: 0,
+      overlapRows: 0,
+      stickyTopRows: 0,
+      stickyBottomRows: 0,
+      activeXRange: { start: 0, end: prev.width },
+      reason: `Invalid next frame: ${nextErr}`,
+    };
+  }
+
+  if (prev.width !== next.width || prev.height !== next.height) {
+    return {
+      status: "dimension-mismatch",
+      deltaY: 0,
+      deltaX: 0,
+      confidence: 0,
+      overlapRows: 0,
+      stickyTopRows: 0,
+      stickyBottomRows: 0,
+      activeXRange: { start: 0, end: prev.width },
+      reason: `Frame dimensions changed from ${prev.width}x${prev.height} to ${next.width}x${next.height}.`,
+    };
+  }
+
+  const resolved = resolveOptions(options);
+  const rawBand = detectActiveHorizontalBand(prev, next);
+  const clampedActiveXRange: HorizontalRange =
+    prevObservedXRange !== null &&
+    Math.min(rawBand.activeXRange.end, prevObservedXRange.end) -
+      Math.max(rawBand.activeXRange.start, prevObservedXRange.start) >=
+      MIN_SHIFTED_MATCH_WIDTH_PX
+      ? {
+          start: Math.max(rawBand.activeXRange.start, prevObservedXRange.start),
+          end: Math.min(rawBand.activeXRange.end, prevObservedXRange.end),
+        }
+      : prevObservedXRange !== null &&
+          prevObservedXRange.end - prevObservedXRange.start >= MIN_SHIFTED_MATCH_WIDTH_PX
+        ? prevObservedXRange
+        : rawBand.activeXRange;
+  const band: ActiveBandScan = {
+    isStatic: rawBand.isStatic,
+    globalMad: rawBand.globalMad,
+    activeXRange: clampedActiveXRange,
+  };
+  if (band.isStatic) {
+    return {
+      status: "duplicate-no-movement",
+      deltaY: 0,
+      deltaX: 0,
+      confidence: clamp(1 - band.globalMad / 255, 0, 1),
+      overlapRows: prev.height,
+      stickyTopRows: 0,
+      stickyBottomRows: 0,
+      activeXRange: band.activeXRange,
+    };
+  }
+
+  const { stickyTopRows, stickyBottomRows } = detectStickyEdges(
+    prev,
+    next,
+    band.activeXRange,
+    resolved,
+  );
+  const roiTop = stickyTopRows;
+  const roiHeight = prev.height - stickyTopRows - stickyBottomRows;
+  const maxDeltaY = roiHeight - resolved.minOverlapRows;
+
+  if (maxDeltaY < resolved.minScrollDeltaPx) {
+    return {
+      status: "low-confidence-mismatch",
+      deltaY: 0,
+      deltaX: 0,
+      confidence: 0,
+      overlapRows: Math.max(0, roiHeight),
+      stickyTopRows,
+      stickyBottomRows,
+      activeXRange: band.activeXRange,
+      reason: `Scrollable height (${roiHeight}px) is too small for minOverlapRows (${resolved.minOverlapRows}) and minScrollDeltaPx (${resolved.minScrollDeltaPx}).`,
+    };
+  }
+
+  // Zero-overhead 1D fast path: vertical-only scrolls skip horizontal search completely.
+  const zeroDxResult = evaluateAlignmentAtDeltaX(
+    prev,
+    next,
+    roiTop,
+    roiHeight,
+    maxDeltaY,
+    band.activeXRange,
+    band.activeXRange,
+    stickyTopRows,
+    stickyBottomRows,
+    band.activeXRange,
+    resolved,
+    0,
+  );
+  if (zeroDxResult.status === "duplicate-no-movement") {
+    return zeroDxResult;
+  }
+  const fastPathThreshold = Math.max(resolved.minConfidence, FAST_PATH_1D_CONFIDENCE);
+  if (zeroDxResult.status === "matched" && zeroDxResult.confidence >= fastPathThreshold) {
+    return zeroDxResult;
+  }
+
+  const maxDx = Math.min(resolved.maxHorizontalDriftPx, Math.floor(prev.width * 0.25) - 1);
+  if (maxDx < 1) {
+    return zeroDxResult;
+  }
+
+  // Bounded coarse-to-fine 2D horizontal-drift search: coarse step 4px, then ±3px refinement.
+  const coarseDxs: number[] = [];
+  for (let d = HORIZONTAL_COARSE_STEP_PX; d <= maxDx; d += HORIZONTAL_COARSE_STEP_PX) {
+    coarseDxs.push(d, -d);
+  }
+  if (maxDx % HORIZONTAL_COARSE_STEP_PX !== 0 && maxDx >= 2) {
+    coarseDxs.push(maxDx, -maxDx);
+  }
+
+  const coarseHits: {
+    readonly dx: number;
+    readonly bestScore: number;
+    readonly bestMad: number;
+  }[] = [];
+  for (let i = 0; i < coarseDxs.length; i++) {
+    const dx = coarseDxs[i] ?? 0;
+    const ranges = computeShiftedHorizontalRanges(band.activeXRange, prev.width, dx);
+    if (!ranges) continue;
+    const sigPrev = computeRowSignatures(prev, roiTop, roiHeight, ranges.prevRange);
+    const sigNext = computeRowSignatures(next, roiTop, roiHeight, ranges.nextRange);
+    const activeNextRows = selectInformativeRows(sigNext, roiHeight);
+    const screened = findCoarseCandidates(
+      sigPrev,
+      sigNext,
+      activeNextRows,
+      roiHeight,
+      maxDeltaY,
+      resolved.minOverlapRows,
+    );
+    coarseHits.push({ dx, bestScore: screened.bestScore, bestMad: screened.bestMad });
+  }
+
+  const fineDxSet = new Set<number>();
+  const nearZeroRadius = Math.min(3, maxDx);
+  for (let d = 1; d <= nearZeroRadius; d++) {
+    fineDxSet.add(d);
+    fineDxSet.add(-d);
+  }
+
+  const addRefinementAround = (centerDx: number): void => {
+    const lo = Math.max(-maxDx, centerDx - 3);
+    const hi = Math.min(maxDx, centerDx + 3);
+    for (let d = lo; d <= hi; d++) {
+      if (d !== 0) {
+        fineDxSet.add(d);
+      }
+    }
+  };
+
+  if (coarseHits.length > 0) {
+    const byScore = coarseHits.toSorted((a, b) => b.bestScore - a.bestScore);
+    for (let i = 0; i < Math.min(HORIZONTAL_COARSE_TOP_K, byScore.length); i++) {
+      const hit = byScore[i];
+      if (hit) addRefinementAround(hit.dx);
+    }
+    const byMad = coarseHits.toSorted((a, b) => a.bestMad - b.bestMad);
+    if (byMad[0]) {
+      addRefinementAround(byMad[0].dx);
+    }
+  }
+
+  const fineDxs = Array.from(fineDxSet).toSorted((a, b) => {
+    const absDiff = Math.abs(a) - Math.abs(b);
+    return absDiff !== 0 ? absDiff : a - b;
+  });
+
+  let best2dMatched: ScrollAlignmentResult | null = null;
+  let best2dStatic: ScrollAlignmentResult | null = null;
+
+  for (let i = 0; i < fineDxs.length; i++) {
+    const dx = fineDxs[i] ?? 0;
+    const ranges = computeShiftedHorizontalRanges(band.activeXRange, prev.width, dx);
+    if (!ranges) continue;
+    const candidate = evaluateAlignmentAtDeltaX(
+      prev,
+      next,
+      roiTop,
+      roiHeight,
+      maxDeltaY,
+      ranges.prevRange,
+      ranges.nextRange,
+      stickyTopRows,
+      stickyBottomRows,
+      band.activeXRange,
+      resolved,
+      dx,
+    );
+    if (candidate.status === "matched") {
+      if (
+        best2dMatched === null ||
+        candidate.confidence > best2dMatched.confidence + 1e-4 ||
+        (Math.abs(candidate.confidence - best2dMatched.confidence) <= 1e-4 &&
+          Math.abs(candidate.deltaX ?? 0) < Math.abs(best2dMatched.deltaX ?? 0))
+      ) {
+        best2dMatched = candidate;
+      }
+    } else if (candidate.status === "duplicate-no-movement") {
+      if (best2dStatic === null || candidate.confidence > best2dStatic.confidence) {
+        best2dStatic = candidate;
+      }
+    }
+  }
+
+  // Anti-jitter hysteresis: only prefer non-zero dx over matched dx=0 if confidence improves by >= 0.03.
+  if (best2dMatched !== null) {
+    if (
+      zeroDxResult.status !== "matched" ||
+      best2dMatched.confidence >= zeroDxResult.confidence + HORIZONTAL_DRIFT_HYSTERESIS
+    ) {
+      return best2dMatched;
+    }
+  }
+
+  if (zeroDxResult.status === "matched") {
+    return zeroDxResult;
+  }
+
+  if (best2dStatic !== null && best2dStatic.confidence >= resolved.minConfidence) {
+    return best2dStatic;
+  }
+
+  return zeroDxResult;
 }
 
 function copyFrameRows(frame: RgbaFrame, startRow: number, endRow: number): Uint8Array {
@@ -1448,6 +1712,86 @@ function copyFrameRows(frame: RgbaFrame, startRow: number, endRow: number): Uint
   const clampedEnd = clamp(endRow, clampedStart, frame.height);
   const rowBytes = frame.width * 4;
   return new Uint8Array(frame.data.subarray(clampedStart * rowBytes, clampedEnd * rowBytes));
+}
+
+function blitAlignedRows(
+  src: Uint8Array,
+  srcWidth: number,
+  srcStartRow: number,
+  rowCount: number,
+  srcOffsetX: number,
+  dst: Uint8ClampedArray,
+  dstWidth: number,
+  dstStartRow: number,
+  originBaseX: number,
+): void {
+  if (rowCount <= 0) return;
+  const relX = srcOffsetX - originBaseX;
+  const dstStart = Math.max(0, relX);
+  const dstEnd = Math.min(dstWidth, relX + srcWidth);
+  const copyCols = dstEnd - dstStart;
+  if (copyCols <= 0) return;
+
+  const srcStart = dstStart - relX;
+  if (srcStart === 0 && dstStart === 0 && copyCols === srcWidth && srcWidth === dstWidth) {
+    const rowBytes = srcWidth * 4;
+    dst.set(
+      src.subarray(srcStartRow * rowBytes, (srcStartRow + rowCount) * rowBytes),
+      dstStartRow * rowBytes,
+    );
+    return;
+  }
+
+  const srcRowBytes = srcWidth * 4;
+  const dstRowBytes = dstWidth * 4;
+  const copyBytes = copyCols * 4;
+  const srcByteOffset = srcStart * 4;
+  const dstByteOffset = dstStart * 4;
+  for (let r = 0; r < rowCount; r++) {
+    const s = (srcStartRow + r) * srcRowBytes + srcByteOffset;
+    const d = (dstStartRow + r) * dstRowBytes + dstByteOffset;
+    dst.set(src.subarray(s, s + copyBytes), d);
+  }
+}
+
+function featherAlignedRow(
+  src: Uint8Array,
+  srcWidth: number,
+  srcRow: number,
+  srcOffsetX: number,
+  dst: Uint8ClampedArray,
+  dstWidth: number,
+  dstRow: number,
+  originBaseX: number,
+  weightNext: number,
+): void {
+  const relX = srcOffsetX - originBaseX;
+  const dstStart = Math.max(0, relX);
+  const dstEnd = Math.min(dstWidth, relX + srcWidth);
+  const copyCols = dstEnd - dstStart;
+  if (copyCols <= 0) return;
+
+  const srcStart = dstStart - relX;
+  const weightPrev = 1 - weightNext;
+  const srcRowBase = srcRow * srcWidth * 4;
+  const dstRowBase = dstRow * dstWidth * 4;
+
+  for (let c = 0; c < copyCols; c++) {
+    const s = srcRowBase + (srcStart + c) * 4;
+    const d = dstRowBase + (dstStart + c) * 4;
+    const prevAlpha = dst[d + 3] ?? 0;
+    if (prevAlpha === 0) {
+      dst[d] = src[s] ?? 0;
+      dst[d + 1] = src[s + 1] ?? 0;
+      dst[d + 2] = src[s + 2] ?? 0;
+      dst[d + 3] = src[s + 3] ?? 0;
+    } else {
+      dst[d] = Math.round((dst[d] ?? 0) * weightPrev + (src[s] ?? 0) * weightNext);
+      dst[d + 1] = Math.round((dst[d + 1] ?? 0) * weightPrev + (src[s + 1] ?? 0) * weightNext);
+      dst[d + 2] = Math.round((dst[d + 2] ?? 0) * weightPrev + (src[s + 2] ?? 0) * weightNext);
+      dst[d + 3] = Math.round(prevAlpha * weightPrev + (src[s + 3] ?? 0) * weightNext);
+    }
+  }
 }
 
 export class ScrollStitchSession {
@@ -1463,6 +1807,8 @@ export class ScrollStitchSession {
   private bodyRows = 0;
   private stickyTopRows = 0;
   private stickyBottomRows = 0;
+  private cumulativeDeltaX = 0;
+  private latestValidXRange: HorizontalRange | null = null;
   private activeXRange: HorizontalRange = { start: 0, end: 0 };
   private footerTail: Uint8Array = new Uint8Array(0);
   private readonly strips: StitchStrip[] = [];
@@ -1520,12 +1866,15 @@ export class ScrollStitchSession {
       this.bodyRows = frame.height;
       this.stickyTopRows = 0;
       this.stickyBottomRows = 0;
+      this.cumulativeDeltaX = 0;
+      this.latestValidXRange = null;
       this.activeXRange = { start: 0, end: frame.width };
       this.footerTail = new Uint8Array(0);
 
       return {
         status: "initialized",
         deltaY: 0,
+        deltaX: 0,
         confidence: 1,
         stickyTopRows: 0,
         stickyBottomRows: 0,
@@ -1573,12 +1922,20 @@ export class ScrollStitchSession {
       height: this.height,
       data: latestBuffer,
     };
-    const alignment = alignScrollFrames(prevFrame, frame, this.options);
+    const alignment = alignScrollFramesInternal(
+      prevFrame,
+      frame,
+      this.options,
+      this.latestValidXRange,
+    );
+
+    const stepDeltaX = alignment.deltaX ?? 0;
 
     if (alignment.status !== "matched") {
       return {
         status: alignment.status,
         deltaY: alignment.deltaY,
+        deltaX: stepDeltaX,
         confidence: alignment.confidence,
         stickyTopRows: this.stickyTopRows,
         stickyBottomRows: this.stickyBottomRows,
@@ -1594,6 +1951,7 @@ export class ScrollStitchSession {
       return {
         status: "height-limit-reached",
         deltaY: alignment.deltaY,
+        deltaX: stepDeltaX,
         confidence: alignment.confidence,
         stickyTopRows: this.stickyTopRows,
         stickyBottomRows: this.stickyBottomRows,
@@ -1608,6 +1966,7 @@ export class ScrollStitchSession {
     const prevCutBottom = this.committedCutBottom;
     const prevStickyTop = this.stickyTopRows;
     const prevStickyBottom = this.stickyBottomRows;
+    const prevCumulativeDeltaX = this.cumulativeDeltaX;
     const prevActiveXRange = this.activeXRange;
     const prevFooterTail = this.footerTail;
 
@@ -1622,6 +1981,19 @@ export class ScrollStitchSession {
         alignment.activeXRange.end,
         MAX_STICKY_SCAN_COLS,
       );
+      const shiftedForSticky = computeShiftedHorizontalRanges(
+        alignment.activeXRange,
+        this.width,
+        stepDeltaX,
+      );
+      const scrolledSampleCols =
+        stepDeltaX === 0 || !shiftedForSticky
+          ? stickySampleCols
+          : buildCenteredSampleIndices(
+              shiftedForSticky.prevRange.start,
+              shiftedForSticky.prevRange.end,
+              MAX_STICKY_SCAN_COLS,
+            );
 
       if (alignment.stickyTopRows === this.stickyTopRows) {
         nextStickyTop = this.stickyTopRows;
@@ -1633,7 +2005,7 @@ export class ScrollStitchSession {
           const srcY = y + alignment.deltaY;
           if (
             srcY >= prevCutBottom ||
-            !isRowScrolledMatch(prevFrame, srcY, frame, y, stickySampleCols)
+            !isRowScrolledMatch(prevFrame, srcY, frame, y, scrolledSampleCols, stepDeltaX)
           ) {
             allScrolled = false;
             break;
@@ -1647,7 +2019,8 @@ export class ScrollStitchSession {
             const srcY = y + alignment.deltaY;
             if (srcY >= prevCutBottom) break;
             if (isRowStationary(prevFrame, frame, y, stickySampleCols)) break;
-            if (!isRowScrolledMatch(prevFrame, srcY, frame, y, stickySampleCols)) break;
+            if (!isRowScrolledMatch(prevFrame, srcY, frame, y, scrolledSampleCols, stepDeltaX))
+              break;
             verifiedTop = y;
           }
           nextStickyTop = verifiedTop;
@@ -1673,7 +2046,7 @@ export class ScrollStitchSession {
           const dstY = y - alignment.deltaY;
           if (
             dstY < guardStickyTop ||
-            !isRowScrolledMatch(prevFrame, y, frame, dstY, stickySampleCols)
+            !isRowScrolledMatch(prevFrame, y, frame, dstY, scrolledSampleCols, stepDeltaX)
           ) {
             allScrolled = false;
             break;
@@ -1687,7 +2060,8 @@ export class ScrollStitchSession {
             const dstY = y - alignment.deltaY;
             if (dstY < guardStickyTop) break;
             if (isRowStationary(prevFrame, frame, y, stickySampleCols)) break;
-            if (!isRowScrolledMatch(prevFrame, y, frame, dstY, stickySampleCols)) break;
+            if (!isRowScrolledMatch(prevFrame, y, frame, dstY, scrolledSampleCols, stepDeltaX))
+              break;
             verifiedCutBottom = y + 1;
           }
           nextStickyBottom = this.height - verifiedCutBottom;
@@ -1703,6 +2077,7 @@ export class ScrollStitchSession {
       return {
         status: "low-confidence-mismatch",
         deltaY: 0,
+        deltaX: 0,
         confidence: alignment.confidence,
         stickyTopRows: this.stickyTopRows,
         stickyBottomRows: this.stickyBottomRows,
@@ -1733,6 +2108,8 @@ export class ScrollStitchSession {
       data: stripData,
       rowCount: addedRows,
       featherLead,
+      deltaX: stepDeltaX,
+      prevCumulativeDeltaX,
       prevBaseCutBottom,
       prevCutBottom,
       prevStickyTop,
@@ -1743,10 +2120,12 @@ export class ScrollStitchSession {
 
     this.previousFrame = latestBuffer;
     this.latestFrame = new Uint8Array(frame.data);
+    this.latestValidXRange = null;
     this.committedCutBottom = nextCutBottom;
     this.bodyRows += addedRows;
     this.stickyTopRows = nextStickyTop;
     this.stickyBottomRows = nextStickyBottom;
+    this.cumulativeDeltaX = prevCumulativeDeltaX + stepDeltaX;
     this.activeXRange = alignment.activeXRange;
     this.footerTail = nextFooterTail;
     this.frameCount += 1;
@@ -1754,6 +2133,7 @@ export class ScrollStitchSession {
     return {
       status: "appended",
       deltaY: alignment.deltaY,
+      deltaX: stepDeltaX,
       confidence: alignment.confidence,
       stickyTopRows: this.stickyTopRows,
       stickyBottomRows: this.stickyBottomRows,
@@ -1780,6 +2160,8 @@ export class ScrollStitchSession {
       this.bodyRows = 0;
       this.stickyTopRows = 0;
       this.stickyBottomRows = 0;
+      this.cumulativeDeltaX = 0;
+      this.latestValidXRange = null;
       this.activeXRange = { start: 0, end: 0 };
       this.footerTail = new Uint8Array(0);
       return true;
@@ -1794,6 +2176,7 @@ export class ScrollStitchSession {
     this.committedCutBottom = removed.prevCutBottom;
     this.stickyTopRows = removed.prevStickyTop;
     this.stickyBottomRows = removed.prevStickyBottom;
+    this.cumulativeDeltaX = removed.prevCumulativeDeltaX;
     this.activeXRange = removed.prevActiveXRange;
     this.footerTail = removed.prevFooterTail;
     this.frameCount -= 1;
@@ -1802,17 +2185,66 @@ export class ScrollStitchSession {
       this.bodyRows = this.baseCutBottom;
       this.latestFrame = this.baseFrame;
       this.previousFrame = null;
+      this.latestValidXRange = null;
     } else {
       this.bodyRows -= removed.rowCount;
       if (this.previousFrame !== null) {
         this.latestFrame = this.previousFrame;
         this.previousFrame = null;
+        this.latestValidXRange = null;
       } else {
-        this.latestFrame = this.reconstructLatestViewport();
+        const reconstructed = this.reconstructLatestViewport();
+        this.latestFrame = reconstructed.data;
+        this.latestValidXRange = reconstructed.validXRange;
       }
     }
 
     return true;
+  }
+
+  private computeHorizontalLayout(mode: "viewport" | ScrollHorizontalAlignMode): {
+    readonly outWidth: number;
+    readonly originBaseX: number;
+  } {
+    if (this.width <= 0) {
+      return { outWidth: 0, originBaseX: 0 };
+    }
+    if (mode === "viewport") {
+      return { outWidth: this.width, originBaseX: this.cumulativeDeltaX };
+    }
+
+    let minOffset = 0;
+    let maxOffset = 0;
+    let runningOffset = 0;
+    for (let i = 0; i < this.strips.length; i++) {
+      const strip = this.strips[i];
+      if (!strip) continue;
+      runningOffset += strip.deltaX;
+      if (runningOffset < minOffset) minOffset = runningOffset;
+      if (runningOffset > maxOffset) maxOffset = runningOffset;
+    }
+
+    if (minOffset === 0 && maxOffset === 0) {
+      return { outWidth: this.width, originBaseX: 0 };
+    }
+
+    if (mode === "pad") {
+      return {
+        outWidth: maxOffset - minOffset + this.width,
+        originBaseX: minOffset,
+      };
+    }
+
+    const commonLeft = maxOffset;
+    const commonRight = minOffset + this.width;
+    const commonWidth = commonRight - commonLeft;
+    if (commonWidth < MIN_CROP_OVERLAP_WIDTH_PX) {
+      return { outWidth: this.width, originBaseX: 0 };
+    }
+    return {
+      outWidth: commonWidth,
+      originBaseX: commonLeft,
+    };
   }
 
   private getSessionActiveXBounds(): HorizontalRange {
@@ -1830,8 +2262,12 @@ export class ScrollStitchSession {
     };
   }
 
-  private reconstructLatestViewport(): Uint8Array {
-    const assembled = this.buildResult();
+  private reconstructLatestViewport(): {
+    readonly data: Uint8Array;
+    readonly validXRange: HorizontalRange | null;
+  } {
+    // Always preserve full viewport width and align to current cumulativeDeltaX so next alignScrollFrames stays exact.
+    const assembled = this.buildAlignedCanvas(false);
     const rowBytes = this.width * 4;
     const viewport = new Uint8Array(this.height * rowBytes);
 
@@ -1841,6 +2277,9 @@ export class ScrollStitchSession {
 
     const bodyViewportRows = this.committedCutBottom - this.stickyTopRows;
     const bodyStartRow = Math.max(0, this.bodyRows - bodyViewportRows);
+    let observedLeftBase = this.cumulativeDeltaX;
+    let observedRightBase = this.cumulativeDeltaX + this.width;
+
     if (bodyViewportRows > 0) {
       viewport.set(
         assembled.data.subarray(
@@ -1849,6 +2288,27 @@ export class ScrollStitchSession {
         ),
         this.stickyTopRows * rowBytes,
       );
+
+      // Track the common horizontally observed column span across all strips contributing to the viewport rows.
+      if (bodyStartRow < this.baseCutBottom) {
+        if (0 > observedLeftBase) observedLeftBase = 0;
+        if (this.width < observedRightBase) observedRightBase = this.width;
+      }
+      let cursorRow = this.baseCutBottom;
+      let stripOffsetX = 0;
+      for (let i = 0; i < this.strips.length; i++) {
+        const strip = this.strips[i];
+        if (!strip) continue;
+        stripOffsetX += strip.deltaX;
+        const stripEnd = cursorRow + strip.rowCount;
+        if (stripEnd > bodyStartRow && cursorRow < this.bodyRows) {
+          if (stripOffsetX > observedLeftBase) observedLeftBase = stripOffsetX;
+          if (stripOffsetX + this.width < observedRightBase) {
+            observedRightBase = stripOffsetX + this.width;
+          }
+        }
+        cursorRow = stripEnd;
+      }
 
       if (this.baseFrame !== null) {
         const activeBounds = this.getSessionActiveXBounds();
@@ -1875,7 +2335,20 @@ export class ScrollStitchSession {
       viewport.set(this.footerTail, this.committedCutBottom * rowBytes);
     }
 
-    return viewport;
+    const localValidStart = clamp(observedLeftBase - this.cumulativeDeltaX, 0, this.width);
+    const localValidEnd = clamp(
+      observedRightBase - this.cumulativeDeltaX,
+      localValidStart,
+      this.width,
+    );
+    const validXRange =
+      localValidStart === 0 && localValidEnd === this.width
+        ? null
+        : localValidEnd - localValidStart >= MIN_SHIFTED_MATCH_WIDTH_PX
+          ? { start: localValidStart, end: localValidEnd }
+          : null;
+
+    return { data: viewport, validXRange };
   }
 
   getStats(): ScrollStitchStats {
@@ -1897,9 +2370,10 @@ export class ScrollStitchSession {
       this.previousFrame !== this.latestFrame
         ? this.previousFrame.byteLength
         : 0;
+    const projectedLayout = this.computeHorizontalLayout(this.options.horizontalAlignMode);
 
     return {
-      width: this.width,
+      width: projectedLayout.outWidth,
       totalHeight: this.getCurrentTotalHeight(),
       frameCount: this.frameCount,
       stripCount: this.strips.length,
@@ -1923,20 +2397,34 @@ export class ScrollStitchSession {
     const totalHeight = this.getCurrentTotalHeight();
     const targetRows = Math.min(totalHeight, safeMaxRows);
     const windowStart = totalHeight - targetRows;
-    const rowBytes = this.width * 4;
-    const out = new Uint8ClampedArray(targetRows * rowBytes);
+    const { outWidth, originBaseX } = this.computeHorizontalLayout(
+      this.options.horizontalAlignMode,
+    );
+    const out = new Uint8ClampedArray(targetRows * outWidth * 4);
 
     // 1. Copy visible tail portion of base frame
     const baseEnd = Math.min(this.baseCutBottom, totalHeight);
     if (windowStart < baseEnd) {
-      out.set(this.baseFrame.subarray(windowStart * rowBytes, baseEnd * rowBytes), 0);
+      blitAlignedRows(
+        this.baseFrame,
+        this.width,
+        windowStart,
+        baseEnd - windowStart,
+        0,
+        out,
+        outWidth,
+        0,
+        originBaseX,
+      );
     }
 
-    // 2. Apply only strips overlapping [windowStart, totalHeight) with exact seam feathering
+    // 2. Apply only strips overlapping [windowStart, totalHeight) with exact horizontal alignment & feathering
     let cursorRow = this.baseCutBottom;
+    let stripOffsetX = 0;
     for (let i = 0; i < this.strips.length; i++) {
       const strip = this.strips[i];
       if (!strip) continue;
+      stripOffsetX += strip.deltaX;
       const stripStart = cursorRow;
       const stripEnd = stripStart + strip.rowCount;
 
@@ -1946,27 +2434,33 @@ export class ScrollStitchSession {
           for (let r = 0; r < strip.featherLead; r++) {
             const globalRow = stripStart - strip.featherLead + r;
             if (globalRow < windowStart || globalRow >= totalHeight) continue;
-            const weightNext = (r + 1) / denom;
-            const weightPrev = 1 - weightNext;
-            const dstRowOffset = (globalRow - windowStart) * rowBytes;
-            const srcRowOffset = r * rowBytes;
-            for (let b = 0; b < rowBytes; b++) {
-              const blended =
-                (out[dstRowOffset + b] ?? 0) * weightPrev +
-                (strip.data[srcRowOffset + b] ?? 0) * weightNext;
-              out[dstRowOffset + b] = Math.round(blended);
-            }
+            featherAlignedRow(
+              strip.data,
+              this.width,
+              r,
+              stripOffsetX,
+              out,
+              outWidth,
+              globalRow - windowStart,
+              originBaseX,
+              (r + 1) / denom,
+            );
           }
         }
 
         const payloadFrom = Math.max(windowStart, stripStart);
         const payloadTo = Math.min(totalHeight, stripEnd);
         if (payloadFrom < payloadTo) {
-          const srcStartRow = strip.featherLead + (payloadFrom - stripStart);
-          const copyRows = payloadTo - payloadFrom;
-          out.set(
-            strip.data.subarray(srcStartRow * rowBytes, (srcStartRow + copyRows) * rowBytes),
-            (payloadFrom - windowStart) * rowBytes,
+          blitAlignedRows(
+            strip.data,
+            this.width,
+            strip.featherLead + (payloadFrom - stripStart),
+            payloadTo - payloadFrom,
+            stripOffsetX,
+            out,
+            outWidth,
+            payloadFrom - windowStart,
+            originBaseX,
           );
         }
       }
@@ -1978,71 +2472,113 @@ export class ScrollStitchSession {
     if (this.footerTail.byteLength > 0) {
       const footerFrom = Math.max(windowStart, cursorRow);
       if (footerFrom < totalHeight) {
-        const srcRow = footerFrom - cursorRow;
-        const copyRows = totalHeight - footerFrom;
-        out.set(
-          this.footerTail.subarray(srcRow * rowBytes, (srcRow + copyRows) * rowBytes),
-          (footerFrom - windowStart) * rowBytes,
+        blitAlignedRows(
+          this.footerTail,
+          this.width,
+          footerFrom - cursorRow,
+          totalHeight - footerFrom,
+          this.cumulativeDeltaX,
+          out,
+          outWidth,
+          footerFrom - windowStart,
+          originBaseX,
         );
       }
     }
 
     return {
-      width: this.width,
+      width: outWidth,
       height: targetRows,
       data: out,
     };
   }
 
-  buildResult(): RgbaFrame {
+  private buildAlignedCanvas(cropToCommonBounds: boolean): RgbaFrame {
     if (this.frameCount === 0 || this.baseFrame === null) {
       throw new Error("Cannot build scroll stitch result before any frame has been appended.");
     }
 
-    const rowBytes = this.width * 4;
+    const layoutMode = cropToCommonBounds ? this.options.horizontalAlignMode : "viewport";
+    const { outWidth, originBaseX } = this.computeHorizontalLayout(layoutMode);
     const totalHeight = this.getCurrentTotalHeight();
-    const out = new Uint8ClampedArray(totalHeight * rowBytes);
+    const out = new Uint8ClampedArray(totalHeight * outWidth * 4);
 
     // 1. Copy base frame header + initial scrollable body
-    out.set(this.baseFrame.subarray(0, this.baseCutBottom * rowBytes), 0);
+    blitAlignedRows(
+      this.baseFrame,
+      this.width,
+      0,
+      this.baseCutBottom,
+      0,
+      out,
+      outWidth,
+      0,
+      originBaseX,
+    );
     let cursorRow = this.baseCutBottom;
 
-    // 2. Stitch each incremental body strip with subtle seam feathering across overlap lead rows
+    // 2. Stitch each incremental body strip with exact horizontal alignment and seam feathering
+    let stripOffsetX = 0;
     for (let i = 0; i < this.strips.length; i++) {
       const strip = this.strips[i];
       if (!strip) continue;
+      stripOffsetX += strip.deltaX;
 
       if (strip.featherLead > 0) {
         const denom = strip.featherLead + 1;
         for (let r = 0; r < strip.featherLead; r++) {
-          const weightNext = (r + 1) / denom;
-          const weightPrev = 1 - weightNext;
-          const dstRowOffset = (cursorRow - strip.featherLead + r) * rowBytes;
-          const srcRowOffset = r * rowBytes;
-          for (let b = 0; b < rowBytes; b++) {
-            const blended =
-              (out[dstRowOffset + b] ?? 0) * weightPrev +
-              (strip.data[srcRowOffset + b] ?? 0) * weightNext;
-            out[dstRowOffset + b] = Math.round(blended);
-          }
+          featherAlignedRow(
+            strip.data,
+            this.width,
+            r,
+            stripOffsetX,
+            out,
+            outWidth,
+            cursorRow - strip.featherLead + r,
+            originBaseX,
+            (r + 1) / denom,
+          );
         }
       }
 
-      const payloadStart = strip.featherLead * rowBytes;
-      const payloadEnd = payloadStart + strip.rowCount * rowBytes;
-      out.set(strip.data.subarray(payloadStart, payloadEnd), cursorRow * rowBytes);
+      blitAlignedRows(
+        strip.data,
+        this.width,
+        strip.featherLead,
+        strip.rowCount,
+        stripOffsetX,
+        out,
+        outWidth,
+        cursorRow,
+        originBaseX,
+      );
       cursorRow += strip.rowCount;
     }
 
     // 3. Append the final sticky footer once at the very bottom
     if (this.footerTail.byteLength > 0) {
-      out.set(this.footerTail, cursorRow * rowBytes);
+      const footerRows = this.footerTail.byteLength / (this.width * 4);
+      blitAlignedRows(
+        this.footerTail,
+        this.width,
+        0,
+        footerRows,
+        this.cumulativeDeltaX,
+        out,
+        outWidth,
+        cursorRow,
+        originBaseX,
+      );
     }
 
     return {
-      width: this.width,
+      width: outWidth,
       height: totalHeight,
       data: out,
     };
+  }
+
+  buildResult(): RgbaFrame {
+    return this.buildAlignedCanvas(true);
   }
 }

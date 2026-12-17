@@ -30,6 +30,7 @@ import {
   type ImageOverlayAnnotationNode,
   type InkTokenId,
   type LoupeShape,
+  type OcrTableData,
   type Rect,
   type RedactAnnotationNode,
   type SnapDocument,
@@ -85,6 +86,7 @@ import {
   ShieldAlertIcon,
   ShieldCheckIcon,
   SquareIcon,
+  Table2Icon,
   Trash2Icon,
   TypeIcon,
   Undo2Icon,
@@ -154,6 +156,7 @@ export interface StudioEditorHandle {
   readonly runAutoRedact: () => Promise<void>;
   readonly burnInRedactions: () => Promise<void>;
   readonly runOcr: (mode: "smart" | "code") => Promise<void>;
+  readonly copyOcrTable: (format: "markdown" | "tsv") => Promise<void>;
   readonly setFramePreset: (preset: FramePresetId) => void;
   readonly copyImage: (mode?: "standard" | "ai-1568") => Promise<void>;
   readonly copyMarkdownPath: () => Promise<void>;
@@ -583,6 +586,7 @@ function ImageStudioEditor({
   const [cutoutAxis, setCutoutAxis] = useState<CutoutAxis>("horizontal");
   const [cutoutSeamStyle, setCutoutSeamStyle] = useState<CutoutSeamStyle>("torn");
   const [ocrQrCodes, setOcrQrCodes] = useState<readonly QrCodeDetection[]>([]);
+  const [ocrTable, setOcrTable] = useState<OcrTableData | null>(null);
   const overlayFileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [inlineTextDraft, setInlineTextDraft] = useState<ActiveInlineTextDraft | null>(null);
@@ -733,6 +737,7 @@ function ImageStudioEditor({
     setInlineTextDraft(null);
     setPrivacyCandidates([]);
     setOcrQrCodes([]);
+    setOcrTable(null);
     setFramePickerOpen(false);
     setPrivacyInspectorOpen(false);
     setRunningOcr(false);
@@ -1601,6 +1606,7 @@ function ImageStudioEditor({
   const handleRunOcrAction = useCallback(
     async (mode: "smart" | "code") => {
       if (runningOcr) return;
+      const requestItemId = item.id;
       setRunningOcr(true);
       try {
         if (onRunOcr) {
@@ -1611,36 +1617,111 @@ function ImageStudioEditor({
           toast.error("OCR 需要 Electron 本地 Vision 引擎");
           return;
         }
-        const res = await window.desktop.ocr.recognizeItem(item.id, mode);
+        const res = await window.desktop.ocr.recognizeItem(requestItemId, mode);
+        if (loadedItemIdRef.current !== requestItemId) {
+          return;
+        }
         if (!res.ok) {
           toast.error(res.error ?? "OCR 识别失败");
           return;
         }
         const qrCodes = res.qrCodes ?? [];
+        const table = res.table ?? null;
         setOcrQrCodes(qrCodes);
+        setOcrTable(table);
         const hasText = res.fullText.trim().length > 0;
         if (!hasText && qrCodes.length === 0) {
           toast("画面中未识别到文字或二维码");
           return;
         }
         if (hasText) {
-          await window.desktop.clipboard.writeText(res.fullText);
-          toast.success(
-            qrCodes.length > 0
-              ? `已复制识别文字，另发现 ${qrCodes.length} 个二维码`
-              : mode === "code"
-                ? "已提取代码块文字并复制"
-                : "已提取 OCR 文字并复制",
-          );
+          try {
+            await window.desktop.clipboard.writeText(res.fullText);
+          } catch {
+            toast.error("复制识别文字失败");
+            return;
+          }
+          if (table && qrCodes.length > 0) {
+            toast.success(
+              `已复制识别文字，另识别到 ${table.rowCount}×${table.columnCount} 表格与 ${qrCodes.length} 个二维码`,
+            );
+          } else if (table) {
+            toast.success(`已复制识别文字，另识别到 ${table.rowCount}×${table.columnCount} 表格`);
+          } else if (qrCodes.length > 0) {
+            toast.success(`已复制识别文字，另发现 ${qrCodes.length} 个二维码`);
+          } else {
+            toast.success(mode === "code" ? "已提取代码块文字并复制" : "已提取 OCR 文字并复制");
+          }
         } else if (qrCodes[0]) {
-          await window.desktop.clipboard.writeText(qrCodes[0].payload);
-          toast.success("已识别二维码内容并复制到剪贴板");
+          try {
+            await window.desktop.clipboard.writeText(qrCodes[0].payload);
+            toast.success("已识别二维码内容并复制到剪贴板");
+          } catch {
+            toast.error("复制二维码内容失败");
+          }
         }
       } finally {
-        setRunningOcr(false);
+        if (loadedItemIdRef.current === requestItemId) {
+          setRunningOcr(false);
+        }
       }
     },
     [item.id, onRunOcr, runningOcr],
+  );
+
+  const handleCopyOcrTable = useCallback(
+    async (format: "markdown" | "tsv") => {
+      if (!window.desktop) {
+        toast.error("请在 Electron 桌面端中复制表格");
+        return;
+      }
+
+      const writeTable = async (table: OcrTableData) => {
+        const content = format === "markdown" ? table.markdown : table.tsv;
+        try {
+          await window.desktop?.clipboard.writeText(content);
+          toast.success(
+            format === "markdown"
+              ? `已复制 Markdown 表格（${table.rowCount}×${table.columnCount}）`
+              : `已复制 TSV 表格（${table.rowCount}×${table.columnCount}）`,
+          );
+        } catch {
+          toast.error(format === "markdown" ? "复制 Markdown 表格失败" : "复制 TSV 表格失败");
+        }
+      };
+
+      if (ocrTable) {
+        await writeTable(ocrTable);
+        return;
+      }
+
+      if (runningOcr) return;
+      const requestItemId = item.id;
+      setRunningOcr(true);
+      try {
+        const res = await window.desktop.ocr.recognizeItem(requestItemId, "smart");
+        if (loadedItemIdRef.current !== requestItemId) {
+          return;
+        }
+        if (!res.ok) {
+          toast.error(res.error ?? "OCR 识别失败");
+          return;
+        }
+        setOcrQrCodes(res.qrCodes ?? []);
+        const detectedTable = res.table ?? null;
+        setOcrTable(detectedTable);
+        if (!detectedTable) {
+          toast("当前图片未识别到结构化表格");
+          return;
+        }
+        await writeTable(detectedTable);
+      } finally {
+        if (loadedItemIdRef.current === requestItemId) {
+          setRunningOcr(false);
+        }
+      }
+    },
+    [item.id, ocrTable, runningOcr],
   );
 
   // Expose imperative actions for CommandPalette integration
@@ -1650,6 +1731,7 @@ function ImageStudioEditor({
       runAutoRedact: handleRunAutoRedact,
       burnInRedactions: handleBurnInRedactions,
       runOcr: handleRunOcrAction,
+      copyOcrTable: handleCopyOcrTable,
       setFramePreset: handleSetFramePreset,
       copyImage: handleCopyImage,
       copyMarkdownPath: handleCopyMarkdownPath,
@@ -1663,6 +1745,7 @@ function ImageStudioEditor({
       handleBurnInRedactions,
       handleCopyImage,
       handleCopyMarkdownPath,
+      handleCopyOcrTable,
       handlePinCurrent,
       handleRunAutoRedact,
       handleRunOcrAction,
@@ -3082,88 +3165,132 @@ function ImageStudioEditor({
             </div>
           ) : null}
 
-          {/* On-Demand Vision QR / Barcode Result Bar */}
-          {ocrQrCodes.length > 0 ? (
-            <div className="pointer-events-none absolute right-4 bottom-3 left-4 z-20 flex justify-center">
-              <div className="pointer-events-auto flex w-full max-w-xl min-w-0 flex-col gap-1.5 rounded-xl border border-border bg-card px-3 py-2 shadow-[var(--shadow-overlay)]">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                    <QrCodeIcon className="size-3.5 text-primary" />
-                    <span className="tabular-nums">识别到 {ocrQrCodes.length} 个二维码 / 条码</span>
+          {/* On-Demand Vision Table & QR / Barcode Result Bars */}
+          {ocrTable !== null || ocrQrCodes.length > 0 ? (
+            <div className="pointer-events-none absolute right-4 bottom-3 left-4 z-20 flex flex-col items-center gap-2">
+              {ocrTable !== null ? (
+                <div className="pointer-events-auto flex w-full max-w-xl min-w-0 items-center justify-between gap-3 rounded-xl border border-border bg-card px-3 py-2 shadow-[var(--shadow-overlay)]">
+                  <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
+                    <Table2Icon className="size-3.5 shrink-0 text-primary" />
+                    <span className="truncate">
+                      识别到表格 ·{" "}
+                      <span className="font-mono tabular-nums">{ocrTable.rowCount}</span> 行 ×{" "}
+                      <span className="font-mono tabular-nums">{ocrTable.columnCount}</span> 列
+                    </span>
                   </div>
-                  <button
-                    type="button"
-                    aria-label="关闭二维码识别结果"
-                    onClick={() => setOcrQrCodes([])}
-                    className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                  >
-                    <XIcon className="size-3.5" />
-                  </button>
-                </div>
-                <div className="flex max-h-40 flex-col gap-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                  {ocrQrCodes.map((qr, idx) => (
-                    <div
-                      key={`${qr.symbology}-${idx}-${qr.payload.slice(0, 24)}`}
-                      className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-background px-2 py-1"
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      className="h-6 px-2 text-[11px]"
+                      onClick={() => void handleCopyOcrTable("markdown")}
                     >
-                      <span
-                        className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground"
-                        title={qr.payload}
-                      >
-                        {qr.payload}
+                      <CopyIcon data-icon="inline-start" className="size-3" />
+                      复制 Markdown
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11px]"
+                      onClick={() => void handleCopyOcrTable("tsv")}
+                    >
+                      复制 TSV
+                    </Button>
+                    <button
+                      type="button"
+                      aria-label="关闭表格识别结果"
+                      onClick={() => setOcrTable(null)}
+                      className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <XIcon className="size-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {ocrQrCodes.length > 0 ? (
+                <div className="pointer-events-auto flex w-full max-w-xl min-w-0 flex-col gap-1.5 rounded-xl border border-border bg-card px-3 py-2 shadow-[var(--shadow-overlay)]">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                      <QrCodeIcon className="size-3.5 text-primary" />
+                      <span className="tabular-nums">
+                        识别到 {ocrQrCodes.length} 个二维码 / 条码
                       </span>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        className="h-6 shrink-0 px-2 text-[11px]"
-                        onClick={() => {
-                          void (async () => {
-                            if (!window.desktop) {
-                              toast.error("请在 Electron 桌面端中复制内容");
-                              return;
-                            }
-                            try {
-                              await window.desktop.clipboard.writeText(qr.payload);
-                              toast.success("已复制二维码内容");
-                            } catch {
-                              toast.error("复制二维码内容失败");
-                            }
-                          })();
-                        }}
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="关闭二维码识别结果"
+                      onClick={() => setOcrQrCodes([])}
+                      className="inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <XIcon className="size-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex max-h-40 flex-col gap-1 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                    {ocrQrCodes.map((qr, idx) => (
+                      <div
+                        key={`${qr.symbology}-${idx}-${qr.payload.slice(0, 24)}`}
+                        className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-background px-2 py-1"
                       >
-                        <CopyIcon data-icon="inline-start" className="size-3" />
-                        复制
-                      </Button>
-                      {qr.isUrl ? (
+                        <span
+                          className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground"
+                          title={qr.payload}
+                        >
+                          {qr.payload}
+                        </span>
                         <Button
                           size="xs"
-                          variant="outline"
+                          variant="ghost"
                           className="h-6 shrink-0 px-2 text-[11px]"
                           onClick={() => {
                             void (async () => {
                               if (!window.desktop) {
-                                toast.error("请在 Electron 桌面端中打开链接");
+                                toast.error("请在 Electron 桌面端中复制内容");
                                 return;
                               }
                               try {
-                                const res = await window.desktop.ocr.openQrUrl(qr.payload);
-                                if (!res.ok) {
-                                  toast.error(res.error ?? "无法打开该链接");
-                                }
+                                await window.desktop.clipboard.writeText(qr.payload);
+                                toast.success("已复制二维码内容");
                               } catch {
-                                toast.error("无法打开该链接");
+                                toast.error("复制二维码内容失败");
                               }
                             })();
                           }}
                         >
-                          <ExternalLinkIcon data-icon="inline-start" className="size-3" />
-                          打开链接
+                          <CopyIcon data-icon="inline-start" className="size-3" />
+                          复制
                         </Button>
-                      ) : null}
-                    </div>
-                  ))}
+                        {qr.isUrl ? (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            className="h-6 shrink-0 px-2 text-[11px]"
+                            onClick={() => {
+                              void (async () => {
+                                if (!window.desktop) {
+                                  toast.error("请在 Electron 桌面端中打开链接");
+                                  return;
+                                }
+                                try {
+                                  const res = await window.desktop.ocr.openQrUrl(qr.payload);
+                                  if (!res.ok) {
+                                    toast.error(res.error ?? "无法打开该链接");
+                                  }
+                                } catch {
+                                  toast.error("无法打开该链接");
+                                }
+                              })();
+                            }}
+                          >
+                            <ExternalLinkIcon data-icon="inline-start" className="size-3" />
+                            打开链接
+                          </Button>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              ) : null}
             </div>
           ) : null}
         </div>

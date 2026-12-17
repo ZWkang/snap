@@ -107,6 +107,7 @@ public enum WindowsCommand {
       results.append(
         WindowTargetPayload(
           windowId: windowId,
+          ownerPid: Int(ownerPid),
           appName: appName,
           title: title,
           bounds: RectPayload(
@@ -151,10 +152,12 @@ public enum WindowsCommand {
       return nil
     }
     let resolvedId = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? Int(windowId)
+    let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0
     let appName = (info[kCGWindowOwnerName as String] as? String) ?? ""
     let title = (info[kCGWindowName as String] as? String) ?? ""
     return WindowTargetPayload(
       windowId: resolvedId,
+      ownerPid: ownerPid,
       appName: appName,
       title: title,
       bounds: RectPayload(

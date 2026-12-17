@@ -577,4 +577,53 @@ describe("ScrollCaptureController", () => {
     assert.equal(finishRes.ok, false);
     assert.equal(controller.getState().phase, "idle");
   });
+
+  it("reports narrowed stitched width in finish() when horizontal drift triggers crop mode", async () => {
+    const doc = createTexturedDocument(220, 460, 91);
+    const vw = 160;
+    const vh = 140;
+    const slice2d = (scrollX: number, scrollY: number): RgbaFrame => {
+      const data = new Uint8ClampedArray(vw * vh * 4);
+      for (let y = 0; y < vh; y++) {
+        const srcOff = ((scrollY + y) * doc.width + scrollX) * 4;
+        data.set(doc.data.subarray(srcOff, srcOff + vw * 4), y * vw * 4);
+      }
+      return { width: vw, height: vh, data };
+    };
+
+    const frames = [slice2d(20, 0), slice2d(30, 44), slice2d(24, 88)]; // offsets: 0, +10, +4 => cropped width = 150
+    let idx = 0;
+    let encodedWidth = 0;
+
+    const controller = new ScrollCaptureController({
+      pollIntervalMs: 5_000,
+      grabRegionFrame: async () => frames[Math.min(idx++, frames.length - 1)] ?? null,
+      encodePng: (frame) => {
+        encodedWidth = frame.width;
+        return Buffer.from("stitched-2d-png");
+      },
+    });
+
+    const startRes = await controller.start(
+      makeStartRequest({ rect: { x: 0, y: 0, width: 80, height: 70 }, scaleFactor: 2 }),
+    );
+    assert.equal(startRes.ok, true);
+
+    const step1 = await controller.captureStep();
+    assert.equal(step1.ok, true);
+    assert.equal(step1.state.frameCount, 2);
+    assert.equal(step1.state.width, 75); // 150 physical / 2x scale = 75 logical
+
+    const step2 = await controller.captureStep();
+    assert.equal(step2.ok, true);
+    assert.equal(step2.state.frameCount, 3);
+
+    const finishRes = await controller.finish();
+    assert.equal(finishRes.ok, true);
+    assert.equal(finishRes.physicalWidth, 150);
+    assert.equal(finishRes.width, 75);
+    assert.equal(finishRes.physicalHeight, 140 + 44 + 44);
+    assert.equal(encodedWidth, 150);
+    controller.dispose();
+  });
 });

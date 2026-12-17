@@ -22,6 +22,7 @@ import {
   AlertTriangleIcon,
   AppWindowIcon,
   ArrowLeftIcon,
+  BoxSelectIcon,
   CheckIcon,
   CopyIcon,
   DownloadIcon,
@@ -46,6 +47,7 @@ import {
 import type {
   AudioDevicesSnapshot,
   CaptureCommitAction,
+  ElementSnapCandidate,
   OverlayPreparePayload,
   RecordingStateSnapshot,
   WindowSnapTarget,
@@ -59,13 +61,18 @@ import {
   MIN_SNAP_WINDOW_DIM_PX,
   consumeWheelDepthDelta,
   findWindowsAtPoint,
+  formatElementSnapLabel,
   formatWindowSnapBadgeHint,
-  getWindowStackKey,
+  getSnapStackKey,
+  isPointInRect,
+  mergeElementsIntoSnapStack,
   resolveLastStillSelectionRect,
   resolveNextStackDepth,
   shouldInstantCommitWindowClick,
   snapSelectionEdgesToWindows,
   stepWindowDepth,
+  type SnapLayerKind,
+  type SnapStackLayer,
   type WheelDepthState,
 } from "./window-snap";
 
@@ -83,6 +90,8 @@ const PILL_WITH_APP_SIZE = { width: 260, height: 24 } as const;
 const DRAG_THRESHOLD_PX = 4;
 const DOUBLE_CLICK_MS = 400;
 const MIN_SCROLL_CAPTURE_DIM_PX = 24;
+const AX_HIT_TEST_THROTTLE_MS = 65;
+const AX_EMPTY_CACHE_RADIUS_PX = 4;
 
 const OPTICAL_PILL_STYLE: CSSProperties = {
   backgroundColor: "var(--surface-optical-pill)",
@@ -115,6 +124,9 @@ type DragInteraction =
 
 interface HoverSnapState {
   readonly target: WindowSnapTarget | null;
+  readonly element: ElementSnapCandidate | null;
+  readonly layerKind: SnapLayerKind;
+  readonly layerKey: string;
   readonly index: number;
   readonly total: number;
   readonly stackKey: string;
@@ -122,10 +134,29 @@ interface HoverSnapState {
 
 const EMPTY_HOVER_SNAP: HoverSnapState = {
   target: null,
+  element: null,
+  layerKind: "window",
+  layerKey: "",
   index: 0,
   total: 0,
   stackKey: "",
 };
+
+interface AxElementCacheEntry {
+  readonly sessionId: string;
+  readonly windowId: number;
+  readonly leafBounds: Rect | null;
+  readonly queryPoint: Point;
+  readonly elements: readonly ElementSnapCandidate[];
+}
+
+interface PendingAxQuery {
+  readonly sessionId: string;
+  readonly windowId: number;
+  readonly ownerPid: number;
+  readonly windowBounds: Rect;
+  readonly pt: Point;
+}
 
 interface SnapGuides {
   readonly vertical: readonly number[];
@@ -191,23 +222,52 @@ function getMinWindowSnapDim(intent: OverlayPreparePayload["intent"] | undefined
   return intent === "motion" ? RECORDING_LIMITS.minDimensionPx : MIN_SNAP_WINDOW_DIM_PX;
 }
 
+function hoverSnapFromStack(
+  stack: readonly SnapStackLayer[],
+  index: number,
+  stackKey: string,
+): HoverSnapState {
+  const layer = stack[index];
+  if (!layer) return EMPTY_HOVER_SNAP;
+  const target: WindowSnapTarget =
+    layer.kind === "element" ? { ...layer.window, bounds: layer.bounds } : layer.window;
+  return {
+    target,
+    element: layer.element ?? null,
+    layerKind: layer.kind,
+    layerKey: layer.key,
+    index,
+    total: stack.length,
+    stackKey,
+  };
+}
+
 function buildHoverSnapAt(
   windows: readonly WindowSnapTarget[],
   point: Point,
   viewportBounds: Rect,
   previous: HoverSnapState,
   minWindowDim = MIN_SNAP_WINDOW_DIM_PX,
+  elements: readonly ElementSnapCandidate[] = [],
 ): HoverSnapState {
-  const stack = findWindowsAtPoint(windows, point, viewportBounds, { minWindowDim });
+  const windowStack = findWindowsAtPoint(windows, point, viewportBounds, { minWindowDim });
+  const stack = mergeElementsIntoSnapStack(windowStack, elements, viewportBounds);
   if (stack.length === 0) return EMPTY_HOVER_SNAP;
-  const stackKey = getWindowStackKey(stack);
-  const index = resolveNextStackDepth(previous.stackKey, stackKey, previous.index, stack.length);
-  return {
-    target: stack[index] ?? null,
-    index,
-    total: stack.length,
-    stackKey,
-  };
+  const stackKey = getSnapStackKey(stack);
+  let index = resolveNextStackDepth(previous.stackKey, stackKey, previous.index, stack.length);
+  // Preserve explicit user wheel selection on a deeper window when async AX results arrive.
+  if (
+    previous.stackKey !== stackKey &&
+    previous.layerKind === "window" &&
+    previous.index > 0 &&
+    previous.layerKey
+  ) {
+    const preservedIdx = stack.findIndex((layer) => layer.key === previous.layerKey);
+    if (preservedIdx >= 0) {
+      index = preservedIdx;
+    }
+  }
+  return hoverSnapFromStack(stack, index, stackKey);
 }
 
 function placeWindowBadge(bounds: Rect, viewport: Size, safeTopInset: number, pillW = 220): Point {
@@ -338,6 +398,12 @@ export function OverlayApp() {
   const selectionRef = useRef<Rect | null>(null);
   const hoverSnapRef = useRef<HoverSnapState>(EMPTY_HOVER_SNAP);
   const wheelDepthStateRef = useRef<WheelDepthState>(INITIAL_WHEEL_DEPTH_STATE);
+  const axCacheRef = useRef<AxElementCacheEntry | null>(null);
+  const axRequestSeqRef = useRef<number>(0);
+  const axLastQueryAtRef = useRef<number>(0);
+  const axThrottleTimerRef = useRef<number | null>(null);
+  const axPendingQueryRef = useRef<PendingAxQuery | null>(null);
+  const axSessionUntrustedRef = useRef<boolean>(false);
   const snapGuidesRef = useRef<SnapGuides | null>(null);
   const altKeyRef = useRef(false);
   const sampledHexRef = useRef<string>("#0A0A0A");
@@ -465,13 +531,79 @@ export function OverlayApp() {
     setSnapGuides(next);
   }, []);
 
+  const clearAxThrottleTimer = useCallback(() => {
+    if (axThrottleTimerRef.current !== null) {
+      window.clearTimeout(axThrottleTimerRef.current);
+      axThrottleTimerRef.current = null;
+    }
+    axPendingQueryRef.current = null;
+  }, []);
+
+  const resetAxState = useCallback(
+    (resetSessionTrust = false) => {
+      axRequestSeqRef.current += 1;
+      clearAxThrottleTimer();
+      axCacheRef.current = null;
+      if (resetSessionTrust) {
+        axSessionUntrustedRef.current = false;
+        axLastQueryAtRef.current = 0;
+      }
+    },
+    [clearAxThrottleTimer],
+  );
+
+  useEffect(() => {
+    return () => {
+      axRequestSeqRef.current += 1;
+      if (axThrottleTimerRef.current !== null) {
+        window.clearTimeout(axThrottleTimerRef.current);
+        axThrottleTimerRef.current = null;
+      }
+      axPendingQueryRef.current = null;
+    };
+  }, []);
+
+  const getCachedElementsFor = useCallback(
+    (
+      currentSession: OverlayPreparePayload | null,
+      topWindow: WindowSnapTarget | undefined,
+      pt: Point,
+    ): readonly ElementSnapCandidate[] => {
+      if (
+        !currentSession ||
+        currentSession.intent === "motion" ||
+        currentSession.elementSnapEnabled === false ||
+        currentSession.accessibilityGranted === false ||
+        axSessionUntrustedRef.current ||
+        !topWindow ||
+        typeof topWindow.ownerPid !== "number" ||
+        topWindow.ownerPid <= 0
+      ) {
+        return [];
+      }
+      const cache = axCacheRef.current;
+      if (
+        !cache ||
+        cache.sessionId !== currentSession.sessionId ||
+        cache.windowId !== topWindow.windowId
+      ) {
+        return [];
+      }
+      if (cache.leafBounds && isPointInRect(pt, cache.leafBounds)) {
+        return cache.elements;
+      }
+      return [];
+    },
+    [],
+  );
+
   const syncHoverSnap = useCallback((next: HoverSnapState, preserveWheelState = false) => {
     const prev = hoverSnapRef.current;
     if (!preserveWheelState && prev.stackKey !== next.stackKey) {
       wheelDepthStateRef.current = INITIAL_WHEEL_DEPTH_STATE;
     }
     if (
-      (prev.target?.windowId ?? null) === (next.target?.windowId ?? null) &&
+      prev.layerKey === next.layerKey &&
       prev.index === next.index &&
       prev.total === next.total &&
       prev.stackKey === next.stackKey
@@ -482,23 +614,210 @@ export function OverlayApp() {
     setHoverSnap(next);
   }, []);
 
+  const executeAxHitTest = useCallback(
+    (query: PendingAxQuery) => {
+      const desktop = window.desktop;
+      const activeSession = sessionRef.current;
+      if (
+        !desktop?.overlay.hitTestElement ||
+        !activeSession ||
+        activeSession.sessionId !== query.sessionId ||
+        activeSession.intent === "motion" ||
+        activeSession.elementSnapEnabled === false ||
+        activeSession.accessibilityGranted === false ||
+        axSessionUntrustedRef.current ||
+        selectionRef.current ||
+        dragRef.current.kind !== "none" ||
+        snapModeRef.current !== "window" ||
+        !cursorInsideRef.current
+      ) {
+        return;
+      }
+
+      const reqSeq = ++axRequestSeqRef.current;
+      axLastQueryAtRef.current = performance.now();
+      const globalPoint = {
+        x: Math.round((activeSession.displayOrigin?.x ?? 0) + query.pt.x),
+        y: Math.round((activeSession.displayOrigin?.y ?? 0) + query.pt.y),
+      };
+
+      void desktop.overlay
+        .hitTestElement({
+          sessionId: query.sessionId,
+          displayId: activeSession.displayId,
+          globalPoint,
+          targetPid: query.ownerPid,
+          windowBounds: query.windowBounds,
+        })
+        .then((res) => {
+          if (reqSeq !== axRequestSeqRef.current) return;
+          const latestSession = sessionRef.current;
+          if (
+            !latestSession ||
+            latestSession.sessionId !== query.sessionId ||
+            latestSession.intent === "motion" ||
+            selectionRef.current ||
+            dragRef.current.kind !== "none" ||
+            snapModeRef.current !== "window" ||
+            !cursorInsideRef.current
+          ) {
+            return;
+          }
+          if (!res.trusted) {
+            axSessionUntrustedRef.current = true;
+            axCacheRef.current = null;
+            return;
+          }
+
+          const currentPt = cursorRef.current;
+          const bounds: Rect = {
+            x: 0,
+            y: 0,
+            width: latestSession.width,
+            height: latestSession.height,
+          };
+          const minDim = getMinWindowSnapDim(latestSession.intent);
+          const windowStack = findWindowsAtPoint(latestSession.windows, currentPt, bounds, {
+            minWindowDim: minDim,
+          });
+          if (windowStack[0]?.windowId !== query.windowId) {
+            return;
+          }
+
+          const mergedAll = mergeElementsIntoSnapStack(windowStack, res.elements, bounds);
+          const containingElements: ElementSnapCandidate[] = [];
+          for (const layer of mergedAll) {
+            if (
+              layer.kind === "element" &&
+              layer.element &&
+              isPointInRect(currentPt, layer.bounds)
+            ) {
+              containingElements.push(layer.element);
+            }
+          }
+          const leafBounds = containingElements[0]?.bounds ?? null;
+          axCacheRef.current = {
+            sessionId: query.sessionId,
+            windowId: query.windowId,
+            leafBounds,
+            queryPoint: currentPt,
+            elements: containingElements,
+          };
+
+          const next = buildHoverSnapAt(
+            latestSession.windows,
+            currentPt,
+            bounds,
+            hoverSnapRef.current,
+            minDim,
+            containingElements,
+          );
+          syncHoverSnap(next);
+        })
+        .catch(() => {
+          // Non-fatal: hover snapping continues at window level.
+        });
+    },
+    [syncHoverSnap],
+  );
+
+  const scheduleAxHitTest = useCallback(
+    (currentSession: OverlayPreparePayload, topWindow: WindowSnapTarget | undefined, pt: Point) => {
+      if (
+        !window.desktop?.overlay.hitTestElement ||
+        currentSession.intent === "motion" ||
+        currentSession.elementSnapEnabled === false ||
+        currentSession.accessibilityGranted === false ||
+        axSessionUntrustedRef.current ||
+        selectionRef.current ||
+        dragRef.current.kind !== "none" ||
+        snapModeRef.current !== "window" ||
+        !topWindow ||
+        typeof topWindow.ownerPid !== "number" ||
+        topWindow.ownerPid <= 0
+      ) {
+        clearAxThrottleTimer();
+        return;
+      }
+
+      const cache = axCacheRef.current;
+      if (
+        cache &&
+        cache.sessionId === currentSession.sessionId &&
+        cache.windowId === topWindow.windowId
+      ) {
+        if (cache.leafBounds && isPointInRect(pt, cache.leafBounds)) {
+          clearAxThrottleTimer();
+          return;
+        }
+        if (
+          !cache.leafBounds &&
+          Math.hypot(pt.x - cache.queryPoint.x, pt.y - cache.queryPoint.y) <=
+            AX_EMPTY_CACHE_RADIUS_PX
+        ) {
+          return;
+        }
+      }
+
+      const query: PendingAxQuery = {
+        sessionId: currentSession.sessionId,
+        windowId: topWindow.windowId,
+        ownerPid: topWindow.ownerPid,
+        windowBounds: topWindow.bounds,
+        pt,
+      };
+      const elapsed = performance.now() - axLastQueryAtRef.current;
+      if (elapsed >= AX_HIT_TEST_THROTTLE_MS) {
+        clearAxThrottleTimer();
+        executeAxHitTest(query);
+        return;
+      }
+
+      axPendingQueryRef.current = query;
+      if (axThrottleTimerRef.current === null) {
+        const delayMs = Math.max(8, Math.ceil(AX_HIT_TEST_THROTTLE_MS - elapsed));
+        axThrottleTimerRef.current = window.setTimeout(() => {
+          axThrottleTimerRef.current = null;
+          const pending = axPendingQueryRef.current;
+          axPendingQueryRef.current = null;
+          if (pending) {
+            executeAxHitTest(pending);
+          }
+        }, delayMs);
+      }
+    },
+    [clearAxThrottleTimer, executeAxHitTest],
+  );
+
   const clearHoverSnap = useCallback(() => {
+    resetAxState(false);
     wheelDepthStateRef.current = INITIAL_WHEEL_DEPTH_STATE;
     syncHoverSnap(EMPTY_HOVER_SNAP);
-  }, [syncHoverSnap]);
+  }, [resetAxState, syncHoverSnap]);
 
   const refreshHoverSnapAt = useCallback(
     (windows: readonly WindowSnapTarget[], pt: Point, bounds: Rect, resetDepth = false) => {
+      const currentSession = sessionRef.current;
+      const minDim = getMinWindowSnapDim(currentSession?.intent);
+      const windowStack = findWindowsAtPoint(windows, pt, bounds, { minWindowDim: minDim });
+      const topWindow = windowStack[0];
+      const cachedElements = getCachedElementsFor(currentSession, topWindow, pt);
       const next = buildHoverSnapAt(
         windows,
         pt,
         bounds,
         resetDepth ? EMPTY_HOVER_SNAP : hoverSnapRef.current,
-        getMinWindowSnapDim(sessionRef.current?.intent),
+        minDim,
+        cachedElements,
       );
       syncHoverSnap(next);
+      if (currentSession && topWindow) {
+        scheduleAxHitTest(currentSession, topWindow, pt);
+      } else {
+        clearAxThrottleTimer();
+      }
     },
-    [syncHoverSnap],
+    [clearAxThrottleTimer, getCachedElementsFor, scheduleAxHitTest, syncHoverSnap],
   );
 
   const cycleHoverDepth = useCallback(
@@ -523,26 +842,20 @@ export function OverlayApp() {
         width: currentSession.width,
         height: currentSession.height,
       };
-      const stack = findWindowsAtPoint(currentSession.windows, pt, bounds, {
+      const windowStack = findWindowsAtPoint(currentSession.windows, pt, bounds, {
         minWindowDim: getMinWindowSnapDim(currentSession.intent),
       });
+      const cachedElements = getCachedElementsFor(currentSession, windowStack[0], pt);
+      const stack = mergeElementsIntoSnapStack(windowStack, cachedElements, bounds);
       if (stack.length <= 1) {
         if (stack.length === 0) {
           syncHoverSnap(EMPTY_HOVER_SNAP, preserveWheelState);
         } else {
-          syncHoverSnap(
-            {
-              target: stack[0] ?? null,
-              index: 0,
-              total: 1,
-              stackKey: getWindowStackKey(stack),
-            },
-            preserveWheelState,
-          );
+          syncHoverSnap(hoverSnapFromStack(stack, 0, getSnapStackKey(stack)), preserveWheelState);
         }
         return false;
       }
-      const stackKey = getWindowStackKey(stack);
+      const stackKey = getSnapStackKey(stack);
       const baseIndex = resolveNextStackDepth(
         hoverSnapRef.current.stackKey,
         stackKey,
@@ -550,18 +863,10 @@ export function OverlayApp() {
         stack.length,
       );
       const nextIndex = stepWindowDepth(baseIndex, delta, stack.length, true);
-      syncHoverSnap(
-        {
-          target: stack[nextIndex] ?? null,
-          index: nextIndex,
-          total: stack.length,
-          stackKey,
-        },
-        preserveWheelState,
-      );
+      syncHoverSnap(hoverSnapFromStack(stack, nextIndex, stackKey), preserveWheelState);
       return true;
     },
-    [syncHoverSnap],
+    [getCachedElementsFor, syncHoverSnap],
   );
 
   const releaseActivePointerCapture = useCallback(() => {
@@ -611,6 +916,8 @@ export function OverlayApp() {
     selectionRef.current = null;
     hoverSnapRef.current = EMPTY_HOVER_SNAP;
     wheelDepthStateRef.current = INITIAL_WHEEL_DEPTH_STATE;
+    resetAxState(true);
+    sessionRef.current = null;
     snapGuidesRef.current = null;
     altKeyRef.current = false;
     lastSnapClickRef.current = null;
@@ -652,7 +959,7 @@ export function OverlayApp() {
       canvas.width = 0;
       canvas.height = 0;
     }
-  }, [releaseActivePointerCapture, stopMicTestIfActive, updateCursorInside]);
+  }, [releaseActivePointerCapture, resetAxState, stopMicTestIfActive, updateCursorInside]);
 
   const updateLoupeAt = useCallback((point: Point, currentSession: OverlayPreparePayload) => {
     const backing = backingCanvasRef.current;
@@ -846,7 +1153,18 @@ export function OverlayApp() {
           if (payload.initialRecordingPrefs) {
             setRecordingPrefs(payload.initialRecordingPrefs);
           }
+          resetAxState(true);
+          sessionRef.current = payload;
           setSession(payload);
+
+          if (
+            !motionMode &&
+            !validInitSelection &&
+            payload.isFocusedDisplay &&
+            initialHoverSnap.target
+          ) {
+            scheduleAxHitTest(payload, initialHoverSnap.target, initPt);
+          }
 
           if (motionMode) {
             void desktop.recording
@@ -1006,7 +1324,9 @@ export function OverlayApp() {
   }, [
     clearHoverSnap,
     releaseActivePointerCapture,
+    resetAxState,
     resetOverlay,
+    scheduleAxHitTest,
     stopMicTestIfActive,
     syncSnapGuides,
     teardownLocalMicProbe,
@@ -2194,9 +2514,11 @@ export function OverlayApp() {
         y: clampValue(event.clientY, 0, session.height),
       };
       const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
-      const stack = findWindowsAtPoint(session.windows, pt, bounds, {
+      const windowStack = findWindowsAtPoint(session.windows, pt, bounds, {
         minWindowDim: getMinWindowSnapDim(session.intent),
       });
+      const cachedElements = getCachedElementsFor(session, windowStack[0], pt);
+      const stack = mergeElementsIntoSnapStack(windowStack, cachedElements, bounds);
       if (stack.length <= 1) return;
 
       cursorRef.current = pt;
@@ -2204,14 +2526,9 @@ export function OverlayApp() {
       updateCursorInside(true);
 
       event.preventDefault();
-      const stackKey = getWindowStackKey(stack);
+      const stackKey = getSnapStackKey(stack);
       if (hoverSnapRef.current.stackKey !== stackKey) {
-        syncHoverSnap({
-          target: stack[0] ?? null,
-          index: 0,
-          total: stack.length,
-          stackKey,
-        });
+        syncHoverSnap(hoverSnapFromStack(stack, 0, stackKey));
       }
 
       const { step, nextState } = consumeWheelDepthDelta(
@@ -2230,7 +2547,7 @@ export function OverlayApp() {
     return () => {
       stage.removeEventListener("wheel", onWheel);
     };
-  }, [cycleHoverDepth, session, syncHoverSnap, updateCursorInside]);
+  }, [cycleHoverDepth, getCachedElementsFor, session, syncHoverSnap, updateCursorInside]);
 
   const finishDrag = useCallback(() => {
     if (moveRafRef.current !== null) {
@@ -2457,12 +2774,18 @@ export function OverlayApp() {
     const bounds: Rect = { x: 0, y: 0, width: session.width, height: session.height };
     let snapCandidate: WindowSnapTarget | null = null;
     if (!selectionRef.current && snapModeRef.current === "window" && session.windows.length > 0) {
+      const minDim = getMinWindowSnapDim(session.intent);
+      const windowStack = findWindowsAtPoint(session.windows, pt, bounds, {
+        minWindowDim: minDim,
+      });
+      const cachedElements = getCachedElementsFor(session, windowStack[0], pt);
       const resolved = buildHoverSnapAt(
         session.windows,
         pt,
         bounds,
         hoverSnapRef.current,
-        getMinWindowSnapDim(session.intent),
+        minDim,
+        cachedElements,
       );
       syncHoverSnap(resolved);
       snapCandidate = resolved.target;
@@ -2610,23 +2933,34 @@ export function OverlayApp() {
     !isCountdown && !hasValidSelection && !isDragging && cursorInside && snapMode === "window"
       ? hoverSnap.target
       : null;
+  const activeSnapElement =
+    activeSnapPreview && hoverSnap.layerKind === "element" ? hoverSnap.element : null;
   const activeSnapLayerIndex = activeSnapPreview ? hoverSnap.index : 0;
   const activeSnapLayerTotal = activeSnapPreview ? hoverSnap.total : 0;
   const activeSnapLabel = activeSnapPreview
-    ? activeSnapLayerTotal > 1 &&
-      activeSnapPreview.appName &&
-      activeSnapPreview.title &&
-      activeSnapPreview.title !== activeSnapPreview.appName
-      ? `${activeSnapPreview.appName} · ${activeSnapPreview.title}`
-      : activeSnapPreview.appName || activeSnapPreview.title || "窗口"
+    ? activeSnapElement
+      ? formatElementSnapLabel(activeSnapPreview.appName, activeSnapElement)
+      : activeSnapLayerTotal > 1 &&
+          activeSnapPreview.appName &&
+          activeSnapPreview.title &&
+          activeSnapPreview.title !== activeSnapPreview.appName
+        ? `${activeSnapPreview.appName} · ${activeSnapPreview.title}`
+        : activeSnapPreview.appName || activeSnapPreview.title || "窗口"
     : "";
-  const showSnapBadgeHint = Boolean(activeSnapPreview && activeSnapPreview.bounds.width >= 260);
-  const snapBadgeHint = formatWindowSnapBadgeHint({
-    isMotionMode: Boolean(isMotionIntent),
-    initialAction: session?.initialAction,
-    clickBehavior: session?.windowSnapClickBehavior,
-    layerCount: activeSnapLayerTotal,
-  });
+  const showSnapBadgeHint = Boolean(
+    activeSnapPreview &&
+    (activeSnapPreview.bounds.width >= 260 ||
+      (activeSnapElement !== null && activeSnapLayerTotal > 1)),
+  );
+  const snapBadgeHint =
+    activeSnapElement && activeSnapPreview && activeSnapPreview.bounds.width < 260
+      ? "滚轮切层"
+      : formatWindowSnapBadgeHint({
+          isMotionMode: Boolean(isMotionIntent),
+          initialAction: session?.initialAction,
+          clickBehavior: session?.windowSnapClickBehavior,
+          layerCount: activeSnapLayerTotal,
+        });
   const estimatedBadgeWidth =
     activeSnapLayerTotal > 1 ? (showSnapBadgeHint ? 410 : 250) : showSnapBadgeHint ? 320 : 220;
   const lastStillSelectionRect =
@@ -2857,7 +3191,11 @@ export function OverlayApp() {
                     }}
                     className="pointer-events-none fixed flex h-6 max-w-[calc(100vw-16px)] items-center gap-1.5 rounded-md px-2 text-xs font-medium whitespace-nowrap"
                   >
-                    <AppWindowIcon className="size-3 shrink-0" />
+                    {activeSnapElement ? (
+                      <BoxSelectIcon className="size-3 shrink-0" />
+                    ) : (
+                      <AppWindowIcon className="size-3 shrink-0" />
+                    )}
                     <span className="min-w-0 max-w-[160px] truncate">{activeSnapLabel}</span>
                     <span
                       className="shrink-0 font-mono text-[11px] tabular-nums"

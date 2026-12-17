@@ -1,5 +1,12 @@
 import { detectOcrTable } from "@snap/core";
-import type { OcrResult, OcrTextLine, QrCodeDetection, WindowSnapTarget } from "../../shared/ipc";
+import type {
+  ElementHitTestResult,
+  ElementSnapCandidate,
+  OcrResult,
+  OcrTextLine,
+  QrCodeDetection,
+  WindowSnapTarget,
+} from "../../shared/ipc";
 
 const CODE_LINE_NUMBER_PATTERN = /^(\s*\d+)(\s{2,})(.*)$/;
 const CODE_SINGLE_SPACE_NUMBER_PATTERN = /^(\s*)(\d+)(\s+)(.*)$/;
@@ -41,6 +48,39 @@ export function parseWindowTargets(raw: unknown): readonly WindowSnapTarget[] {
     });
   }
   return results;
+}
+
+export function parseElementHitTestResult(raw: unknown): ElementHitTestResult {
+  if (!isRecord(raw) || typeof raw.trusted !== "boolean") {
+    return { trusted: false, elements: [] };
+  }
+  if (!raw.trusted || !Array.isArray(raw.elements)) {
+    return { trusted: raw.trusted, elements: [] };
+  }
+  const elements: ElementSnapCandidate[] = [];
+  for (const entry of raw.elements) {
+    if (!isRecord(entry) || !isRecord(entry.bounds)) continue;
+    if (typeof entry.role !== "string" || typeof entry.title !== "string") continue;
+    const { x, y, width, height } = entry.bounds;
+    if (
+      !isFiniteNumber(x) ||
+      !isFiniteNumber(y) ||
+      !isFiniteNumber(width) ||
+      !isFiniteNumber(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      continue;
+    }
+    const bounds = { x, y, width, height };
+    elements.push({
+      role: entry.role,
+      title: entry.title,
+      bounds,
+      globalBounds: bounds,
+    });
+  }
+  return { trusted: true, elements };
 }
 
 function hasAsciiControlChar(value: string): boolean {

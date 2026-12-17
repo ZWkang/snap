@@ -2,7 +2,11 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Rect } from "@snap/core";
-import type { LastStillSelection, WindowSnapTarget } from "../../../shared/ipc";
+import type {
+  ElementSnapCandidate,
+  LastStillSelection,
+  WindowSnapTarget,
+} from "../../../shared/ipc";
 import {
   DEFAULT_EDGE_SNAP_THRESHOLD_PX,
   INITIAL_WHEEL_DEPTH_STATE,
@@ -10,8 +14,13 @@ import {
   WHEEL_STEP_COOLDOWN_MS,
   consumeWheelDepthDelta,
   findWindowsAtPoint,
+  formatAxRoleLabel,
+  formatElementSnapLabel,
   formatWindowSnapBadgeHint,
+  getSnapStackKey,
   getWindowStackKey,
+  isPointInRect,
+  mergeElementsIntoSnapStack,
   normalizeWindowDepth,
   resolveLastStillSelectionRect,
   resolveNextStackDepth,
@@ -43,6 +52,10 @@ function makeLastStill(displayId: number, rect: Rect, scaleFactor = 2): LastStil
     rect,
     scaleFactor,
   };
+}
+
+function makeElement(role: string, bounds: Rect, title = ""): ElementSnapCandidate {
+  return { role, title, bounds };
 }
 
 describe("window-snap", () => {
@@ -647,6 +660,114 @@ describe("window-snap", () => {
           VIEWPORT,
         ),
       ).toBeNull();
+    });
+  });
+
+  describe("AX element sub-control snap stack merging", () => {
+    test("places leaf-first controls ahead of window stack and cycles cleanly with wheel", () => {
+      const windowStack: readonly WindowSnapTarget[] = [
+        makeWindow(10, { x: 100, y: 100, width: 800, height: 600 }, "Cursor", "snap"),
+        makeWindow(20, { x: 0, y: 0, width: 1200, height: 800 }, "Safari", "Docs"),
+      ];
+      const elements: readonly ElementSnapCandidate[] = [
+        makeElement("AXButton", { x: 140, y: 130, width: 92, height: 32 }, "Run"),
+        makeElement("AXToolbar", { x: 110, y: 115, width: 780, height: 56 }, "TopBar"),
+      ];
+
+      const stack = mergeElementsIntoSnapStack(windowStack, elements, VIEWPORT);
+      expect(stack.map((layer) => layer.kind)).toEqual(["element", "element", "window", "window"]);
+      expect(stack[0]?.element?.role).toBe("AXButton");
+      expect(stack[0]?.bounds).toEqual({ x: 140, y: 130, width: 92, height: 32 });
+      expect(stack[1]?.element?.role).toBe("AXToolbar");
+      expect(stack[2]?.window.windowId).toBe(10);
+      expect(stack[3]?.window.windowId).toBe(20);
+
+      // Wheel cycling: button (0) -> toolbar (1) -> top window (2) -> lower window (3) -> wrap (0)
+      let depth = 0;
+      depth = stepWindowDepth(depth, 1, stack.length, true);
+      expect(depth).toBe(1);
+      depth = stepWindowDepth(depth, 1, stack.length, true);
+      expect(depth).toBe(2);
+      depth = stepWindowDepth(depth, 1, stack.length, true);
+      expect(depth).toBe(3);
+      depth = stepWindowDepth(depth, 1, stack.length, true);
+      expect(depth).toBe(0);
+
+      const stackKey = getSnapStackKey(stack);
+      expect(resolveNextStackDepth(stackKey, stackKey, 2, stack.length)).toBe(2);
+    });
+
+    test("clamps elements to hovered window and display bounds, filtering tiny, near-window, duplicate, and invalid rects", () => {
+      const windowStack: readonly WindowSnapTarget[] = [
+        makeWindow(10, { x: -20, y: 50, width: 420, height: 300 }, "Terminal"), // clamped to x:0..400, y:50..350
+      ];
+      const elements: readonly ElementSnapCandidate[] = [
+        // Non-finite -> dropped
+        makeElement("AXButton", { x: Number.NaN, y: 100, width: 80, height: 30 }),
+        // Too small (< 12x12) -> dropped
+        makeElement("AXStaticText", { x: 50, y: 100, width: 11, height: 24 }),
+        // Overflows left of viewport and right of window -> clamped to [0, 400] x [60, 120]
+        makeElement("AXToolbar", { x: -30, y: 60, width: 500, height: 60 }),
+        // Near-duplicate of toolbar within 3px on all edges -> dropped
+        makeElement("AXGroup", { x: 2, y: 62, width: 396, height: 57 }),
+        // Nearly identical to top window within 6px -> dropped
+        makeElement("AXScrollArea", { x: 3, y: 54, width: 394, height: 292 }),
+      ];
+
+      const stack = mergeElementsIntoSnapStack(windowStack, elements, VIEWPORT);
+      expect(stack).toHaveLength(2);
+      expect(stack[0]?.kind).toBe("element");
+      expect(stack[0]?.element?.role).toBe("AXToolbar");
+      expect(stack[0]?.bounds).toEqual({ x: 0, y: 60, width: 400, height: 60 });
+      expect(stack[1]?.kind).toBe("window");
+      expect(stack[1]?.bounds).toEqual({ x: 0, y: 50, width: 400, height: 300 });
+    });
+
+    test("returns window-only stack when elements are empty and empty stack when windows are empty", () => {
+      const windowStack = [makeWindow(1, { x: 50, y: 50, width: 300, height: 200 })];
+      const stack = mergeElementsIntoSnapStack(windowStack, [], VIEWPORT);
+      expect(stack).toHaveLength(1);
+      expect(stack[0]?.kind).toBe("window");
+      expect(mergeElementsIntoSnapStack([], [], VIEWPORT)).toEqual([]);
+    });
+
+    test("formats readable Chinese labels for AX roles and evaluates point-in-rect safely", () => {
+      expect(formatAxRoleLabel("AXButton")).toBe("按钮");
+      expect(formatAxRoleLabel("AXTextField")).toBe("输入框");
+      expect(formatAxRoleLabel("AXGroup")).toBe("分组");
+      expect(formatAxRoleLabel("AXScrollArea")).toBe("滚动区");
+      expect(formatAxRoleLabel("AXToolbar")).toBe("工具栏");
+      expect(formatAxRoleLabel("AXTabGroup")).toBe("标签栏");
+      expect(formatAxRoleLabel("AXTable")).toBe("表格");
+      expect(formatAxRoleLabel("AXImage")).toBe("图像");
+      expect(formatAxRoleLabel("AXWebArea")).toBe("网页区");
+      expect(formatAxRoleLabel("AXSomethingCustom")).toBe("元素");
+
+      expect(
+        formatElementSnapLabel(
+          "Safari",
+          makeElement("AXButton", { x: 0, y: 0, width: 60, height: 28 }, "Back"),
+        ),
+      ).toBe("Safari · 按钮");
+      expect(
+        formatElementSnapLabel(
+          "",
+          makeElement("AXButton", { x: 0, y: 0, width: 60, height: 28 }, "提交"),
+        ),
+      ).toBe("按钮 · 提交");
+      expect(
+        formatElementSnapLabel(
+          "",
+          makeElement("AXToolbar", { x: 0, y: 0, width: 60, height: 28 }, ""),
+        ),
+      ).toBe("工具栏");
+
+      const rect: Rect = { x: 100, y: 200, width: 80, height: 40 };
+      expect(isPointInRect({ x: 100, y: 200 }, rect)).toBe(true);
+      expect(isPointInRect({ x: 180, y: 240 }, rect)).toBe(true);
+      expect(isPointInRect({ x: 140, y: 220 }, rect)).toBe(true);
+      expect(isPointInRect({ x: 99, y: 220 }, rect)).toBe(false);
+      expect(isPointInRect({ x: Number.NaN, y: 220 }, rect)).toBe(false);
     });
   });
 });

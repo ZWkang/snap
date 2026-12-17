@@ -83,15 +83,45 @@ public final class ThreadSafeIO: @unchecked Sendable {
 
 public struct WindowTargetPayload: Codable, Equatable, Sendable {
   public let windowId: Int
+  public let ownerPid: Int
   public let appName: String
   public let title: String
   public let bounds: RectPayload
 
-  public init(windowId: Int, appName: String, title: String, bounds: RectPayload) {
+  public init(
+    windowId: Int,
+    ownerPid: Int = 0,
+    appName: String,
+    title: String,
+    bounds: RectPayload
+  ) {
     self.windowId = windowId
+    self.ownerPid = ownerPid
     self.appName = appName
     self.title = title
     self.bounds = bounds
+  }
+}
+
+public struct AxElementCandidatePayload: Codable, Equatable, Sendable {
+  public let role: String
+  public let title: String
+  public let bounds: RectPayload
+
+  public init(role: String, title: String, bounds: RectPayload) {
+    self.role = role
+    self.title = title
+    self.bounds = bounds
+  }
+}
+
+public struct AxElementHitTestResponsePayload: Codable, Equatable, Sendable {
+  public let trusted: Bool
+  public let elements: [AxElementCandidatePayload]
+
+  public init(trusted: Bool, elements: [AxElementCandidatePayload]) {
+    self.trusted = trusted
+    self.elements = elements
   }
 }
 
@@ -165,6 +195,7 @@ public struct PermissionsResponsePayload: Codable, Equatable, Sendable {
   public let screen: String
   public let microphone: String
   public let inputMonitoring: String?
+  public let accessibility: String?
   public let macOsVersion: String
   public let supportsSystemAudio: Bool
   public let supportsNativeMicrophone: Bool
@@ -173,6 +204,7 @@ public struct PermissionsResponsePayload: Codable, Equatable, Sendable {
     screen: String,
     microphone: String,
     inputMonitoring: String? = nil,
+    accessibility: String? = nil,
     macOsVersion: String,
     supportsSystemAudio: Bool,
     supportsNativeMicrophone: Bool
@@ -180,6 +212,7 @@ public struct PermissionsResponsePayload: Codable, Equatable, Sendable {
     self.screen = screen
     self.microphone = microphone
     self.inputMonitoring = inputMonitoring
+    self.accessibility = accessibility
     self.macOsVersion = macOsVersion
     self.supportsSystemAudio = supportsSystemAudio
     self.supportsNativeMicrophone = supportsNativeMicrophone

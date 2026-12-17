@@ -2982,4 +2982,97 @@ final class SnapHelperTests: XCTestCase {
     XCTAssertEqual(mapped[1].box.width, 0.25, accuracy: 1e-6)
     XCTAssertEqual(mapped[1].box.height, 0.15, accuracy: 1e-6)
   }
+
+  func testWave5WindowsCommandEmitsOwnerPidAndPermissionsAccessibility() throws {
+    let rect = CGRect(x: 100, y: 120, width: 640, height: 480)
+    let rawWindow: [String: Any] = [
+      kCGWindowNumber as String: NSNumber(value: 777),
+      kCGWindowOwnerName as String: "Cursor",
+      kCGWindowName as String: "snap",
+      kCGWindowBounds as String: rect.dictionaryRepresentation as NSDictionary,
+      kCGWindowLayer as String: NSNumber(value: 0),
+      kCGWindowOwnerPID as String: NSNumber(value: 4321),
+      kCGWindowAlpha as String: NSNumber(value: 1.0),
+      kCGWindowIsOnscreen as String: NSNumber(value: true),
+    ]
+
+    let filtered = WindowsCommand.filterWindowList(
+      rawList: [rawWindow],
+      displayBounds: [CGRect(x: 0, y: 0, width: 1440, height: 900)]
+    )
+    XCTAssertEqual(filtered.count, 1)
+    XCTAssertEqual(filtered[0].windowId, 777)
+    XCTAssertEqual(filtered[0].ownerPid, 4321)
+
+    let encoded = try JSONEncoder().encode(filtered[0])
+    let decoded = try JSONDecoder().decode(WindowTargetPayload.self, from: encoded)
+    XCTAssertEqual(decoded.ownerPid, 4321)
+
+    let perms = PermissionsCommand.query()
+    XCTAssertTrue(perms.accessibility == "granted" || perms.accessibility == "denied")
+  }
+
+  func testWave5AxElementParseArgsAndFilterDeduplicate() {
+    XCTAssertEqual(
+      AxElementCommand.parseArgs(["--x", "320.5", "--y", "180.25", "--pid", "4321"]),
+      AxElementCommand.ParsedArgs(x: 320.5, y: 180.25, pid: 4321)
+    )
+    XCTAssertNil(AxElementCommand.parseArgs(["--x", "320", "--y", "180"]))
+    XCTAssertNil(AxElementCommand.parseArgs(["--x", "nan", "--y", "180", "--pid", "4321"]))
+    XCTAssertNil(AxElementCommand.parseArgs(["--x", "10", "--y", "20", "--pid", "0"]))
+    XCTAssertNil(AxElementCommand.parseArgs(["--x", "10", "--y", "20", "--pid", "-5"]))
+
+    let raw: [AxElementCandidatePayload] = [
+      // Too small (< 12x12) -> skipped without stopping parent walk
+      AxElementCandidatePayload(
+        role: "AXStaticText",
+        title: "OK",
+        bounds: RectPayload(x: 100, y: 100, width: 10, height: 10)
+      ),
+      // Non-finite -> skipped
+      AxElementCandidatePayload(
+        role: "AXImage",
+        title: "",
+        bounds: RectPayload(x: .nan, y: 100, width: 40, height: 40)
+      ),
+      // Valid leaf control
+      AxElementCandidatePayload(
+        role: "AXButton",
+        title: " Save ",
+        bounds: RectPayload(x: 100, y: 100, width: 80, height: 32)
+      ),
+      // Near-duplicate wrapper (all 4 edges within 3px) -> dropped
+      AxElementCandidatePayload(
+        role: "AXGroup",
+        title: "Wrapper",
+        bounds: RectPayload(x: 99, y: 98, width: 82, height: 34)
+      ),
+      // Distinct parent container -> kept
+      AxElementCandidatePayload(
+        role: "AXToolbar",
+        title: "Actions",
+        bounds: RectPayload(x: 80, y: 90, width: 400, height: 52)
+      ),
+      // AXWindow stops walk -> neither AXWindow nor anything after it is kept
+      AxElementCandidatePayload(
+        role: "AXWindow",
+        title: "Main Window",
+        bounds: RectPayload(x: 50, y: 50, width: 900, height: 700)
+      ),
+      AxElementCandidatePayload(
+        role: "AXGroup",
+        title: "ShouldNotAppearAfterWindow",
+        bounds: RectPayload(x: 40, y: 40, width: 920, height: 720)
+      ),
+    ]
+
+    let result = AxElementCommand.filterAndDeduplicate(raw)
+    XCTAssertEqual(result.count, 2)
+    XCTAssertEqual(result[0].role, "AXButton")
+    XCTAssertEqual(result[0].title, "Save")
+    XCTAssertEqual(result[0].bounds, RectPayload(x: 100, y: 100, width: 80, height: 32))
+    XCTAssertEqual(result[1].role, "AXToolbar")
+    XCTAssertEqual(result[1].title, "Actions")
+    XCTAssertEqual(result[1].bounds, RectPayload(x: 80, y: 90, width: 400, height: 52))
+  }
 }

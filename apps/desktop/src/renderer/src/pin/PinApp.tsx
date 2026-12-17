@@ -1,3 +1,4 @@
+import type { OcrTableData } from "@snap/core";
 import { Separator, cn } from "@snap/design";
 import {
   CheckIcon,
@@ -8,6 +9,7 @@ import {
   MoveUpRightIcon,
   PencilIcon,
   ScanTextIcon,
+  Table2Icon,
   XIcon,
 } from "lucide-react";
 import {
@@ -94,6 +96,7 @@ export function PinApp() {
   const [dragging, setDragging] = useState(false);
   const [copiedFlash, setCopiedFlash] = useState(false);
   const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrTable, setOcrTable] = useState<OcrTableData | null>(null);
   const [pulsing, setPulsing] = useState(false);
   const [readoutText, setReadoutText] = useState<string | null>(null);
   const [windowWidth, setWindowWidth] = useState<number>(() => window.innerWidth);
@@ -121,7 +124,7 @@ export function PinApp() {
   const introTimerRef = useRef<number | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
 
-  const flashReadout = useCallback((label: string) => {
+  const flashReadout = useCallback((label: string, durationMs = READOUT_DURATION_MS) => {
     setReadoutText(label);
     if (readoutTimerRef.current !== null) {
       window.clearTimeout(readoutTimerRef.current);
@@ -129,7 +132,7 @@ export function PinApp() {
     readoutTimerRef.current = window.setTimeout(() => {
       setReadoutText(null);
       readoutTimerRef.current = null;
-    }, READOUT_DURATION_MS);
+    }, durationMs);
   }, []);
 
   const triggerCopiedFlash = useCallback(() => {
@@ -189,11 +192,13 @@ export function PinApp() {
     flashReadout("识别中…");
     try {
       const result = await window.desktop.ocr.recognizeItem(current.itemId, undefined, "rendered");
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || pinStateRef.current?.itemId !== current.itemId) return;
       if (!result.ok) {
         flashReadout("OCR 不可用");
         return;
       }
+      const detectedTable = result.table ?? null;
+      setOcrTable(detectedTable);
       if (!result.fullText.trim()) {
         const firstQr = result.qrCodes?.[0];
         if (firstQr) {
@@ -207,7 +212,14 @@ export function PinApp() {
       }
       await window.desktop.clipboard.writeText(result.fullText);
       if (!mountedRef.current) return;
-      flashReadout("OCR 已复制");
+      if (detectedTable) {
+        flashReadout(
+          `OCR 已复制 · 表格 ${detectedTable.rowCount}×${detectedTable.columnCount}`,
+          1600,
+        );
+      } else {
+        flashReadout("OCR 已复制");
+      }
     } catch {
       if (mountedRef.current) {
         flashReadout("OCR 失败");
@@ -219,6 +231,58 @@ export function PinApp() {
       }
     }
   }, [flashReadout]);
+
+  const handleCopyMarkdownTable = useCallback(async () => {
+    const current = pinStateRef.current;
+    if (!current || !window.desktop) return;
+    if (ocrTable) {
+      try {
+        await window.desktop.clipboard.writeText(ocrTable.markdown);
+        if (mountedRef.current) {
+          flashReadout(`Markdown 表格已复制 (${ocrTable.rowCount}×${ocrTable.columnCount})`, 1400);
+        }
+      } catch {
+        if (mountedRef.current) {
+          flashReadout("复制表格失败");
+        }
+      }
+      return;
+    }
+
+    if (ocrBusyRef.current) return;
+    ocrBusyRef.current = true;
+    setOcrBusy(true);
+    flashReadout("识别表格中…");
+    try {
+      const result = await window.desktop.ocr.recognizeItem(current.itemId, "smart", "rendered");
+      if (!mountedRef.current || pinStateRef.current?.itemId !== current.itemId) return;
+      if (!result.ok) {
+        flashReadout("OCR 不可用");
+        return;
+      }
+      const detectedTable = result.table ?? null;
+      setOcrTable(detectedTable);
+      if (!detectedTable) {
+        flashReadout("未识别到表格");
+        return;
+      }
+      await window.desktop.clipboard.writeText(detectedTable.markdown);
+      if (!mountedRef.current) return;
+      flashReadout(
+        `Markdown 表格已复制 (${detectedTable.rowCount}×${detectedTable.columnCount})`,
+        1400,
+      );
+    } catch {
+      if (mountedRef.current) {
+        flashReadout("复制表格失败");
+      }
+    } finally {
+      ocrBusyRef.current = false;
+      if (mountedRef.current) {
+        setOcrBusy(false);
+      }
+    }
+  }, [flashReadout, ocrTable]);
 
   const handleSave = useCallback(async () => {
     const current = pinStateRef.current;
@@ -276,6 +340,12 @@ export function PinApp() {
     }
     void window.desktop?.pin.closeCurrent();
   }, []);
+
+  const pinItemId = pinState?.itemId ?? null;
+  const pinImageUrl = pinState?.imageUrl ?? null;
+  useEffect(() => {
+    setOcrTable(null);
+  }, [pinImageUrl, pinItemId]);
 
   // Subscribe to pin init/state/feedback updates and pull initial state to eliminate did-finish-load races
   useEffect(() => {
@@ -527,7 +597,11 @@ export function PinApp() {
       if (!event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === "o") {
         if (event.repeat) return;
         event.preventDefault();
-        void handleOcr();
+        if (event.shiftKey) {
+          void handleCopyMarkdownTable();
+        } else {
+          void handleOcr();
+        }
         return;
       }
 
@@ -545,7 +619,15 @@ export function PinApp() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [handleClose, handleCopy, handleEditInStudio, handleOcr, handleResetZoom, handleSave]);
+  }, [
+    handleClose,
+    handleCopy,
+    handleCopyMarkdownTable,
+    handleEditInStudio,
+    handleOcr,
+    handleResetZoom,
+    handleSave,
+  ]);
 
   if (!pinState) {
     return null;
@@ -653,6 +735,19 @@ export function PinApp() {
                 <ScanTextIcon className="size-3.5" />
               )}
             </button>
+
+            {ocrTable ? (
+              <button
+                type="button"
+                disabled={ocrBusy}
+                title={`复制 Markdown 表格 (${ocrTable.rowCount}×${ocrTable.columnCount} · ⇧O)`}
+                aria-label="复制 Markdown 表格"
+                onClick={() => void handleCopyMarkdownTable()}
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+              >
+                <Table2Icon className="size-3.5" />
+              </button>
+            ) : null}
 
             <button
               type="button"

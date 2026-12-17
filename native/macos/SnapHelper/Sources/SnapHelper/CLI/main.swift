@@ -11,6 +11,7 @@ private func usageAndExit() -> Never {
     """
     Usage: snap-helper <command> [args]
       windows [--exclude-pid <pid>] [--window-id <id>]
+      ax-element --x <double> --y <double> --pid <pid>
       ocr <imagePath>
       devices
       permissions
@@ -70,6 +71,19 @@ case "windows":
     try ThreadSafeIO.shared.emitJSON(windows)
   } catch {
     ThreadSafeIO.shared.writeStderr("Failed to encode windows JSON: \(error.localizedDescription)")
+    exit(1)
+  }
+
+case "ax-element":
+  guard let parsed = AxElementCommand.parseArgs(subArgs) else {
+    ThreadSafeIO.shared.writeStderr("Usage: snap-helper ax-element --x <double> --y <double> --pid <pid>")
+    exit(1)
+  }
+  let result = AxElementCommand.hitTest(x: parsed.x, y: parsed.y, pid: parsed.pid)
+  do {
+    try ThreadSafeIO.shared.emitJSON(result)
+  } catch {
+    ThreadSafeIO.shared.writeStderr("Failed to encode ax-element JSON: \(error.localizedDescription)")
     exit(1)
   }
 

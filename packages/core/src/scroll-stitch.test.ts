@@ -28,6 +28,24 @@ function clampByte(value: number): number {
   return Math.round(value);
 }
 
+function slice2dViewport(
+  doc: RgbaFrame,
+  scrollX: number,
+  scrollY: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): RgbaFrame {
+  const data = new Uint8ClampedArray(viewportWidth * viewportHeight * 4);
+  const srcRowBytes = doc.width * 4;
+  const dstRowBytes = viewportWidth * 4;
+  const srcXBytes = scrollX * 4;
+  for (let y = 0; y < viewportHeight; y++) {
+    const srcStart = (scrollY + y) * srcRowBytes + srcXBytes;
+    data.set(doc.data.subarray(srcStart, srcStart + dstRowBytes), y * dstRowBytes);
+  }
+  return { width: viewportWidth, height: viewportHeight, data };
+}
+
 /**
  * Generates a realistic rich vertical document with distinct per-row text-like blocks,
  * varied indentation, color tags, and subtle background bands so every vertical window
@@ -1469,5 +1487,235 @@ describe("scroll-stitch engine", () => {
     for (const maxRows of [18, 58, 120, 400]) {
       assertMatchesBuildResult(maxRows);
     }
+  });
+
+  describe("2D horizontal-drift scroll stitching", () => {
+    test("1D fast path stays unchanged with deltaX === 0 on pure vertical scroll", () => {
+      const doc = createRichDocument(180, 420, 101);
+      const f0 = slice2dViewport(doc, 0, 0, 180, 160);
+      const f1 = slice2dViewport(doc, 0, 52, 180, 160);
+
+      const res = alignScrollFrames(f0, f1);
+      expect(res.status).toBe("matched");
+      expect(res.deltaY).toBe(52);
+      expect(res.deltaX).toBe(0);
+      expect(res.confidence).toBeGreaterThan(0.95);
+    });
+
+    test("detects positive (+8px) and negative (-12px) horizontal drift accurately", () => {
+      const doc = createRichDocument(240, 460, 102);
+      const vw = 180;
+      const vh = 160;
+      const f0 = slice2dViewport(doc, 30, 0, vw, vh);
+      const fRight = slice2dViewport(doc, 38, 48, vw, vh); // dx = +8
+      const fLeft = slice2dViewport(doc, 18, 44, vw, vh); // dx = -12
+
+      const resRight = alignScrollFrames(f0, fRight);
+      expect(resRight.status).toBe("matched");
+      expect(resRight.deltaY).toBe(48);
+      expect(resRight.deltaX).toBe(8);
+      expect(resRight.confidence).toBeGreaterThan(0.95);
+
+      const resLeft = alignScrollFrames(f0, fLeft);
+      expect(resLeft.status).toBe("matched");
+      expect(resLeft.deltaY).toBe(44);
+      expect(resLeft.deltaX).toBe(-12);
+      expect(resLeft.confidence).toBeGreaterThan(0.95);
+    });
+
+    test("stitches cumulative 4-frame drift in crop mode with exact pixels and zero edge artifacts", () => {
+      const doc = createRichDocument(240, 500, 103);
+      const vw = 160;
+      const vh = 140;
+      // Frame offsets relative to base x=30: 0, +8, +14, +2 => minOffset=0, maxOffset=+14
+      // Common overlap in base coords: [14, 160) => width = 146, doc X = [44, 190)
+      const frames = [
+        slice2dViewport(doc, 30, 0, vw, vh),
+        slice2dViewport(doc, 38, 44, vw, vh), // dx=+8, dy=44
+        slice2dViewport(doc, 44, 92, vw, vh), // dx=+6, dy=48
+        slice2dViewport(doc, 32, 136, vw, vh), // dx=-12, dy=44
+      ];
+
+      const session = new ScrollStitchSession({
+        horizontalAlignMode: "crop",
+        seamFeatherRows: 0,
+      });
+
+      const r0 = session.appendFrame(frames[0]!);
+      expect(r0.status).toBe("initialized");
+      expect(r0.deltaX).toBe(0);
+
+      const r1 = session.appendFrame(frames[1]!);
+      expect(r1.status).toBe("appended");
+      expect(r1.deltaY).toBe(44);
+      expect(r1.deltaX).toBe(8);
+
+      const r2 = session.appendFrame(frames[2]!);
+      expect(r2.status).toBe("appended");
+      expect(r2.deltaY).toBe(48);
+      expect(r2.deltaX).toBe(6);
+
+      const r3 = session.appendFrame(frames[3]!);
+      expect(r3.status).toBe("appended");
+      expect(r3.deltaY).toBe(44);
+      expect(r3.deltaX).toBe(-12);
+
+      const stitched = session.buildResult();
+      const expectedHeight = 140 + 44 + 48 + 44; // 276
+      expect(stitched.width).toBe(146);
+      expect(stitched.height).toBe(expectedHeight);
+      expect(session.getStats().width).toBe(146);
+
+      // Compare every single pixel against ground-truth cropped document slice [44..190) x [0..276)
+      const expected = slice2dViewport(doc, 44, 0, 146, expectedHeight);
+      expect(stitched.data).toEqual(expected.data);
+
+      // Tail preview matches bottom rows of buildResult bit-for-bit
+      const tail = session.getTailPreviewFrame(90);
+      expect(tail).not.toBeNull();
+      expect(tail!.width).toBe(146);
+      expect(tail!.height).toBe(90);
+      expect(tail!.data).toEqual(stitched.data.subarray((expectedHeight - 90) * 146 * 4));
+    });
+
+    test("stitches cumulative 4-frame drift in pad mode preserving full horizontal span without edge loss", () => {
+      const doc = createRichDocument(240, 500, 104);
+      const vw = 160;
+      const vh = 140;
+      // Base at x=30 (offset 0), +8 (x=38), -4 (x=26), +6 (x=36) => minOffset=-4, maxOffset=+8
+      // Union width = 8 - (-4) + 160 = 172, doc X = [26, 198)
+      const frames = [
+        slice2dViewport(doc, 30, 0, vw, vh),
+        slice2dViewport(doc, 38, 40, vw, vh), // dx=+8, cum=+8
+        slice2dViewport(doc, 26, 84, vw, vh), // dx=-12, cum=-4
+        slice2dViewport(doc, 36, 128, vw, vh), // dx=+10, cum=+6
+      ];
+
+      const session = new ScrollStitchSession({
+        horizontalAlignMode: "pad",
+        seamFeatherRows: 2,
+      });
+
+      for (const f of frames) {
+        const res = session.appendFrame(f);
+        expect(res.status === "initialized" || res.status === "appended").toBe(true);
+      }
+
+      const stitched = session.buildResult();
+      expect(stitched.width).toBe(172);
+      expect(stitched.height).toBe(140 + 40 + 44 + 44);
+      expect(session.getStats().width).toBe(172);
+
+      // Frame 0 occupies [4, 164) in row 10 => left margin [0..3] transparent, [4..163] matches doc[30..189]
+      for (let x = 0; x < 4; x++) {
+        expect(stitched.data[(10 * 172 + x) * 4 + 3]).toBe(0);
+      }
+      for (let x = 4; x < 164; x++) {
+        const outOff = (10 * 172 + x) * 4;
+        const docOff = (10 * doc.width + (26 + x)) * 4;
+        expect(stitched.data[outOff]).toBe(doc.data[docOff]);
+        expect(stitched.data[outOff + 1]).toBe(doc.data[docOff + 1]);
+        expect(stitched.data[outOff + 2]).toBe(doc.data[docOff + 2]);
+        expect(stitched.data[outOff + 3]).toBe(255);
+      }
+      for (let x = 164; x < 172; x++) {
+        expect(stitched.data[(10 * 172 + x) * 4 + 3]).toBe(0);
+      }
+
+      // Frame 2 (cum=-4) occupies [0, 160) in row 200 (140 + 40 + 20) => leftmost edge [0..159] opaque & exact!
+      for (let x = 0; x < 160; x++) {
+        const outOff = (200 * 172 + x) * 4;
+        const docOff = (200 * doc.width + (26 + x)) * 4;
+        expect(stitched.data[outOff]).toBe(doc.data[docOff]);
+        expect(stitched.data[outOff + 3]).toBe(255);
+      }
+      for (let x = 160; x < 172; x++) {
+        expect(stitched.data[(200 * 172 + x) * 4 + 3]).toBe(0);
+      }
+    });
+
+    test("maxHorizontalDriftPx: 0 disables 2D fallback", () => {
+      const doc = createRichDocument(240, 420, 105);
+      const f0 = slice2dViewport(doc, 30, 0, 180, 160);
+      const fDrifted = slice2dViewport(doc, 40, 48, 180, 160); // dx = +10
+
+      const disabled = alignScrollFrames(f0, fDrifted, { maxHorizontalDriftPx: 0 });
+      expect(disabled.status).toBe("low-confidence-mismatch");
+      expect(disabled.deltaX).toBe(0);
+
+      const enabled = alignScrollFrames(f0, fDrifted, { maxHorizontalDriftPx: 16 });
+      expect(enabled.status).toBe("matched");
+      expect(enabled.deltaX).toBe(10);
+      expect(enabled.deltaY).toBe(48);
+    });
+
+    test("anti-jitter hysteresis keeps deltaX === 0 on repeating horizontal stripes", () => {
+      const width = 160;
+      const totalHeight = 360;
+      const data = new Uint8ClampedArray(width * totalHeight * 4);
+      // Purely horizontal stripes varying along Y (with slight periodic vertical variation), identical across X
+      for (let y = 0; y < totalHeight; y++) {
+        const h = deterministicHash(Math.floor(y / 6), 77, 13);
+        const r = 40 + (h % 180);
+        const g = 40 + ((h >>> 8) % 180);
+        const b = 40 + ((h >>> 16) % 180);
+        for (let x = 0; x < width; x++) {
+          const off = (y * width + x) * 4;
+          data[off] = r;
+          data[off + 1] = g;
+          data[off + 2] = b;
+          data[off + 3] = 255;
+        }
+      }
+      const stripes: RgbaFrame = { width, height: totalHeight, data };
+      const f0 = captureViewportFrame(stripes, 0, 150, { noiseSeed: 1, noiseAmplitude: 12 });
+      const f1 = captureViewportFrame(stripes, 42, 150, { noiseSeed: 2, noiseAmplitude: 12 });
+
+      const res = alignScrollFrames(f0, f1, { maxHorizontalDriftPx: 20 });
+      expect(res.status).toBe("matched");
+      expect(res.deltaY).toBe(42);
+      expect(res.deltaX).toBe(0);
+    });
+
+    test("undoLastFrame restores cumulativeDeltaX accurately across single and multi-step undo", () => {
+      const doc = createRichDocument(240, 560, 106);
+      const vw = 160;
+      const vh = 140;
+
+      const f0 = slice2dViewport(doc, 30, 0, vw, vh); // cum=0
+      const f1 = slice2dViewport(doc, 38, 40, vw, vh); // dx=+8, cum=+8
+      const f2 = slice2dViewport(doc, 46, 80, vw, vh); // dx=+8, cum=+16
+      const f3 = slice2dViewport(doc, 54, 120, vw, vh); // dx=+8, cum=+24
+
+      const session = new ScrollStitchSession({
+        horizontalAlignMode: "crop",
+        seamFeatherRows: 0,
+      });
+
+      expect(session.appendFrame(f0).status).toBe("initialized");
+      expect(session.appendFrame(f1).deltaX).toBe(8);
+      expect(session.appendFrame(f2).deltaX).toBe(8);
+      expect(session.appendFrame(f3).deltaX).toBe(8);
+      expect(session.buildResult().width).toBe(160 - 24); // 136
+
+      // Undo twice: 2nd undo triggers reconstructLatestViewport() at cum=+8 (f1's coordinate space!)
+      expect(session.undoLastFrame()).toBe(true); // now at f2 (cum=+16)
+      expect(session.buildResult().width).toBe(160 - 16); // 144
+      expect(session.undoLastFrame()).toBe(true); // now at f1 (cum=+8), reconstructed viewport!
+      expect(session.buildResult().width).toBe(160 - 8); // 152
+
+      // Append a new continuation frame at x=38 (same x as f1 => dx must be 0, cum stays +8!)
+      const f2Clean = slice2dViewport(doc, 38, 84, vw, vh);
+      const rCont = session.appendFrame(f2Clean);
+      expect(rCont.status).toBe("appended");
+      expect(rCont.deltaY).toBe(44);
+      expect(rCont.deltaX).toBe(0);
+
+      const finalFrame = session.buildResult();
+      expect(finalFrame.width).toBe(152);
+      expect(finalFrame.height).toBe(140 + 40 + 44);
+      const expected = slice2dViewport(doc, 38, 0, 152, finalFrame.height);
+      expect(finalFrame.data).toEqual(expected.data);
+    });
   });
 });

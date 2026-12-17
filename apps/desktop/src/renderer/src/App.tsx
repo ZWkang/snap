@@ -1002,6 +1002,9 @@ export function App() {
         case "ocr":
           void studio?.runOcr(action.mode);
           break;
+        case "ocr-table":
+          void studio?.copyOcrTable(action.format);
+          break;
         case "frame":
           studio?.setFramePreset(action.preset);
           break;

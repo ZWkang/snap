@@ -6,11 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { app } from "electron";
-import type { OcrResult, WindowSnapTarget } from "../shared/ipc";
+import type { ElementHitTestResult, OcrResult, WindowSnapTarget } from "../shared/ipc";
 import type { PlatformNativeBridge } from "./platform/native-bridge";
 import {
-  formatOcrText,
-  groupLinesIntoRows,
+  buildOcrResult,
+  parseElementHitTestResult,
   parseOcrLines,
   parseQrCodes,
   parseWindowTargets,
@@ -23,6 +23,8 @@ const HELPER_BINARY_NAME = "snap-macos-helper-v1";
 const SWIFTC_PATH = "/usr/bin/swiftc";
 const COMPILE_TIMEOUT_MS = 45_000;
 const WINDOWS_TIMEOUT_MS = 600;
+const AX_HIT_TEST_TIMEOUT_MS = 150;
+const AX_UNTRUSTED_CACHE_MS = 10_000;
 const OCR_TIMEOUT_MS = 20_000;
 const MAX_HELPER_STDOUT_BYTES = 8 * 1024 * 1024;
 
@@ -40,6 +42,7 @@ struct RectPayload: Encodable {
 
 struct WindowTargetPayload: Encodable {
   let windowId: Int
+  let ownerPid: Int
   let appName: String
   let title: String
   let bounds: RectPayload
@@ -182,11 +185,13 @@ func handleWindows(args: [String]) {
       return
     }
     let resolvedId = (info[kCGWindowNumber as String] as? NSNumber)?.intValue ?? Int(wid)
+    let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0
     let appName = (info[kCGWindowOwnerName as String] as? String) ?? ""
     let title = (info[kCGWindowName as String] as? String) ?? ""
     emitJson([
       WindowTargetPayload(
         windowId: resolvedId,
+        ownerPid: ownerPid,
         appName: appName,
         title: title,
         bounds: RectPayload(
@@ -252,6 +257,7 @@ func handleWindows(args: [String]) {
     results.append(
       WindowTargetPayload(
         windowId: windowId,
+        ownerPid: Int(ownerPid),
         appName: appName,
         title: title,
         bounds: RectPayload(
@@ -398,6 +404,8 @@ export class MacOsNativeBridge implements PlatformNativeBridge {
   private compileFailed = false;
   private compilePromise: Promise<boolean> | null = null;
   private lastError: string | null = null;
+  private axInFlightAbort: AbortController | null = null;
+  private axUntrustedUntilMs = 0;
 
   constructor(options: MacOsNativeBridgeOptions = {}) {
     this.customBinDir = options.binDir ?? null;
@@ -533,6 +541,74 @@ export class MacOsNativeBridge implements PlatformNativeBridge {
     }
   }
 
+  async hitTestElementAtPoint(
+    globalPoint: { readonly x: number; readonly y: number },
+    targetPid: number,
+  ): Promise<ElementHitTestResult> {
+    if (process.platform !== "darwin") {
+      return { trusted: false, elements: [] };
+    }
+    const pid = Math.round(targetPid);
+    if (
+      !Number.isFinite(globalPoint.x) ||
+      !Number.isFinite(globalPoint.y) ||
+      !Number.isSafeInteger(pid) ||
+      pid <= 0
+    ) {
+      return { trusted: false, elements: [] };
+    }
+    if (Date.now() < this.axUntrustedUntilMs) {
+      return { trusted: false, elements: [] };
+    }
+
+    const binaryPath = this.getPrecompiledBinaryPath();
+    if (!binaryPath) {
+      return { trusted: false, elements: [] };
+    }
+
+    // Single-flight coalescing: abort any superseded in-flight request so rapid cursor movement never queues processes.
+    this.axInFlightAbort?.abort();
+    const controller = new AbortController();
+    this.axInFlightAbort = controller;
+
+    try {
+      const { stdout } = await execFileAsync(
+        binaryPath,
+        [
+          "ax-element",
+          "--x",
+          String(globalPoint.x),
+          "--y",
+          String(globalPoint.y),
+          "--pid",
+          String(pid),
+        ],
+        {
+          timeout: AX_HIT_TEST_TIMEOUT_MS,
+          maxBuffer: MAX_HELPER_STDOUT_BYTES,
+          encoding: "utf8",
+          signal: controller.signal,
+        },
+      );
+      if (controller.signal.aborted) {
+        return { trusted: false, elements: [] };
+      }
+      const parsed = parseElementHitTestResult(JSON.parse(stdout));
+      if (!parsed.trusted) {
+        this.axUntrustedUntilMs = Date.now() + AX_UNTRUSTED_CACHE_MS;
+      } else {
+        this.axUntrustedUntilMs = 0;
+      }
+      return parsed;
+    } catch {
+      return { trusted: false, elements: [] };
+    } finally {
+      if (this.axInFlightAbort === controller) {
+        this.axInFlightAbort = null;
+      }
+    }
+  }
+
   async recognizeImageBuffer(
     pngBuffer: Buffer,
     mode: "smart" | "code" = "smart",
@@ -575,17 +651,13 @@ export class MacOsNativeBridge implements PlatformNativeBridge {
       const parsed: unknown = JSON.parse(stdout);
       const parsedLines = parseOcrLines(parsed);
       const qrCodes = parseQrCodes(parsed);
-      const rows = groupLinesIntoRows(parsedLines);
-      const orderedLines = rows.flat();
-      const fullText = formatOcrText(rows, mode);
 
-      return {
-        ok: true,
+      return buildOcrResult({
         engine: "macos-vision",
-        fullText,
-        lines: orderedLines,
-        ...(qrCodes.length > 0 ? { qrCodes } : {}),
-      };
+        lines: parsedLines,
+        mode,
+        qrCodes,
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Vision OCR failed";
       return {

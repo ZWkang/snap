@@ -1,12 +1,16 @@
 import { clampRectToBounds, type Point, type Rect } from "@snap/core";
 import type {
   CaptureInitialAction,
+  ElementSnapCandidate,
   LastStillSelection,
   WindowSnapClickBehavior,
   WindowSnapTarget,
 } from "../../../shared/ipc";
 
 export const MIN_SNAP_WINDOW_DIM_PX = 8;
+export const MIN_SNAP_ELEMENT_DIM_PX = 12;
+export const ELEMENT_WINDOW_SIMILARITY_PX = 6;
+export const ELEMENT_DUPLICATE_EDGE_PX = 3;
 export const MIN_STILL_SELECTION_DIM_PX = 4;
 export const DEFAULT_EDGE_SNAP_THRESHOLD_PX = 6;
 export const WHEEL_STEP_THRESHOLD_PX = 36;
@@ -17,6 +21,22 @@ export interface WindowDepthResolution {
   readonly target: WindowSnapTarget | null;
   readonly index: number;
   readonly total: number;
+}
+
+export type SnapLayerKind = "element" | "window";
+
+export interface SnapStackLayer {
+  readonly kind: SnapLayerKind;
+  readonly key: string;
+  readonly window: WindowSnapTarget;
+  readonly element?: ElementSnapCandidate;
+  readonly bounds: Rect;
+}
+
+export interface MergeElementSnapOptions {
+  readonly minElementDim?: number;
+  readonly windowSimilarityPx?: number;
+  readonly duplicateEdgePx?: number;
 }
 
 export interface FindWindowsAtPointOptions {
@@ -509,6 +529,163 @@ export function formatWindowSnapBadgeHint(options: {
     return `单击复制${suffix}`;
   }
   return `⏎ 复制${suffix}`;
+}
+
+const AX_ROLE_LABELS: Readonly<Record<string, string>> = {
+  AXButton: "按钮",
+  AXPopUpButton: "下拉按钮",
+  AXMenuButton: "菜单按钮",
+  AXCheckBox: "复选框",
+  AXRadioButton: "单选框",
+  AXTextField: "输入框",
+  AXTextArea: "文本区",
+  AXComboBox: "组合框",
+  AXSearchField: "搜索框",
+  AXGroup: "分组",
+  AXScrollArea: "滚动区",
+  AXToolbar: "工具栏",
+  AXTabGroup: "标签栏",
+  AXTable: "表格",
+  AXOutline: "大纲",
+  AXList: "列表",
+  AXImage: "图像",
+  AXWebArea: "网页区",
+  AXSplitGroup: "分栏",
+  AXSheet: "面板",
+  AXMenuBar: "菜单栏",
+  AXMenu: "菜单",
+  AXSlider: "滑块",
+  AXLink: "链接",
+  AXStaticText: "文本",
+};
+
+function isFiniteRect(rect: Rect): boolean {
+  return (
+    Number.isFinite(rect.x) &&
+    Number.isFinite(rect.y) &&
+    Number.isFinite(rect.width) &&
+    Number.isFinite(rect.height) &&
+    rect.width > 0 &&
+    rect.height > 0
+  );
+}
+
+function rectsWithinEdgeTolerance(a: Rect, b: Rect, tolerancePx: number): boolean {
+  return (
+    Math.abs(a.x - b.x) <= tolerancePx &&
+    Math.abs(a.y - b.y) <= tolerancePx &&
+    Math.abs(a.x + a.width - (b.x + b.width)) <= tolerancePx &&
+    Math.abs(a.y + a.height - (b.y + b.height)) <= tolerancePx
+  );
+}
+
+export function isPointInRect(point: Point, rect: Rect): boolean {
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !isFiniteRect(rect)) {
+    return false;
+  }
+  return (
+    point.x >= rect.x &&
+    point.x <= rect.x + rect.width &&
+    point.y >= rect.y &&
+    point.y <= rect.y + rect.height
+  );
+}
+
+export function formatAxRoleLabel(role: string): string {
+  const trimmed = role.trim();
+  return AX_ROLE_LABELS[trimmed] ?? "元素";
+}
+
+export function formatElementSnapLabel(appName: string, element: ElementSnapCandidate): string {
+  const roleLabel = formatAxRoleLabel(element.role);
+  const trimmedApp = appName.trim();
+  if (trimmedApp) {
+    return `${trimmedApp} · ${roleLabel}`;
+  }
+  const trimmedTitle = element.title.trim();
+  if (trimmedTitle) {
+    return `${roleLabel} · ${trimmedTitle}`;
+  }
+  return roleLabel;
+}
+
+export function mergeElementsIntoSnapStack(
+  windowStack: readonly WindowSnapTarget[],
+  elements: readonly ElementSnapCandidate[],
+  viewportBounds: Rect,
+  options?: MergeElementSnapOptions,
+): readonly SnapStackLayer[] {
+  const intViewport = normalizeViewportBounds(viewportBounds);
+  if (!intViewport || windowStack.length === 0) {
+    return [];
+  }
+
+  const minElementDim = sanitizeMinExtent(options?.minElementDim, MIN_SNAP_ELEMENT_DIM_PX);
+  const windowSimilarityPx =
+    typeof options?.windowSimilarityPx === "number" && Number.isFinite(options.windowSimilarityPx)
+      ? Math.max(0, options.windowSimilarityPx)
+      : ELEMENT_WINDOW_SIMILARITY_PX;
+  const duplicateEdgePx =
+    typeof options?.duplicateEdgePx === "number" && Number.isFinite(options.duplicateEdgePx)
+      ? Math.max(0, options.duplicateEdgePx)
+      : ELEMENT_DUPLICATE_EDGE_PX;
+
+  const windowLayers: SnapStackLayer[] = [];
+  for (const win of windowStack) {
+    const clampedWin = clampRectToBounds(win.bounds, intViewport);
+    if (clampedWin.width <= 0 || clampedWin.height <= 0) continue;
+    windowLayers.push({
+      kind: "window",
+      key: `win:${win.windowId}`,
+      window: { ...win, bounds: clampedWin },
+      bounds: clampedWin,
+    });
+  }
+  if (windowLayers.length === 0) {
+    return [];
+  }
+
+  const topWindowLayer = windowLayers[0];
+  if (!topWindowLayer || elements.length === 0) {
+    return windowLayers;
+  }
+
+  const topWindowBounds = topWindowLayer.bounds;
+  const elementLayers: SnapStackLayer[] = [];
+
+  for (const el of elements) {
+    if (!isFiniteRect(el.bounds)) continue;
+    const clampedToViewport = clampRectToBounds(el.bounds, intViewport);
+    const clamped = clampRectToBounds(clampedToViewport, topWindowBounds);
+    if (clamped.width < minElementDim || clamped.height < minElementDim) {
+      continue;
+    }
+    if (rectsWithinEdgeTolerance(clamped, topWindowBounds, windowSimilarityPx)) {
+      continue;
+    }
+    if (
+      elementLayers.some((existing) =>
+        rectsWithinEdgeTolerance(existing.bounds, clamped, duplicateEdgePx),
+      )
+    ) {
+      continue;
+    }
+
+    elementLayers.push({
+      kind: "element",
+      key: `el:${topWindowLayer.window.windowId}:${el.role}:${clamped.x},${clamped.y},${clamped.width},${clamped.height}`,
+      window: topWindowLayer.window,
+      element: { ...el, bounds: clamped },
+      bounds: clamped,
+    });
+  }
+
+  return [...elementLayers, ...windowLayers];
+}
+
+export function getSnapStackKey(stack: readonly SnapStackLayer[]): string {
+  if (stack.length === 0) return "";
+  return stack.map((layer) => layer.key).join("|");
 }
 
 export function resolveLastStillSelectionRect(
