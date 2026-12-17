@@ -1,8 +1,11 @@
 import {
+  DEFAULT_APP_PREFERENCES,
   WORKSPACE_NAME,
   isVideoAsset,
   normalizeMediaKind,
+  type AppPreferences,
   type FramePresetId,
+  type SettingsTabId,
   type SnapDocument,
   type VideoExportPreset,
   type VideoProjectDocument,
@@ -52,6 +55,7 @@ import {
   PlusIcon,
   RefreshCwIcon,
   ScanTextIcon,
+  SettingsIcon,
   ShieldAlertIcon,
   VideoIcon,
   Volume2Icon,
@@ -119,18 +123,10 @@ function hasOpenMenuOrDialog(): boolean {
   return false;
 }
 
-const WELCOME_SHORTCUTS: readonly { readonly label: string; readonly key: string }[] = [
-  { label: "区域 / 智能窗口截屏", key: formatKey("Control+Shift+A") },
-  { label: IS_MAC ? "区域 / 窗口录屏" : "区域 / 全屏录屏", key: formatKey("Control+Shift+V") },
-  { label: "框选离线 OCR 识字", key: formatKey("Control+Shift+O") },
-  { label: "全屏直复剪贴板", key: formatKey("Control+Shift+F") },
-  { label: "显隐所有置顶贴图", key: formatKey("Control+Shift+H") },
-  { label: "全局命令面板", key: formatKey("CommandOrControl+K") },
-] as const;
-
 export function App() {
   const { preference, resolved, setPreference } = useTheme("system");
   const [permissions, setPermissions] = useState<CapturePermissions | null>(null);
+  const [appPreferences, setAppPreferences] = useState<AppPreferences>(DEFAULT_APP_PREFERENCES);
   const [items, setItems] = useState<readonly CaptureItemSummary[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -288,6 +284,22 @@ export function App() {
       void desktop.guide.open("intro");
     });
 
+    const unsubSettings = desktop.settings.onChanged((snapshot) => {
+      setAppPreferences(snapshot.preferences);
+      setPreference(snapshot.preferences.theme);
+    });
+
+    void desktop.settings
+      .getState()
+      .then((snapshot) => {
+        if (cancelled || !snapshot) return;
+        setAppPreferences(snapshot.preferences);
+        setPreference(snapshot.preferences.theme);
+      })
+      .catch(() => {
+        // Ignore if settings pull is unavailable in browser preview
+      });
+
     void desktop.studio
       .getWindowState()
       .then((state) => {
@@ -320,8 +332,9 @@ export function App() {
       unsubOpen();
       unsubWindowMode();
       unsubPermission();
+      unsubSettings();
     };
-  }, [refreshLibrary, refreshStorageAndRecovery]);
+  }, [refreshLibrary, refreshStorageAndRecovery, setPreference]);
 
   // Reset cross-asset metadata cleanly when switching away from video or image workspace
   useEffect(() => {
@@ -442,6 +455,18 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [commandOpen, permissionGuideOpen, videoMeta.hasCutAnchor, windowMode]);
 
+  // Global ⌘, opens independent Settings window from anywhere inside Studio
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === ",") {
+        event.preventDefault();
+        void window.desktop?.settings.open();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   // Global ⌘K shortcut when no StudioEditor is currently mounted
   useEffect(() => {
     if (activeWorkspace) return;
@@ -454,6 +479,22 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeWorkspace]);
+
+  const handleThemePreferenceChange = useCallback(
+    (next: "light" | "dark" | "system") => {
+      setPreference(next);
+      void window.desktop?.settings.update({ theme: next });
+    },
+    [setPreference],
+  );
+
+  const handleOpenSettings = useCallback((tab?: SettingsTabId) => {
+    if (!window.desktop) {
+      toast("请在 Electron 桌面端中打开独立设置窗口");
+      return;
+    }
+    void window.desktop.settings.open(tab);
+  }, []);
 
   const handleStartCapture = useCallback(
     async (mode: "area" | "fullscreen" | "ocr") => {
@@ -761,8 +802,11 @@ export function App() {
         case "open-permission-guide":
           handleOpenPermissionGuide();
           break;
+        case "open-settings":
+          handleOpenSettings(action.tab);
+          break;
         case "toggle-theme":
-          setPreference(resolved === "dark" ? "light" : "dark");
+          handleThemePreferenceChange(resolved === "dark" ? "light" : "dark");
           break;
       }
     },
@@ -770,12 +814,13 @@ export function App() {
       handleDismissReview,
       handleExpandStandard,
       handleOpenPermissionGuide,
+      handleOpenSettings,
       handlePruneRecordings,
       handleRetakeLastRecording,
       handleStartCapture,
       handleStartRecording,
+      handleThemePreferenceChange,
       resolved,
-      setPreference,
     ],
   );
 
@@ -1191,9 +1236,31 @@ export function App() {
                 size="compact"
                 value={preference}
                 resolved={resolved}
-                onValueChange={setPreference}
+                onValueChange={handleThemePreferenceChange}
                 showLabels={false}
               />
+
+              {!useReviewChrome ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        className="size-7 text-muted-foreground hover:text-foreground"
+                        onClick={() => handleOpenSettings()}
+                        aria-label="打开偏好设置"
+                      >
+                        <SettingsIcon className="size-3.5" />
+                      </Button>
+                    }
+                  />
+                  <TooltipContent side="bottom" sideOffset={6}>
+                    <span>偏好设置</span>
+                    <Kbd>⌘,</Kbd>
+                  </TooltipContent>
+                </Tooltip>
+              ) : null}
             </div>
           </header>
 
@@ -1249,6 +1316,7 @@ export function App() {
                 <StudioEditor
                   key={activeWorkspace.item.id}
                   item={activeWorkspace.item}
+                  appPreferences={appPreferences}
                   initialDocument={
                     activeWorkspace.kind === "image" ? activeWorkspace.document : undefined
                   }
@@ -1332,7 +1400,29 @@ export function App() {
                         </Empty>
 
                         <div className="grid grid-cols-2 gap-2 text-xs">
-                          {WELCOME_SHORTCUTS.map((row) => (
+                          {[
+                            {
+                              label: "区域 / 智能窗口截屏",
+                              key: formatKey(appPreferences.hotkeys.area),
+                            },
+                            {
+                              label: IS_MAC ? "区域 / 窗口录屏" : "区域 / 全屏录屏",
+                              key: formatKey(appPreferences.hotkeys.record),
+                            },
+                            {
+                              label: "框选离线 OCR 识字",
+                              key: formatKey(appPreferences.hotkeys.ocr),
+                            },
+                            {
+                              label: "全屏直复剪贴板",
+                              key: formatKey(appPreferences.hotkeys.fullscreen),
+                            },
+                            {
+                              label: "显隐所有置顶贴图",
+                              key: formatKey(appPreferences.hotkeys.togglePins),
+                            },
+                            { label: "全局命令面板", key: formatKey("CommandOrControl+K") },
+                          ].map((row) => (
                             <div
                               key={row.label}
                               className="flex min-w-0 items-center justify-between gap-2 rounded-lg border bg-background px-2.5 py-1.5"

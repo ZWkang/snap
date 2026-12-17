@@ -74,6 +74,11 @@ export interface RecordingHost {
   dismissPreviewChip(): void;
   registerShortcut(accelerator: string, callback: () => void): boolean;
   unregisterShortcut(accelerator: string): void;
+  getDynamicHotkeys?(): {
+    readonly pauseResume: string;
+    readonly discard: string;
+    readonly markHighlight: string;
+  };
   broadcastState(snapshot: RecordingStateSnapshot): void;
   broadcastMeter(meter: RecordingMeterPayload): void;
   broadcastToast(toast: RecordingToastPayload): void;

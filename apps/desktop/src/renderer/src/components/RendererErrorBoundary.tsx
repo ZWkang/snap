@@ -6,6 +6,7 @@ export type RendererWindowKind =
   | "pin"
   | "preview"
   | "guide"
+  | "settings"
   | "hud"
   | "border";
 

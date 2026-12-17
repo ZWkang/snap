@@ -35,6 +35,7 @@ export interface CreatePinInput {
   readonly height: number;
   readonly scaleFactor: number;
   readonly bounds?: Rect;
+  readonly initialOpacity?: number;
 }
 
 export interface CreatePinResult {
@@ -362,6 +363,14 @@ export class PinManager {
       win.setAspectRatio(initial.aspectRatio);
     }
 
+    const resolvedOpacity = clampNumber(
+      typeof input.initialOpacity === "number" && Number.isFinite(input.initialOpacity)
+        ? input.initialOpacity
+        : 1,
+      PIN_MIN_OPACITY,
+      PIN_MAX_OPACITY,
+    );
+
     const state: PinWindowState = {
       pinId,
       itemId: input.itemId,
@@ -369,7 +378,7 @@ export class PinManager {
       width: initial.width,
       height: initial.height,
       scaleFactor: safeScale,
-      opacity: 1,
+      opacity: resolvedOpacity,
       zoom: 1,
       clickThrough: false,
       pulseToken: 0,
@@ -399,6 +408,9 @@ export class PinManager {
       entry.shown = true;
       win.showInactive();
       applyPinWindowBehavior(win);
+      if (entry.state.opacity < 1) {
+        win.setOpacity(entry.state.opacity);
+      }
     };
 
     win.once("ready-to-show", showPinInactively);

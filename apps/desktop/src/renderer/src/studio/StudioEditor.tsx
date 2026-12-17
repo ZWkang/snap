@@ -1,5 +1,6 @@
 import {
   ANNOTATION_INKS,
+  DEFAULT_APP_PREFERENCES,
   addAnnotationNode,
   canRedo,
   canUndo,
@@ -17,6 +18,7 @@ import {
   undoDocument,
   updateAnnotationNode,
   type AnnotationNode,
+  type AppPreferences,
   type DocumentHistory,
   type FramePresetId,
   type InkTokenId,
@@ -154,6 +156,7 @@ export interface StudioHeaderSlots {
 
 export interface StudioEditorProps {
   readonly item: CaptureItemSummary;
+  readonly appPreferences?: AppPreferences;
   readonly initialDocument?: SnapDocument;
   readonly initialVideoDocument?: VideoProjectDocument;
   readonly initialVideoTelemetry?: VideoTelemetryData;
@@ -471,6 +474,7 @@ function isSameOverflowState(a: ViewportOverflowState, b: ViewportOverflowState)
 
 function ImageStudioEditor({
   item,
+  appPreferences = DEFAULT_APP_PREFERENCES,
   initialDocument,
   onDocumentSaved,
   onOpenCommandPalette,
@@ -485,6 +489,18 @@ function ImageStudioEditor({
   );
   const [activeTool, setActiveTool] = useState<StudioTool>("arrow");
   const [toolStyles, setToolStyles] = useState<ToolStyleMemory>(() => loadToolStyleMemory());
+  const prevDefaultRedactStyleRef = useRef(appPreferences.defaultRedactStyle);
+  useEffect(() => {
+    if (prevDefaultRedactStyleRef.current === appPreferences.defaultRedactStyle) return;
+    prevDefaultRedactStyleRef.current = appPreferences.defaultRedactStyle;
+    const mode = appPreferences.defaultRedactStyle;
+    const targetTool: StudioTool = mode === "solid" ? "redact" : "blur";
+    setToolStyles((prev) => {
+      const next = updateStyleForTool(prev, targetTool, { redactMode: mode });
+      saveToolStyleMemory(undefined, next);
+      return next;
+    });
+  }, [appPreferences.defaultRedactStyle]);
   const [zoomMode, setZoomMode] = useState<ImageZoomMode>("fit");
   const [manualZoom, setManualZoom] = useState<number>(100);
   const [viewportSize, setViewportSize] = useState<{
@@ -502,7 +518,11 @@ function ImageStudioEditor({
   const [framePickerOpen, setFramePickerOpen] = useState<boolean>(false);
   const [privacyInspectorOpen, setPrivacyInspectorOpen] = useState<boolean>(false);
   const [lastFramePreset, setLastFramePreset] = useState<FramePresetId>(
-    initialDocument.backdrop.preset !== "none" ? initialDocument.backdrop.preset : "pr-compact",
+    initialDocument.backdrop.preset !== "none"
+      ? initialDocument.backdrop.preset
+      : appPreferences.defaultFramePreset !== "none"
+        ? appPreferences.defaultFramePreset
+        : "pr-compact",
   );
   const [privacyCandidates, setPrivacyCandidates] = useState<readonly PrivacyCandidate[]>([]);
   const [scanningPrivacy, setScanningPrivacy] = useState<boolean>(false);
@@ -1095,13 +1115,18 @@ function ImageStudioEditor({
     if (scanningPrivacy) return;
     setScanningPrivacy(true);
     try {
-      const res = await window.desktop.ocr.recognizeItem(item.id, "smart");
+      const res = await window.desktop.ocr.recognizeItem(item.id, appPreferences.defaultOcrMode);
       if (!res.ok) {
         toast.error(res.error ?? "本地 Vision OCR 暂不可用");
         return;
       }
 
-      const detected = findSensitiveRectsInOcrLines(res.lines, doc.source.width, doc.source.height);
+      const enabledCategories = new Set(appPreferences.enabledPrivacyCategories);
+      const detected = findSensitiveRectsInOcrLines(
+        res.lines,
+        doc.source.width,
+        doc.source.height,
+      ).filter((cand) => enabledCategories.has(cand.category));
       const existingRedacts: Rect[] = [];
       for (const id of doc.nodeOrder) {
         const node = doc.nodes[id];
@@ -1126,7 +1151,16 @@ function ImageStudioEditor({
     } finally {
       setScanningPrivacy(false);
     }
-  }, [doc.nodeOrder, doc.nodes, doc.source.height, doc.source.width, item.id, scanningPrivacy]);
+  }, [
+    appPreferences.defaultOcrMode,
+    appPreferences.enabledPrivacyCategories,
+    doc.nodeOrder,
+    doc.nodes,
+    doc.source.height,
+    doc.source.width,
+    item.id,
+    scanningPrivacy,
+  ]);
 
   const handleBurnInRedactions = useCallback(async () => {
     if (!window.desktop || !loadedImage || !hasPendingRedactions || burningIn) return;
@@ -1209,9 +1243,24 @@ function ImageStudioEditor({
             ? `已复制给 AI (${outW} × ${outH} · ≤1568px)`
             : `已复制合成图像 (${outW} × ${outH})`,
         );
+        if (hasPendingRedactions && appPreferences.remindBurnInRedactions) {
+          toast.warning("当前截图含未烧录脱敏层，原图仍保留在历史工程中", {
+            action: {
+              label: "永久烧录",
+              onClick: () => void handleBurnInRedactions(),
+            },
+          });
+        }
       }
     },
-    [doc, exportScale, renderForAction],
+    [
+      appPreferences.remindBurnInRedactions,
+      doc,
+      exportScale,
+      handleBurnInRedactions,
+      hasPendingRedactions,
+      renderForAction,
+    ],
   );
 
   const handleCopyMarkdownPath = useCallback(async () => {
@@ -1227,11 +1276,26 @@ function ImageStudioEditor({
     if (!window.desktop) return;
     const bytes = await renderForAction(exportScale);
     if (!bytes) return;
-    const res = await window.desktop.studio.saveBytes(bytes, `snap-${item.id.slice(0, 8)}.png`);
+    const res = await window.desktop.studio.saveBytes(bytes);
     if (res.ok && !res.cancelled && res.savedPath) {
       toast.success("已导出 PNG 文件");
+      if (hasPendingRedactions && appPreferences.remindBurnInRedactions) {
+        toast.warning("原图仍含未烧录脱敏层，建议永久烧录以防历史工程泄漏", {
+          action: {
+            label: "永久烧录",
+            onClick: () => void handleBurnInRedactions(),
+          },
+        });
+      }
     }
-  }, [exportScale, item.id, renderForAction]);
+  }, [
+    appPreferences.remindBurnInRedactions,
+    exportScale,
+    handleBurnInRedactions,
+    hasPendingRedactions,
+    item.id,
+    renderForAction,
+  ]);
 
   const handlePinCurrent = useCallback(async () => {
     const bytes = await renderForAction("original");

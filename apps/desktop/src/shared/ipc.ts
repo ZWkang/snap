@@ -1,4 +1,7 @@
 import type {
+  AppHotkeyId,
+  AppPreferences,
+  AppPreferencesPatch,
   CaptureMode,
   MediaKind,
   RecordingAudioConfig,
@@ -9,6 +12,7 @@ import type {
   RecordingSessionState,
   RecordingTarget,
   Rect,
+  SettingsTabId,
   SnapDocument,
   VideoExportPreset,
   VideoProjectDocument,
@@ -74,6 +78,7 @@ export const IPC_CHANNELS = {
   recordingListAudioDevices: "recording:list-audio-devices",
   recordingGetPreferences: "recording:get-preferences",
   recordingUpdatePreferences: "recording:update-preferences",
+  recordingPreferencesChanged: "recording:preferences-changed",
   recordingTestMicStart: "recording:test-mic-start",
   recordingTestMicStop: "recording:test-mic-stop",
   recordingStartSelection: "recording:start-selection",
@@ -135,6 +140,16 @@ export const IPC_CHANNELS = {
   ocrRecognizeItem: "ocr:recognize-item",
   ocrRecognizeBytes: "ocr:recognize-bytes",
   clipboardWriteText: "clipboard:write-text",
+  settingsOpen: "settings:open",
+  settingsGetState: "settings:get-state",
+  settingsUpdate: "settings:update",
+  settingsResetHotkeys: "settings:reset-hotkeys",
+  settingsChooseSaveDir: "settings:choose-save-dir",
+  settingsOpenSystemPrivacy: "settings:open-system-privacy",
+  settingsRevealPath: "settings:reveal-path",
+  settingsSetHotkeyCapturePaused: "settings:set-hotkey-capture-paused",
+  settingsChanged: "settings:changed",
+  settingsNavigate: "settings:navigate",
 } as const;
 
 export const DEFAULT_HOTKEYS = {
@@ -537,6 +552,29 @@ export interface PermissionGuideState {
   readonly permissions: CapturePermissions;
 }
 
+export type HotkeyRegistrationMap = Readonly<Record<AppHotkeyId, boolean>>;
+
+export interface SettingsSystemPermissions {
+  readonly screen: ScreenPermissionState;
+  readonly microphone: ScreenPermissionState;
+  readonly nativeOcrAvailable: boolean;
+  readonly isPackaged: boolean;
+  readonly appName: string;
+}
+
+export interface SettingsPathsInfo {
+  readonly libraryDir: string;
+  readonly runtimeLogPath: string;
+  readonly defaultSaveDir: string;
+}
+
+export interface SettingsStateSnapshot {
+  readonly preferences: AppPreferences;
+  readonly hotkeyStatus: HotkeyRegistrationMap;
+  readonly permissions: SettingsSystemPermissions;
+  readonly paths: SettingsPathsInfo;
+}
+
 export type DesktopPlatform = "darwin" | "win32" | "linux" | (string & {});
 
 export interface DesktopApi {
@@ -575,6 +613,7 @@ export interface DesktopApi {
     listAudioDevices(): Promise<AudioDevicesSnapshot>;
     getPreferences(): Promise<RecordingPreferences>;
     updatePreferences(patch: Partial<RecordingPreferences>): Promise<RecordingPreferences>;
+    onPreferencesChanged(listener: (prefs: RecordingPreferences) => void): () => void;
     testMicStart(deviceId?: string | null): Promise<{ ok: boolean; error?: string }>;
     testMicStop(): Promise<void>;
     startSelection(
@@ -757,5 +796,17 @@ export interface DesktopApi {
   };
   clipboard: {
     writeText(text: string): Promise<void>;
+  };
+  settings: {
+    open(tab?: SettingsTabId): Promise<void>;
+    getState(): Promise<SettingsStateSnapshot>;
+    update(patch: AppPreferencesPatch): Promise<SettingsStateSnapshot>;
+    resetHotkeys(): Promise<SettingsStateSnapshot>;
+    chooseSaveDir(): Promise<{ cancelled: boolean; path: string | null }>;
+    openSystemPrivacy(target: "screen" | "microphone"): Promise<void>;
+    revealPath(target: "library" | "runtime-log" | "save-dir"): Promise<void>;
+    setHotkeyCapturePaused(paused: boolean): Promise<void>;
+    onChanged(listener: (snapshot: SettingsStateSnapshot) => void): () => void;
+    onNavigate(listener: (tab: SettingsTabId) => void): () => void;
   };
 }

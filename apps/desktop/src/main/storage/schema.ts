@@ -8,6 +8,7 @@ import {
   isVideoProjectDocumentV2,
   migrateVideoDocumentToV2,
   normalizeMediaKind,
+  type FramePresetId,
   type MediaKind,
   type RecordingTarget,
   type Rect,
@@ -80,6 +81,7 @@ export interface CreateCaptureItemInput {
   readonly appName?: string;
   readonly windowTitle?: string;
   readonly ocrText?: string;
+  readonly defaultFramePreset?: FramePresetId;
 }
 
 export interface CreateVideoItemInput {

@@ -17,7 +17,7 @@ import {
   type ResizeHandle,
   type Size,
 } from "@snap/core";
-import { CountdownReadout, Kbd, MotionProvider, Separator, cn, useTheme } from "@snap/design";
+import { CountdownReadout, Kbd, MotionProvider, Separator, cn } from "@snap/design";
 import {
   AlertTriangleIcon,
   AppWindowIcon,
@@ -49,6 +49,7 @@ import type {
   RecordingStateSnapshot,
   WindowSnapTarget,
 } from "../../../shared/ipc";
+import { useAppTheme } from "../lib/use-app-theme";
 import { PreRecordDock, type PreRecordPopoverKind } from "./PreRecordDock";
 import { IS_MAC, formatKey } from "../lib/platform";
 import {
@@ -315,7 +316,7 @@ function computeRulerGuides(
 }
 
 export function OverlayApp() {
-  useTheme("system");
+  useAppTheme();
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const backingCanvasRef = useRef<HTMLCanvasElement | null>(null);

@@ -1,19 +1,25 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { basename, join, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_APP_HOTKEYS,
+  formatCaptureFileName,
   INITIAL_CAPTURE_SESSION,
   isVideoAsset,
   transitionCaptureSession,
   WORKSPACE_NAME,
+  type AppHotkeyId,
+  type AppPreferences,
+  type AppPreferencesPatch,
   type CaptureMode,
   type CaptureSessionState,
   type RecordingPreferences,
   type RecordingTarget,
   type Rect,
   type RedactEffectBlock,
+  type SettingsTabId,
   type SnapDocument,
   type VideoProjectDocument,
 } from "@snap/core";
@@ -35,7 +41,6 @@ import {
   type Display,
 } from "electron";
 import {
-  DEFAULT_HOTKEYS,
   IPC_CHANNELS,
   type BeginRecordingRequest,
   type BridgeFromScreenshotRequest,
@@ -43,6 +48,7 @@ import {
   type CaptureCommitResult,
   type CaptureItemSummary,
   type ExtractVideoFrameOptions,
+  type HotkeyRegistrationMap,
   type ImageBytesPayload,
   type OverlayPreparePayload,
   type PreviewChipAction,
@@ -52,6 +58,7 @@ import {
   type RecordingStateSnapshot,
   type RecordingToastPayload,
   type ScreenPermissionState,
+  type SettingsStateSnapshot,
   type StartRecordingSelectionOptions,
   type StudioMediaDragVariant,
   type StudioOpenItemPayload,
@@ -62,6 +69,7 @@ import {
   type WindowSnapTarget,
 } from "../shared/ipc";
 import { normalizeComparablePath } from "../shared/platform";
+import { FileAppPreferencesStore } from "./app-preferences";
 import {
   createCaptureBackend,
   probeScreenRecordingRegistration,
@@ -96,6 +104,7 @@ import {
 } from "./recording/manager";
 import { FileRecordingPreferencesStore } from "./recording/preferences";
 import { appendRuntimeLog, installRuntimeDiagnostics } from "./runtime-log";
+import { SettingsWindowManager } from "./settings-window";
 import { CaptureLibraryStore } from "./storage";
 import {
   canDecodeAsDragIconBuffer,
@@ -122,6 +131,9 @@ const libraryStore = new CaptureLibraryStore({
 const captureBackend = createCaptureBackend();
 const recordingPreferencesStore = new FileRecordingPreferencesStore(() =>
   join(app.getPath("userData"), "recording-preferences.json"),
+);
+const appPreferencesStore = new FileAppPreferencesStore(() =>
+  join(app.getPath("userData"), "app-preferences.json"),
 );
 const overlayPool = new OverlayPool();
 const pinManager = new PinManager();
@@ -194,6 +206,40 @@ const recordingBackend = createRecordingBackend(process.platform, {
     }
   },
 });
+
+let hotkeyCapturePaused = false;
+
+const settingsWindowManager = new SettingsWindowManager({
+  onBeforeClose: () => {
+    void recordingManager.testMicStop();
+    if (hotkeyCapturePaused) {
+      hotkeyCapturePaused = false;
+      registerShortcuts();
+      broadcastSettingsChanged();
+    }
+  },
+  onBlur: () => {
+    if (hotkeyCapturePaused) {
+      hotkeyCapturePaused = false;
+      registerShortcuts();
+      broadcastSettingsChanged();
+    }
+  },
+});
+
+const registeredGlobalShortcutSet = new Set<string>();
+let hotkeyRegistrationStatus: HotkeyRegistrationMap = {
+  area: true,
+  fullscreen: true,
+  ocr: true,
+  record: true,
+  togglePins: true,
+  togglePinClickThrough: true,
+  openLibrary: true,
+  pauseResume: true,
+  markHighlight: true,
+  discard: true,
+};
 
 let studioWindow: BrowserWindow | null = null;
 let studioWindowBoundsState: StudioWindowBoundsState = INITIAL_STUDIO_WINDOW_BOUNDS_STATE;
@@ -326,6 +372,95 @@ function broadcastToRecordingConsumers(channel: string, payload: unknown): void 
   if (studioWindow && !studioWindow.isDestroyed()) {
     studioWindow.webContents.send(channel, payload);
   }
+  settingsWindowManager.send(channel, payload);
+}
+
+function getMacMicrophonePermission(): ScreenPermissionState {
+  if (process.platform !== "darwin") return "granted";
+  const status = systemPreferences.getMediaAccessStatus("microphone");
+  if (
+    status === "granted" ||
+    status === "denied" ||
+    status === "restricted" ||
+    status === "not-determined"
+  ) {
+    return status;
+  }
+  return "unknown";
+}
+
+function resolveDefaultSaveDirectory(): string {
+  try {
+    return join(app.getPath("pictures"), WORKSPACE_NAME);
+  } catch {
+    return join(app.getPath("userData"), "exports");
+  }
+}
+
+function resolveActiveSaveDirectory(): string {
+  return appPreferencesStore.get().saveDirectory ?? resolveDefaultSaveDirectory();
+}
+
+function getSettingsStateSnapshot(): SettingsStateSnapshot {
+  const capturePerms = captureBackend.getPermissions(nativeBridge.isOcrAvailable());
+  return {
+    preferences: appPreferencesStore.get(),
+    hotkeyStatus: hotkeyRegistrationStatus,
+    permissions: {
+      screen: capturePerms.screen,
+      microphone: getMacMicrophonePermission(),
+      nativeOcrAvailable: capturePerms.nativeOcrAvailable,
+      isPackaged: capturePerms.isPackaged,
+      appName: capturePerms.appName,
+    },
+    paths: {
+      libraryDir: join(app.getPath("userData"), "library"),
+      runtimeLogPath: join(app.getPath("userData"), "runtime.log"),
+      defaultSaveDir: resolveDefaultSaveDirectory(),
+    },
+  };
+}
+
+function broadcastSettingsChanged(): SettingsStateSnapshot {
+  const snapshot = getSettingsStateSnapshot();
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send(IPC_CHANNELS.settingsChanged, snapshot);
+    }
+  }
+  return snapshot;
+}
+
+function applyThemePreference(theme: AppPreferences["theme"]): void {
+  nativeTheme.themeSource = theme;
+}
+
+function applyLoginItemPreference(launchAtLogin: boolean): void {
+  if (process.platform !== "darwin" && process.platform !== "win32") return;
+  try {
+    app.setLoginItemSettings({ openAtLogin: launchAtLogin });
+  } catch {
+    // Unsigned local dev builds may disallow modifying Login Items; fail quietly
+  }
+}
+
+function maybeShowPreviewChip(payload: Parameters<typeof previewChipManager.show>[0]): void {
+  if (!appPreferencesStore.get().showPreviewChip) return;
+  previewChipManager.show(payload);
+}
+
+async function autoSavePngIfEnabled(pngBuffer: Buffer): Promise<string | null> {
+  if (!appPreferencesStore.get().autoSaveToFolder) return null;
+  try {
+    const dir = resolveActiveSaveDirectory();
+    await mkdir(dir, { recursive: true });
+    const targetPath = join(dir, formatDefaultFileName());
+    await writeFile(targetPath, pngBuffer);
+    trustedExternalSavedPaths.add(targetPath);
+    return targetPath;
+  } catch {
+    return null;
+  }
 }
 
 const recordingHost: RecordingHost = {
@@ -427,7 +562,7 @@ const recordingHost: RecordingHost = {
     return Array.from(ids);
   },
   showPreviewChip: (payload) => {
-    previewChipManager.show(payload);
+    maybeShowPreviewChip(payload);
   },
   dismissPreviewChip: () => {
     previewChipManager.dismiss();
@@ -445,6 +580,14 @@ const recordingHost: RecordingHost = {
     } catch {
       // Ignore unregister errors during teardown
     }
+  },
+  getDynamicHotkeys: () => {
+    const hk = appPreferencesStore.get().hotkeys;
+    return {
+      pauseResume: hk.pauseResume,
+      discard: hk.discard,
+      markHighlight: hk.markHighlight,
+    };
   },
   broadcastState: (snapshot: RecordingStateSnapshot) => {
     backgroundOcrQueue.setRecordingPhase(snapshot.phase);
@@ -531,7 +674,8 @@ const recordingManager = new RecordingManager({
 });
 
 const backgroundOcrQueue = new BackgroundOcrQueue({
-  recognize: (pngBuffer, mode) => nativeBridge.recognizeImageBuffer(pngBuffer, mode),
+  recognize: (pngBuffer) =>
+    nativeBridge.recognizeImageBuffer(pngBuffer, appPreferencesStore.get().defaultOcrMode),
   readPngBytes: async (itemId) =>
     (await libraryStore.readImageBuffer(itemId, "raw")) ??
     (await libraryStore.readImageBuffer(itemId, "rendered")),
@@ -605,15 +749,8 @@ function applyRedactionsToPngBuffer(
   applyRedactionsToBgraBitmap(bitmap, width, height, redactions);
   return nativeImage.createFromBitmap(bitmap, { width, height }).toPNG();
 }
-
-function pad2(n: number): string {
-  return String(n).padStart(2, "0");
-}
-
 function formatDefaultFileName(): string {
-  const now = new Date();
-  const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
-  return `snap-${stamp}.png`;
+  return formatCaptureFileName(appPreferencesStore.get().fileNameTemplate, new Date());
 }
 
 function hasAnyVisibleAppWindow(): boolean {
@@ -665,12 +802,14 @@ function notifyStudioCaptureCreated(item: CaptureItemSummary): void {
   if (studioWindow && !studioWindow.isDestroyed()) {
     studioWindow.webContents.send(IPC_CHANNELS.studioCaptureCreated, item);
   }
+  settingsWindowManager.send(IPC_CHANNELS.studioHistoryChanged, undefined);
 }
 
 function notifyStudioHistoryChanged(): void {
   if (studioWindow && !studioWindow.isDestroyed()) {
     studioWindow.webContents.send(IPC_CHANNELS.studioHistoryChanged);
   }
+  settingsWindowManager.send(IPC_CHANNELS.studioHistoryChanged, undefined);
 }
 
 function getOrCreateStudioWindow(): BrowserWindow {
@@ -1005,9 +1144,11 @@ async function savePngWithDialog(
   const safeName = typeof suggestedName === "string" ? basename(suggestedName.trim()) : "";
   const resolvedDefaultName =
     safeName && safeName !== "." && safeName !== ".." ? safeName : formatDefaultFileName();
+  const activeDir = resolveActiveSaveDirectory();
+  await mkdir(activeDir, { recursive: true }).catch(() => undefined);
   const options: Electron.SaveDialogOptions = {
     title: "保存截屏为 PNG",
-    defaultPath: resolvedDefaultName,
+    defaultPath: join(activeDir, resolvedDefaultName),
     filters: [{ name: "PNG Image", extensions: ["png"] }],
   };
   const result = targetWindow
@@ -1069,6 +1210,7 @@ async function createPinForItem(
     height: pinDims.height,
     scaleFactor: item.scaleFactor,
     bounds,
+    initialOpacity: appPreferencesStore.get().defaultPinOpacity,
   });
   recordingManager.refreshExclusions();
   return { ok: true, pinId: state.pinId, deduplicated };
@@ -1204,18 +1346,35 @@ async function startCapture(
       }
       const img = nativeImage.createFromBuffer(targetFrame.buffer);
       const pngBuffer = targetFrame.mimeType === "image/png" ? targetFrame.buffer : img.toPNG();
-      await writePngToClipboard(pngBuffer);
+      const prefs = appPreferencesStore.get();
+      if (prefs.autoCopyOnCapture) {
+        await writePngToClipboard(pngBuffer);
+      }
+      const autoSavedPath = await autoSavePngIfEnabled(pngBuffer);
       const item = await libraryStore.createItem({
         pngBuffer,
         width: targetFrame.display.bounds.width,
         height: targetFrame.display.bounds.height,
         scaleFactor: targetFrame.display.scaleFactor,
-        savedPath: null,
+        savedPath: autoSavedPath,
+        defaultFramePreset: prefs.defaultFramePreset,
       });
 
       sessionState = transitionCaptureSession(sessionState, { type: "COMPLETE" });
       notifyStudioCaptureCreated(item);
-      previewChipManager.show({ item, badgeText: "全屏已复制", mediaKind: "image" });
+      const fullscreenBadge =
+        autoSavedPath && prefs.autoCopyOnCapture
+          ? "已复制并保存"
+          : autoSavedPath
+            ? "全屏已保存"
+            : prefs.autoCopyOnCapture
+              ? "全屏已复制"
+              : "已存入历史库";
+      maybeShowPreviewChip({
+        item,
+        badgeText: fullscreenBadge,
+        mediaKind: "image",
+      });
       enqueueBackgroundOcr(item.id);
 
       if (restoreStudioAfterCapture) {
@@ -1318,11 +1477,32 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
       savedPath: null,
       appName: request.appName,
       windowTitle: request.windowTitle,
+      defaultFramePreset: appPreferencesStore.get().defaultFramePreset,
     });
 
     if (request.action === "copy") {
-      await writePngToClipboard(pngBuffer);
-      previewChipManager.show({ item, badgeText: "已复制", mediaKind: "image" });
+      const prefs = appPreferencesStore.get();
+      if (prefs.autoCopyOnCapture) {
+        await writePngToClipboard(pngBuffer);
+      }
+      const autoSavedPath = await autoSavePngIfEnabled(pngBuffer);
+      if (autoSavedPath) {
+        savedPath = autoSavedPath;
+        item = (await libraryStore.updateSavedPath(item.id, autoSavedPath)) ?? item;
+      }
+      const copyBadge =
+        autoSavedPath && prefs.autoCopyOnCapture
+          ? "已复制并保存"
+          : autoSavedPath
+            ? "已保存"
+            : prefs.autoCopyOnCapture
+              ? "已复制"
+              : "已存入历史库";
+      maybeShowPreviewChip({
+        item,
+        badgeText: copyBadge,
+        mediaKind: "image",
+      });
       enqueueBackgroundOcr(item.id);
     } else if (request.action === "save") {
       const saveResult = await savePngWithDialog(pngBuffer);
@@ -1330,7 +1510,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
       cancelled = saveResult.cancelled;
       if (!cancelled && savedPath) {
         item = (await libraryStore.updateSavedPath(item.id, savedPath)) ?? item;
-        previewChipManager.show({ item, badgeText: "已保存", mediaKind: "image" });
+        maybeShowPreviewChip({ item, badgeText: "已保存", mediaKind: "image" });
       }
       enqueueBackgroundOcr(item.id);
     } else if (request.action === "pin") {
@@ -1350,19 +1530,21 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         height: item.height,
         scaleFactor: item.scaleFactor,
         bounds: pinBounds,
+        initialOpacity: appPreferencesStore.get().defaultPinOpacity,
       });
       enqueueBackgroundOcr(item.id);
     } else if (request.action === "ocr") {
-      const ocrResult = await nativeBridge.recognizeImageBuffer(pngBuffer, "smart");
+      const ocrMode = appPreferencesStore.get().defaultOcrMode;
+      const ocrResult = await nativeBridge.recognizeImageBuffer(pngBuffer, ocrMode);
       if (ocrResult.ok && ocrResult.fullText.trim()) {
         ocrText = ocrResult.fullText;
         clipboard.writeText(ocrResult.fullText);
         item = (await libraryStore.updateOcrText(item.id, ocrResult.fullText)) ?? item;
-        previewChipManager.show({ item, badgeText: "OCR 已复制", mediaKind: "image" });
+        maybeShowPreviewChip({ item, badgeText: "OCR 已复制", mediaKind: "image" });
       } else if (!ocrResult.ok) {
         ocrError = ocrResult.error ?? "OCR 识别失败";
         await writePngToClipboard(pngBuffer);
-        previewChipManager.show({
+        maybeShowPreviewChip({
           item,
           badgeText: "OCR 识别失败 · 已复制原图",
           badgeTone: "destructive",
@@ -1371,7 +1553,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         });
       } else {
         await writePngToClipboard(pngBuffer);
-        previewChipManager.show({
+        maybeShowPreviewChip({
           item,
           badgeText: "未识到文字 · 已复制原图",
           badgeTone: "warning",
@@ -1591,7 +1773,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.recordingUpdatePreferences,
-    (_event, patch: Partial<RecordingPreferences>) => recordingManager.updatePreferences(patch),
+    async (_event, patch: Partial<RecordingPreferences>) => {
+      const updated = await recordingManager.updatePreferences(patch);
+      settingsWindowManager.send(IPC_CHANNELS.recordingPreferencesChanged, updated);
+      return updated;
+    },
   );
 
   ipcMain.handle(IPC_CHANNELS.recordingTestMicStart, (_event, deviceId?: string | null) =>
@@ -2144,7 +2330,10 @@ function registerIpcHandlers(): void {
               pinManager.sendActionFeedback(pinId, { label: "图像不可用" });
               return;
             }
-            const result = await nativeBridge.recognizeImageBuffer(buffer, "smart");
+            const result = await nativeBridge.recognizeImageBuffer(
+              buffer,
+              appPreferencesStore.get().defaultOcrMode,
+            );
             if (!result.ok) {
               pinManager.sendActionFeedback(pinId, { label: "OCR 不可用" });
               return;
@@ -2188,7 +2377,7 @@ function registerIpcHandlers(): void {
       },
       {
         label: state.clickThrough ? "关闭鼠标穿透" : "锁定鼠标穿透",
-        accelerator: DEFAULT_HOTKEYS.togglePinClickThrough,
+        accelerator: appPreferencesStore.get().hotkeys.togglePinClickThrough,
         click: () => {
           pinManager.updatePin(pinId, { clickThrough: !state.clickThrough });
         },
@@ -2326,7 +2515,10 @@ function registerIpcHandlers(): void {
           (await libraryStore.readImageBuffer(itemId, "raw")) ??
           (await libraryStore.readImageBuffer(itemId, "rendered"));
         if (!buffer) return;
-        const result = await nativeBridge.recognizeImageBuffer(buffer, "smart");
+        const result = await nativeBridge.recognizeImageBuffer(
+          buffer,
+          appPreferencesStore.get().defaultOcrMode,
+        );
         if (result.ok && result.fullText.trim()) {
           await clipboard.writeText(result.fullText);
           backgroundOcrQueue.cancel(itemId);
@@ -2352,7 +2544,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.ocrRecognizeItem,
-    async (_event, itemId: string, mode: "smart" | "code" = "smart") => {
+    async (_event, itemId: string, mode?: "smart" | "code") => {
+      const resolvedMode = mode ?? appPreferencesStore.get().defaultOcrMode;
       const item = libraryStore.getItem(itemId);
       if (item && isVideoAsset(item)) {
         return {
@@ -2375,7 +2568,7 @@ function registerIpcHandlers(): void {
           error: "找不到待识别的图像资源",
         };
       }
-      const result = await nativeBridge.recognizeImageBuffer(buffer, mode);
+      const result = await nativeBridge.recognizeImageBuffer(buffer, resolvedMode);
       if (result.ok && result.fullText.trim()) {
         backgroundOcrQueue.cancel(itemId);
         await libraryStore.updateOcrText(itemId, result.fullText);
@@ -2387,12 +2580,114 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.ocrRecognizeBytes,
-    (_event, pngBytes: Uint8Array, mode: "smart" | "code" = "smart") =>
-      nativeBridge.recognizeImageBuffer(Buffer.from(pngBytes), mode),
+    (_event, pngBytes: Uint8Array, mode?: "smart" | "code") =>
+      nativeBridge.recognizeImageBuffer(
+        Buffer.from(pngBytes),
+        mode ?? appPreferencesStore.get().defaultOcrMode,
+      ),
   );
 
   ipcMain.handle(IPC_CHANNELS.clipboardWriteText, async (_event, text: string) => {
     await clipboard.writeText(text);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.settingsOpen, (_event, tab?: SettingsTabId) => {
+    settingsWindowManager.open(tab);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.settingsGetState, () => getSettingsStateSnapshot());
+
+  ipcMain.handle(
+    IPC_CHANNELS.settingsUpdate,
+    async (_event, patch: AppPreferencesPatch): Promise<SettingsStateSnapshot> => {
+      const prev = appPreferencesStore.get();
+      const next = await appPreferencesStore.update(patch);
+
+      if (next.theme !== prev.theme) {
+        applyThemePreference(next.theme);
+      }
+      if (next.launchAtLogin !== prev.launchAtLogin) {
+        applyLoginItemPreference(next.launchAtLogin);
+      }
+      const hotkeysChanged = (Object.keys(DEFAULT_APP_HOTKEYS) as AppHotkeyId[]).some(
+        (key) => prev.hotkeys[key] !== next.hotkeys[key],
+      );
+      if (hotkeysChanged || (patch.hotkeys && hotkeyCapturePaused)) {
+        hotkeyCapturePaused = false;
+        registerShortcuts();
+        appTray?.updateHotkeys(next.hotkeys);
+      }
+
+      return broadcastSettingsChanged();
+    },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.settingsResetHotkeys, async (): Promise<SettingsStateSnapshot> => {
+    hotkeyCapturePaused = false;
+    await appPreferencesStore.update({ hotkeys: { ...DEFAULT_APP_HOTKEYS } });
+    registerShortcuts();
+    appTray?.updateHotkeys(appPreferencesStore.get().hotkeys);
+    return broadcastSettingsChanged();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.settingsChooseSaveDir, async () => {
+    const parent = settingsWindowManager.getWindow() ?? studioWindow ?? undefined;
+    const options: Electron.OpenDialogOptions = {
+      title: "选择默认截图导出目录",
+      defaultPath: resolveActiveSaveDirectory(),
+      properties: ["openDirectory", "createDirectory"],
+    };
+    const result = parent
+      ? await dialog.showOpenDialog(parent, options)
+      : await dialog.showOpenDialog(options);
+    if (result.canceled || !result.filePaths[0]) {
+      return { cancelled: true, path: null };
+    }
+    const chosen = result.filePaths[0];
+    await appPreferencesStore.update({ saveDirectory: chosen });
+    broadcastSettingsChanged();
+    return { cancelled: false, path: chosen };
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.settingsOpenSystemPrivacy,
+    async (_event, target: "screen" | "microphone") => {
+      if (process.platform !== "darwin") return;
+      const url =
+        target === "microphone"
+          ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+          : "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+      await shell.openExternal(url);
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.settingsRevealPath,
+    async (_event, target: "library" | "runtime-log" | "save-dir") => {
+      if (target === "runtime-log") {
+        const logPath = join(app.getPath("userData"), "runtime.log");
+        shell.showItemInFolder(logPath);
+        return;
+      }
+      const dir =
+        target === "save-dir"
+          ? resolveActiveSaveDirectory()
+          : join(app.getPath("userData"), "library");
+      await mkdir(dir, { recursive: true }).catch(() => undefined);
+      await shell.openPath(dir);
+    },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.settingsSetHotkeyCapturePaused, (_event, paused: boolean) => {
+    const nextPaused = Boolean(paused);
+    if (nextPaused === hotkeyCapturePaused) return;
+    hotkeyCapturePaused = nextPaused;
+    if (nextPaused) {
+      unregisterGlobalShortcuts();
+    } else {
+      registerShortcuts();
+      broadcastSettingsChanged();
+    }
   });
 }
 
@@ -2404,46 +2699,129 @@ function safeRegisterShortcut(accelerator: string, handler: () => void): boolean
   }
 }
 
+function unregisterGlobalShortcuts(): void {
+  for (const acc of registeredGlobalShortcutSet) {
+    try {
+      globalShortcut.unregister(acc);
+    } catch {
+      // Ignore unregister errors
+    }
+  }
+  registeredGlobalShortcutSet.clear();
+}
+
 function registerShortcuts(): void {
-  const results = {
-    area: safeRegisterShortcut(DEFAULT_HOTKEYS.area, () => {
-      if (recordingManager.isBlockingScreenshotHotkeys()) {
-        recordingManager.notifyScreenshotBlockedDuringRecording();
-        return;
-      }
-      void startCapture("area", "default");
-    }),
-    fullscreen: safeRegisterShortcut(DEFAULT_HOTKEYS.fullscreen, () => {
-      if (recordingManager.isBlockingScreenshotHotkeys()) {
-        recordingManager.notifyScreenshotBlockedDuringRecording();
-        return;
-      }
-      void startCapture("fullscreen", "default");
-    }),
-    ocr: safeRegisterShortcut(DEFAULT_HOTKEYS.ocr, () => {
-      if (recordingManager.isBlockingScreenshotHotkeys()) {
-        recordingManager.notifyScreenshotBlockedDuringRecording();
-        return;
-      }
-      void startCapture("area", "ocr");
-    }),
-    record: safeRegisterShortcut(DEFAULT_HOTKEYS.record, () => {
-      void recordingManager.handleRecordHotkey();
-    }),
-    togglePins: safeRegisterShortcut(DEFAULT_HOTKEYS.togglePins, () => {
-      pinManager.toggleAllVisibility();
-    }),
-    togglePinClickThrough: safeRegisterShortcut(DEFAULT_HOTKEYS.togglePinClickThrough, () => {
-      pinManager.toggleActiveClickThrough();
-    }),
-    openLibrary: safeRegisterShortcut(DEFAULT_HOTKEYS.openLibrary, () => {
-      showStudioWindow();
-    }),
+  unregisterGlobalShortcuts();
+
+  const hotkeys = appPreferencesStore.get().hotkeys;
+  const globalEntries: readonly {
+    readonly id: Exclude<AppHotkeyId, "pauseResume" | "markHighlight" | "discard">;
+    readonly handler: () => void;
+  }[] = [
+    {
+      id: "area",
+      handler: () => {
+        if (recordingManager.isBlockingScreenshotHotkeys()) {
+          recordingManager.notifyScreenshotBlockedDuringRecording();
+          return;
+        }
+        void startCapture("area", "default");
+      },
+    },
+    {
+      id: "fullscreen",
+      handler: () => {
+        if (recordingManager.isBlockingScreenshotHotkeys()) {
+          recordingManager.notifyScreenshotBlockedDuringRecording();
+          return;
+        }
+        void startCapture("fullscreen", "default");
+      },
+    },
+    {
+      id: "ocr",
+      handler: () => {
+        if (recordingManager.isBlockingScreenshotHotkeys()) {
+          recordingManager.notifyScreenshotBlockedDuringRecording();
+          return;
+        }
+        void startCapture("area", "ocr");
+      },
+    },
+    {
+      id: "record",
+      handler: () => {
+        void recordingManager.handleRecordHotkey();
+      },
+    },
+    {
+      id: "togglePins",
+      handler: () => {
+        pinManager.toggleAllVisibility();
+      },
+    },
+    {
+      id: "togglePinClickThrough",
+      handler: () => {
+        pinManager.toggleActiveClickThrough();
+      },
+    },
+    {
+      id: "openLibrary",
+      handler: () => {
+        showStudioWindow();
+      },
+    },
+  ];
+
+  const seenAccelerators = new Set<string>();
+  const status: Record<AppHotkeyId, boolean> = {
+    area: false,
+    fullscreen: false,
+    ocr: false,
+    record: false,
+    togglePins: false,
+    togglePinClickThrough: false,
+    openLibrary: false,
+    pauseResume: true,
+    markHighlight: true,
+    discard: true,
   };
 
-  recordingManager.setRecordHotkeyRegistered(results.record);
+  for (const entry of globalEntries) {
+    const acc = hotkeys[entry.id];
+    if (seenAccelerators.has(acc)) {
+      status[entry.id] = false;
+      continue;
+    }
+    const ok = safeRegisterShortcut(acc, entry.handler);
+    status[entry.id] = ok;
+    if (ok) {
+      seenAccelerators.add(acc);
+      registeredGlobalShortcutSet.add(acc);
+    }
+  }
 
-  const failed = Object.entries(results)
+  // Dynamic recording hotkeys conflict if they duplicate an active global shortcut or each other
+  const dynamicKeys: readonly ("pauseResume" | "markHighlight" | "discard")[] = [
+    "pauseResume",
+    "markHighlight",
+    "discard",
+  ];
+  for (const dynId of dynamicKeys) {
+    const acc = hotkeys[dynId];
+    if (seenAccelerators.has(acc)) {
+      status[dynId] = false;
+    } else {
+      seenAccelerators.add(acc);
+      status[dynId] = true;
+    }
+  }
+
+  hotkeyRegistrationStatus = status;
+  recordingManager.setRecordHotkeyRegistered(status.record);
+
+  const failed = Object.entries(status)
     .filter(([, ok]) => !ok)
     .map(([name]) => name);
   if (failed.length > 0) {
@@ -2451,8 +2829,58 @@ function registerShortcuts(): void {
   }
 }
 
+function installApplicationMenu(): void {
+  if (process.platform !== "darwin") return;
+  const template: Electron.MenuItemConstructorOptions[] = [
+    {
+      label: WORKSPACE_NAME,
+      submenu: [
+        { role: "about", label: "关于 snap" },
+        { type: "separator" },
+        {
+          label: "偏好设置…",
+          accelerator: "CommandOrControl+,",
+          click: () => settingsWindowManager.open(),
+        },
+        { type: "separator" },
+        { role: "services", label: "服务" },
+        { type: "separator" },
+        { role: "hide", label: "隐藏 snap" },
+        { role: "hideOthers", label: "隐藏其他" },
+        { role: "unhide", label: "显示全部" },
+        { type: "separator" },
+        { role: "quit", label: "退出 snap" },
+      ],
+    },
+    {
+      label: "编辑",
+      submenu: [
+        { role: "undo", label: "撤销" },
+        { role: "redo", label: "重做" },
+        { type: "separator" },
+        { role: "cut", label: "剪切" },
+        { role: "copy", label: "复制" },
+        { role: "paste", label: "粘贴" },
+        { role: "selectAll", label: "全选" },
+      ],
+    },
+    {
+      label: "窗口",
+      submenu: [
+        { role: "minimize", label: "最小化" },
+        { role: "close", label: "关闭窗口" },
+        ...(!app.isPackaged
+          ? ([{ type: "separator" }, { role: "toggleDevTools", label: "开发者工具" }] as const)
+          : []),
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 function cleanupAllResources(): void {
   captureEscapeRegistered = false;
+  registeredGlobalShortcutSet.clear();
   globalShortcut.unregisterAll();
   backgroundOcrQueue.dispose();
   recordingManager.dispose();
@@ -2460,6 +2888,7 @@ function cleanupAllResources(): void {
   recordingHudWindow.destroy();
   overlayPool.destroyAll();
   permissionGuideManager.destroy();
+  settingsWindowManager.destroy();
   pinManager.destroyAll();
   previewChipManager.destroy();
   sessionFrameStore.clearAllSessions();
@@ -2493,7 +2922,10 @@ if (!hasSingleInstanceLock) {
 
 void app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return;
-  await Promise.all([libraryStore.init(), recordingManager.init()]);
+  await Promise.all([libraryStore.init(), recordingManager.init(), appPreferencesStore.load()]);
+  const initialAppPrefs = appPreferencesStore.get();
+  applyThemePreference(initialAppPrefs.theme);
+  installApplicationMenu();
   installMediaProtocol(sessionFrameStore, libraryStore);
   overlayPool.init({
     onSavedStillCleared: (clearedSessionId) => {
@@ -2534,7 +2966,7 @@ void app.whenReady().then(async () => {
     permissionGuideManager.open(hadPendingOnboarding ? "companion" : "intro");
   } else if (hadPendingOnboarding || process.argv.includes("--resume-capture")) {
     permissionGuideManager.open("intro");
-  } else {
+  } else if (!initialAppPrefs.silentMenuBarOnLaunch) {
     showStudioWindow();
   }
 
@@ -2553,42 +2985,48 @@ void app.whenReady().then(async () => {
     return selectOcrBackfillCandidates(libraryStore.listItems());
   });
 
-  appTray = createAppTray({
-    onCapture: (mode, initialAction) => void startCapture(mode, initialAction),
-    onStartRecording: () => void recordingManager.handleRecordHotkey(),
-    onStopRecording: () => void recordingManager.stop(),
-    onTogglePauseRecording: () => {
-      const phase = recordingManager.getStateSnapshot().phase;
-      if (phase === "paused") {
-        void recordingManager.resume();
-      } else if (phase === "recording") {
-        void recordingManager.pause("user");
-      }
+  appTray = createAppTray(
+    {
+      onCapture: (mode, initialAction) => void startCapture(mode, initialAction),
+      onStartRecording: () => void recordingManager.handleRecordHotkey(),
+      onStopRecording: () => void recordingManager.stop(),
+      onTogglePauseRecording: () => {
+        const phase = recordingManager.getStateSnapshot().phase;
+        if (phase === "paused") {
+          void recordingManager.resume();
+        } else if (phase === "recording") {
+          void recordingManager.pause("user");
+        }
+      },
+      onDiscardRecording: () => void recordingManager.discard(false),
+      onResumeArranging: () => void recordingManager.resumeFromArranging(),
+      onCancelArranging: () => void recordingManager.cancelArranging(),
+      onTogglePins: () => {
+        pinManager.toggleAllVisibility();
+      },
+      onCloseAllPins: () => {
+        pinManager.closeAll();
+        recordingManager.refreshExclusions();
+      },
+      onTogglePinClickThrough: () => {
+        pinManager.toggleActiveClickThrough();
+      },
+      onUnlockAllPinClickThrough: () => {
+        pinManager.unlockAllClickThrough();
+      },
+      onOpenStudio: () => {
+        showStudioWindow();
+      },
+      onOpenSettings: () => {
+        settingsWindowManager.open();
+      },
+      onQuit: () => {
+        isQuitting = true;
+        app.quit();
+      },
     },
-    onDiscardRecording: () => void recordingManager.discard(false),
-    onResumeArranging: () => void recordingManager.resumeFromArranging(),
-    onCancelArranging: () => void recordingManager.cancelArranging(),
-    onTogglePins: () => {
-      pinManager.toggleAllVisibility();
-    },
-    onCloseAllPins: () => {
-      pinManager.closeAll();
-      recordingManager.refreshExclusions();
-    },
-    onTogglePinClickThrough: () => {
-      pinManager.toggleActiveClickThrough();
-    },
-    onUnlockAllPinClickThrough: () => {
-      pinManager.unlockAllClickThrough();
-    },
-    onOpenStudio: () => {
-      showStudioWindow();
-    },
-    onQuit: () => {
-      isQuitting = true;
-      app.quit();
-    },
-  });
+    initialAppPrefs.hotkeys,
+  );
   registerShortcuts();
 
   app.on("activate", () => {

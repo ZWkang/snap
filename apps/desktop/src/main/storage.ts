@@ -22,6 +22,7 @@ import {
   migrateVideoDocumentToV2,
   normalizeMediaKind,
   parseVideoTelemetryJsonl,
+  setDocumentBackdrop,
   type MediaKind,
   type SnapDocument,
   type SnapDocumentSource,
@@ -1254,7 +1255,11 @@ export class CaptureLibraryStore implements MediaFileResolver {
       ...(input.appName ? { appName: input.appName } : {}),
       ...(input.windowTitle ? { windowTitle: input.windowTitle } : {}),
     };
-    const initialDoc = createSnapDocument(id, source, nowIso);
+    const baseDoc = createSnapDocument(id, source, nowIso);
+    const initialDoc =
+      input.defaultFramePreset && input.defaultFramePreset !== "none"
+        ? setDocumentBackdrop(baseDoc, input.defaultFramePreset)
+        : baseDoc;
 
     await Promise.all([
       writeFileAtomic(join(itemDir, "raw.png"), input.pngBuffer),

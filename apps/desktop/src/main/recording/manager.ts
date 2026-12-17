@@ -146,6 +146,15 @@ export class RecordingManager {
   private dynamicPauseRegistered = false;
   private dynamicDiscardRegistered = false;
   private dynamicMarkRegistered = false;
+  private dynamicRegisteredKeys: {
+    pauseResume: string | null;
+    discard: string | null;
+    markHighlight: string | null;
+  } = {
+    pauseResume: null,
+    discard: null,
+    markHighlight: null,
+  };
   private countdownEscapeRegistered = false;
 
   constructor(deps: RecordingManagerDeps) {
@@ -4089,37 +4098,35 @@ export class RecordingManager {
   private registerDynamicShortcuts(): void {
     this.unregisterDynamicShortcuts();
 
-    this.dynamicPauseRegistered = this.host.registerShortcut(
-      RECORDING_DYNAMIC_HOTKEYS.pauseResume,
-      () => {
-        if (this.state.phase === "recording") {
-          void this.pause("user");
-        } else if (this.state.phase === "paused") {
-          void this.resume();
-        }
-      },
-    );
+    const keys = this.host.getDynamicHotkeys?.() ?? RECORDING_DYNAMIC_HOTKEYS;
 
-    this.dynamicDiscardRegistered = this.host.registerShortcut(
-      RECORDING_DYNAMIC_HOTKEYS.discard,
-      () => {
-        void this.discard(false);
-      },
-    );
+    this.dynamicPauseRegistered = this.host.registerShortcut(keys.pauseResume, () => {
+      if (this.state.phase === "recording") {
+        void this.pause("user");
+      } else if (this.state.phase === "paused") {
+        void this.resume();
+      }
+    });
+    this.dynamicRegisteredKeys.pauseResume = this.dynamicPauseRegistered ? keys.pauseResume : null;
 
-    this.dynamicMarkRegistered = this.host.registerShortcut(
-      RECORDING_DYNAMIC_HOTKEYS.markHighlight,
-      () => {
-        void this.markHighlight();
-      },
-    );
+    this.dynamicDiscardRegistered = this.host.registerShortcut(keys.discard, () => {
+      void this.discard(false);
+    });
+    this.dynamicRegisteredKeys.discard = this.dynamicDiscardRegistered ? keys.discard : null;
+
+    this.dynamicMarkRegistered = this.host.registerShortcut(keys.markHighlight, () => {
+      void this.markHighlight();
+    });
+    this.dynamicRegisteredKeys.markHighlight = this.dynamicMarkRegistered
+      ? keys.markHighlight
+      : null;
 
     const failedKeys: string[] = [];
     if (!this.dynamicPauseRegistered) {
-      failedKeys.push(formatShortcutLabel(RECORDING_DYNAMIC_HOTKEYS.pauseResume, process.platform));
+      failedKeys.push(formatShortcutLabel(keys.pauseResume, process.platform));
     }
     if (!this.dynamicDiscardRegistered) {
-      failedKeys.push(formatShortcutLabel(RECORDING_DYNAMIC_HOTKEYS.discard, process.platform));
+      failedKeys.push(formatShortcutLabel(keys.discard, process.platform));
     }
     if (failedKeys.length > 0) {
       this.emitToast({
@@ -4132,17 +4139,20 @@ export class RecordingManager {
   }
 
   private unregisterDynamicShortcuts(): void {
-    if (this.dynamicPauseRegistered) {
+    if (this.dynamicPauseRegistered && this.dynamicRegisteredKeys.pauseResume) {
       this.dynamicPauseRegistered = false;
-      this.host.unregisterShortcut(RECORDING_DYNAMIC_HOTKEYS.pauseResume);
+      this.host.unregisterShortcut(this.dynamicRegisteredKeys.pauseResume);
+      this.dynamicRegisteredKeys.pauseResume = null;
     }
-    if (this.dynamicDiscardRegistered) {
+    if (this.dynamicDiscardRegistered && this.dynamicRegisteredKeys.discard) {
       this.dynamicDiscardRegistered = false;
-      this.host.unregisterShortcut(RECORDING_DYNAMIC_HOTKEYS.discard);
+      this.host.unregisterShortcut(this.dynamicRegisteredKeys.discard);
+      this.dynamicRegisteredKeys.discard = null;
     }
-    if (this.dynamicMarkRegistered) {
+    if (this.dynamicMarkRegistered && this.dynamicRegisteredKeys.markHighlight) {
       this.dynamicMarkRegistered = false;
-      this.host.unregisterShortcut(RECORDING_DYNAMIC_HOTKEYS.markHighlight);
+      this.host.unregisterShortcut(this.dynamicRegisteredKeys.markHighlight);
+      this.dynamicRegisteredKeys.markHighlight = null;
     }
   }
 

@@ -1,8 +1,10 @@
 import type {
+  AppPreferencesPatch,
   CaptureMode,
   RecordingPreferences,
   RecordingTarget,
   Rect,
+  SettingsTabId,
   SnapDocument,
   VideoProjectDocument,
 } from "@snap/core";
@@ -30,6 +32,7 @@ import {
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
   type RecordingToastPayload,
+  type SettingsStateSnapshot,
   type StartRecordingSelectionOptions,
   type StudioMediaDragVariant,
   type StudioOpenItemPayload,
@@ -115,6 +118,8 @@ const desktopApi: DesktopApi = {
     getPreferences: () => ipcRenderer.invoke(IPC_CHANNELS.recordingGetPreferences),
     updatePreferences: (patch: Partial<RecordingPreferences>) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingUpdatePreferences, patch),
+    onPreferencesChanged: (listener: (prefs: RecordingPreferences) => void) =>
+      subscribeIpc(IPC_CHANNELS.recordingPreferencesChanged, listener),
     testMicStart: (deviceId?: string | null) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingTestMicStart, deviceId),
     testMicStop: () => ipcRenderer.invoke(IPC_CHANNELS.recordingTestMicStop),
@@ -295,13 +300,30 @@ const desktopApi: DesktopApi = {
       subscribeIpc(IPC_CHANNELS.guideStateChanged, listener),
   },
   ocr: {
-    recognizeItem: (itemId: string, mode: "smart" | "code" = "smart") =>
+    recognizeItem: (itemId: string, mode?: "smart" | "code") =>
       ipcRenderer.invoke(IPC_CHANNELS.ocrRecognizeItem, itemId, mode),
-    recognizeBytes: (pngBytes: Uint8Array, mode: "smart" | "code" = "smart") =>
+    recognizeBytes: (pngBytes: Uint8Array, mode?: "smart" | "code") =>
       ipcRenderer.invoke(IPC_CHANNELS.ocrRecognizeBytes, pngBytes, mode),
   },
   clipboard: {
     writeText: (text: string) => ipcRenderer.invoke(IPC_CHANNELS.clipboardWriteText, text),
+  },
+  settings: {
+    open: (tab?: SettingsTabId) => ipcRenderer.invoke(IPC_CHANNELS.settingsOpen, tab),
+    getState: () => ipcRenderer.invoke(IPC_CHANNELS.settingsGetState),
+    update: (patch: AppPreferencesPatch) => ipcRenderer.invoke(IPC_CHANNELS.settingsUpdate, patch),
+    resetHotkeys: () => ipcRenderer.invoke(IPC_CHANNELS.settingsResetHotkeys),
+    chooseSaveDir: () => ipcRenderer.invoke(IPC_CHANNELS.settingsChooseSaveDir),
+    openSystemPrivacy: (target: "screen" | "microphone") =>
+      ipcRenderer.invoke(IPC_CHANNELS.settingsOpenSystemPrivacy, target),
+    revealPath: (target: "library" | "runtime-log" | "save-dir") =>
+      ipcRenderer.invoke(IPC_CHANNELS.settingsRevealPath, target),
+    setHotkeyCapturePaused: (paused: boolean) =>
+      ipcRenderer.invoke(IPC_CHANNELS.settingsSetHotkeyCapturePaused, paused),
+    onChanged: (listener: (snapshot: SettingsStateSnapshot) => void) =>
+      subscribeIpc(IPC_CHANNELS.settingsChanged, listener),
+    onNavigate: (listener: (tab: SettingsTabId) => void) =>
+      subscribeIpc(IPC_CHANNELS.settingsNavigate, listener),
   },
 };
 

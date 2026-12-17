@@ -6,7 +6,6 @@ import {
   Separator,
   Spinner,
   cn,
-  useTheme,
 } from "@snap/design";
 import {
   AlertTriangleIcon,
@@ -36,6 +35,7 @@ import type {
 } from "../../../shared/ipc";
 import { formatDurationClock } from "../lib/format-media";
 import { IS_MAC, formatKey } from "../lib/platform";
+import { useAppTheme } from "../lib/use-app-theme";
 import {
   DEFAULT_HUD_TOAST_DURATION_MS,
   computeHudToastDisplayMs,
@@ -55,7 +55,7 @@ interface DragSession {
 }
 
 export function RecordingHudApp() {
-  useTheme("system");
+  useAppTheme();
 
   const [snapshot, setSnapshot] = useState<RecordingStateSnapshot | null>(null);
   const [meter, setMeter] = useState<RecordingMeterPayload | null>(null);

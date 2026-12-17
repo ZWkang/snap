@@ -115,12 +115,12 @@ export function ThemeSwitcher({
             onClick={() => onValueChange(optionValue)}
             onKeyDown={(event) => handleKeyDown(i, event)}
             className={cn(
-              "relative inline-flex h-full items-center justify-center font-medium transition-colors outline-none select-none focus-visible:ring-2 focus-visible:ring-ring/40 active:scale-[0.95]",
+              "relative inline-flex h-full items-center justify-center font-medium whitespace-nowrap transition-colors outline-none select-none focus-visible:ring-2 focus-visible:ring-ring/40 active:scale-[0.95]",
               isCompact
                 ? showLabels
-                  ? "flex-1 gap-1 rounded-[5px] px-2 text-[11px]"
+                  ? "flex-auto shrink-0 rounded-[5px] px-2 text-[11px]"
                   : "w-[22px] shrink-0 rounded-[5px] text-xs"
-                : "flex-1 gap-1.5 rounded-[6px] px-2 text-xs",
+                : "flex-auto shrink-0 rounded-[6px] px-2.5 text-xs",
               active ? "text-foreground" : "text-muted-foreground/75 hover:text-foreground",
             )}
           >
@@ -134,7 +134,12 @@ export function ThemeSwitcher({
                 )}
               />
             ) : null}
-            <span className="relative z-10 inline-flex items-center justify-center gap-1.5">
+            <span
+              className={cn(
+                "relative z-10 inline-flex items-center justify-center whitespace-nowrap",
+                isCompact ? "gap-1" : "gap-1.5",
+              )}
+            >
               <motion.span
                 aria-hidden="true"
                 initial={false}
@@ -143,11 +148,11 @@ export function ThemeSwitcher({
                   rotate: active ? 0 : inactiveRotate,
                 }}
                 transition={ICON_TRANSITION}
-                className="inline-flex items-center justify-center"
+                className="inline-flex shrink-0 items-center justify-center"
               >
                 <Icon className={isCompact ? "size-3" : "size-3.5"} strokeWidth={1.85} />
               </motion.span>
-              {showLabels ? <span>{label}</span> : null}
+              {showLabels ? <span className="whitespace-nowrap">{label}</span> : null}
             </span>
           </button>
         );

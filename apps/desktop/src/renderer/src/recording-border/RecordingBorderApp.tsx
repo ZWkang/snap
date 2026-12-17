@@ -1,6 +1,6 @@
-import { useTheme } from "@snap/design";
 import { useEffect, useState } from "react";
 import type { RecordingStateSnapshot } from "../../../shared/ipc";
+import { useAppTheme } from "../lib/use-app-theme";
 
 /**
  * Click-through minimalist 2px monochrome perimeter instrument frame.
@@ -8,7 +8,7 @@ import type { RecordingStateSnapshot } from "../../../shared/ipc";
  * cleanly on both pure light and pure dark desktop surfaces.
  */
 export function RecordingBorderApp() {
-  useTheme("system");
+  useAppTheme();
 
   const [snapshot, setSnapshot] = useState<RecordingStateSnapshot | null>(null);
 
