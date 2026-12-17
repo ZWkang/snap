@@ -2389,4 +2389,131 @@ final class SnapHelperTests: XCTestCase {
       XCTAssertFalse(FileManager.default.fileExists(atPath: outMp4.path))
     }
   }
+
+  func testRound19Gif30sTailRedactionCapAndOriginal1MsTrim() async throws {
+    // 1) P1-10: Three-clip project A=[0,1001)@4x + B=[1001,30750)@1x + C=[30750,30751)@4x (with redaction)
+    // has Core duration 30000ms and exact duration 29999.5ms (0.75ms remaining before C).
+    // capGifClips MUST retain clip C and its redaction MUST be evaluated in the final 10fps GIF frame.
+    let clips30s = [
+      TranscodeClipSpec(id: "clip-a", sourceStartMs: 0, sourceEndMs: 1001, speed: 4.0, mute: true),
+      TranscodeClipSpec(id: "clip-b", sourceStartMs: 1001, sourceEndMs: 30750, speed: 1.0, mute: true),
+      TranscodeClipSpec(id: "clip-c", sourceStartMs: 30750, sourceEndMs: 30751, speed: 4.0, mute: true),
+    ]
+    let capped = TranscodeCommand.capGifClips(clips30s)
+    XCTAssertEqual(
+      capped.map(\.id),
+      ["clip-a", "clip-b", "clip-c"],
+      "Round-19 P1-10: capGifClips MUST retain 4x 1ms tail clip C when 0.75ms remains under 30s cap"
+    )
+
+    let segments = VideoEffectsEvaluator.buildTimelineSegments(clips: capped)
+    XCTAssertEqual(segments.count, 3)
+    XCTAssertEqual(segments[2].timelineStartMs, 29999.25, accuracy: 1e-6)
+    XCTAssertEqual(segments[2].timelineDurationMs, 0.25, accuracy: 1e-6)
+
+    let tailRedact = TranscodeEffectSpec(
+      id: "redact-clip-c",
+      kind: "redact",
+      clipId: "clip-c",
+      sourceStartMs: 30750,
+      sourceEndMs: 30751,
+      enabled: true,
+      rect: RectPayload(x: 0.2, y: 0.2, width: 0.5, height: 0.5),
+      mode: "solid"
+    )
+    let noBackdrop = TranscodeBackdropSpec(
+      preset: "none",
+      padding: 0,
+      outerRadius: 0,
+      innerRadius: 0,
+      background: "#000000",
+      shadow: false
+    )
+    let stage = VideoEffectsEvaluator.computeStageLayout(
+      sourceWidth: 640,
+      sourceHeight: 360,
+      backdrop: noBackdrop,
+      aspectRatio: "auto"
+    )
+    let global = TranscodeGlobalEffectsSpec(
+      preset: "raw",
+      backdrop: noBackdrop,
+      aspectRatio: "auto",
+      cursor: TranscodeCursorSpec(
+        mode: "hidden",
+        scale: 1,
+        smoothing: "none",
+        clickRipple: "none",
+        autoHideIdleMs: 0
+      )
+    )
+    let lastGifFrame = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 29900.0,
+      segments: segments,
+      stage: stage,
+      globalEffects: global,
+      effects: [tailRedact],
+      telemetry: .empty,
+      smoothedTrack: [],
+      frameDurationMs: 100.0
+    )
+    XCTAssertEqual(
+      lastGifFrame.redacts.map { $0.block.id },
+      ["redact-clip-c"],
+      "Round-19 P1-10: Final 10fps GIF frame at 29900ms MUST include clip C redaction"
+    )
+
+    // Partial tail clip [30750, 30751)@1x with 0.75ms remaining MUST also be kept (truncated to 0.75ms = 45 ticks)
+    let clips1xTail = [
+      TranscodeClipSpec(id: "clip-a", sourceStartMs: 0, sourceEndMs: 1001, speed: 4.0, mute: true),
+      TranscodeClipSpec(id: "clip-b", sourceStartMs: 1001, sourceEndMs: 30750, speed: 1.0, mute: true),
+      TranscodeClipSpec(id: "clip-c-1x", sourceStartMs: 30750, sourceEndMs: 30751, speed: 1.0, mute: true),
+    ]
+    let capped1x = TranscodeCommand.capGifClips(clips1xTail)
+    XCTAssertEqual(capped1x.map(\.id), ["clip-a", "clip-b", "clip-c-1x"])
+    XCTAssertEqual(capped1x[2].sourceEndMs - capped1x[2].sourceStartMs, 0.75, accuracy: 1e-6)
+
+    // 2) P2-1: mp4Original export with 1ms start trim (sourceStartMs: 1, no other effects)
+    // MUST NOT take faststartRemuxNoEdits passthrough (stage must report "encoding", not "remuxing").
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snap-r19-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let rawMp4 = dir.appendingPathComponent("raw-1ms-trim.mp4")
+    try await generateSyntheticFragmentedMp4(at: rawMp4, width: 160, height: 120, fps: 30, durationSeconds: 1.5)
+
+    final class StageCollector: @unchecked Sendable {
+      private let lock = NSLock()
+      private var stages: [String] = []
+      func append(_ stage: String) {
+        lock.withLock { stages.append(stage) }
+      }
+      func snapshot() -> [String] {
+        lock.withLock { stages }
+      }
+    }
+    let stages = StageCollector()
+    let trimmedOut = dir.appendingPathComponent("trimmed-1ms.mp4")
+    let summary = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: rawMp4.path,
+        outputPath: trimmedOut.path,
+        format: .mp4Original,
+        clips: [
+          TranscodeClipSpec(id: "clip-1", sourceStartMs: 1.0, sourceEndMs: 1500.0, speed: 1.0, mute: false)
+        ]
+      ),
+      onProgress: { _, stage in stages.append(stage) }
+    )
+    XCTAssertGreaterThan(summary.sizeBytes, 0)
+    let recordedStages = stages.snapshot()
+    XCTAssertFalse(
+      recordedStages.contains("remuxing"),
+      "Round-19 P2-1: 1ms start trim MUST NOT bypass re-encode via faststartRemuxNoEdits (stages=\(recordedStages))"
+    )
+    XCTAssertTrue(
+      recordedStages.contains("encoding"),
+      "Round-19 P2-1: 1ms start trim MUST execute re-encode pipeline (stages=\(recordedStages))"
+    )
+  }
 }

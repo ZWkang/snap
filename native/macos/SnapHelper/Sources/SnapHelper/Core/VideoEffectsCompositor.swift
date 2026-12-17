@@ -323,9 +323,9 @@ public enum VideoEffectsEvaluator {
     var cursor = 0.0
     for clip in clips {
       let srcDur = max(0.0, clip.sourceEndMs - clip.sourceStartMs)
-      guard srcDur > 0.5 else { continue }
+      guard srcDur >= (1.0 / 60.0) else { continue }
       let speed = normalizeSpeed(clip.speed)
-      let tlDur = max(1.0, srcDur / speed)
+      let tlDur = max(1.0 / 60.0, srcDur / speed)
       result.append(
         EvaluatedClipSegmentSpec(
           clip: clip,

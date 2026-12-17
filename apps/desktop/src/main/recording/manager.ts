@@ -487,7 +487,10 @@ export class RecordingManager {
   }> | null = null;
   private pendingLaunchStartSettled: Promise<void> | null = null;
   private readonly lingeringSessions = new Set<LingeringRecordingEntry>();
-  private readonly pendingStagingCleanups = new Map<string, Promise<void>>();
+  private readonly pendingStagingCleanups = new Map<
+    string,
+    Promise<"deleted" | "missing" | "persisted" | "failed">
+  >();
   private readonly failedStagingCleanups = new Set<string>();
   private launchGeneration = 0;
   private launchingGeneration: number | null = null;
@@ -2552,6 +2555,7 @@ export class RecordingManager {
     telemetry?: VideoTelemetryData;
     verifiedExportPath?: string;
     verifiedExportPreset?: VideoExportPreset;
+    verifiedExportStale?: boolean;
   } | null> {
     return this.libraryStore.withItemLock(itemId, async (lockToken) => {
       const loaded = await this.libraryStore.getVideoDocument(itemId, {
@@ -2564,10 +2568,29 @@ export class RecordingManager {
       const verifiedExport = await this.resolveVerifiedVideoExportLocked(itemId, lockToken, {
         allowPresetMismatchForHydration: true,
       }).catch(() => null);
+      let hasStaleExportArtifact = Boolean(verifiedExport?.staleLegacyDigest);
+      if (!verifiedExport && !hasStaleExportArtifact) {
+        const [exportedLibraryPath, trustedSavedPath] = await Promise.all([
+          this.libraryStore.resolveExportedFilePath(itemId, lockToken),
+          this.libraryStore.getTrustedSavedPath(itemId, lockToken),
+        ]);
+        if (
+          Boolean(exportedLibraryPath) ||
+          Boolean(trustedSavedPath) ||
+          Boolean(this.getLatestExportedPath(itemId))
+        ) {
+          hasStaleExportArtifact = true;
+        }
+      }
       return {
         ...loaded,
-        ...(verifiedExport ? { verifiedExportPath: verifiedExport.path } : {}),
-        ...(verifiedExport?.preset ? { verifiedExportPreset: verifiedExport.preset } : {}),
+        ...(verifiedExport && !verifiedExport.staleLegacyDigest
+          ? { verifiedExportPath: verifiedExport.path }
+          : {}),
+        ...(verifiedExport?.preset && !verifiedExport.staleLegacyDigest
+          ? { verifiedExportPreset: verifiedExport.preset }
+          : {}),
+        ...(hasStaleExportArtifact ? { verifiedExportStale: true } : {}),
       };
     });
   }
@@ -3615,6 +3638,32 @@ export class RecordingManager {
     return this.latestExportedPresets.get(itemId);
   }
 
+  private resolveExportPresetCompatibility(
+    candidatePath: string,
+    recordedPreset: VideoExportPreset | undefined,
+    targetPreset: VideoExportPreset,
+  ): {
+    readonly effectivePreset: VideoExportPreset | undefined;
+    readonly matchesTarget: boolean;
+  } | null {
+    const isGifPath = candidatePath.toLowerCase().endsWith(".gif");
+    const effectivePreset: VideoExportPreset | undefined =
+      recordedPreset ?? (isGifPath ? "gif-compact" : undefined);
+    if (effectivePreset !== undefined) {
+      if (
+        (isGifPath && effectivePreset !== "gif-compact") ||
+        (!isGifPath && effectivePreset === "gif-compact")
+      ) {
+        return null;
+      }
+      return { effectivePreset, matchesTarget: effectivePreset === targetPreset };
+    }
+    return {
+      effectivePreset: undefined,
+      matchesTarget: !isGifPath && targetPreset !== "gif-compact",
+    };
+  }
+
   private async verifyExportedMediaCandidate(
     candidatePath: string | null | undefined,
     expectedDigest: string | undefined,
@@ -3667,7 +3716,11 @@ export class RecordingManager {
     itemId: string,
     lockToken: symbol,
     options?: { readonly allowPresetMismatchForHydration?: boolean },
-  ): Promise<{ readonly path: string; readonly preset?: VideoExportPreset } | null> {
+  ): Promise<{
+    readonly path: string;
+    readonly preset?: VideoExportPreset;
+    readonly staleLegacyDigest?: boolean;
+  } | null> {
     const currentItem = this.libraryStore.getItem(itemId);
     if (!currentItem || !isVideoAsset(currentItem)) {
       return null;
@@ -3700,23 +3753,21 @@ export class RecordingManager {
       recordedDigest: string | undefined,
       recordedHash: string | undefined,
       recordedPreset: VideoExportPreset | undefined,
-    ): Promise<{ readonly path: string; readonly preset?: VideoExportPreset } | null> => {
-      const isGifPath = candidatePath.toLowerCase().endsWith(".gif");
-      const effectivePreset: VideoExportPreset | undefined =
-        recordedPreset ?? (isGifPath ? "gif-compact" : undefined);
-      if (effectivePreset !== undefined) {
-        if (
-          (isGifPath && effectivePreset !== "gif-compact") ||
-          (!isGifPath && effectivePreset === "gif-compact")
-        ) {
-          return null;
-        }
+    ): Promise<{
+      readonly path: string;
+      readonly preset?: VideoExportPreset;
+      readonly staleLegacyDigest?: boolean;
+    } | null> => {
+      const compat = this.resolveExportPresetCompatibility(
+        candidatePath,
+        recordedPreset,
+        loadedDoc.document.exportPreset,
+      );
+      if (!compat) {
+        return null;
       }
-      const exactPresetCompatible =
-        effectivePreset !== undefined
-          ? effectivePreset === loadedDoc.document.exportPreset
-          : !isGifPath && loadedDoc.document.exportPreset !== "gif-compact";
-      if (exactPresetCompatible) {
+      const { effectivePreset, matchesTarget } = compat;
+      if (matchesTarget) {
         const verifiedExact = await this.verifyExportedMediaCandidate(
           candidatePath,
           recordedDigest,
@@ -3755,6 +3806,26 @@ export class RecordingManager {
         );
         if (verifiedOtherPreset) {
           return { path: verifiedOtherPreset.path, preset: effectivePreset };
+        }
+        // Legacy cross-preset exports recorded `recordedDigest` with the document's original
+        // preset while setting `exportedPresets` to the exported preset: flag stale so Studio
+        // forces re-export consistently with drag & copy instead of leaving `needsExportSync=false`.
+        const verifiedLegacyCrossPreset = await this.verifyExportedMediaCandidate(
+          candidatePath,
+          recordedDigest,
+          recordedHash,
+          currentDigest,
+          currentItem.hasVideoEdits === true,
+          docHasEdits,
+          rawVideoPath,
+          loadedDoc.document.exportPreset,
+        );
+        if (verifiedLegacyCrossPreset) {
+          return {
+            path: verifiedLegacyCrossPreset.path,
+            preset: effectivePreset,
+            staleLegacyDigest: true,
+          };
         }
       }
       return null;
@@ -3997,8 +4068,10 @@ export class RecordingManager {
     const initialLatestExportedPath = this.getLatestExportedPath(itemId);
     const initialLatestDigest = this.getLatestExportedDigest(itemId);
     const initialLatestHash = this.getLatestExportedFileHash(itemId);
+    const initialLatestPreset = this.getLatestExportedPreset(itemId);
     const initialLibraryDigest = this.libraryStore.getExportedDocumentDigest(itemId);
     const initialLibraryHash = this.libraryStore.getExportedFileHash(itemId);
+    const initialLibraryPreset = this.libraryStore.getExportedPreset(itemId);
 
     let preCheckedCandidate: {
       readonly source: "library" | "latest" | "saved";
@@ -4010,48 +4083,74 @@ export class RecordingManager {
       (!initialLatestExportedPath ||
         (initialLatestHash !== undefined && initialLibraryHash === initialLatestHash))
     ) {
-      const verified = await this.verifyExportedMediaCandidate(
+      const libPreset =
+        initialLibraryPreset ??
+        (initialLatestHash !== undefined && initialLibraryHash === initialLatestHash
+          ? initialLatestPreset
+          : undefined);
+      const compat = this.resolveExportPresetCompatibility(
         initialExportedLibraryPath,
-        initialLibraryDigest,
-        initialLibraryHash,
-        initialDigest,
-        item.hasVideoEdits === true,
-        initialDocHasEdits,
-        initialRawVideoPath,
+        libPreset,
         initialLoadedDoc.document.exportPreset,
       );
-      if (verified) {
-        preCheckedCandidate = { source: "library", ...verified };
+      if (compat?.matchesTarget) {
+        const verified = await this.verifyExportedMediaCandidate(
+          initialExportedLibraryPath,
+          initialLibraryDigest,
+          initialLibraryHash,
+          initialDigest,
+          item.hasVideoEdits === true,
+          initialDocHasEdits,
+          initialRawVideoPath,
+          initialLoadedDoc.document.exportPreset,
+        );
+        if (verified) {
+          preCheckedCandidate = { source: "library", ...verified };
+        }
       }
     }
     if (!preCheckedCandidate && initialLatestExportedPath) {
-      const verified = await this.verifyExportedMediaCandidate(
+      const compat = this.resolveExportPresetCompatibility(
         initialLatestExportedPath,
-        initialLatestDigest,
-        initialLatestHash,
-        initialDigest,
-        item.hasVideoEdits === true,
-        initialDocHasEdits,
-        initialRawVideoPath,
+        initialLatestPreset,
         initialLoadedDoc.document.exportPreset,
       );
-      if (verified) {
-        preCheckedCandidate = { source: "latest", ...verified };
+      if (compat?.matchesTarget) {
+        const verified = await this.verifyExportedMediaCandidate(
+          initialLatestExportedPath,
+          initialLatestDigest,
+          initialLatestHash,
+          initialDigest,
+          item.hasVideoEdits === true,
+          initialDocHasEdits,
+          initialRawVideoPath,
+          initialLoadedDoc.document.exportPreset,
+        );
+        if (verified) {
+          preCheckedCandidate = { source: "latest", ...verified };
+        }
       }
     }
     if (!preCheckedCandidate && !initialLatestExportedPath && initialTrustedSavedPath) {
-      const verified = await this.verifyExportedMediaCandidate(
+      const compat = this.resolveExportPresetCompatibility(
         initialTrustedSavedPath,
-        initialLibraryDigest,
-        initialLibraryHash,
-        initialDigest,
-        item.hasVideoEdits === true,
-        initialDocHasEdits,
-        initialRawVideoPath,
+        initialLibraryPreset,
         initialLoadedDoc.document.exportPreset,
       );
-      if (verified) {
-        preCheckedCandidate = { source: "saved", ...verified };
+      if (compat?.matchesTarget) {
+        const verified = await this.verifyExportedMediaCandidate(
+          initialTrustedSavedPath,
+          initialLibraryDigest,
+          initialLibraryHash,
+          initialDigest,
+          item.hasVideoEdits === true,
+          initialDocHasEdits,
+          initialRawVideoPath,
+          initialLoadedDoc.document.exportPreset,
+        );
+        if (verified) {
+          preCheckedCandidate = { source: "saved", ...verified };
+        }
       }
     }
 
@@ -4091,23 +4190,35 @@ export class RecordingManager {
         const latestExportedPath = this.getLatestExportedPath(itemId);
         const latestDigest = this.getLatestExportedDigest(itemId);
         const latestHash = this.getLatestExportedFileHash(itemId);
+        const latestPreset = this.getLatestExportedPreset(itemId);
         const libraryDigest = this.libraryStore.getExportedDocumentDigest(itemId);
         const libraryHash = this.libraryStore.getExportedFileHash(itemId);
+        const libraryPreset = this.libraryStore.getExportedPreset(itemId);
 
         if (
           exportedLibraryPath &&
           (!latestExportedPath || (latestHash !== undefined && libraryHash === latestHash))
         ) {
-          const verifiedLib = await this.verifyExportedMediaCandidate(
+          const libPreset =
+            libraryPreset ??
+            (latestHash !== undefined && libraryHash === latestHash ? latestPreset : undefined);
+          const libCompat = this.resolveExportPresetCompatibility(
             exportedLibraryPath,
-            libraryDigest,
-            libraryHash,
-            currentDigest,
-            latestItem.hasVideoEdits === true,
-            docHasEdits,
-            rawVideoPath,
+            libPreset,
             loadedDoc.document.exportPreset,
           );
+          const verifiedLib = libCompat?.matchesTarget
+            ? await this.verifyExportedMediaCandidate(
+                exportedLibraryPath,
+                libraryDigest,
+                libraryHash,
+                currentDigest,
+                latestItem.hasVideoEdits === true,
+                docHasEdits,
+                rawVideoPath,
+                loadedDoc.document.exportPreset,
+              )
+            : null;
           if (verifiedLib) {
             const isolatedLibPath = await this.materializeClipboardCopyPath(
               itemId,
@@ -4132,6 +4243,7 @@ export class RecordingManager {
               path: latestExportedPath,
               expectedDigest: latestDigest,
               expectedHash: latestHash,
+              recordedPreset: latestPreset,
             }
           : trustedSavedPath
             ? {
@@ -4139,51 +4251,59 @@ export class RecordingManager {
                 path: trustedSavedPath,
                 expectedDigest: libraryDigest,
                 expectedHash: libraryHash,
+                recordedPreset: libraryPreset,
               }
             : null;
 
         if (externalCandidate && externalCandidate.expectedHash !== undefined) {
-          const externalCopied = await this.withExternalPathLock(
+          const extCompat = this.resolveExportPresetCompatibility(
             externalCandidate.path,
-            async (): Promise<{ readonly ok: boolean } | null> => {
-              if (
-                externalCandidate.source === "latest" &&
-                this.getLatestExportedPath(itemId) !== externalCandidate.path
-              ) {
-                return null;
-              }
-              const verifiedExt = await this.verifyExportedMediaCandidate(
-                externalCandidate.path,
-                externalCandidate.expectedDigest,
-                externalCandidate.expectedHash,
-                currentDigest,
-                latestItem.hasVideoEdits === true,
-                docHasEdits,
-                rawVideoPath,
-                loadedDoc.document.exportPreset,
-              );
-              if (!verifiedExt) {
-                return null;
-              }
-              // Materialize an immutable private snapshot while holding the external path lock so
-              // delayed OS clipboard pastes are never affected if another video later overwrites
-              // the shared external Save-As path.
-              const isolatedCopyPath = await this.materializeClipboardCopyPath(
-                itemId,
-                verifiedExt.path,
-                verifiedExt.expectedHash,
-              );
-              if (!isolatedCopyPath) {
-                return null;
-              }
-              try {
-                const res = await this.backend.copyFileToClipboard(isolatedCopyPath);
-                return { ok: res.ok };
-              } catch {
-                return { ok: false };
-              }
-            },
+            externalCandidate.recordedPreset,
+            loadedDoc.document.exportPreset,
           );
+          const externalCopied = extCompat?.matchesTarget
+            ? await this.withExternalPathLock(
+                externalCandidate.path,
+                async (): Promise<{ readonly ok: boolean } | null> => {
+                  if (
+                    externalCandidate.source === "latest" &&
+                    this.getLatestExportedPath(itemId) !== externalCandidate.path
+                  ) {
+                    return null;
+                  }
+                  const verifiedExt = await this.verifyExportedMediaCandidate(
+                    externalCandidate.path,
+                    externalCandidate.expectedDigest,
+                    externalCandidate.expectedHash,
+                    currentDigest,
+                    latestItem.hasVideoEdits === true,
+                    docHasEdits,
+                    rawVideoPath,
+                    loadedDoc.document.exportPreset,
+                  );
+                  if (!verifiedExt) {
+                    return null;
+                  }
+                  // Materialize an immutable private snapshot while holding the external path lock so
+                  // delayed OS clipboard pastes are never affected if another video later overwrites
+                  // the shared external Save-As path.
+                  const isolatedCopyPath = await this.materializeClipboardCopyPath(
+                    itemId,
+                    verifiedExt.path,
+                    verifiedExt.expectedHash,
+                  );
+                  if (!isolatedCopyPath) {
+                    return null;
+                  }
+                  try {
+                    const res = await this.backend.copyFileToClipboard(isolatedCopyPath);
+                    return { ok: res.ok };
+                  } catch {
+                    return { ok: false };
+                  }
+                },
+              )
+            : null;
           if (externalCopied !== null) {
             return { status: "done", ok: externalCopied.ok };
           }
@@ -4534,7 +4654,7 @@ export class RecordingManager {
           .quarantineStagingSession(recoverableId)
           .catch(() => null);
       } else {
-        await this.runTrackedStagingDiscard(recoverableId);
+        await this.trackStagingDiscardCleanup(recoverableId);
       }
       this.host.notifyCaptureCreated(item);
       return {
@@ -4552,6 +4672,9 @@ export class RecordingManager {
   }
 
   async discardRecoverableRecording(recoverableId: string): Promise<{ ok: boolean }> {
+    if (!this.libraryStore.getStagingDir(recoverableId)) {
+      return { ok: false };
+    }
     if (this.hasCaseInsensitiveId(this.activeStagingIds, recoverableId)) {
       return { ok: false };
     }
@@ -4570,7 +4693,7 @@ export class RecordingManager {
         this.quarantinedStagingIds.add(recoverableId);
         return { ok: false };
       }
-      const status = await this.runTrackedStagingDiscard(recoverableId);
+      const status = await this.trackStagingDiscardCleanup(recoverableId);
       return { ok: status === "deleted" || status === "missing" };
     } finally {
       this.activeStagingIds.delete(recoverableId);
@@ -5202,7 +5325,7 @@ export class RecordingManager {
       try {
         staging = await this.libraryStore.createStagingSession(sessionId);
         if (isLaunchCancelled()) {
-          const discardStatus = await this.runTrackedStagingDiscard(staging.stagingId);
+          const discardStatus = await this.trackStagingDiscardCleanup(staging.stagingId);
           const cleanupFailed = discardStatus === "failed";
           this.hideActiveRecordingUiIfUnowned();
           return {
@@ -5281,7 +5404,7 @@ export class RecordingManager {
             this.registerLingeringSession(staging.stagingId, handle);
           } else {
             this.activeStagingIds.delete(staging.stagingId);
-            const discardStatus = await this.runTrackedStagingDiscard(staging.stagingId);
+            const discardStatus = await this.trackStagingDiscardCleanup(staging.stagingId);
             cleanupFailed = discardStatus === "failed";
           }
           this.hideActiveRecordingUiIfUnowned();
@@ -5358,7 +5481,7 @@ export class RecordingManager {
                   .catch(() => false)));
             this.activeStagingIds.delete(staging.stagingId);
             if (!shouldPreserve) {
-              const discardStatus = await this.runTrackedStagingDiscard(staging.stagingId);
+              const discardStatus = await this.trackStagingDiscardCleanup(staging.stagingId);
               cleanupFailed = discardStatus === "failed";
             }
           }
@@ -5873,7 +5996,7 @@ export class RecordingManager {
           });
         } else {
           this.activeStagingIds.delete(session.staging.stagingId);
-          await this.runTrackedStagingDiscard(session.staging.stagingId);
+          await this.trackStagingDiscardCleanup(session.staging.stagingId);
         }
         this.dispatch({ type: "FINALIZED" });
         this.broadcastState();
@@ -6028,7 +6151,7 @@ export class RecordingManager {
         });
       } else {
         this.activeStagingIds.delete(session.staging.stagingId);
-        await this.runTrackedStagingDiscard(session.staging.stagingId);
+        await this.trackStagingDiscardCleanup(session.staging.stagingId);
       }
 
       this.clearFinalizingChipTimer();
@@ -6282,22 +6405,28 @@ export class RecordingManager {
     }
   }
 
-  private trackStagingDiscardCleanup(stagingId: string): Promise<void> {
+  private trackStagingDiscardCleanup(
+    stagingId: string,
+  ): Promise<"deleted" | "missing" | "persisted" | "failed"> {
+    if (!this.libraryStore.getStagingDir(stagingId)) {
+      return Promise.resolve("missing");
+    }
     const existing = this.pendingStagingCleanups.get(stagingId);
     if (existing) {
       return existing;
     }
-    this.activeStagingIds.add(stagingId);
-    const work = this.runTrackedStagingDiscard(stagingId)
-      .then(() => undefined)
-      .finally(() => {
-        if (this.pendingStagingCleanups.get(stagingId) === work) {
-          this.pendingStagingCleanups.delete(stagingId);
-        }
-        if (this.activeSession?.staging.stagingId !== stagingId) {
-          this.activeStagingIds.delete(stagingId);
-        }
-      });
+    const ownedActive = !this.activeStagingIds.has(stagingId);
+    if (ownedActive) {
+      this.activeStagingIds.add(stagingId);
+    }
+    const work = this.runTrackedStagingDiscard(stagingId).finally(() => {
+      if (this.pendingStagingCleanups.get(stagingId) === work) {
+        this.pendingStagingCleanups.delete(stagingId);
+      }
+      if (ownedActive && this.activeSession?.staging.stagingId !== stagingId) {
+        this.activeStagingIds.delete(stagingId);
+      }
+    });
     this.pendingStagingCleanups.set(stagingId, work);
     return work;
   }

@@ -840,7 +840,16 @@ export function resolveInitialExportedArtifact(
   verifiedExportPath: string | undefined,
   byteSize: number,
   verifiedExportPreset?: VideoExportPreset,
+  verifiedExportStale?: boolean,
 ): VideoExportedArtifactSnapshot | null {
+  if (verifiedExportStale) {
+    return {
+      outputPath: verifiedExportPath ?? "",
+      byteSize,
+      preset: verifiedExportPreset ?? initialDocument.exportPreset,
+      docSignature: "__stale_export__",
+    };
+  }
   if (!verifiedExportPath) {
     return null;
   }

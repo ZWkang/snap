@@ -48,7 +48,11 @@ import {
   computeVideoExportSyncState,
   resolveInitialExportedArtifact,
 } from "../../renderer/src/studio/video-timeline-math";
-import { CaptureLibraryStore, isValidVideoProjectDocument } from "../storage";
+import {
+  CaptureLibraryStore,
+  computeVideoDocumentDigest,
+  isValidVideoProjectDocument,
+} from "../storage";
 import { resolveVideoMediaVariantPath } from "../studio-window-helpers";
 import type {
   ClipboardFileHelperResult,
@@ -11677,6 +11681,235 @@ describe("RecordingManager full lifecycle & guards", () => {
         assert.equal(gifHydrated.verifiedExportPath, undefined);
         assert.equal(await reloadedMgr.resolveVerifiedVideoMediaPath(item.id), null);
         reloadedMgr.dispose();
+        manager.dispose();
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("closes Round-19 in-flight staging cleanup quit guard, legacy cross-preset sync/copy parity & invalid recovery ID rejection (P1-9, P2-2, P2-3)", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-r19-manager-"));
+    const clock = { nowMs: Date.parse("2026-12-17T10:00:00.000Z") };
+    try {
+      // 1) P1-9: In-flight discardRecoverableRecording() and recoverRecording() staging cleanup MUST
+      // register in pendingStagingCleanups before any await so isBusy()=true and flushForQuit(100) waits!
+      {
+        const baseDir = join(workDir, "p19-inflight-cleanup");
+        const store = new CaptureLibraryStore({
+          baseDir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await store.init();
+        const staging = await store.createStagingSession("r19-inflight-sess");
+        await writeFile(staging.rawVideoPath, Buffer.from("STAGING_BYTES"));
+
+        let discardEntered!: () => void;
+        const discardEnteredP = new Promise<void>((r) => {
+          discardEntered = r;
+        });
+        let releaseDiscard!: () => void;
+        const releaseDiscardP = new Promise<void>((r) => {
+          releaseDiscard = r;
+        });
+        const origDiscard = store.discardStagingSession.bind(store);
+        const origMark = store.markStagingDiscarded.bind(store);
+        store.discardStagingSession = async () => {
+          discardEntered();
+          await releaseDiscardP;
+          return false;
+        };
+        store.markStagingDiscarded = async () => false;
+
+        const manager = new RecordingManager({
+          backend: new MockRecordingBackend(),
+          libraryStore: store,
+          preferencesStore: new MemoryRecordingPreferencesStore(),
+          host: createMockHost().host,
+          now: () => clock.nowMs,
+        });
+
+        const discardP = manager.discardRecoverableRecording(staging.stagingId);
+        await discardEnteredP;
+        assert.equal(
+          manager.isBusy(),
+          true,
+          "Round-19 P1-9: Manager MUST report isBusy()=true while discard cleanup is in flight",
+        );
+        const quitDuringCleanup = await manager.flushForQuit(60);
+        assert.equal(
+          quitDuringCleanup.ok,
+          false,
+          "Round-19 P1-9: flushForQuit MUST NOT return ok: true while discard cleanup is still in flight",
+        );
+
+        releaseDiscard();
+        const discardRes = await discardP;
+        assert.equal(discardRes.ok, false);
+        assert.equal(manager.isBusy(), true, "Failed cleanup MUST stay busy for retry");
+
+        // Restore cleanup methods -> next flushForQuit retries and succeeds
+        store.discardStagingSession = origDiscard;
+        store.markStagingDiscarded = origMark;
+        const quitAfterRetry = await manager.flushForQuit(500);
+        assert.equal(quitAfterRetry.ok, true);
+        assert.equal(manager.isBusy(), false);
+        manager.dispose();
+      }
+
+      // 2) P2-3: Invalid recovery IDs ("", "../bad") MUST be rejected upfront without poisoning
+      // failedStagingCleanups so flushForQuit() still succeeds cleanly.
+      {
+        const baseDir = join(workDir, "p23-invalid-id");
+        const store = new CaptureLibraryStore({
+          baseDir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await store.init();
+        const manager = new RecordingManager({
+          backend: new MockRecordingBackend(),
+          libraryStore: store,
+          preferencesStore: new MemoryRecordingPreferencesStore(),
+          host: createMockHost().host,
+          now: () => clock.nowMs,
+        });
+
+        assert.deepEqual(await manager.discardRecoverableRecording(""), { ok: false });
+        assert.deepEqual(await manager.discardRecoverableRecording("../escape"), { ok: false });
+        assert.equal(
+          manager.isBusy(),
+          false,
+          "Round-19 P2-3: Invalid recovery ID MUST NOT poison failedStagingCleanups / isBusy()",
+        );
+        const quit1 = await manager.flushForQuit(100);
+        const quit2 = await manager.flushForQuit(100);
+        assert.equal(
+          quit1.ok,
+          true,
+          "Round-19 P2-3: First flushForQuit MUST succeed after invalid discard ID",
+        );
+        assert.equal(
+          quit2.ok,
+          true,
+          "Round-19 P2-3: Second flushForQuit MUST succeed after invalid discard ID",
+        );
+        manager.dispose();
+      }
+
+      // 3) P2-2: Legacy cross-preset metadata (exportedPresets="mp4-pr-10mb" paired with
+      // original-preset digest in index.json while video.json is unedited mp4-original) MUST agree
+      // across Studio hydration (verifiedExportStale=true -> needsExportSync=true), drag (null),
+      // and copyVideoItem() (re-exports mp4-original instead of copying stale PR file).
+      {
+        const baseDir = join(workDir, "p22-legacy-cross-preset");
+        const store = new CaptureLibraryStore({
+          baseDir,
+          now: () => clock.nowMs,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await store.init();
+        const srcVideo = join(workDir, "p22-src.mp4");
+        const prExportBytes = Buffer.from("LEGACY_PR_EXPORT_BYTES");
+        await writeFile(srcVideo, Buffer.from("ORIGINAL_RAW_VIDEO_BYTES"));
+        const item = await store.createVideoItem({
+          sourceVideoPath: srcVideo,
+          moveSource: false,
+          width: 1280,
+          height: 720,
+          durationMs: 4_000,
+          fps: 30,
+          codec: "h264",
+          hasSystemAudio: false,
+          hasMicAudio: false,
+        });
+        const loaded = await manager_getDocOrFail(store, item.id);
+        const origDigest = computeVideoDocumentDigest(loaded.document);
+        const tempPrPath = join(workDir, "legacy-pr-temp.mp4");
+        await writeFile(tempPrPath, prExportBytes);
+        // Simulate parent-commit legacy cross-preset metadata: preset=mp4-pr-10mb + origDoc digest
+        await store.recordExportedVariant(item.id, tempPrPath, {
+          exportPreset: "mp4-pr-10mb",
+          documentDigest: origDigest,
+        });
+
+        const reloadedStore = new CaptureLibraryStore({
+          baseDir,
+          now: () => clock.nowMs + 1_000,
+          statfsFn: async () => ({ bavail: 10_000_000, bsize: 4096 }),
+        });
+        await reloadedStore.init();
+
+        const transcodeFormats: string[] = [];
+        const copiedBytes: string[] = [];
+        const backend = new MockRecordingBackend();
+        backend.startTranscode = (config, reqJobId) => {
+          transcodeFormats.push(config.format);
+          const jobId = reqJobId ?? "r19-p22-reexport";
+          const done = (async () => {
+            await writeFile(config.outputPath, Buffer.from("FRESH_ORIGINAL_REEXPORT"));
+            return {
+              type: "done" as const,
+              outputPath: config.outputPath,
+              durationMs: 4_000,
+              width: 1280,
+              height: 720,
+              sizeBytes: 23,
+              format: config.format,
+            };
+          })();
+          return { jobId, onEvent: () => () => undefined, cancel: () => undefined, done };
+        };
+        backend.copyFileToClipboard = async (filePath) => {
+          copiedBytes.push((await readFile(filePath)).toString("utf8"));
+          return { ok: true };
+        };
+
+        const manager = new RecordingManager({
+          backend,
+          libraryStore: reloadedStore,
+          preferencesStore: new MemoryRecordingPreferencesStore(),
+          host: createMockHost().host,
+          now: () => clock.nowMs + 2_000,
+        });
+
+        // 3a: Studio hydration reports verifiedExportStale=true -> needsExportSync=true
+        const hydrated = await manager.getVideoDocument(item.id);
+        assert.ok(hydrated);
+        assert.equal(hydrated.verifiedExportPath, undefined);
+        assert.equal(
+          hydrated.verifiedExportStale,
+          true,
+          "Round-19 P2-2: Legacy cross-preset metadata MUST flag verifiedExportStale=true",
+        );
+        const snap = resolveInitialExportedArtifact(
+          hydrated.document,
+          hydrated.verifiedExportPath,
+          1024,
+          hydrated.verifiedExportPreset,
+          hydrated.verifiedExportStale,
+        );
+        const sync = computeVideoExportSyncState(hydrated.document, snap);
+        assert.equal(sync.activeExportMatchesDoc, false);
+        assert.equal(
+          sync.needsExportSync,
+          true,
+          "Round-19 P2-2: Studio MUST require export sync for legacy cross-preset conflict",
+        );
+
+        // 3b: Main-process drag returns null
+        assert.equal(await manager.resolveVerifiedVideoMediaPath(item.id), null);
+
+        // 3c: copyVideoItem() MUST NOT copy stale PR file — MUST trigger re-export for mp4-original!
+        const copyRes = await manager.copyVideoItem(item.id);
+        assert.equal(copyRes.ok, true);
+        assert.deepEqual(
+          transcodeFormats,
+          ["faststart-remux"],
+          "Round-19 P2-2: copyVideoItem MUST re-export original (faststart-remux) instead of copying legacy PR file",
+        );
+        assert.deepEqual(copiedBytes, ["FRESH_ORIGINAL_REEXPORT"]);
         manager.dispose();
       }
     } finally {

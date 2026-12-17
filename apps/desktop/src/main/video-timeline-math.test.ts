@@ -657,5 +657,23 @@ describe("video-timeline-math", () => {
     const syncedPr = computeVideoExportSyncState(prDoc, matchingPrArtifact);
     assert.equal(syncedPr.activeExportMatchesDoc, true);
     assert.equal(syncedPr.needsExportSync, false);
+
+    // Round-19 P2-2: Legacy cross-preset export flagged verifiedExportStale MUST yield needsExportSync=true
+    const staleArtifact = resolveInitialExportedArtifact(
+      origDoc,
+      undefined,
+      900_000,
+      undefined,
+      true,
+    );
+    assert.ok(staleArtifact);
+    assert.equal(staleArtifact.docSignature, "__stale_export__");
+    const staleSync = computeVideoExportSyncState(origDoc, staleArtifact);
+    assert.equal(staleSync.activeExportMatchesDoc, false);
+    assert.equal(
+      staleSync.needsExportSync,
+      true,
+      "Round-19 P2-2: Stale legacy cross-preset export MUST force needsExportSync=true on unedited mp4-original doc",
+    );
   });
 });

@@ -86,6 +86,7 @@ type ActiveWorkspaceState =
       readonly telemetry?: VideoTelemetryData;
       readonly verifiedExportPath?: string;
       readonly verifiedExportPreset?: VideoExportPreset;
+      readonly verifiedExportStale?: boolean;
     };
 
 const DEFAULT_STUDIO_META: {
@@ -363,6 +364,9 @@ export function App() {
               ...(videoRes.verifiedExportPreset
                 ? { verifiedExportPreset: videoRes.verifiedExportPreset }
                 : {}),
+              ...(videoRes.verifiedExportStale
+                ? { verifiedExportStale: videoRes.verifiedExportStale }
+                : {}),
             });
             return;
           }
@@ -393,6 +397,9 @@ export function App() {
                 : {}),
               ...(videoRes.verifiedExportPreset
                 ? { verifiedExportPreset: videoRes.verifiedExportPreset }
+                : {}),
+              ...(videoRes.verifiedExportStale
+                ? { verifiedExportStale: videoRes.verifiedExportStale }
                 : {}),
             });
             return;
@@ -1259,6 +1266,11 @@ export function App() {
                   initialVerifiedExportPreset={
                     activeWorkspace.kind === "video"
                       ? activeWorkspace.verifiedExportPreset
+                      : undefined
+                  }
+                  initialVerifiedExportStale={
+                    activeWorkspace.kind === "video"
+                      ? activeWorkspace.verifiedExportStale
                       : undefined
                   }
                   onDocumentSaved={handleDocumentSaved}

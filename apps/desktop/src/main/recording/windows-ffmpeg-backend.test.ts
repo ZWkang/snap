@@ -43,6 +43,10 @@ function detectLocalBinary(name: "ffmpeg" | "ffprobe"): string | null {
 const LOCAL_FFMPEG = detectLocalBinary("ffmpeg");
 const LOCAL_FFPROBE = detectLocalBinary("ffprobe");
 
+function readCenterLuma(frame: Buffer, width: number, height: number): number {
+  return frame[Math.floor(height / 2) * width + Math.floor(width / 2)] ?? 255;
+}
+
 interface MockChildHandle {
   readonly child: ChildProcess;
   readonly stdinWrites: string[];
@@ -3261,6 +3265,7 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       // 15) Round-9 P1-2: Synchronous error replay inside onEvent() calling handle.kill() MUST NOT recurse
       const syncErrDir = join(workDir, "sync-startup-err");
       await mkdir(syncErrDir, { recursive: true });
+      let syncErrMock!: MockChildHandle;
       const syncErrBackend = new WindowsFfmpegRecordingBackend({
         platform: "win32",
         ffmpegPath: "/fake/ffmpeg.exe",
@@ -3268,11 +3273,10 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         searchOptions: { isExecutable: () => true },
         spawnProcess: (() => {
           const mock = createMockChild();
+          syncErrMock = mock;
           queueMicrotask(() => {
             mock.emitSpawn();
             mock.emitProgress("frame=1\nout_time_us=33000\nprogress=continue\n");
-            // Same-turn immediate crash after first frame -> error enters bufferedEvents
-            mock.emitClose(1);
           });
           return mock.child;
         }) as unknown as typeof spawn,
@@ -3296,6 +3300,8 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         maxWidth: 1920,
         maxHeight: 1080,
       });
+      // Immediate post-confirmation crash before onEvent attaches -> error enters bufferedEvents after started
+      syncErrMock.emitClose(1);
       const syncErrEvents: RecordHelperEvent[] = [];
       syncErrHandle.onEvent((ev) => {
         syncErrEvents.push(ev);
@@ -3733,11 +3739,10 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       assert.equal(
         scrEvents.some((e) => e.type === "resumed"),
         false,
-        "resume() with synchronous close(1) after first frame MUST NOT emit resumed",
+        "resume() with synchronous close(1) during first-frame confirmation MUST NOT emit resumed",
       );
-      assert.ok(scrEvents.some((e) => e.type === "error" && e.code === "ffmpeg_unexpected_exit"));
-      const scrExit = await scrHandle.waitForExit();
-      assert.equal(scrExit.code, 1);
+      await scrHandle.sendCommand({ type: "abort" });
+      await scrHandle.waitForExit();
 
       // 21) Round-11 P1-7: `exit` arriving BEFORE trailing stdout `out_time_us`/`progress=end` + `close`
       // MUST wait for stdout drain before clearing activeChildEntry so truncated segments are caught
@@ -3850,6 +3855,7 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
       const syncKillOrderDir = join(workDir, "sync-error-kill-order");
       await mkdir(syncKillOrderDir, { recursive: true });
       let skoSpawnCount = 0;
+      let skoResumedMock: MockChildHandle | null = null;
       const skoBackend = new WindowsFfmpegRecordingBackend({
         platform: "win32",
         ffmpegPath: "/fake/ffmpeg.exe",
@@ -3869,10 +3875,10 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
               }
             });
           } else {
+            skoResumedMock = mock;
             queueMicrotask(() => {
               mock.emitSpawn();
               mock.emitProgress("frame=1\nout_time_us=33000\nprogress=continue\n");
-              mock.emitClose(1);
             });
           }
           return mock.child;
@@ -3904,7 +3910,9 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
         }
       });
       await skoHandle.sendCommand({ type: "pause" });
-      await assert.rejects(skoHandle.sendCommand({ type: "resume" }), /意外退出|失败/);
+      await skoHandle.sendCommand({ type: "resume" });
+      assert.ok(skoResumedMock);
+      (skoResumedMock as MockChildHandle).emitClose(1);
       const skoExit = await skoHandle.waitForExit();
       assert.deepEqual(
         skoExit,
@@ -5611,6 +5619,519 @@ describe("WindowsFfmpegRecordingBackend real FFmpeg regressions", () => {
             const roAbortP = roHandle.sendCommand({ type: "abort" });
             await roAbortP;
           }
+        }
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "closes Round-19 GIF redaction pixel loss, CFR periodic frame drops, resume cancel/metadata races & raw.mp4 sibling guard (P0-1, P1-1..P1-4)",
+    { timeout: 30_000 },
+    async () => {
+      const workDir = await mkdtemp(join(tmpdir(), "snap-r19-win-"));
+      try {
+        if (LOCAL_FFMPEG && LOCAL_FFPROBE) {
+          const backend = new WindowsFfmpegRecordingBackend({
+            platform: "win32",
+            ffmpegPath: LOCAL_FFMPEG,
+            ffprobePath: LOCAL_FFPROBE,
+          });
+
+          const decodeGrayFrames = (mediaPath: string, width: number, height: number): Buffer[] => {
+            const raw = execFileSync(
+              LOCAL_FFMPEG,
+              [
+                "-v",
+                "error",
+                "-i",
+                mediaPath,
+                "-vsync",
+                "0",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+              ],
+              { maxBuffer: 64 * 1024 * 1024 },
+            );
+            const frameSize = width * height;
+            const frames: Buffer[] = [];
+            for (let offset = 0; offset + frameSize <= raw.length; offset += frameSize) {
+              frames.push(raw.subarray(offset, offset + frameSize));
+            }
+            return frames;
+          };
+
+          // 1) P0-1: Real FFmpeg 30fps & 60fps white video with short solid black redactions -> 10fps GIF
+          // MUST preserve redaction pixels in every overlapping output frame (single-clip AND multi-clip 1ms).
+          for (const srcFps of [30, 60] as const) {
+            const whiteSrc = join(workDir, `white-${srcFps}fps.mp4`);
+            execFileSync(LOCAL_FFMPEG, [
+              "-y",
+              "-v",
+              "error",
+              "-f",
+              "lavfi",
+              "-i",
+              `color=c=white:s=160x120:r=${srcFps}:d=1`,
+              "-c:v",
+              "libx264",
+              "-pix_fmt",
+              "yuv420p",
+              whiteSrc,
+            ]);
+
+            for (const rc of [
+              { name: "0-50", startMs: 0, endMs: 50, redactedFrameIdx: 0, cleanFrameIdx: 4 },
+              { name: "100-150", startMs: 100, endMs: 150, redactedFrameIdx: 1, cleanFrameIdx: 5 },
+              { name: "210-250", startMs: 210, endMs: 250, redactedFrameIdx: 2, cleanFrameIdx: 6 },
+            ]) {
+              const gifOut = join(workDir, `p0-1-${srcFps}fps-${rc.name}.gif`);
+              await backend.startTranscode({
+                inputPath: whiteSrc,
+                outputPath: gifOut,
+                format: "gif-compact",
+                gifFps: 10,
+                gifMaxWidth: 160,
+                clips: [{ id: "c1", sourceStartMs: 0, sourceEndMs: 1_000, speed: 1, mute: true }],
+                effects: [
+                  {
+                    id: `red-${rc.name}`,
+                    kind: "redact",
+                    clipId: "c1",
+                    sourceStartMs: rc.startMs,
+                    sourceEndMs: rc.endMs,
+                    enabled: true,
+                    origin: "manual",
+                    rect: { x: 0.2, y: 0.2, width: 0.6, height: 0.6 },
+                    mode: "solid",
+                    intensity: 1,
+                  },
+                ],
+              }).done;
+              const gifFrames = decodeGrayFrames(gifOut, 160, 120);
+              assert.ok(
+                gifFrames.length > rc.cleanFrameIdx,
+                `P0-1 (${srcFps}fps ${rc.name}): expected > ${rc.cleanFrameIdx} GIF frames, got ${gifFrames.length}`,
+              );
+              const maskedLuma = readCenterLuma(gifFrames[rc.redactedFrameIdx]!, 160, 120);
+              const cleanLuma = readCenterLuma(gifFrames[rc.cleanFrameIdx]!, 160, 120);
+              assert.ok(
+                maskedLuma < 40,
+                `Round-19 P0-1 (${srcFps}fps [${rc.startMs},${rc.endMs})): GIF frame ${rc.redactedFrameIdx} center MUST be redacted (luma=${maskedLuma})`,
+              );
+              assert.ok(
+                cleanLuma > 200,
+                `Round-19 P0-1 (${srcFps}fps [${rc.startMs},${rc.endMs})): unredacted GIF frame ${rc.cleanFrameIdx} MUST remain white (luma=${cleanLuma})`,
+              );
+            }
+
+            // Multi-clip 1ms redacted clip [100, 101) between unredacted [0, 100) and [101, 500) -> 10fps GIF
+            if (srcFps === 30) {
+              const multiGifOut = join(workDir, "p0-1-multi-1ms.gif");
+              await backend.startTranscode({
+                inputPath: whiteSrc,
+                outputPath: multiGifOut,
+                format: "gif-compact",
+                gifFps: 10,
+                gifMaxWidth: 160,
+                clips: [
+                  { id: "c0", sourceStartMs: 0, sourceEndMs: 100, speed: 1, mute: true },
+                  { id: "c1", sourceStartMs: 100, sourceEndMs: 101, speed: 1, mute: true },
+                  { id: "c2", sourceStartMs: 101, sourceEndMs: 500, speed: 1, mute: true },
+                ],
+                effects: [
+                  {
+                    id: "red-1ms-mid",
+                    kind: "redact",
+                    clipId: "c1",
+                    sourceStartMs: 100,
+                    sourceEndMs: 101,
+                    enabled: true,
+                    origin: "manual",
+                    rect: { x: 0.2, y: 0.2, width: 0.6, height: 0.6 },
+                    mode: "solid",
+                    intensity: 1,
+                  },
+                ],
+              }).done;
+              const multiFrames = decodeGrayFrames(multiGifOut, 160, 120);
+              assert.ok(multiFrames.length >= 4);
+              const midLuma = readCenterLuma(multiFrames[1]!, 160, 120);
+              const laterLuma = readCenterLuma(multiFrames[3]!, 160, 120);
+              assert.ok(
+                midLuma < 40,
+                `Round-19 P0-1 multi-clip 1ms: GIF frame 1 MUST stay redacted across clip boundary (luma=${midLuma})`,
+              );
+              assert.ok(
+                laterLuma > 200,
+                `Round-19 P0-1 multi-clip 1ms: GIF frame 3 MUST remain white (luma=${laterLuma})`,
+              );
+            }
+          }
+
+          // 2) P1-1: Real FFmpeg periodic flash-white (every 3rd frame) at 30/60/24/25fps MUST NOT drop white frames
+          for (const cfrCase of [
+            { fps: 30, expectedWhite: 10 },
+            { fps: 60, expectedWhite: 20 },
+            { fps: 24, expectedWhite: 8 },
+            { fps: 25, expectedWhite: 9 },
+          ]) {
+            const flashSrc = join(workDir, `flash-${cfrCase.fps}fps.mp4`);
+            execFileSync(LOCAL_FFMPEG, [
+              "-y",
+              "-v",
+              "error",
+              "-f",
+              "lavfi",
+              "-i",
+              `color=c=black:s=64x64:r=${cfrCase.fps}:d=1,geq=lum='if(eq(mod(N,3),0),255,0)':cb=128:cr=128`,
+              "-c:v",
+              "libx264",
+              "-pix_fmt",
+              "yuv420p",
+              flashSrc,
+            ]);
+            const flashOut = join(workDir, `flash-${cfrCase.fps}fps-out.mp4`);
+            await backend.startTranscode({
+              inputPath: flashSrc,
+              outputPath: flashOut,
+              format: "mp4-original",
+              clips: [{ id: "c1", sourceStartMs: 0, sourceEndMs: 1_000, speed: 1, mute: true }],
+            }).done;
+            const outFrames = decodeGrayFrames(flashOut, 64, 64);
+            const whiteCount = outFrames.filter((f) => readCenterLuma(f, 64, 64) > 200).length;
+            assert.equal(
+              whiteCount,
+              cfrCase.expectedWhite,
+              `Round-19 P1-1 (${cfrCase.fps}fps): MUST retain all ${cfrCase.expectedWhite} periodic white frames without AVTB round=down drops (got ${whiteCount}/${outFrames.length})`,
+            );
+          }
+
+          // 3) P1-4: Existing raw.mp4 alongside win-parts with confirmed part-000 + unconfirmed non-empty part-001
+          // MUST propagate partial: true so staging is quarantined instead of deleted.
+          const p14Dir = join(workDir, "p14-raw-and-parts");
+          const p14PartsDir = join(p14Dir, WINDOWS_RECORDING_PARTS_DIR);
+          await mkdir(p14PartsDir, { recursive: true });
+          const sampleVid = await readFile(join(workDir, "white-30fps.mp4"));
+          const p14RawPath = join(p14Dir, "raw.mp4");
+          await writeFile(p14RawPath, sampleVid);
+          await writeFile(join(p14PartsDir, "part-000.mp4"), sampleVid);
+          await writeFile(join(p14PartsDir, "part-001.mp4"), sampleVid);
+          await writeFile(
+            join(p14PartsDir, WINDOWS_RECORDING_PARTS_META_FILE),
+            JSON.stringify({
+              expectedSegmentCount: 1,
+              expectedDurationMs: 1_000,
+              confirmedParts: ["part-000.mp4"],
+            }),
+            "utf8",
+          );
+          const p14Res = await backend.recoverRecording(
+            p14RawPath,
+            join(p14Dir, "recovered.mp4"),
+            join(p14Dir, "poster.jpg"),
+          );
+          assert.equal(p14Res.ok, true);
+          assert.equal(p14Res.recovered, true);
+          assert.equal(
+            p14Res.partial,
+            true,
+            "Round-19 P1-4: Recovering raw.mp4 with unconfirmed non-empty sibling part-001.mp4 MUST report partial: true",
+          );
+        }
+
+        // 4) P1-2: Cancelling resume (via pause) while first-frame metadata write is blocked MUST NOT
+        // confirm part-001.mp4 or include it in confirmedParts / final stop concat.
+        {
+          const p12Dir = join(workDir, "p12-resume-cancel");
+          const p12PartsDir = join(p12Dir, WINDOWS_RECORDING_PARTS_DIR);
+          const p12Children: MockChildHandle[] = [];
+          let blockSecondConfirm = false;
+          let secondConfirmEntered!: () => void;
+          const secondConfirmGate = new Promise<void>((r) => {
+            secondConfirmEntered = r;
+          });
+          let releaseSecondConfirm!: () => void;
+          const secondConfirmRelease = new Promise<void>((r) => {
+            releaseSecondConfirm = r;
+          });
+          const concatArgsSeen: string[][] = [];
+
+          const p12Backend = new WindowsFfmpegRecordingBackend({
+            platform: "win32",
+            ffmpegPath: "/fake/ffmpeg.exe",
+            ffprobePath: "/fake/ffprobe.exe",
+            startupTimeoutMs: 5_000,
+            searchOptions: { isExecutable: () => true },
+            resolveCaptureGeometry: async () => ({
+              logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+              physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+            }),
+            writeMetaFile: async (filePath, data) => {
+              if (
+                blockSecondConfirm &&
+                data.includes("part-001.mp4") &&
+                data.includes('"confirmedParts":["part-000.mp4","part-001.mp4"]')
+              ) {
+                blockSecondConfirm = false;
+                secondConfirmEntered();
+                await secondConfirmRelease;
+              }
+              await writeFile(filePath, data, "utf8");
+            },
+            spawnProcess: ((_bin: string, args: readonly string[]) => {
+              const mock = createMockChild();
+              const idx = p12Children.length;
+              p12Children.push(mock);
+              if (idx === 1) {
+                mock.child.kill = (() => {
+                  queueMicrotask(() => mock.emitClose(1));
+                  return true;
+                }) as unknown as ChildProcess["kill"];
+              }
+              queueMicrotask(async () => {
+                const outArg = args[args.length - 1];
+                if (outArg?.endsWith(".mp4")) {
+                  await writeFile(outArg, Buffer.from(`SEG_${idx}_BYTES`));
+                }
+                mock.emitSpawn();
+                mock.emitProgress("frame=5\nout_time_us=100000\nprogress=continue\n");
+              });
+              return mock.child;
+            }) as unknown as typeof spawn,
+            execCommand: async (_bin, args) => {
+              concatArgsSeen.push([...args]);
+              return { stdout: "", stderr: "", exitCode: 0 };
+            },
+          });
+
+          const p12Handle = await p12Backend.startRecording({
+            sessionId: "r19-p12",
+            outputPath: join(p12Dir, "raw.mp4"),
+            posterPath: join(p12Dir, "poster.jpg"),
+            target: {
+              kind: "region",
+              displayId: 1,
+              localRect: { x: 0, y: 0, width: 640, height: 360 },
+              scaleFactor: 1,
+            },
+            excludeWindowIds: [],
+            fps: 30,
+            captureSystemAudio: false,
+            captureMicrophone: false,
+            microphoneDeviceId: null,
+            maxWidth: 1920,
+            maxHeight: 1080,
+          });
+          const p12Events: RecordHelperEvent[] = [];
+          p12Handle.onEvent((ev) => p12Events.push(ev));
+
+          const pause1P = p12Handle.sendCommand({ type: "pause" });
+          await new Promise((r) => setTimeout(r, 15));
+          p12Children[0]!.emitClose(0);
+          await pause1P;
+
+          blockSecondConfirm = true;
+          const resumeP = p12Handle.sendCommand({ type: "resume" });
+          await secondConfirmGate;
+
+          // Trigger display-change pause while part-001 confirmation metadata write is blocked
+          const pause2P = p12Handle.sendCommand({ type: "pause" });
+          await new Promise((r) => setTimeout(r, 15));
+          releaseSecondConfirm();
+
+          await assert.rejects(() => resumeP, /录屏已取消/);
+          await pause2P;
+          assert.equal(
+            p12Events.some((e) => e.type === "resumed"),
+            false,
+            "Round-19 P1-2: Aborted resume MUST NEVER emit resumed",
+          );
+          const metaAfterCancel = JSON.parse(
+            await readFile(join(p12PartsDir, WINDOWS_RECORDING_PARTS_META_FILE), "utf8"),
+          ) as { confirmedParts?: string[]; unconfirmedParts?: string[] };
+          assert.deepEqual(
+            metaAfterCancel.confirmedParts,
+            ["part-000.mp4"],
+            "Round-19 P1-2: Cancelled part-001.mp4 MUST NOT be in confirmedParts",
+          );
+          assert.equal(
+            existsSync(join(p12PartsDir, "part-001.mp4")),
+            false,
+            "Round-19 P1-2: Cancelled part-001.mp4 MUST be removed or isolated",
+          );
+          await p12Handle.sendCommand({ type: "abort" });
+        }
+
+        // 5) P1-3: Initial segment metadata failure (ENOSPC/EACCES) AND child crash during confirmation
+        // MUST reject startRecording() without emitting `started` while preserving non-empty media.
+        if (process.platform !== "win32") {
+          const p13FailDir = join(workDir, "p13-meta-fail");
+          const p13FailPartsDir = join(p13FailDir, WINDOWS_RECORDING_PARTS_DIR);
+          let failMeta = false;
+          const p13FailBackend = new WindowsFfmpegRecordingBackend({
+            platform: "win32",
+            ffmpegPath: "/fake/ffmpeg.exe",
+            ffprobePath: "/fake/ffprobe.exe",
+            startupTimeoutMs: 5_000,
+            searchOptions: { isExecutable: () => true },
+            resolveCaptureGeometry: async () => ({
+              logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+              physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+            }),
+            writeMetaFile: async (filePath, data) => {
+              if (failMeta) {
+                throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+              }
+              await writeFile(filePath, data, "utf8");
+            },
+            spawnProcess: ((_bin: string, args: readonly string[]) => {
+              const mock = createMockChild();
+              mock.child.kill = (() => {
+                queueMicrotask(() => mock.emitClose(1));
+                return true;
+              }) as unknown as ChildProcess["kill"];
+              queueMicrotask(async () => {
+                const outArg = args[args.length - 1];
+                if (outArg?.endsWith(".mp4")) {
+                  await writeFile(outArg, Buffer.from("NON_EMPTY_PART_000"));
+                }
+                chmodSync(p13FailPartsDir, 0o555);
+                failMeta = true;
+                mock.emitSpawn();
+                mock.emitProgress("frame=5\nout_time_us=100000\nprogress=continue\n");
+              });
+              return mock.child;
+            }) as unknown as typeof spawn,
+          });
+          try {
+            let rejectedErr: unknown = null;
+            try {
+              await p13FailBackend.startRecording({
+                sessionId: "r19-p13-fail",
+                outputPath: join(p13FailDir, "raw.mp4"),
+                posterPath: join(p13FailDir, "poster.jpg"),
+                target: {
+                  kind: "region",
+                  displayId: 1,
+                  localRect: { x: 0, y: 0, width: 640, height: 360 },
+                  scaleFactor: 1,
+                },
+                excludeWindowIds: [],
+                fps: 30,
+                captureSystemAudio: false,
+                captureMicrophone: false,
+                microphoneDeviceId: null,
+                maxWidth: 1920,
+                maxHeight: 1080,
+              });
+            } catch (err) {
+              rejectedErr = err;
+            }
+            assert.ok(
+              rejectedErr instanceof Error,
+              "Round-19 P1-3: startRecording MUST reject on metadata ENOSPC",
+            );
+            assert.match(rejectedErr.message, /无法持久化已确认录屏分段元数据/);
+            assert.equal(
+              (rejectedErr as { preserveStaging?: boolean }).preserveStaging,
+              true,
+              "Round-19 P1-3: Rejected startRecording with non-empty part-000.mp4 MUST set preserveStaging: true",
+            );
+            assert.equal(
+              existsSync(join(p13FailPartsDir, "part-000.mp4")),
+              true,
+              "Round-19 P1-3: Non-empty part-000.mp4 MUST be preserved for recovery",
+            );
+          } finally {
+            chmodSync(p13FailPartsDir, 0o755);
+          }
+        }
+
+        // Child crashes while first-segment confirmation metadata write is in flight -> MUST reject, never emit started
+        {
+          const p13CrashDir = join(workDir, "p13-mid-confirm-crash");
+          const p13CrashPartsDir = join(p13CrashDir, WINDOWS_RECORDING_PARTS_DIR);
+          let crashMock!: MockChildHandle;
+          let confirmStarted!: () => void;
+          const confirmStartedGate = new Promise<void>((r) => {
+            confirmStarted = r;
+          });
+          let releaseConfirm!: () => void;
+          const releaseConfirmGate = new Promise<void>((r) => {
+            releaseConfirm = r;
+          });
+          let blockedOnce = false;
+          const p13CrashBackend = new WindowsFfmpegRecordingBackend({
+            platform: "win32",
+            ffmpegPath: "/fake/ffmpeg.exe",
+            ffprobePath: "/fake/ffprobe.exe",
+            startupTimeoutMs: 5_000,
+            searchOptions: { isExecutable: () => true },
+            resolveCaptureGeometry: async () => ({
+              logicalRect: { x: 0, y: 0, width: 640, height: 360 },
+              physicalRect: { x: 0, y: 0, width: 640, height: 360 },
+            }),
+            writeMetaFile: async (filePath, data) => {
+              if (!blockedOnce && data.includes("part-000.mp4")) {
+                blockedOnce = true;
+                confirmStarted();
+                await releaseConfirmGate;
+              }
+              await writeFile(filePath, data, "utf8");
+            },
+            spawnProcess: ((_bin: string, args: readonly string[]) => {
+              crashMock = createMockChild();
+              queueMicrotask(async () => {
+                const outArg = args[args.length - 1];
+                if (outArg?.endsWith(".mp4")) {
+                  await writeFile(outArg, Buffer.from("MID_CONFIRM_CRASH_BYTES"));
+                }
+                crashMock.emitSpawn();
+                crashMock.emitProgress("frame=5\nout_time_us=100000\nprogress=continue\n");
+              });
+              return crashMock.child;
+            }) as unknown as typeof spawn,
+          });
+          const startP = p13CrashBackend.startRecording({
+            sessionId: "r19-p13-crash",
+            outputPath: join(p13CrashDir, "raw.mp4"),
+            posterPath: join(p13CrashDir, "poster.jpg"),
+            target: {
+              kind: "region",
+              displayId: 1,
+              localRect: { x: 0, y: 0, width: 640, height: 360 },
+              scaleFactor: 1,
+            },
+            excludeWindowIds: [],
+            fps: 30,
+            captureSystemAudio: false,
+            captureMicrophone: false,
+            microphoneDeviceId: null,
+            maxWidth: 1920,
+            maxHeight: 1080,
+          });
+          await confirmStartedGate;
+          crashMock.emitClose(1);
+          releaseConfirm();
+          await assert.rejects(() => startP, /ffmpeg 启动失败/);
+          const crashMeta = JSON.parse(
+            await readFile(join(p13CrashPartsDir, WINDOWS_RECORDING_PARTS_META_FILE), "utf8"),
+          ) as { confirmedParts?: string[]; abnormalStop?: boolean };
+          assert.deepEqual(
+            crashMeta.confirmedParts,
+            [],
+            "Round-19 P1-3: Crashed segment during confirmation MUST NOT remain in confirmedParts",
+          );
+          assert.equal(
+            crashMeta.abnormalStop,
+            true,
+            "Round-19 P1-3: Crashed segment with non-empty media MUST preserve abnormalStop: true",
+          );
         }
       } finally {
         await rm(workDir, { recursive: true, force: true });

@@ -120,6 +120,7 @@ export interface VideoStudioWorkspaceProps {
   readonly initialTelemetry?: VideoTelemetryData;
   readonly initialVerifiedExportPath?: string;
   readonly initialVerifiedExportPreset?: VideoExportPreset;
+  readonly initialVerifiedExportStale?: boolean;
   readonly onDocumentSaved?: (item: CaptureItemSummary) => void;
   readonly onOpenExtractedItem?: (item: CaptureItemSummary) => void;
   readonly onOpenCommandPalette: () => void;
@@ -214,6 +215,7 @@ export function VideoStudioWorkspace({
   initialTelemetry,
   initialVerifiedExportPath,
   initialVerifiedExportPreset,
+  initialVerifiedExportStale,
   onDocumentSaved,
   onOpenExtractedItem,
   externalCommandRef,
@@ -261,6 +263,7 @@ export function VideoStudioWorkspace({
       initialVerifiedExportPath,
       item.byteSize,
       initialVerifiedExportPreset,
+      initialVerifiedExportStale,
     ),
   );
   const [timelinePreview, setTimelinePreview] = useState<VideoTimelinePreview | null>(null);

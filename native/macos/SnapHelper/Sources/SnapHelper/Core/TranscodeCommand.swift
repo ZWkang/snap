@@ -76,9 +76,10 @@ public enum TranscodeCommand {
         || $0.mute
         || $0.transitionIn == "fade"
     }
+    let hasExplicitTrim = (resolvedClips.first?.sourceStartMs ?? 0.0) >= 0.5
+      || abs(keptTotalMs - totalDurationMs) > 0.5
     let hasTemporalEdits = resolvedClips.count > 1
-      || abs(keptTotalMs - totalDurationMs) > 2.0
-      || (resolvedClips.first?.sourceStartMs ?? 0.0) > 2.0
+      || hasExplicitTrim
       || hasSpeedOrClipMute
     let needsCompositor = requiresVisualCompositor(config: config, clips: resolvedClips)
     let hasEdits = hasTemporalEdits || (config.muteAudio == true) || needsCompositor
@@ -491,6 +492,37 @@ public enum TranscodeCommand {
 
   // MARK: - Differential GIF89a Export (<=720px, 10/12fps, hard cap 30s)
 
+  public static func capGifClips(_ clips: [TranscodeClipSpec]) -> [TranscodeClipSpec] {
+    var cappedClips: [TranscodeClipSpec] = []
+    var remainingTimelineMs = EncodingMath.maxGifDurationMs
+    for clip in clips {
+      if remainingTimelineMs <= 1e-6 { break }
+      let speed = VideoEffectsEvaluator.normalizeSpeed(clip.speed)
+      let srcSpan = max(0.0, clip.sourceEndMs - clip.sourceStartMs)
+      let tlSpan = srcSpan / speed
+      if tlSpan <= remainingTimelineMs + 1e-6 {
+        cappedClips.append(clip)
+        remainingTimelineMs = max(0.0, remainingTimelineMs - tlSpan)
+      } else {
+        let allowedSrcSpan = remainingTimelineMs * speed
+        if allowedSrcSpan >= minCompositionSegmentSec * 1000.0 {
+          cappedClips.append(
+            TranscodeClipSpec(
+              id: clip.id,
+              sourceStartMs: clip.sourceStartMs,
+              sourceEndMs: clip.sourceStartMs + allowedSrcSpan,
+              speed: speed,
+              mute: true,
+              transitionIn: clip.transitionIn
+            )
+          )
+        }
+        remainingTimelineMs = 0
+      }
+    }
+    return cappedClips
+  }
+
   private static func exportCompactGif(
     inputURL: URL,
     outputURL: URL,
@@ -512,32 +544,9 @@ public enum TranscodeCommand {
 
     try validateEnabledRedactions(clips: clips, effects: effects)
 
-    // Enforce 30s hard timeline duration cap for GIF (accounting for per-clip speed)
-    var cappedClips: [TranscodeClipSpec] = []
-    var remainingTimelineMs = EncodingMath.maxGifDurationMs
-    for clip in clips {
-      if remainingTimelineMs < 1.0 { break }
-      let speed = VideoEffectsEvaluator.normalizeSpeed(clip.speed)
-      let srcSpan = max(0.0, clip.sourceEndMs - clip.sourceStartMs)
-      let tlSpan = srcSpan / speed
-      if tlSpan <= remainingTimelineMs {
-        cappedClips.append(clip)
-        remainingTimelineMs -= tlSpan
-      } else {
-        let allowedSrcSpan = remainingTimelineMs * speed
-        cappedClips.append(
-          TranscodeClipSpec(
-            id: clip.id,
-            sourceStartMs: clip.sourceStartMs,
-            sourceEndMs: clip.sourceStartMs + allowedSrcSpan,
-            speed: speed,
-            mute: true,
-            transitionIn: clip.transitionIn
-          )
-        )
-        remainingTimelineMs = 0
-      }
-    }
+    // Enforce 30s hard timeline duration cap for GIF (accounting for per-clip speed without
+    // dropping valid sub-1ms timeline clips such as a 4x 1ms tail clip that still fit within 30s).
+    let cappedClips = capGifClips(clips)
     guard !cappedClips.isEmpty else {
       throw TranscodeError.emptyTimeline
     }
@@ -721,7 +730,7 @@ public enum TranscodeCommand {
 
   // 60_000 Hz represents both exact 1ms (60 ticks) and exact 24/25/30/60/120fps frame durations.
   private static let compositionTimescale: CMTimeScale = 60_000
-  private static let minCompositionSegmentSec: Double = 0.001 - 1e-6
+  private static let minCompositionSegmentSec: Double = 1.0 / Double(compositionTimescale)
 
   private static func cmTimeFromMs(_ ms: Double) -> CMTime {
     let clampedMs = ms.isFinite ? max(0.0, ms) : 0.0
@@ -786,7 +795,11 @@ public enum TranscodeCommand {
       let clampedEndMs = clampedStartMs + origSec * 1000.0
       let effectiveDuration: CMTime
       if abs(speed - 1.0) > 0.001 {
-        let scaled = CMTime(seconds: max(0.001, origSec / speed), preferredTimescale: compositionTimescale)
+        let minScaledSec = 1.0 / Double(compositionTimescale)
+        let scaled = CMTime(
+          seconds: max(minScaledSec, origSec / speed),
+          preferredTimescale: compositionTimescale
+        )
         compVideo.scaleTimeRange(
           CMTimeRange(start: insertCursor, duration: clampedVideo.duration),
           toDuration: scaled
@@ -827,7 +840,11 @@ public enum TranscodeCommand {
           try compAudio.insertTimeRange(clampedAudio, of: srcAudio, at: audioInsertAt)
           let audioDur: CMTime
           if abs(speed - 1.0) > 0.001 {
-            let scaledAudio = CMTime(seconds: max(0.001, audioOrigSec / speed), preferredTimescale: compositionTimescale)
+            let minScaledSec = 1.0 / Double(compositionTimescale)
+            let scaledAudio = CMTime(
+              seconds: max(minScaledSec, audioOrigSec / speed),
+              preferredTimescale: compositionTimescale
+            )
             compAudio.scaleTimeRange(
               CMTimeRange(start: audioInsertAt, duration: clampedAudio.duration),
               toDuration: scaledAudio
