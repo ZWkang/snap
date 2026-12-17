@@ -25,6 +25,7 @@ import type {
   RecordingBackend,
   RecordingSessionHandle,
   RecoverHelperResult,
+  StartRecordingOptions,
   TranscodeHelperConfig,
   TranscodeHelperEvent,
   TranscodeHelperFormat,
@@ -45,6 +46,8 @@ const FORCE_KILL_DELAY_MS = 1_500;
 
 export interface MacOsSckRecordingBackendOptions {
   readonly helperPath?: string | null;
+  readonly spawnProcess?: typeof spawn;
+  readonly forceKillDelayMs?: number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -338,25 +341,76 @@ export function parseTranscodeHelperEvent(
   }
 }
 
-function killChildWithEscalation(child: ChildProcess): void {
-  if (child.killed || child.exitCode !== null || child.signalCode !== null) {
+const sigtermSentChildren = new WeakSet<ChildProcess>();
+const closedChildren = new WeakSet<ChildProcess>();
+const pendingEscalationTimers = new WeakMap<ChildProcess, ReturnType<typeof setTimeout>>();
+
+function hasChildExited(child: ChildProcess): boolean {
+  return (
+    closedChildren.has(child) ||
+    (typeof child.exitCode === "number" && Number.isFinite(child.exitCode)) ||
+    typeof child.signalCode === "string"
+  );
+}
+
+function isProcessMissingError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { readonly code?: unknown }).code === "ESRCH"
+  );
+}
+
+function clearPendingEscalationTimer(child: ChildProcess): void {
+  const existing = pendingEscalationTimers.get(child);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+    pendingEscalationTimers.delete(child);
+  }
+}
+
+function killChildWithEscalation(
+  child: ChildProcess,
+  options?: { readonly immediateSigkill?: boolean; readonly delayMs?: number },
+): void {
+  if (hasChildExited(child)) {
+    clearPendingEscalationTimer(child);
     return;
   }
+  const escalateImmediately = Boolean(options?.immediateSigkill) || sigtermSentChildren.has(child);
+  if (escalateImmediately) {
+    clearPendingEscalationTimer(child);
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Keep child tracked in lingeringChildren until actual exit/close event fires
+    }
+    return;
+  }
+  sigtermSentChildren.add(child);
   try {
     child.kill("SIGTERM");
-  } catch {
-    return;
+  } catch (error) {
+    if (isProcessMissingError(error) || hasChildExited(child)) {
+      return;
+    }
+    // Non-ESRCH error (e.g. EPERM): process may still be alive — still schedule SIGKILL escalation.
   }
+  const delayMs = Math.max(20, options?.delayMs ?? FORCE_KILL_DELAY_MS);
+  clearPendingEscalationTimer(child);
   const timer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) {
+    pendingEscalationTimers.delete(child);
+    if (!hasChildExited(child)) {
       try {
         child.kill("SIGKILL");
       } catch {
-        // Process already exited before SIGKILL escalation
+        // Keep child tracked until exit/close
       }
     }
-  }, FORCE_KILL_DELAY_MS);
+  }, delayMs);
   timer.unref();
+  pendingEscalationTimers.set(child, timer);
 }
 
 function formatChildError(error: unknown, fallback: string): string {
@@ -374,9 +428,65 @@ function formatChildError(error: unknown, fallback: string): string {
 
 export class MacOsSckRecordingBackend implements RecordingBackend {
   private readonly explicitHelperPath: string | null;
+  private readonly spawnProcess: typeof spawn;
+  private readonly forceKillDelayMs: number;
+  private readonly lingeringChildren = new Set<ChildProcess>();
 
   constructor(options: MacOsSckRecordingBackendOptions = {}) {
     this.explicitHelperPath = options.helperPath ?? null;
+    this.spawnProcess = options.spawnProcess ?? spawn;
+    this.forceKillDelayMs = Math.max(20, options.forceKillDelayMs ?? FORCE_KILL_DELAY_MS);
+  }
+
+  async reapLingeringProcesses(timeoutMs = 200): Promise<boolean> {
+    const prune = (): void => {
+      for (const child of Array.from(this.lingeringChildren)) {
+        if (hasChildExited(child)) {
+          clearPendingEscalationTimer(child);
+          this.lingeringChildren.delete(child);
+        }
+      }
+    };
+    prune();
+    if (this.lingeringChildren.size === 0) {
+      return true;
+    }
+    for (const child of Array.from(this.lingeringChildren)) {
+      killChildWithEscalation(child, { immediateSigkill: true });
+    }
+    prune();
+    if (this.lingeringChildren.size === 0 || timeoutMs <= 0) {
+      return this.lingeringChildren.size === 0;
+    }
+    await new Promise<void>((resolveWait) => {
+      let done = false;
+      const watched = Array.from(this.lingeringChildren);
+      const cleanup = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        for (const child of watched) {
+          child.removeListener("exit", onExitOrClose);
+          child.removeListener("close", onExitOrClose);
+        }
+        resolveWait();
+      };
+      const onExitOrClose = (): void => {
+        prune();
+        if (this.lingeringChildren.size === 0) {
+          cleanup();
+        }
+      };
+      const timer = setTimeout(cleanup, timeoutMs);
+      timer.unref();
+      for (const child of watched) {
+        child.once("exit", onExitOrClose);
+        child.once("close", onExitOrClose);
+      }
+      onExitOrClose();
+    });
+    prune();
+    return this.lingeringChildren.size === 0;
   }
 
   resolveBinaryPath(): string | null {
@@ -402,6 +512,13 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       return false;
     }
     return this.resolveBinaryPath() !== null;
+  }
+
+  getUnavailableReason(): string {
+    if (process.platform !== "darwin") {
+      return "macOS ScreenCaptureKit 录屏组件仅支持 macOS";
+    }
+    return "原生录屏组件 snap-helper 不可用，请先执行 bun run helper:build";
   }
 
   private async runJsonCommand(args: readonly string[], timeoutMs: number): Promise<unknown> {
@@ -451,14 +568,24 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
     };
   }
 
-  async startRecording(config: RecordHelperConfig): Promise<RecordingSessionHandle> {
+  async startRecording(
+    config: RecordHelperConfig,
+    options?: StartRecordingOptions,
+  ): Promise<RecordingSessionHandle> {
+    if (options?.signal?.aborted) {
+      throw new Error("录屏已取消");
+    }
     const binaryPath = this.requireBinaryPath();
     const configPath = join(tmpdir(), `snap-record-config-${randomUUID()}.json`);
     await writeFile(configPath, JSON.stringify(config), { encoding: "utf8", mode: 0o600 });
+    if (options?.signal?.aborted) {
+      await rm(configPath, { force: true }).catch(() => undefined);
+      throw new Error("录屏已取消");
+    }
 
     const spawnRecordingChild = () => {
       try {
-        return spawn(binaryPath, ["record", "--config-file", configPath], {
+        return this.spawnProcess(binaryPath, ["record", "--config-file", configPath], {
           stdio: ["pipe", "pipe", "pipe"],
         });
       } catch (error) {
@@ -467,6 +594,16 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       }
     };
     const child = spawnRecordingChild();
+    let spawned = typeof child.pid === "number" && child.pid > 0;
+    let killRequested = false;
+    child.once("spawn", () => {
+      spawned = true;
+    });
+    child.once("exit", () => {
+      closedChildren.add(child);
+      clearPendingEscalationTimer(child);
+      this.lingeringChildren.delete(child);
+    });
 
     const listeners = new Set<(event: RecordHelperEvent) => void>();
     const bufferedEvents: RecordHelperEvent[] = [];
@@ -533,6 +670,8 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       const finalizeExit = (code: number | null, signal: NodeJS.Signals | null): void => {
         if (exited) return;
         exited = true;
+        clearPendingEscalationTimer(child);
+        this.lingeringChildren.delete(child);
         stdoutReader.close();
         void rm(configPath, { force: true }).catch(() => undefined);
         if (!sawTerminalEvent) {
@@ -548,7 +687,21 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
         resolveExit({ code, signal });
       };
 
-      child.once("error", (error) => {
+      child.on("error", (error) => {
+        if (spawned || killRequested) {
+          // Post-spawn / post-kill errors (e.g. kill() EPERM) do NOT mean the OS process exited:
+          // keep waitForExit() pending and keep the child tracked in lingeringChildren until an
+          // actual exit/close event fires.
+          if (!exited && !hasChildExited(child)) {
+            this.lingeringChildren.add(child);
+          }
+          emitEvent({
+            type: "error",
+            code: killRequested ? "kill_failed" : "helper-error",
+            message: error.message,
+          });
+          return;
+        }
         emitEvent({
           type: "error",
           code: "spawn-failed",
@@ -558,6 +711,7 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       });
 
       child.once("close", (code, signal) => {
+        closedChildren.add(child);
         finalizeExit(code, signal);
       });
     });
@@ -598,8 +752,15 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       }> {
         return exitPromise;
       },
-      kill(): void {
-        killChildWithEscalation(child);
+      kill: (): void => {
+        killRequested = true;
+        if (!exited && !hasChildExited(child)) {
+          this.lingeringChildren.add(child);
+        }
+        killChildWithEscalation(child, { delayMs: this.forceKillDelayMs });
+        if (hasChildExited(child)) {
+          this.lingeringChildren.delete(child);
+        }
       },
     };
   }
@@ -828,6 +989,12 @@ export class MacOsSckRecordingBackend implements RecordingBackend {
       outputPath: typeof raw.outputPath === "string" ? raw.outputPath : outputPngPath,
       width: isFiniteNumber(raw.width) ? raw.width : 0,
       height: isFiniteNumber(raw.height) ? raw.height : 0,
+      ...(isFiniteNumber(raw.actualTimeMs) && raw.actualTimeMs >= 0
+        ? { actualTimeMs: Math.round(raw.actualTimeMs) }
+        : {}),
+      ...(isFiniteNumber(raw.actualFrameDurationMs) && raw.actualFrameDurationMs > 0
+        ? { actualFrameDurationMs: Math.round(raw.actualFrameDurationMs) }
+        : {}),
       ...(typeof raw.error === "string" ? { error: raw.error } : {}),
     };
   }

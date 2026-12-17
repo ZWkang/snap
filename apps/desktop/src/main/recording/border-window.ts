@@ -32,6 +32,8 @@ function applyBorderWindowBehavior(win: BrowserWindow): void {
       visibleOnFullScreen: true,
       skipTransformProcessType: true,
     });
+  } else if (process.platform === "win32") {
+    win.setContentProtection(true);
   }
 }
 
@@ -115,9 +117,13 @@ export class RecordingBorderWindow {
       minimizable: false,
       maximizable: false,
       fullscreenable: false,
-      enableLargerThanScreen: true,
       skipTaskbar: true,
-      hiddenInMissionControl: true,
+      ...(process.platform === "darwin"
+        ? {
+            enableLargerThanScreen: true,
+            hiddenInMissionControl: true,
+          }
+        : {}),
       show: false,
       webPreferences: {
         preload: fileURLToPath(new URL("../preload/index.cjs", import.meta.url)),

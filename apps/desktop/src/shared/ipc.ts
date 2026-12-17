@@ -94,6 +94,7 @@ export const IPC_CHANNELS = {
   recordingRestart: "recording:restart",
   recordingRetakeLast: "recording:retake-last",
   recordingDiscard: "recording:discard",
+  recordingClearDiscardConfirm: "recording:clear-discard-confirm",
   recordingToggleMicMute: "recording:toggle-mic-mute",
   recordingToggleSysAudioMute: "recording:toggle-sys-audio-mute",
   recordingMarkHighlight: "recording:mark-highlight",
@@ -103,6 +104,7 @@ export const IPC_CHANNELS = {
   recordingHudDragMove: "recording:hud-drag-move",
   recordingHudDragEnd: "recording:hud-drag-end",
   recordingHudSetCollapsed: "recording:hud-set-collapsed",
+  recordingHudDismissToast: "recording:hud-dismiss-toast",
   recordingStateChanged: "recording:state-changed",
   recordingMeter: "recording:meter",
   recordingToast: "recording:toast",
@@ -249,6 +251,7 @@ export interface OverlayPreparePayload {
   readonly initialRecordingPrefs?: RecordingPreferences;
   readonly lastRecordingSelection?: RecordingTarget | null;
   readonly bridgedFromFrozenStill?: boolean;
+  readonly initialDowngradedFromWindow?: WindowSnapTarget | null;
 }
 
 export type CaptureCommitAction = "copy" | "save" | "studio" | "pin" | "ocr";
@@ -313,7 +316,7 @@ export interface OcrTextLine {
 
 export interface OcrResult {
   readonly ok: boolean;
-  readonly engine: "macos-vision" | "unavailable";
+  readonly engine: "macos-vision" | "windows-ocr" | "unavailable";
   readonly fullText: string;
   readonly lines: readonly OcrTextLine[];
   readonly error?: string;
@@ -363,6 +366,8 @@ export interface PreviewChipFinalizingJob {
 export interface PreviewChipPayload {
   readonly item: CaptureItemSummary;
   readonly badgeText: string;
+  readonly badgeTone?: "positive" | "warning" | "destructive";
+  readonly badgeDetail?: string;
   readonly mediaKind?: MediaKind;
   readonly posterUrl?: string;
   readonly mediaUrl?: string;
@@ -426,11 +431,26 @@ export interface RecordingToastAction {
 
 export interface RecordingToastPayload {
   readonly id: string;
+  /** Main-process monotonic delivery sequence used to ignore stale dismiss events for refreshed same-ID toasts */
+  readonly deliverySeq?: number;
   readonly tone: RecordingToastTone;
   readonly title: string;
   readonly detail?: string;
   readonly durationMs?: number;
   readonly action?: RecordingToastAction;
+  /** Optional recording session binding for time-sensitive destructive actions (e.g. discard-confirm) */
+  readonly sessionId?: string;
+  /** Optional absolute expiration epoch ms; expired toasts are pruned before display */
+  readonly expiresAtMs?: number;
+  /** When true, clears any stale pre-hide queued toasts before enqueuing this toast */
+  readonly resetQueue?: boolean;
+}
+
+export interface RecordingDiscardConfirmContext {
+  readonly sessionId?: string;
+  readonly expiresAtMs?: number;
+  /** When true, clicking the normal "放弃" button only arms confirmation (never consumes an armed window). */
+  readonly armOnly?: boolean;
 }
 
 export interface VideoExportRequest {
@@ -447,7 +467,11 @@ export interface VideoExportResult {
   readonly item?: CaptureItemSummary;
   readonly outputPath?: string | null;
   readonly byteSize?: number;
+  readonly copiedToClipboard?: boolean;
+  readonly clipboardError?: string;
+  readonly warning?: string;
   readonly cancelled?: boolean;
+  readonly staleDocument?: boolean;
   readonly error?: string;
 }
 
@@ -464,6 +488,7 @@ export interface VideoExportProgressPayload {
 
 export interface ExtractVideoFrameOptions {
   readonly action?: "studio" | "pin" | "copy";
+  readonly document?: VideoProjectDocument;
 }
 
 export type StudioWindowMode = "standard" | "review";
@@ -550,7 +575,10 @@ export interface SettingsStateSnapshot {
   readonly paths: SettingsPathsInfo;
 }
 
+export type DesktopPlatform = "darwin" | "win32" | "linux" | (string & {});
+
 export interface DesktopApi {
+  readonly platform: DesktopPlatform;
   readonly versions: AppVersions;
   readonly hotkeys: typeof DEFAULT_HOTKEYS;
   readonly recordingHotkeys: typeof RECORDING_DYNAMIC_HOTKEYS;
@@ -594,8 +622,11 @@ export interface DesktopApi {
     bridgeFromScreenshot(
       request: BridgeFromScreenshotRequest,
     ): Promise<{ ok: boolean; error?: string }>;
-    revertToScreenshot(): Promise<{ ok: boolean; error?: string }>;
-    enterArranging(pendingSelection?: RecordingTarget | null): Promise<{ ok: boolean }>;
+    revertToScreenshot(): Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
+    enterArranging(
+      pendingSelection?: RecordingTarget | null,
+      downgradedFromWindow?: WindowSnapTarget | null,
+    ): Promise<{ ok: boolean }>;
     resumeFromArranging(): Promise<{ ok: boolean }>;
     cancelArranging(): Promise<void>;
     begin(
@@ -608,11 +639,19 @@ export interface DesktopApi {
     retakeLast(
       itemId?: string,
     ): Promise<{ ok: boolean; needsPermission?: boolean; error?: string }>;
-    discard(force?: boolean): Promise<{
+    discard(
+      force?: boolean,
+      confirmContext?: RecordingDiscardConfirmContext,
+    ): Promise<{
       ok: boolean;
       needsConfirm?: boolean;
       confirmExpiresAtMs?: number;
+      error?: string;
     }>;
+    clearDiscardConfirm(context?: {
+      readonly sessionId?: string;
+      readonly expiresAtMs?: number;
+    }): Promise<void>;
     toggleMicMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
     toggleSysAudioMute(muted?: boolean): Promise<{ ok: boolean; muted: boolean }>;
     markHighlight(): Promise<{ ok: boolean }>;
@@ -622,6 +661,7 @@ export interface DesktopApi {
     hudDragMove(): void;
     hudEndDrag(): void;
     hudSetCollapsed(collapsed: boolean): Promise<void>;
+    hudDismissToast(id: string, deliverySeq?: number): void;
     onStateChanged(listener: (snapshot: RecordingStateSnapshot) => void): () => void;
     onMeter(listener: (meter: RecordingMeterPayload) => void): () => void;
     onToast(listener: (toast: RecordingToastPayload) => void): () => void;
@@ -672,6 +712,9 @@ export interface DesktopApi {
       item: CaptureItemSummary;
       document: VideoProjectDocument;
       telemetry?: VideoTelemetryData;
+      verifiedExportPath?: string;
+      verifiedExportPreset?: VideoExportPreset;
+      verifiedExportStale?: boolean;
     } | null>;
     saveVideoDocument(
       itemId: string,
@@ -691,9 +734,13 @@ export interface DesktopApi {
       options?: PruneRecordingsOptions,
     ): Promise<{ ok: boolean; removedCount: number; freedBytes: number }>;
     listRecoverableRecordings(): Promise<readonly RecoverableRecordingInfo[]>;
-    recoverRecording(
-      recoverableId: string,
-    ): Promise<{ ok: boolean; item?: CaptureItemSummary; error?: string }>;
+    recoverRecording(recoverableId: string): Promise<{
+      ok: boolean;
+      item?: CaptureItemSummary;
+      partial?: boolean;
+      quarantinedPath?: string;
+      error?: string;
+    }>;
     discardRecoverableRecording(recoverableId: string): Promise<{ ok: boolean }>;
     openQuickLook(itemId: string): Promise<{ ok: boolean; error?: string }>;
     onCaptureCreated(listener: (item: CaptureItemSummary) => void): () => void;

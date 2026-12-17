@@ -6,6 +6,7 @@ import {
   type BridgeFromScreenshotRequest,
   type OverlayClearSelectionPayload,
   type OverlayPreparePayload,
+  type WindowSnapTarget,
 } from "../shared/ipc";
 import { collectCgWindowIds } from "./recording/window-id";
 
@@ -36,6 +37,7 @@ export class OverlayPool {
   private readonly slots = new Map<number, OverlaySlot>();
   private readonly pendingReady = new Map<string, (outcome: OverlayPrepareOutcome) => void>();
   private activeSessionId: string | null = null;
+  private activeIntent: "still" | "motion" | null = null;
   private prepareGeneration = 0;
   private savedStillState: SavedStillOverlayState | null = null;
   private lastDisplayTopologySignature = "";
@@ -68,7 +70,7 @@ export class OverlayPool {
     const topologyChanged = nextSignature !== this.lastDisplayTopologySignature;
     this.lastDisplayTopologySignature = nextSignature;
     this.syncDisplays();
-    if (topologyChanged && this.activeSessionId !== null) {
+    if (topologyChanged) {
       this.onActiveDisplayTopologyChanged?.();
     }
   };
@@ -129,6 +131,22 @@ export class OverlayPool {
     return this.activeSessionId;
   }
 
+  getActiveIntent(): "still" | "motion" | null {
+    return this.activeIntent;
+  }
+
+  hideMotionOverlay(expectedSessionId: string | null | undefined): boolean {
+    if (
+      !expectedSessionId ||
+      this.activeIntent !== "motion" ||
+      this.activeSessionId !== expectedSessionId
+    ) {
+      return false;
+    }
+    this.hideAll();
+    return true;
+  }
+
   clearSelectionsExcept(sessionId: string, activeDisplayId: number): void {
     if (!sessionId || this.activeSessionId !== sessionId) {
       return;
@@ -174,9 +192,10 @@ export class OverlayPool {
     request: BridgeFromScreenshotRequest,
     prefs: RecordingPreferences,
     lastSelection: RecordingTarget | null,
+    downgradedFromWindow?: WindowSnapTarget | null,
   ): Promise<boolean> {
     const saved = this.savedStillState;
-    if (!saved || saved.payloads.length === 0) {
+    if (!saved || saved.payloads.length === 0 || saved.sessionId !== request.sessionId) {
       return false;
     }
 
@@ -188,12 +207,15 @@ export class OverlayPool {
       initialRecordingPrefs: prefs,
       lastRecordingSelection: lastSelection,
       bridgedFromFrozenStill: true,
+      ...(payload.displayId === request.displayId && downgradedFromWindow
+        ? { initialDowngradedFromWindow: downgradedFromWindow }
+        : {}),
     }));
 
     // Keep savedStillState intact so revertToStill() can restore frozen frames losslessly
     try {
       await this.prepareAndShowInternal(motionPayloads, request.displayId, false);
-      return true;
+      return this.activeSessionId === request.sessionId && this.activeIntent === "motion";
     } catch {
       return false;
     }
@@ -207,7 +229,11 @@ export class OverlayPool {
 
     try {
       await this.prepareAndShowInternal(saved.payloads, saved.focusedDisplayId, false);
-      return true;
+      return (
+        this.savedStillState === saved &&
+        this.activeSessionId === saved.sessionId &&
+        this.activeIntent === "still"
+      );
     } catch {
       return false;
     }
@@ -234,9 +260,13 @@ export class OverlayPool {
       maximizable: false,
       fullscreenable: false,
       hasShadow: false,
-      enableLargerThanScreen: true,
       skipTaskbar: true,
-      hiddenInMissionControl: true,
+      ...(process.platform === "darwin"
+        ? {
+            enableLargerThanScreen: true,
+            hiddenInMissionControl: true,
+          }
+        : {}),
       show: false,
       webPreferences: {
         preload: fileURLToPath(new URL("../preload/index.cjs", import.meta.url)),
@@ -247,10 +277,15 @@ export class OverlayPool {
       },
     });
 
-    win.setVisibleOnAllWorkspaces(true, {
-      visibleOnFullScreen: true,
-      skipTransformProcessType: true,
-    });
+    if (process.platform === "win32") {
+      win.setBounds(display.bounds, false);
+    }
+    if (process.platform === "darwin") {
+      win.setVisibleOnAllWorkspaces(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true,
+      });
+    }
     win.setAlwaysOnTop(true, "screen-saver", 1);
 
     const slot: OverlaySlot = {
@@ -381,9 +416,9 @@ export class OverlayPool {
     const generation = ++this.prepareGeneration;
     this.flushPendingReady("已切换选区");
     const sessionId = payloads[0]?.sessionId ?? null;
-    this.activeSessionId = sessionId;
-
     const isMotion = payloads[0]?.intent === "motion";
+    this.activeSessionId = sessionId;
+    this.activeIntent = sessionId ? (isMotion ? "motion" : "still") : null;
     const readyTimeoutMs = isMotion ? MOTION_READY_TIMEOUT_MS : STILL_READY_TIMEOUT_MS;
     const outcomes = new Map<number, OverlayPrepareOutcome>();
 
@@ -462,7 +497,7 @@ export class OverlayPool {
           payloads,
           focusedDisplayId,
         };
-      } else {
+      } else if (!payloads[0]?.bridgedFromFrozenStill) {
         this.savedStillState = null;
       }
     }
@@ -476,10 +511,12 @@ export class OverlayPool {
       if (display) {
         slot.window.setBounds(display.bounds, false);
       }
-      slot.window.setVisibleOnAllWorkspaces(true, {
-        visibleOnFullScreen: true,
-        skipTransformProcessType: true,
-      });
+      if (process.platform === "darwin") {
+        slot.window.setVisibleOnAllWorkspaces(true, {
+          visibleOnFullScreen: true,
+          skipTransformProcessType: true,
+        });
+      }
       slot.window.setAlwaysOnTop(true, "screen-saver", 1);
 
       if (payload.displayId === focusedDisplayId) {
@@ -500,6 +537,7 @@ export class OverlayPool {
   hideAll(): void {
     this.prepareGeneration += 1;
     this.activeSessionId = null;
+    this.activeIntent = null;
     this.flushPendingReady("已取消");
     for (const slot of this.slots.values()) {
       if (slot.window.isDestroyed()) continue;
@@ -513,6 +551,7 @@ export class OverlayPool {
     this.disposed = true;
     this.prepareGeneration += 1;
     this.activeSessionId = null;
+    this.activeIntent = null;
     this.savedStillState = null;
     this.flushPendingReady("已销毁");
     screen.removeListener("display-added", this.handleDisplayChange);

@@ -1,21 +1,25 @@
 # snap
 
-A local-first macOS screenshot, annotation, screen recording, and video studio desktop app built with Electron, React, Bun, and a native Swift `ScreenCaptureKit` helper.
+A local-first desktop screenshot, annotation, screen recording, and video studio app for **macOS** and **Windows**, built with Electron, React, Bun, and platform-native helpers.
 
 ## Features
 
-- **Capture & Offline OCR**: Multi-display region, window-snap, and fullscreen capture; floating quick-preview chip; offline macOS Vision OCR; automatic sensitive-data detection (API keys, JWTs, private keys, env secrets, emails, phones, IPv4) for fast redaction.
+- **Capture & Offline OCR**: Multi-display region, window-snap, and fullscreen capture; floating quick-preview chip; offline OCR (macOS Vision / Windows WinRT `Windows.Media.Ocr`); automatic sensitive-data detection (API keys, JWTs, private keys, env secrets, emails, phones, IPv4) for fast redaction.
 - **Image Studio & Floating Pins**: Non-destructive vector annotations (rectangles, ellipses, lines, curved arrows, freehand/highlighter, inline WYSIWYG text, step counters, spotlight, and solid/mosaic/blur redaction with permanent burn-in), framing presets, local capture library, and always-on-top pin windows with opacity and click-through controls.
-- **Native Screen Recording**: `ScreenCaptureKit` MP4 / GIF recording (30 or 60 fps) for regions, windows, or displays, optional system audio and microphone mixing, compact recording HUD, highlight markers, and crash recovery.
-- **Video Studio**: Multi-clip timeline (split, `0.5x`–`4x` playback speed, per-clip mute and fade-in), enhanced cursor smoothing and click ripples, auto/manual zoom blocks, timed callouts/spotlights/redactions, still-frame extraction, and export presets (`mp4-original`, `mp4-pr-10mb`, `gif-compact`).
+- **Screen Recording**:
+  - **macOS**: Native `ScreenCaptureKit` MP4 / GIF recording (30 or 60 fps) with system audio & microphone mixing, highlight markers, and crash recovery.
+  - **Windows**: `ffmpeg` (`gdigrab` + DirectShow audio) region & fullscreen fragmented MP4 / GIF recording, pause/resume segment concat, native cursor capture, highlight markers, and crash recovery (degrades gracefully if `ffmpeg` / `ffprobe` is not installed).
+- **Video Studio**: Multi-clip timeline (split, `0.5x`–`4x` playback speed, per-clip mute and fade-in), timed redactions, backdrop framing, still-frame extraction, and export presets (`mp4-original`, `mp4-pr-10mb`, `gif-compact`); macOS additionally supports GPU-composited cursor smoothing, click ripples, auto/manual zoom blocks, and vector callouts.
 
 ## Requirements
 
-- macOS 13+ (Ventura or later)
 - [Bun](https://bun.sh) (CI uses `1.4.2`)
-- Xcode Command Line Tools / Swift 6.0+ (for building `native/macos/SnapHelper`)
+- **macOS**: macOS 13+ (Ventura or later) + Xcode Command Line Tools / Swift 6.0+ (for `native/macos/SnapHelper`)
+- **Windows**: Windows 10/11 (PowerShell 5.1 built-in for window snapping, WinRT OCR, and file clipboard) + optional `ffmpeg` / `ffprobe` pair in `PATH` (or `SNAP_FFMPEG_PATH` + `SNAP_FFPROBE_PATH` / `apps/desktop/resources/bin/`) for screen recording and Video Studio export
 
 ## Getting Started
+
+### macOS
 
 ```bash
 bun install
@@ -23,11 +27,23 @@ bun run helper:build
 bun run desktop:dev
 ```
 
-- `bun run helper:build` compiles `native/macos/SnapHelper` and installs the release binary to `apps/desktop/resources/bin/snap-helper`.
-- `bun run desktop:dev` launches the Electron app in development mode.
-- `bun run desktop:app` builds the helper, bundles the app, and packages a standalone `apps/desktop/dist/snap.app`.
-  - By default it signs with a local `Snap Local Dev` keychain certificate (or `SNAP_CODESIGN_IDENTITY`), falling back to ad-hoc signing (`-`). Use a persistent local code-signing identity so macOS Screen Recording and Microphone permissions survive rebuilds.
-- `bun run design:dev` starts the standalone `@snap/design` component workbench.
+- `bun run helper:build` compiles `native/macos/SnapHelper` into `apps/desktop/resources/bin/snap-helper`.
+- `bun run desktop:app` builds the helper, bundles the app, and packages standalone `apps/desktop/dist/snap.app` (signs with `Snap Local Dev` keychain certificate or `SNAP_CODESIGN_IDENTITY` so macOS TCC permissions persist across rebuilds, falling back to ad-hoc `-`).
+
+### Windows
+
+```bash
+bun install
+bun run desktop:dev
+```
+
+- `bun run desktop:win` builds and packages a portable Windows bundle at `apps/desktop/dist/snap-win32-<arch>/snap.exe` (automatically bundles `ffmpeg.exe` / `ffprobe.exe` if present in `apps/desktop/resources/bin/` or `SNAP_FFMPEG_PATH`).
+
+### Design Workbench
+
+```bash
+bun run design:dev
+```
 
 ## Default Shortcuts
 
@@ -46,19 +62,19 @@ bun run desktop:dev
 
 ## Repository Layout
 
-- `apps/desktop` — Electron main, preload, and React renderer (`@snap/desktop`)
-- `packages/core` — Domain models, geometry, history, privacy detection, and video timeline/effects evaluation (`@snap/core`)
+- `apps/desktop` — Electron main, preload, and React renderer (`@snap/desktop`), with platform bridges under `src/main/platform/` and recording backends under `src/main/recording/`
+- `packages/core` — OS-agnostic domain models, geometry, history, privacy detection, and video timeline/effects evaluation (`@snap/core`)
 - `packages/design` — Design system tokens, `@base-ui/react` / shadcn primitives, and workbench (`@snap/design`, see `packages/design/DESIGN.md`)
-- `native/macos/SnapHelper` — Native Swift CLI (`snap-helper`) for ScreenCaptureKit recording, Vision OCR, audio mixing, VideoToolbox/GIF transcoding, and recovery
-- `scripts/` — Native helper build, macOS `.app` packaging/codesigning, commit-message and secret checks
+- `native/macos/SnapHelper` — Native macOS Swift CLI (`snap-helper`) for ScreenCaptureKit recording, Vision OCR, audio mixing, VideoToolbox/GIF transcoding, and recovery
+- `scripts/` — Native helper build, macOS `.app` and Windows portable packaging, commit-message and secret checks
 
 ## Verification & Conventions
 
 ```bash
 bun run check
-swift test --package-path native/macos/SnapHelper
+swift test --package-path native/macos/SnapHelper   # macOS only
 ```
 
-- `bun run check` runs `fmt:check` (`oxfmt`), `lint` (`oxlint`), `typecheck`, `secrets:check`, and `bun test`.
+- `bun run check` runs `fmt:check` (`oxfmt`), `lint` (`oxlint`), `typecheck`, `secrets:check`, and `bun test` (CI runs on both `ubuntu-latest` and `windows-latest`, plus `macos-latest` for Swift helper tests).
 - Use `bun run fmt` and `bun run lint:fix` to auto-format and fix lint issues.
 - Commit messages follow Conventional Commits (enforced locally via `.githooks/commit-msg` and in CI).

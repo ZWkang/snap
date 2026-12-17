@@ -4,24 +4,33 @@ import {
   addAnnotationNode,
   canRedo,
   canUndo,
+  collectBurnInNodeIds,
   createDocumentHistory,
   createSnapDocument,
   detectSensitiveInText,
   findSensitiveRectsInOcrLines,
+  getHitTestOrder,
   nextStepNumber,
+  partitionSceneRenderLayers,
   pushDocumentState,
   redoDocument,
   removeAnnotationNode,
   resetDocumentHistory,
   setDocumentBackdrop,
   setDocumentCrop,
+  stripBurnedNodes,
   undoDocument,
   updateAnnotationNode,
+  type AnnotationNode,
+  type ArrowAnnotationNode,
   type RectAnnotationNode,
+  type RedactAnnotationNode,
   type SensitiveCategory,
   type SnapDocument,
   type SnapDocumentSource,
+  type SpotlightAnnotationNode,
   type StepCounterAnnotationNode,
+  type TextAnnotationNode,
 } from "./index";
 
 const SAMPLE_SOURCE: SnapDocumentSource = {
@@ -60,6 +69,79 @@ function makeStepNode(id: string, stepNumber: number, x = 40, y = 50): StepCount
     position: { x, y },
     stepNumber,
   };
+}
+
+function makeTextNode(id: string): TextAnnotationNode {
+  return {
+    id,
+    type: "text",
+    ink: "crimson",
+    strokeWidth: 3.5,
+    halo: true,
+    position: { x: 100, y: 100 },
+    text: "label",
+    fontSize: 14,
+    fontFamily: "sans",
+    withPill: true,
+    background: "obsidian",
+  };
+}
+
+function makeRedactNode(id: string, mode: RedactAnnotationNode["mode"]): RedactAnnotationNode {
+  return {
+    id,
+    type: "redact",
+    ink: "obsidian",
+    strokeWidth: 2,
+    halo: false,
+    rect: { x: 80, y: 80, width: 160, height: 60 },
+    mode,
+    blockSize: 12,
+    source: "manual",
+  };
+}
+
+function makeSpotlightNode(id: string): SpotlightAnnotationNode {
+  return {
+    id,
+    type: "spotlight",
+    ink: "crimson",
+    strokeWidth: 2,
+    halo: false,
+    rect: { x: 40, y: 40, width: 400, height: 300 },
+    dimOpacity: 0.58,
+    radius: 8,
+  };
+}
+
+function makeArrowNode(id: string): ArrowAnnotationNode {
+  return {
+    id,
+    type: "arrow",
+    ink: "cobalt",
+    strokeWidth: 3.5,
+    halo: true,
+    start: { x: 20, y: 20 },
+    end: { x: 120, y: 120 },
+  };
+}
+
+function approxNodeBounds(node: AnnotationNode) {
+  if (node.type === "redact" || node.type === "spotlight") return node.rect;
+  if (node.type === "text") {
+    return { x: node.position.x - 8, y: node.position.y - 4, width: 60, height: 27 };
+  }
+  if (node.type === "arrow") {
+    const minX = Math.min(node.start.x, node.end.x);
+    const minY = Math.min(node.start.y, node.end.y);
+    return {
+      x: minX,
+      y: minY,
+      width: Math.abs(node.end.x - node.start.x),
+      height: Math.abs(node.end.y - node.start.y),
+    };
+  }
+  return { x: 0, y: 0, width: 10, height: 10 };
 }
 
 describe("@snap/core scene document", () => {
@@ -139,6 +221,99 @@ describe("@snap/core scene document", () => {
     const cropped = setDocumentCrop(framed, { x: 100, y: 50, width: 800, height: 500 });
     expect(cropped.cropRect).toEqual({ x: 100, y: 50, width: 800, height: 500 });
     expect(framed.cropRect).toEqual({ x: 0, y: 0, width: 1440, height: 900 });
+  });
+
+  test("partitionSceneRenderLayers and getHitTestOrder follow draw order across redactions and annotations", () => {
+    // Later solid redaction covers earlier text and wins hit-testing
+    let textThenRedact = makeDoc("t-r");
+    textThenRedact = addAnnotationNode(textThenRedact, makeTextNode("text-1"));
+    textThenRedact = addAnnotationNode(textThenRedact, makeRedactNode("redact-1", "solid"));
+    expect(partitionSceneRenderLayers(textThenRedact).preSpotlightNodes.map((n) => n.id)).toEqual(
+      [],
+    );
+    expect(partitionSceneRenderLayers(textThenRedact).postSpotlightNodes.map((n) => n.id)).toEqual([
+      "text-1",
+      "redact-1",
+    ]);
+    expect(getHitTestOrder(textThenRedact).map((n) => n.id)).toEqual(["redact-1", "text-1"]);
+
+    // Later text renders above earlier redaction and wins hit-testing
+    let redactThenText = makeDoc("r-t");
+    redactThenText = addAnnotationNode(redactThenText, makeRedactNode("redact-1", "solid"));
+    redactThenText = addAnnotationNode(redactThenText, makeTextNode("text-1"));
+    expect(partitionSceneRenderLayers(redactThenText).preSpotlightNodes.map((n) => n.id)).toEqual([
+      "redact-1",
+    ]);
+    expect(partitionSceneRenderLayers(redactThenText).postSpotlightNodes.map((n) => n.id)).toEqual([
+      "text-1",
+    ]);
+    expect(getHitTestOrder(redactThenText).map((n) => n.id)).toEqual(["text-1", "redact-1"]);
+
+    // Interleaved redactions, spotlight, and annotations keep exact draw order & spotlight below foreground
+    let mixed = makeDoc("mixed");
+    mixed = addAnnotationNode(mixed, makeRedactNode("redact-1", "mosaic"));
+    mixed = addAnnotationNode(mixed, makeSpotlightNode("spot-1"));
+    mixed = addAnnotationNode(mixed, makeTextNode("text-1"));
+    mixed = addAnnotationNode(mixed, makeRedactNode("redact-2", "solid"));
+    mixed = addAnnotationNode(mixed, makeArrowNode("arrow-1"));
+
+    const mixedLayers = partitionSceneRenderLayers(mixed);
+    expect(mixedLayers.preSpotlightNodes.map((n) => n.id)).toEqual(["redact-1"]);
+    expect(mixedLayers.spotlightNodes.map((n) => n.id)).toEqual(["spot-1"]);
+    expect(mixedLayers.postSpotlightNodes.map((n) => n.id)).toEqual([
+      "text-1",
+      "redact-2",
+      "arrow-1",
+    ]);
+    expect(getHitTestOrder(mixed).map((n) => n.id)).toEqual([
+      "arrow-1",
+      "redact-2",
+      "text-1",
+      "redact-1",
+      "spot-1",
+    ]);
+
+    // Spotlight drawn last never blocks clicking earlier text or redactions inside its cutout
+    let spotlightLast = makeDoc("spot-last");
+    spotlightLast = addAnnotationNode(spotlightLast, makeRedactNode("redact-1", "solid"));
+    spotlightLast = addAnnotationNode(spotlightLast, makeTextNode("text-1"));
+    spotlightLast = addAnnotationNode(spotlightLast, makeSpotlightNode("spot-1"));
+    expect(getHitTestOrder(spotlightLast).map((n) => n.id)).toEqual([
+      "text-1",
+      "redact-1",
+      "spot-1",
+    ]);
+  });
+
+  test("collectBurnInNodeIds and stripBurnedNodes bake only redactions and covered earlier nodes", () => {
+    let doc = makeDoc("burn-order");
+    const farArrow = makeArrowNode("arrow-far"); // [20..120, 20..120] -> adjusted to far away below
+    const unrelatedArrow: ArrowAnnotationNode = {
+      ...farArrow,
+      start: { x: 600, y: 500 },
+      end: { x: 760, y: 560 },
+    };
+    const coveredText = makeTextNode("text-under"); // position (100, 100), inside redact [80..240, 80..140]
+    const redact = makeRedactNode("redact-1", "solid");
+    const topText = makeTextNode("text-above"); // drawn AFTER redact
+    const spotlight = makeSpotlightNode("spot-1");
+
+    doc = addAnnotationNode(doc, unrelatedArrow);
+    doc = addAnnotationNode(doc, coveredText);
+    doc = addAnnotationNode(doc, redact);
+    doc = addAnnotationNode(doc, topText);
+    doc = addAnnotationNode(doc, spotlight);
+
+    const burnedIds = collectBurnInNodeIds(doc, approxNodeBounds);
+    expect([...burnedIds].toSorted()).toEqual(["redact-1", "text-under"]);
+
+    const stripped = stripBurnedNodes(doc, burnedIds);
+    expect(stripped.burnedInRedactions).toBe(true);
+    expect(stripped.nodeOrder).toEqual(["arrow-far", "text-above", "spot-1"]);
+    expect(stripped.nodes["text-under"]).toBeUndefined();
+    expect(stripped.nodes["redact-1"]).toBeUndefined();
+    expect(stripped.nodes["text-above"]).toEqual(topText);
+    expect(stripped.nodes["arrow-far"]).toEqual(unrelatedArrow);
   });
 });
 

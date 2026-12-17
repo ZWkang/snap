@@ -133,6 +133,8 @@ export interface FreehandAnnotationNode extends BaseNode {
   readonly highlighter: boolean;
 }
 
+export type TextBackgroundTokenId = "none" | InkTokenId;
+
 export interface TextAnnotationNode extends BaseNode {
   readonly type: "text";
   readonly position: Point;
@@ -140,6 +142,7 @@ export interface TextAnnotationNode extends BaseNode {
   readonly fontSize: number;
   readonly fontFamily: "sans" | "mono";
   readonly withPill: boolean;
+  readonly background?: TextBackgroundTokenId;
 }
 
 export interface StepCounterAnnotationNode extends BaseNode {
@@ -273,5 +276,126 @@ export function setDocumentCrop(doc: SnapDocument, cropRect: Rect): SnapDocument
   return {
     ...doc,
     cropRect,
+  };
+}
+
+export interface SceneRenderLayers {
+  readonly preSpotlightNodes: readonly AnnotationNode[];
+  readonly spotlightNodes: readonly SpotlightAnnotationNode[];
+  readonly postSpotlightNodes: readonly AnnotationNode[];
+}
+
+/**
+ * Partitions nodes into render passes while preserving draw order (`doc.nodeOrder`) across
+ * redactions and vector annotations. Leading redactions before the first non-redact annotation
+ * stay under the unified spotlight dim scrim; once any vector annotation appears, subsequent
+ * redactions and annotations render strictly in draw order above the spotlight scrim.
+ */
+export function partitionSceneRenderLayers(doc: SnapDocument): SceneRenderLayers {
+  const spotlightNodes: SpotlightAnnotationNode[] = [];
+  const nonSpotlightNodes: AnnotationNode[] = [];
+
+  for (const id of doc.nodeOrder) {
+    const node = doc.nodes[id];
+    if (!node) continue;
+    if (node.type === "spotlight") {
+      spotlightNodes.push(node);
+    } else {
+      nonSpotlightNodes.push(node);
+    }
+  }
+
+  const firstVectorIndex = nonSpotlightNodes.findIndex((node) => node.type !== "redact");
+  if (firstVectorIndex === -1) {
+    return {
+      preSpotlightNodes: nonSpotlightNodes,
+      spotlightNodes,
+      postSpotlightNodes: [],
+    };
+  }
+
+  return {
+    preSpotlightNodes: nonSpotlightNodes.slice(0, firstVectorIndex),
+    spotlightNodes,
+    postSpotlightNodes: nonSpotlightNodes.slice(firstVectorIndex),
+  };
+}
+
+/**
+ * Returns nodes ordered from topmost interactive hit target to bottommost, matching visual
+ * draw-order stacking while keeping redactions inside spotlight cutouts clickable.
+ */
+export function getHitTestOrder(doc: SnapDocument): readonly AnnotationNode[] {
+  const { preSpotlightNodes, spotlightNodes, postSpotlightNodes } = partitionSceneRenderLayers(doc);
+  const ordered: AnnotationNode[] = [];
+  for (let i = postSpotlightNodes.length - 1; i >= 0; i -= 1) {
+    const node = postSpotlightNodes[i];
+    if (node) ordered.push(node);
+  }
+  for (let i = preSpotlightNodes.length - 1; i >= 0; i -= 1) {
+    const node = preSpotlightNodes[i];
+    if (node) ordered.push(node);
+  }
+  for (let i = spotlightNodes.length - 1; i >= 0; i -= 1) {
+    const node = spotlightNodes[i];
+    if (node) ordered.push(node);
+  }
+  return ordered;
+}
+
+function rectsIntersect(a: Rect, b: Rect, margin = 0): boolean {
+  return (
+    a.x - margin < b.x + b.width &&
+    a.x + a.width + margin > b.x &&
+    a.y - margin < b.y + b.height &&
+    a.y + a.height + margin > b.y
+  );
+}
+
+/**
+ * Collects all redact node IDs plus any earlier non-spotlight annotation nodes that transitively
+ * overlap a later redaction, so burning redactions into `raw.png` never causes previously covered
+ * annotations to jump back on top while leaving unrelated and post-redact annotations editable.
+ */
+export function collectBurnInNodeIds(
+  doc: SnapDocument,
+  getBounds: (node: AnnotationNode) => Rect,
+  overlapMargin = 4,
+): ReadonlySet<string> {
+  const burnedIds = new Set<string>();
+  const burnedRects: Rect[] = [];
+
+  for (let i = doc.nodeOrder.length - 1; i >= 0; i -= 1) {
+    const id = doc.nodeOrder[i];
+    if (!id) continue;
+    const node = doc.nodes[id];
+    if (!node || node.type === "spotlight") continue;
+    const bounds = getBounds(node);
+    if (node.type === "redact") {
+      burnedIds.add(id);
+      burnedRects.push(bounds);
+    } else if (burnedRects.some((rect) => rectsIntersect(bounds, rect, overlapMargin))) {
+      burnedIds.add(id);
+      burnedRects.push(bounds);
+    }
+  }
+
+  return burnedIds;
+}
+
+export function stripBurnedNodes(doc: SnapDocument, burnedIds: ReadonlySet<string>): SnapDocument {
+  const nextNodes: Record<string, AnnotationNode> = {};
+  const nextOrder: string[] = [];
+  for (const id of doc.nodeOrder) {
+    const node = doc.nodes[id];
+    if (!node || burnedIds.has(id)) continue;
+    nextNodes[id] = node;
+    nextOrder.push(id);
+  }
+  return {
+    ...doc,
+    nodes: nextNodes,
+    nodeOrder: nextOrder,
+    burnedInRedactions: true,
   };
 }

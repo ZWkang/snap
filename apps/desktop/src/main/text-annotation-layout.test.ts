@@ -12,8 +12,11 @@ import {
   computeTextHitBounds,
   computeTextVisualBounds,
   estimateTextLineWidthFallback,
+  getContrastingBackgroundForInk,
+  getContrastingInkForBackground,
   getTextSurfaceSpec,
   getTextTypographySpec,
+  resolveTextBackground,
 } from "../renderer/src/studio/text-annotation-layout";
 
 describe("text-annotation-layout", () => {
@@ -46,6 +49,42 @@ describe("text-annotation-layout", () => {
       const unframed = getTextSurfaceSpec("crimson", false);
       assert.equal(unframed.backgroundColor, "transparent");
       assert.equal(unframed.borderColor, "transparent");
+    });
+
+    it("supports editable transparent, dark, light, and theme text backgrounds with contrast safety", () => {
+      assert.equal(resolveTextBackground("crimson", true), "obsidian");
+      assert.equal(resolveTextBackground("obsidian", true), "chalk");
+      assert.equal(resolveTextBackground("crimson", false), "none");
+      assert.equal(resolveTextBackground("crimson", true, "none"), "none");
+      assert.equal(resolveTextBackground("crimson", true, "cobalt"), "cobalt");
+
+      const chalkBg = getTextSurfaceSpec("crimson", true, "chalk");
+      assert.equal(chalkBg.backgroundColor, "#fafafa");
+      assert.equal(chalkBg.textColor, "#e5484d");
+      assert.equal(chalkBg.borderColor, "rgba(23, 23, 23, 0.16)");
+
+      const cobaltBg = getTextSurfaceSpec("chalk", true, "cobalt");
+      assert.equal(cobaltBg.backgroundColor, "#2563eb");
+      assert.equal(cobaltBg.textColor, "#fafafa");
+      assert.equal(cobaltBg.borderColor, "rgba(255, 255, 255, 0.18)");
+
+      const transparentExplicit = getTextSurfaceSpec("emerald", true, "none");
+      assert.equal(transparentExplicit.backgroundColor, "transparent");
+      assert.equal(transparentExplicit.borderColor, "transparent");
+      assert.equal(transparentExplicit.textColor, "#10b981");
+
+      // Same-color ink & background always auto-contrast instead of rendering invisible text
+      assert.equal(getTextSurfaceSpec("crimson", true, "crimson").textColor, "#ffffff");
+      assert.equal(getTextSurfaceSpec("amber", true, "amber").textColor, "#171717");
+      assert.equal(getTextSurfaceSpec("obsidian", true, "obsidian").textColor, "#ffffff");
+      assert.equal(getTextSurfaceSpec("chalk", true, "chalk").textColor, "#171717");
+
+      assert.equal(getContrastingInkForBackground("chalk"), "obsidian");
+      assert.equal(getContrastingInkForBackground("amber"), "obsidian");
+      assert.equal(getContrastingInkForBackground("obsidian"), "chalk");
+      assert.equal(getContrastingInkForBackground("crimson"), "chalk");
+      assert.equal(getContrastingBackgroundForInk("obsidian"), "chalk");
+      assert.equal(getContrastingBackgroundForInk("crimson"), "obsidian");
     });
   });
 

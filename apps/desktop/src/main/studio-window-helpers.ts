@@ -1,6 +1,7 @@
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { StudioMediaDragVariant, StudioWindowMode } from "../shared/ipc";
+import { normalizeComparablePath } from "../shared/platform";
 
 export interface WindowRect {
   readonly x: number;
@@ -218,26 +219,38 @@ export interface VideoMediaPathCandidates {
   readonly exportedLibraryPath?: string | null;
   readonly savedPath?: string | null;
   readonly primaryPath?: string | null;
+  readonly rawVideoPath?: string | null;
 }
 
 /**
  * Resolves the on-disk media file for a video/GIF item without ever falling back
- * to unredacted `raw.mp4` (`primaryPath`) when `variant === "exported"`.
+ * to unredacted `raw.mp4` (`rawVideoPath`) or stale older exports when `variant === "exported"`.
  */
 export async function resolveVideoMediaVariantPath(
   input: VideoMediaPathCandidates,
 ): Promise<string | null> {
   if (input.variant === "exported") {
-    const realPrimary =
-      typeof input.primaryPath === "string" && input.primaryPath.length > 0
-        ? await resolveRealOrAbsolutePath(input.primaryPath)
+    const rawCandidatePath =
+      input.rawVideoPath !== undefined
+        ? input.rawVideoPath
+        : typeof input.primaryPath === "string" && !input.primaryPath.toLowerCase().endsWith(".gif")
+          ? input.primaryPath
+          : null;
+    const realRaw =
+      typeof rawCandidatePath === "string" && rawCandidatePath.length > 0
+        ? await resolveRealOrAbsolutePath(rawCandidatePath)
         : null;
+
+    // When this session recorded a newer export path (`latestExportedPath`), treat it as
+    // authoritative so a moved/deleted Save-As file can never silently fall back to an older
+    // unredacted library/savedPath copy (e.g. after Save-As succeeded but library update failed).
+    const hasAuthoritativeLatest =
+      typeof input.latestExportedPath === "string" && input.latestExportedPath.length > 0;
+    const exportedCandidates = hasAuthoritativeLatest
+      ? [input.latestExportedPath]
+      : [input.exportedLibraryPath, input.savedPath];
+
     const seen = new Set<string>();
-    const exportedCandidates = [
-      input.latestExportedPath,
-      input.exportedLibraryPath,
-      input.savedPath,
-    ];
     for (const candidate of exportedCandidates) {
       if (typeof candidate !== "string" || candidate.length === 0 || candidate.includes("\0")) {
         continue;
@@ -249,9 +262,12 @@ export async function resolveVideoMediaVariantPath(
       if (!(await isExistingRegularFile(candidate))) {
         continue;
       }
-      if (realPrimary) {
+      if (realRaw) {
         const realCandidate = await resolveRealOrAbsolutePath(candidate);
-        if (realCandidate === realPrimary) {
+        if (
+          normalizeComparablePath(realCandidate, process.platform) ===
+          normalizeComparablePath(realRaw, process.platform)
+        ) {
           continue;
         }
       }
@@ -264,7 +280,15 @@ export async function resolveVideoMediaVariantPath(
     return resolveExistingRegularFile([input.primaryPath]);
   }
 
-  return resolveExistingRegularFile([input.savedPath, input.primaryPath]);
+  if (typeof input.latestExportedPath === "string" && input.latestExportedPath.length > 0) {
+    return resolveExistingRegularFile([input.latestExportedPath]);
+  }
+
+  return resolveExistingRegularFile([
+    input.exportedLibraryPath,
+    input.savedPath,
+    input.primaryPath,
+  ]);
 }
 
 function clampNumeric(value: number, min: number, max: number): number {
@@ -326,8 +350,14 @@ export function clampHudRectToNearestDisplay(
   return { x, y, width: rect.width, height: rect.height };
 }
 
-function isPathStrictlyInsideDir(candidatePath: string, baseDir: string): boolean {
-  const rel = relative(baseDir, candidatePath);
+function isPathStrictlyInsideDir(
+  candidatePath: string,
+  baseDir: string,
+  platform: string = process.platform,
+): boolean {
+  const normalizedCandidate = normalizeComparablePath(candidatePath, platform);
+  const normalizedBase = normalizeComparablePath(baseDir, platform);
+  const rel = relative(normalizedBase, normalizedCandidate);
   return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
@@ -383,7 +413,10 @@ export async function isSafeRevealCandidatePath(
         continue;
       }
       const realAllowed = await resolveRealOrAbsolutePath(allowed);
-      if (realCandidate === realAllowed) {
+      if (
+        normalizeComparablePath(realCandidate, process.platform) ===
+        normalizeComparablePath(realAllowed, process.platform)
+      ) {
         return true;
       }
     }

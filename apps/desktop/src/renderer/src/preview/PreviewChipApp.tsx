@@ -11,6 +11,7 @@ import {
   TooltipTrigger,
 } from "@snap/design";
 import {
+  AlertTriangleIcon,
   CheckIcon,
   FilmIcon,
   FolderOpenIcon,
@@ -33,14 +34,14 @@ import {
 } from "react";
 import type { PreviewChipAction, PreviewChipPayload } from "../../../shared/ipc";
 import { formatByteSizeCompact, formatDurationClock } from "../lib/format-media";
+import { PLATFORM_LABELS } from "../lib/platform";
 import { useAppTheme } from "../lib/use-app-theme";
 
 const IMAGE_AUTO_DISMISS_MS = 4000;
 const VIDEO_AUTO_DISMISS_MS = RECORDING_LIMITS.previewChipDurationMs;
 const HOVER_VIDEO_DELAY_MS = RECORDING_LIMITS.previewChipHoverVideoDelayMs;
 
-const HONEST_VIDEO_DELIVERY_TOOLTIP =
-  "IM / Finder 可直接 ⌘V 粘贴文件；网页（GitHub / Linear 等）请直接按住缩略图拖出";
+const HONEST_VIDEO_DELIVERY_TOOLTIP = PLATFORM_LABELS.previewPasteHint;
 
 function resolveVideoBadgeText(rawBadgeText: string): string {
   const trimmed = rawBadgeText.trim();
@@ -322,6 +323,8 @@ export function PreviewChipApp() {
     : `${payload.item.width}×${payload.item.height} · ${formatByteSizeCompact(byteSize)}`;
 
   const badgeLabel = isVideo ? resolveVideoBadgeText(payload.badgeText) : payload.badgeText;
+  const badgeVariant = payload.badgeTone ?? "positive";
+  const badgeTooltip = payload.badgeDetail ?? (isVideo ? HONEST_VIDEO_DELIVERY_TOOLTIP : null);
 
   return (
     <MotionProvider>
@@ -410,24 +413,31 @@ export function PreviewChipApp() {
                 <TooltipTrigger
                   render={
                     <span
-                      title={isVideo ? HONEST_VIDEO_DELIVERY_TOOLTIP : badgeLabel}
+                      title={badgeTooltip ?? badgeLabel}
                       onClick={(e) => e.stopPropagation()}
                       className="absolute top-1.5 right-1.5 max-w-[calc(100%-12px)] rounded-sm bg-popover shadow-[var(--shadow-card)]"
                     >
-                      <Badge variant="positive" className="max-w-full text-[10px]">
-                        <CheckIcon data-icon="inline-start" className="size-2.5 shrink-0" />
+                      <Badge variant={badgeVariant} className="max-w-full text-[10px]">
+                        {badgeVariant === "positive" ? (
+                          <CheckIcon data-icon="inline-start" className="size-2.5 shrink-0" />
+                        ) : (
+                          <AlertTriangleIcon
+                            data-icon="inline-start"
+                            className="size-2.5 shrink-0"
+                          />
+                        )}
                         <span className="truncate">{badgeLabel}</span>
                       </Badge>
                     </span>
                   }
                 />
-                {isVideo ? (
+                {badgeTooltip ? (
                   <TooltipContent
                     side="bottom"
                     align="end"
                     className="max-w-[236px] whitespace-normal text-[11px]"
                   >
-                    {HONEST_VIDEO_DELIVERY_TOOLTIP}
+                    {badgeTooltip}
                   </TooltipContent>
                 ) : null}
               </Tooltip>
@@ -521,8 +531,8 @@ export function PreviewChipApp() {
                       type="button"
                       variant="ghost"
                       size="icon-xs"
-                      title="在 Finder 中显示"
-                      aria-label="在 Finder 中显示"
+                      title={PLATFORM_LABELS.revealInFileManager}
+                      aria-label={PLATFORM_LABELS.revealInFileManager}
                       onClick={() => performAction("reveal")}
                     >
                       <FolderOpenIcon className="size-3" />

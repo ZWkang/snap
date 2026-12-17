@@ -34,10 +34,18 @@ import type {
   RecordingToastPayload,
 } from "../../../shared/ipc";
 import { formatDurationClock } from "../lib/format-media";
+import { IS_MAC, formatKey } from "../lib/platform";
 import { useAppTheme } from "../lib/use-app-theme";
+import {
+  DEFAULT_HUD_TOAST_DURATION_MS,
+  computeHudToastDisplayMs,
+  dismissHudToast,
+  enqueueHudToast,
+  pruneExpiredHudToasts,
+  type HudToastEntry,
+} from "./toast-queue";
 
 const DRAG_MOVE_THRESHOLD_PX = 3;
-const DEFAULT_TOAST_DURATION_MS = 3500;
 
 interface DragSession {
   readonly pointerId: number;
@@ -46,16 +54,12 @@ interface DragSession {
   totalTravel: number;
 }
 
-interface ActiveToast extends RecordingToastPayload {
-  readonly createdAt: number;
-}
-
 export function RecordingHudApp() {
   useAppTheme();
 
   const [snapshot, setSnapshot] = useState<RecordingStateSnapshot | null>(null);
   const [meter, setMeter] = useState<RecordingMeterPayload | null>(null);
-  const [toasts, setToasts] = useState<readonly ActiveToast[]>([]);
+  const [toastQueue, setToastQueue] = useState<readonly HudToastEntry[]>([]);
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [markPulse, setMarkPulse] = useState(false);
   const [localDiscardConfirmUntilMs, setLocalDiscardConfirmUntilMs] = useState<number | null>(null);
@@ -75,64 +79,139 @@ export function RecordingHudApp() {
 
   const dragRef = useRef<DragSession | null>(null);
   const lastDragTravelRef = useRef(0);
-  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const toastSeqRef = useRef(0);
+  const toastQueueRef = useRef<readonly HudToastEntry[]>([]);
+  toastQueueRef.current = toastQueue;
   const discardExpiresAtRef = useRef<number | null>(null);
 
-  const dismissToast = useCallback((id: string) => {
-    const existingTimer = toastTimersRef.current.get(id);
-    if (existingTimer !== undefined) {
-      window.clearTimeout(existingTimer);
-      toastTimersRef.current.delete(id);
-    }
-    setToasts((prev) => prev.filter((item) => item.id !== id));
-    if (id === "discard-confirm") {
-      setLocalDiscardConfirmUntilMs(null);
-      setDismissedDiscardUntilMs(discardExpiresAtRef.current ?? Date.now());
-    }
-  }, []);
+  const dismissToast = useCallback(
+    (
+      id: string,
+      options?: {
+        readonly cancelDiscardConfirm?: boolean;
+        readonly sessionId?: string;
+        readonly expiresAtMs?: number;
+        readonly seq?: number;
+        readonly deliverySeq?: number;
+      },
+    ) => {
+      const currentQueue = toastQueueRef.current;
+      const matchedEntry =
+        options?.seq !== undefined
+          ? currentQueue.find((entry) => entry.seq === options.seq)
+          : currentQueue.find((entry) => entry.id === id);
+      if (options?.seq !== undefined && !matchedEntry) {
+        return;
+      }
+      const targetDeliverySeq = options?.deliverySeq ?? matchedEntry?.deliverySeq;
+      setToastQueue((prev) => {
+        if (options?.seq !== undefined && !prev.some((entry) => entry.seq === options.seq)) {
+          return prev;
+        }
+        return dismissHudToast(prev, id, Date.now(), targetDeliverySeq);
+      });
+      if (matchedEntry) {
+        window.desktop?.recording.hudDismissToast(id, targetDeliverySeq);
+      }
+      if (id === "discard-confirm") {
+        const targetExpiresAt = options?.expiresAtMs;
+        setLocalDiscardConfirmUntilMs((prev) =>
+          prev === null || targetExpiresAt === undefined || prev === targetExpiresAt ? null : prev,
+        );
+        setDismissedDiscardUntilMs((prev) => {
+          if (targetExpiresAt === undefined) {
+            return discardExpiresAtRef.current ?? Date.now();
+          }
+          if (
+            discardExpiresAtRef.current !== null &&
+            discardExpiresAtRef.current !== targetExpiresAt
+          ) {
+            return prev;
+          }
+          return targetExpiresAt;
+        });
+        if (options?.cancelDiscardConfirm !== false) {
+          const context =
+            options?.sessionId !== undefined || options?.expiresAtMs !== undefined
+              ? {
+                  ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+                  ...(options.expiresAtMs !== undefined
+                    ? { expiresAtMs: options.expiresAtMs }
+                    : {}),
+                }
+              : undefined;
+          void window.desktop?.recording.clearDiscardConfirm(context);
+        }
+      }
+    },
+    [],
+  );
 
   const pushToast = useCallback((payload: RecordingToastPayload) => {
-    for (const timerId of toastTimersRef.current.values()) {
-      window.clearTimeout(timerId);
-    }
-    toastTimersRef.current.clear();
-
-    // Fixed 84px HUD toast expansion fits 1 notification cleanly without vertical clipping (AP-09)
-    setToasts([{ ...payload, createdAt: Date.now() }]);
-
-    const duration = payload.durationMs ?? DEFAULT_TOAST_DURATION_MS;
-    if (duration > 0) {
-      const timerId = window.setTimeout(() => {
-        toastTimersRef.current.delete(payload.id);
-        setToasts((prev) => prev.filter((item) => item.id !== payload.id));
-        if (payload.id === "discard-confirm") {
-          setLocalDiscardConfirmUntilMs(null);
-          setDismissedDiscardUntilMs(discardExpiresAtRef.current ?? Date.now());
-        }
-      }, duration);
-      toastTimersRef.current.set(payload.id, timerId);
-    }
+    // Fixed 84px HUD toast expansion displays 1 notification at a time without clipping (AP-09),
+    // while preserving consecutive cold-start / burst notifications in a FIFO queue.
+    const seq = ++toastSeqRef.current;
+    setToastQueue((prev) =>
+      enqueueHudToast(prev, payload, seq, DEFAULT_HUD_TOAST_DURATION_MS, undefined, Date.now()),
+    );
   }, []);
+
+  const activeToast = toastQueue[0] ?? null;
+
+  useEffect(() => {
+    if (!activeToast || activeToast.durationMs <= 0) return;
+    const activeId = activeToast.id;
+    const activeSeq = activeToast.seq;
+    const activeDeliverySeq = activeToast.deliverySeq;
+    const activeSessionId = activeToast.sessionId;
+    const activeExpiresAtMs = activeToast.expiresAtMs;
+    const dismissOptions = {
+      seq: activeSeq,
+      ...(activeDeliverySeq !== undefined ? { deliverySeq: activeDeliverySeq } : {}),
+      ...(activeSessionId !== undefined ? { sessionId: activeSessionId } : {}),
+      ...(activeExpiresAtMs !== undefined ? { expiresAtMs: activeExpiresAtMs } : {}),
+    };
+    const remainingMs = computeHudToastDisplayMs(activeToast, Date.now());
+    if (remainingMs <= 0) {
+      dismissToast(activeId, dismissOptions);
+      return;
+    }
+    const timerId = window.setTimeout(() => {
+      dismissToast(activeId, dismissOptions);
+    }, remainingMs);
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [
+    activeToast?.id,
+    activeToast?.seq,
+    activeToast?.deliverySeq,
+    activeToast?.sessionId,
+    activeToast?.durationMs,
+    activeToast?.expiresAtMs,
+    dismissToast,
+  ]);
 
   useEffect(() => {
     const desktop = window.desktop;
     if (!desktop) return;
 
     let cancelled = false;
-    void desktop.recording
-      .getState()
-      .then((initial) => {
-        if (cancelled) return;
-        setSnapshot(initial);
-        setClockAnchor({ elapsedMs: initial.elapsedMs, atMs: Date.now() });
-      })
-      .catch(() => {
-        // Ignore if recording service is not initialized yet
+    const syncToastsWithSnapshot = (next: RecordingStateSnapshot): void => {
+      const now = Date.now();
+      setToastQueue((prev) => {
+        const pruned = pruneExpiredHudToasts(prev, now, next.sessionId);
+        if (next.discardConfirmExpiresAtMs === null) {
+          return dismissHudToast(pruned, "discard-confirm", now);
+        }
+        return pruned;
       });
+    };
 
     const unsubState = desktop.recording.onStateChanged((next) => {
       setSnapshot(next);
       setClockAnchor({ elapsedMs: next.elapsedMs, atMs: Date.now() });
+      syncToastsWithSnapshot(next);
       if (next.phase !== "recording" && next.phase !== "paused") {
         setOverflowOpen(false);
         setLocalDiscardConfirmUntilMs(null);
@@ -155,16 +234,25 @@ export function RecordingHudApp() {
       pushToast(payload);
     });
 
-    const timersMap = toastTimersRef.current;
+    // Subscribe to toast/state IPC listeners BEFORE calling getState() so main's
+    // flushPendingToast() delivers any cold-start pending toast reliably.
+    void desktop.recording
+      .getState()
+      .then((initial) => {
+        if (cancelled) return;
+        setSnapshot(initial);
+        setClockAnchor({ elapsedMs: initial.elapsedMs, atMs: Date.now() });
+        syncToastsWithSnapshot(initial);
+      })
+      .catch(() => {
+        // Ignore if recording service is not initialized yet
+      });
+
     return () => {
       cancelled = true;
       unsubState();
       unsubMeter();
       unsubToast();
-      for (const timerId of timersMap.values()) {
-        window.clearTimeout(timerId);
-      }
-      timersMap.clear();
     };
   }, [pushToast]);
 
@@ -254,11 +342,20 @@ export function RecordingHudApp() {
   const handleDiscardClick = useCallback(async () => {
     const desktop = window.desktop;
     if (!desktop) return;
+    const now = Date.now();
     const confirmActive =
       discardExpiresAt !== null &&
       discardExpiresAt !== dismissedDiscardUntilMs &&
-      Date.now() <= discardExpiresAt;
-    const result = await desktop.recording.discard(confirmActive);
+      now <= discardExpiresAt;
+    const result = await desktop.recording.discard(
+      false,
+      confirmActive
+        ? {
+            ...(snapshot?.sessionId ? { sessionId: snapshot.sessionId } : {}),
+            expiresAtMs: discardExpiresAt,
+          }
+        : { armOnly: true },
+    );
     if (result.needsConfirm) {
       const expiresAt = result.confirmExpiresAtMs ?? Date.now() + 3000;
       setDismissedDiscardUntilMs(null);
@@ -268,23 +365,40 @@ export function RecordingHudApp() {
       setLocalDiscardConfirmUntilMs(null);
       setDismissedDiscardUntilMs(null);
     }
-  }, [discardExpiresAt, dismissedDiscardUntilMs]);
+  }, [discardExpiresAt, dismissedDiscardUntilMs, snapshot?.sessionId]);
 
   const handleToastAction = useCallback(
-    (toastItem: ActiveToast, action: RecordingToastAction) => {
+    (toastItem: HudToastEntry, action: RecordingToastAction) => {
       const desktop = window.desktop;
-      dismissToast(toastItem.id);
+      dismissToast(toastItem.id, {
+        cancelDiscardConfirm: action.id !== "confirm-discard",
+        seq: toastItem.seq,
+        ...(toastItem.deliverySeq !== undefined ? { deliverySeq: toastItem.deliverySeq } : {}),
+        ...(toastItem.sessionId !== undefined ? { sessionId: toastItem.sessionId } : {}),
+        ...(toastItem.expiresAtMs !== undefined ? { expiresAtMs: toastItem.expiresAtMs } : {}),
+      });
       if (!desktop) return;
       switch (action.id) {
         case "resume":
           void desktop.recording.resume();
           break;
-        case "confirm-discard":
+        case "confirm-discard": {
           setOverflowOpen(false);
           setLocalDiscardConfirmUntilMs(null);
           setDismissedDiscardUntilMs(null);
-          void desktop.recording.discard(true);
+          const now = Date.now();
+          if (toastItem.expiresAtMs !== undefined && now > toastItem.expiresAtMs) {
+            break;
+          }
+          if (toastItem.sessionId !== undefined && snapshot?.sessionId !== toastItem.sessionId) {
+            break;
+          }
+          void desktop.recording.discard(false, {
+            ...(toastItem.sessionId ? { sessionId: toastItem.sessionId } : {}),
+            ...(toastItem.expiresAtMs !== undefined ? { expiresAtMs: toastItem.expiresAtMs } : {}),
+          });
           break;
+        }
         case "open-settings":
           void desktop.capture.openPermissionSettings();
           break;
@@ -295,10 +409,10 @@ export function RecordingHudApp() {
           break;
       }
     },
-    [dismissToast],
+    [dismissToast, snapshot?.sessionId],
   );
 
-  if (!snapshot) {
+  if (!snapshot && activeToast === null) {
     return null;
   }
 
@@ -307,11 +421,11 @@ export function RecordingHudApp() {
   const isArranging = phase === "arranging";
   const isFinalizing = phase === "finalizing";
   const isFullscreenCompact =
-    snapshot.target?.kind === "fullscreen" || (viewportWidth > 80 && viewportWidth < 360);
+    snapshot?.target?.kind === "fullscreen" || (viewportWidth > 80 && viewportWidth < 360);
 
   const displayElapsedMs = isRecording
     ? clockAnchor.elapsedMs + Math.max(0, nowMs - clockAnchor.atMs)
-    : (meter?.elapsedMs ?? snapshot.elapsedMs);
+    : (meter?.elapsedMs ?? snapshot?.elapsedMs ?? 0);
 
   const discardConfirmActive =
     discardExpiresAt !== null &&
@@ -319,12 +433,12 @@ export function RecordingHudApp() {
     nowMs <= discardExpiresAt;
   const showSpacePausedBanner =
     isPaused &&
-    snapshot.pauseReason === "space-changed" &&
+    snapshot?.pauseReason === "space-changed" &&
     !spaceBannerDismissed &&
-    toasts.length === 0;
+    activeToast === null;
 
   const hasVisibleHud = isArranging || isRecording || isPaused || isFinalizing;
-  if (!hasVisibleHud && toasts.length === 0) {
+  if (!hasVisibleHud && activeToast === null) {
     return null;
   }
 
@@ -358,7 +472,9 @@ export function RecordingHudApp() {
               className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-primary px-2 text-[11px] font-medium text-primary-foreground shadow-[var(--shadow-btn-primary)] hover:opacity-90"
             >
               <span>继续选区</span>
-              <Kbd className="bg-primary-foreground/15 text-primary-foreground">⌃⇧V</Kbd>
+              <Kbd className="bg-primary-foreground/15 text-primary-foreground">
+                {formatKey("Control+Shift+V")}
+              </Kbd>
             </button>
 
             <button
@@ -374,7 +490,7 @@ export function RecordingHudApp() {
         ) : null}
 
         {/* Sub-state 2: Recording / Paused Island (Collapsed vs Fullscreen Compact vs Region Full) */}
-        {isRecording || isPaused ? (
+        {snapshot && (isRecording || isPaused) ? (
           snapshot.hudCollapsed ? (
             <button
               type="button"
@@ -438,12 +554,19 @@ export function RecordingHudApp() {
                   {snapshot.audio.captureMicrophone ? (
                     <button
                       type="button"
-                      title={snapshot.audio.micMuted ? "取消麦克风静音" : "静音麦克风"}
+                      disabled={!IS_MAC}
+                      title={
+                        !IS_MAC
+                          ? "Windows 暂不支持录制中动态静音"
+                          : snapshot.audio.micMuted
+                            ? "取消麦克风静音"
+                            : "静音麦克风"
+                      }
                       aria-label={snapshot.audio.micMuted ? "取消麦克风静音" : "静音麦克风"}
                       aria-pressed={snapshot.audio.micMuted}
                       onClick={() => void window.desktop?.recording.toggleMicMute()}
                       className={cn(
-                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted",
+                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50",
                         snapshot.audio.micMuted
                           ? "text-destructive"
                           : "text-muted-foreground hover:text-foreground",
@@ -464,12 +587,19 @@ export function RecordingHudApp() {
                   {snapshot.audio.captureSystemAudio ? (
                     <button
                       type="button"
-                      title={snapshot.audio.sysAudioMuted ? "取消系统音静音" : "静音系统音"}
+                      disabled={!IS_MAC}
+                      title={
+                        !IS_MAC
+                          ? "Windows 暂不支持录制中动态静音"
+                          : snapshot.audio.sysAudioMuted
+                            ? "取消系统音静音"
+                            : "静音系统音"
+                      }
                       aria-label={snapshot.audio.sysAudioMuted ? "取消系统音静音" : "静音系统音"}
                       aria-pressed={snapshot.audio.sysAudioMuted}
                       onClick={() => void window.desktop?.recording.toggleSysAudioMute()}
                       className={cn(
-                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted",
+                        "inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1 transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50",
                         snapshot.audio.sysAudioMuted
                           ? "text-destructive"
                           : "text-muted-foreground hover:text-foreground",
@@ -524,7 +654,9 @@ export function RecordingHudApp() {
                     type="button"
                     role="menuitem"
                     title={
-                      discardConfirmActive ? "再次点击立即放弃录屏（不保存）" : "放弃录屏 (⌃⇧X)"
+                      discardConfirmActive
+                        ? "再次点击立即放弃录屏（不保存）"
+                        : `放弃录屏 (${formatKey("Control+Shift+X")})`
                     }
                     onClick={() => void handleDiscardClick()}
                     className={cn(
@@ -537,7 +669,9 @@ export function RecordingHudApp() {
                     <Trash2Icon className="size-3 shrink-0" />
                     <span>{discardConfirmActive ? "确认放弃" : "放弃"}</span>
                     {!isFullscreenCompact && !discardConfirmActive ? (
-                      <Kbd className="bg-current/10 text-current">⌃⇧X</Kbd>
+                      <Kbd className="bg-current/10 text-current">
+                        {formatKey("Control+Shift+X")}
+                      </Kbd>
                     ) : null}
                   </button>
 
@@ -556,7 +690,7 @@ export function RecordingHudApp() {
                   {!isFullscreenCompact && !isPaused ? (
                     <button
                       type="button"
-                      title="标记重点镜头 (⌃⇧M)"
+                      title={`标记重点镜头 (${formatKey("Control+Shift+M")})`}
                       aria-label="标记重点镜头"
                       onClick={() => {
                         setMarkPulse(true);
@@ -576,7 +710,11 @@ export function RecordingHudApp() {
 
                   <button
                     type="button"
-                    title={isPaused ? "继续录制 (⌃⇧K)" : "暂停录制 (⌃⇧K)"}
+                    title={
+                      isPaused
+                        ? `继续录制 (${formatKey("Control+Shift+K")})`
+                        : `暂停录制 (${formatKey("Control+Shift+K")})`
+                    }
                     aria-label={isPaused ? "继续录制" : "暂停录制"}
                     onClick={() =>
                       void (isPaused
@@ -597,7 +735,7 @@ export function RecordingHudApp() {
 
                   <button
                     type="button"
-                    title="停止录制并保存 (⌃⇧V)"
+                    title={`停止录制并保存 (${formatKey("Control+Shift+V")})`}
                     aria-label="停止录制"
                     onClick={() => void window.desktop?.recording.stop()}
                     className={cn(
@@ -647,7 +785,7 @@ export function RecordingHudApp() {
         ) : null}
 
         {/* Sub-state 3: Finalizing Status Pill */}
-        {isFinalizing ? (
+        {snapshot && isFinalizing ? (
           <div className="flex h-7 items-center gap-1.5 rounded-xl bg-popover px-2.5 text-[11px] text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
             <Spinner className="size-3 shrink-0 text-muted-foreground" />
             <span className="font-medium text-foreground">正在封装录屏</span>
@@ -685,58 +823,73 @@ export function RecordingHudApp() {
           </div>
         ) : null}
 
-        {toasts.map((item) => (
+        {activeToast ? (
           <div
-            key={item.id}
-            role={item.tone === "error" ? "alert" : "status"}
+            key={activeToast.id}
+            role={activeToast.tone === "error" ? "alert" : "status"}
             className={cn(
               "flex max-w-full items-center gap-2 rounded-lg border bg-popover px-2.5 py-1 text-[11px] shadow-[var(--shadow-overlay)]",
-              item.tone === "error"
+              activeToast.tone === "error"
                 ? "border-destructive/45 text-destructive"
-                : item.tone === "warning"
+                : activeToast.tone === "warning"
                   ? "border-warning/45 text-warning"
                   : "border-border text-popover-foreground",
             )}
           >
-            {item.tone === "info" ? (
+            {activeToast.tone === "info" ? (
               <InfoIcon className="size-3.5 shrink-0 text-muted-foreground" />
             ) : (
               <AlertTriangleIcon className="size-3.5 shrink-0" />
             )}
             <div className="flex min-w-0 flex-col">
-              <span className="truncate font-medium text-foreground">{item.title}</span>
-              {item.detail ? (
-                <span className="truncate text-[10px] text-muted-foreground">{item.detail}</span>
+              <span className="truncate font-medium text-foreground">{activeToast.title}</span>
+              {activeToast.detail ? (
+                <span className="truncate text-[10px] text-muted-foreground">
+                  {activeToast.detail}
+                </span>
               ) : null}
             </div>
-            {item.action ? (
+            {activeToast.action ? (
               <button
                 type="button"
                 onClick={() => {
-                  if (item.action) {
-                    handleToastAction(item, item.action);
+                  if (activeToast.action) {
+                    handleToastAction(activeToast, activeToast.action);
                   }
                 }}
                 className={cn(
                   "inline-flex h-5 shrink-0 items-center rounded-md px-1.5 text-[10px] font-medium transition-opacity hover:opacity-90",
-                  item.action.id === "confirm-discard"
+                  activeToast.action.id === "confirm-discard"
                     ? "bg-destructive text-destructive-foreground"
                     : "border border-border bg-secondary text-foreground hover:bg-muted",
                 )}
               >
-                {item.action.label}
+                {activeToast.action.label}
               </button>
             ) : null}
             <button
               type="button"
               aria-label="关闭通知"
-              onClick={() => dismissToast(item.id)}
+              onClick={() =>
+                dismissToast(activeToast.id, {
+                  seq: activeToast.seq,
+                  ...(activeToast.deliverySeq !== undefined
+                    ? { deliverySeq: activeToast.deliverySeq }
+                    : {}),
+                  ...(activeToast.sessionId !== undefined
+                    ? { sessionId: activeToast.sessionId }
+                    : {}),
+                  ...(activeToast.expiresAtMs !== undefined
+                    ? { expiresAtMs: activeToast.expiresAtMs }
+                    : {}),
+                })
+              }
               className="inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
             >
               <XIcon className="size-3" />
             </button>
           </div>
-        ))}
+        ) : null}
       </div>
     </MotionProvider>
   );

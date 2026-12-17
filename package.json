@@ -13,6 +13,7 @@
     "desktop:dev": "bun --filter @snap/desktop dev",
     "desktop:build": "bun --filter @snap/desktop build",
     "desktop:app": "bun run helper:build && bun run desktop:build && bun scripts/package-mac-app.ts",
+    "desktop:win": "bun run desktop:build && bun scripts/package-win-app.ts",
     "desktop:preview": "bun --filter @snap/desktop preview",
     "helper:build": "bun scripts/build-macos-helper.ts",
     "lint": "oxlint",

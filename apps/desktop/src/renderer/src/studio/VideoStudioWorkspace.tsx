@@ -13,7 +13,6 @@ import {
   estimateVideoExportBytes,
   evaluateVideoFrame,
   hasUnexportedPrivacyProtections,
-  hasVideoEdits,
   isGifAsset,
   pushHistoryState,
   redoHistory,
@@ -68,6 +67,7 @@ import type {
   VideoTimelinePreview,
 } from "../../../shared/ipc";
 import type { StudioHeaderSlots } from "./StudioEditor";
+import { formatKey } from "../lib/platform";
 import {
   VideoHeaderCenterControls,
   VideoHeaderRightControls,
@@ -77,8 +77,12 @@ import { VideoTimelineV2, type VideoTimelineSelection } from "./VideoTimelineV2"
 import { VideoCanvasStageRenderer } from "./video-canvas-renderer";
 import {
   applyCalloutStageDrag,
+  buildVideoDocSignature,
+  computeVideoExportSyncState,
   hitTestCalloutAnnotation,
+  resolveInitialExportedArtifact,
   type CalloutStageDragKind,
+  type VideoExportedArtifactSnapshot,
 } from "./video-timeline-math";
 
 export interface VideoStudioHandle {
@@ -114,6 +118,9 @@ export interface VideoStudioWorkspaceProps {
   readonly item: CaptureItemSummary;
   readonly initialDocument: VideoProjectDocument;
   readonly initialTelemetry?: VideoTelemetryData;
+  readonly initialVerifiedExportPath?: string;
+  readonly initialVerifiedExportPreset?: VideoExportPreset;
+  readonly initialVerifiedExportStale?: boolean;
   readonly onDocumentSaved?: (item: CaptureItemSummary) => void;
   readonly onOpenExtractedItem?: (item: CaptureItemSummary) => void;
   readonly onOpenCommandPalette: () => void;
@@ -129,12 +136,7 @@ interface ExportJobState {
   readonly stage?: string;
 }
 
-interface ExportedArtifactState {
-  readonly outputPath: string;
-  readonly byteSize: number;
-  readonly preset: VideoExportPreset;
-  readonly docSignature: string;
-}
+type ExportedArtifactState = VideoExportedArtifactSnapshot;
 
 type StagePointerDrag =
   | {
@@ -201,15 +203,7 @@ function createClientJobId(): string {
   return `export-${Date.now().toString(36)}`;
 }
 
-function buildDocSignature(doc: VideoProjectDocument): string {
-  return JSON.stringify({
-    clips: doc.clips,
-    audio: doc.audio,
-    globalEffects: doc.globalEffects,
-    effects: doc.effects,
-    exportPreset: doc.exportPreset,
-  });
-}
+const buildDocSignature = buildVideoDocSignature;
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(Math.max(v, min), max);
@@ -219,6 +213,9 @@ export function VideoStudioWorkspace({
   item,
   initialDocument,
   initialTelemetry,
+  initialVerifiedExportPath,
+  initialVerifiedExportPreset,
+  initialVerifiedExportStale,
   onDocumentSaved,
   onOpenExtractedItem,
   externalCommandRef,
@@ -260,7 +257,15 @@ export function VideoStudioWorkspace({
   const [retaking, setRetaking] = useState(false);
   const [exportJob, setExportJob] = useState<ExportJobState | null>(null);
   const [copiedFlash, setCopiedFlash] = useState(false);
-  const [lastExported, setLastExported] = useState<ExportedArtifactState | null>(null);
+  const [lastExported, setLastExported] = useState<ExportedArtifactState | null>(() =>
+    resolveInitialExportedArtifact(
+      initialDocument,
+      initialVerifiedExportPath,
+      item.byteSize,
+      initialVerifiedExportPreset,
+      initialVerifiedExportStale,
+    ),
+  );
   const [timelinePreview, setTimelinePreview] = useState<VideoTimelinePreview | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -279,20 +284,14 @@ export function VideoStudioWorkspace({
   const hasAudio = Boolean(
     doc.source.hasSystemAudio || doc.source.hasMicAudio || timelinePreview?.hasAudio,
   );
-  const edited = useMemo(() => hasVideoEdits(doc), [doc]);
-  const docSignature = useMemo(() => buildDocSignature(doc), [doc]);
+  const { edited, docSignature, activeExportMatchesDoc, needsExportSync } = useMemo(
+    () => computeVideoExportSyncState(doc, lastExported),
+    [doc, lastExported],
+  );
 
   const prEstimate = useMemo(() => estimateVideoExportBytes(doc, "mp4-pr-10mb"), [doc]);
   const originalEstimate = useMemo(() => estimateVideoExportBytes(doc, "mp4-original"), [doc]);
   const gifEstimate = useMemo(() => estimateVideoExportBytes(doc, "gif-compact"), [doc]);
-
-  const activeExportMatchesDoc = Boolean(
-    lastExported && lastExported.docSignature === docSignature,
-  );
-  const needsExportSync = Boolean(
-    (edited || doc.exportPreset !== "mp4-original" || doc.source.cursorHiddenInRaw) &&
-    !activeExportMatchesDoc,
-  );
 
   // Memoize smoothed cursor track for O(log N) 60fps evaluation
   const smoothedCursorTrack = useMemo(() => {
@@ -835,6 +834,10 @@ export function VideoStudioWorkspace({
           jobId,
         });
 
+        if (activeExportJobRef.current !== jobId) {
+          return;
+        }
+
         if (res.cancelled) {
           toast.info("已取消导出");
           return;
@@ -852,25 +855,37 @@ export function VideoStudioWorkspace({
             outputPath: res.outputPath,
             byteSize: res.byteSize ?? est.estimatedBytes,
             preset,
-            docSignature: buildDocSignature(currentDoc),
+            docSignature: buildDocSignature({ ...currentDoc, exportPreset: preset }),
           });
         }
 
         if (mode === "copy") {
-          setCopiedFlash(true);
-          if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-          copiedTimerRef.current = window.setTimeout(() => setCopiedFlash(false), 2000);
-          toast.success("已合成特效并复制文件到剪贴板");
+          if (res.copiedToClipboard === false) {
+            toast.warning(
+              res.clipboardError
+                ? `文件已导出，但复制失败：${res.clipboardError}`
+                : "文件已导出，但写入剪贴板失败",
+            );
+          } else {
+            setCopiedFlash(true);
+            if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+            copiedTimerRef.current = window.setTimeout(() => setCopiedFlash(false), 2000);
+            toast.success("已合成特效并复制文件到剪贴板");
+          }
         } else if (res.outputPath) {
-          toast.success("已导出成片文件");
+          if (res.warning) {
+            toast.warning(res.warning, { duration: 6000 });
+          } else {
+            toast.success("已导出成片文件");
+          }
         }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : "视频导出失败");
       } finally {
         if (activeExportJobRef.current === jobId) {
           activeExportJobRef.current = null;
+          setExportJob(null);
         }
-        setExportJob(null);
       }
     },
     [item.id, onDocumentSaved],
@@ -891,7 +906,10 @@ export function VideoStudioWorkspace({
       const sourceMs = mapping ? Math.round(mapping.sourceTimeMs) : 0;
       setExtractingFrame(true);
       try {
-        const res = await desktop.studio.extractVideoFrame(item.id, sourceMs, { action });
+        const res = await desktop.studio.extractVideoFrame(item.id, sourceMs, {
+          action,
+          document: docRef.current,
+        });
         if (!res.ok) {
           toast.error(res.error ?? "抽帧失败");
           return;
@@ -917,14 +935,18 @@ export function VideoStudioWorkspace({
       toast.warning("存在未导出的隐私遮罩、删减或静音修改，请先合成成片");
       return;
     }
-    const variant: StudioMediaDragVariant = activeExportMatchesDoc ? "exported" : "primary";
+    const variant: StudioMediaDragVariant | undefined = activeExportMatchesDoc
+      ? "exported"
+      : undefined;
     const res = await desktop.studio.copyPath(item.id, "path", undefined, variant);
     if (res.ok) {
       toast.success("已复制视频路径");
     } else {
-      toast.error(variant === "exported" ? "成品文件不存在，请重新导出" : "复制路径失败");
+      toast.error(
+        variant === "exported" || edited ? "成品文件不存在，请先导出成片" : "复制路径失败",
+      );
     }
-  }, [activeExportMatchesDoc, item.id]);
+  }, [activeExportMatchesDoc, edited, item.id]);
 
   const revealInFinder = useCallback(async () => {
     const desktop = window.desktop;
@@ -933,12 +955,16 @@ export function VideoStudioWorkspace({
       toast.warning("存在未导出的隐私遮罩、删减或静音修改，请先合成后再定位成片");
       return;
     }
-    const variant: StudioMediaDragVariant = activeExportMatchesDoc ? "exported" : "primary";
+    const variant: StudioMediaDragVariant | undefined = activeExportMatchesDoc
+      ? "exported"
+      : undefined;
     const res = await desktop.studio.revealItem(item.id, variant);
     if (!res.ok) {
-      toast.error(variant === "exported" ? "成品文件不存在，请重新导出" : "无法定位本地文件");
+      toast.error(
+        variant === "exported" || edited ? "成品文件不存在，请先导出成片" : "无法定位本地文件",
+      );
     }
-  }, [activeExportMatchesDoc, item.id]);
+  }, [activeExportMatchesDoc, edited, item.id]);
 
   const retakeLast = useCallback(async () => {
     if (retaking) return;
@@ -1361,7 +1387,9 @@ export function VideoStudioWorkspace({
         void runExport(undefined, "copy");
         return;
       }
-      const variant: StudioMediaDragVariant = activeExportMatchesDoc ? "exported" : "primary";
+      const variant: StudioMediaDragVariant | undefined = activeExportMatchesDoc
+        ? "exported"
+        : undefined;
       window.desktop?.studio.startDrag(item.id, variant);
     },
     [activeExportMatchesDoc, item.id, needsExportSync, runExport],
@@ -1385,7 +1413,7 @@ export function VideoStudioWorkspace({
             </Button>
           }
         />
-        <TooltipContent>撤销 (⌘Z)</TooltipContent>
+        <TooltipContent>撤销 ({formatKey("CommandOrControl+Z")})</TooltipContent>
       </Tooltip>
       <Tooltip>
         <TooltipTrigger
@@ -1402,7 +1430,7 @@ export function VideoStudioWorkspace({
             </Button>
           }
         />
-        <TooltipContent>重做 (⇧⌘Z)</TooltipContent>
+        <TooltipContent>重做 ({formatKey("Shift+CommandOrControl+Z")})</TooltipContent>
       </Tooltip>
     </div>
   );

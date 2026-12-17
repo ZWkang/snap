@@ -44,10 +44,12 @@ public enum ExtractFrameCommand {
     generator.requestedTimeToleranceAfter = .zero
 
     let cgImage: CGImage
+    let actualTime: CMTime
     do {
       let targetTime = CMTime(seconds: requestedSec, preferredTimescale: 600)
       let result = try await generator.image(at: targetTime)
       cgImage = result.image
+      actualTime = result.actualTime
     } catch {
       // Fallback when requestedSec is right on EOF boundary: step back by 1 frame (~33ms)
       let fallbackSec = max(0.0, min(requestedSec, max(0.0, durationSec - 0.034)))
@@ -55,6 +57,7 @@ public enum ExtractFrameCommand {
         let fallbackTime = CMTime(seconds: fallbackSec, preferredTimescale: 600)
         let result = try await generator.image(at: fallbackTime)
         cgImage = result.image
+        actualTime = result.actualTime
       } catch let fallbackError {
         throw ExtractFrameError.imageGenerationFailed(fallbackError.localizedDescription)
       }
@@ -64,12 +67,119 @@ public enum ExtractFrameCommand {
     try ensureParentDirectory(for: outputURL)
     try writeImage(cgImage, to: outputURL, utType: UTType.png, quality: nil)
 
+    let actualSec = CMTimeGetSeconds(actualTime)
+    let actualTimeMs: Int? = actualSec.isFinite && actualSec >= 0 ? Int(round(actualSec * 1000.0)) : nil
+    let actualFrameDurationMs = await resolveFrameDurationMs(
+      asset: asset,
+      actualSec: actualSec,
+      durationSec: durationSec
+    )
+
     return ExtractFrameResponsePayload(
       ok: true,
       outputPath: outputURL.path,
       width: cgImage.width,
-      height: cgImage.height
+      height: cgImage.height,
+      actualTimeMs: actualTimeMs,
+      actualFrameDurationMs: actualFrameDurationMs
     )
+  }
+
+  /// Resolves the presentation duration (in milliseconds) of the frame displayed at `actualSec`
+  /// by inspecting compressed sample timestamps via `AVAssetReaderTrackOutput(outputSettings: nil)`
+  /// (demux-only, zero pixel decode). Handles VFR long held frames and EOF frames fail-closed.
+  private static func resolveFrameDurationMs(
+    asset: AVAsset,
+    actualSec: Double,
+    durationSec: Double
+  ) async -> Int? {
+    guard actualSec.isFinite && actualSec >= 0 else { return nil }
+    guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first else {
+      return nil
+    }
+    guard let reader = try? AVAssetReader(asset: asset) else {
+      return nil
+    }
+
+    let windowStartSec = max(0.0, actualSec - 0.5)
+    let windowDurationSec = max(1.0, durationSec - windowStartSec + 1.0)
+    reader.timeRange = CMTimeRange(
+      start: CMTime(seconds: windowStartSec, preferredTimescale: 600),
+      duration: CMTime(seconds: windowDurationSec, preferredTimescale: 600)
+    )
+
+    let output = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
+    output.alwaysCopiesSampleData = false
+    guard reader.canAdd(output) else { return nil }
+    reader.add(output)
+    guard reader.startReading() else { return nil }
+    defer { reader.cancelReading() }
+
+    struct SampleTiming {
+      let ptsSec: Double
+      let durSec: Double?
+    }
+
+    var samples: [SampleTiming] = []
+    var firstAfterSec: Double?
+
+    while let sample = output.copyNextSampleBuffer() {
+      let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+      let ptsSec = CMTimeGetSeconds(pts)
+      guard ptsSec.isFinite else { continue }
+
+      let dur = CMSampleBufferGetDuration(sample)
+      let rawDurSec = CMTimeGetSeconds(dur)
+      let durSec: Double? = (dur.isNumeric && rawDurSec.isFinite && rawDurSec > 0) ? rawDurSec : nil
+      samples.append(SampleTiming(ptsSec: ptsSec, durSec: durSec))
+
+      if ptsSec > actualSec + 0.003 {
+        if let existing = firstAfterSec {
+          if ptsSec < existing {
+            firstAfterSec = ptsSec
+          }
+        } else {
+          firstAfterSec = ptsSec
+        }
+      }
+
+      // Allow a 0.5s reorder margin for B-frames after observing the first frame after `actualSec`.
+      if let foundAfter = firstAfterSec, ptsSec > foundAfter + 0.5 {
+        break
+      }
+    }
+
+    guard !samples.isEmpty else { return nil }
+    samples.sort { $0.ptsSec < $1.ptsSec }
+
+    var matchedIndex: Int?
+    var bestDistance = Double.greatestFiniteMagnitude
+    for (idx, item) in samples.enumerated() {
+      let dist = abs(item.ptsSec - actualSec)
+      if dist <= 0.003 && dist < bestDistance {
+        bestDistance = dist
+        matchedIndex = idx
+      }
+    }
+    if matchedIndex == nil {
+      matchedIndex = samples.lastIndex(where: { $0.ptsSec <= actualSec + 0.003 })
+    }
+
+    let anchorSec = matchedIndex.map { samples[$0].ptsSec } ?? actualSec
+    let anchorDurSec = matchedIndex.flatMap { samples[$0].durSec }
+    let nextPtsSec = samples.first(where: { $0.ptsSec > anchorSec + 0.0005 })?.ptsSec
+
+    var resolvedDurSec = 0.0
+    if let nextSec = nextPtsSec, nextSec > anchorSec {
+      resolvedDurSec = max(resolvedDurSec, nextSec - anchorSec)
+    } else if durationSec > anchorSec {
+      resolvedDurSec = max(resolvedDurSec, durationSec - anchorSec)
+    }
+    if let sampleDur = anchorDurSec, sampleDur > 0 {
+      resolvedDurSec = max(resolvedDurSec, sampleDur)
+    }
+    guard resolvedDurSec > 0 && resolvedDurSec.isFinite else { return nil }
+    return max(1, Int(ceil(resolvedDurSec * 1000.0)))
   }
 
   /// Generates a representative JPEG poster thumbnail from a video file.

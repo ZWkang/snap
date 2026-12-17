@@ -221,9 +221,11 @@ function loadPinRenderer(win: BrowserWindow): void {
   }
 }
 
-function applyMacPinWindowBehavior(win: BrowserWindow): void {
+function applyPinWindowBehavior(win: BrowserWindow): void {
   if (process.platform === "darwin") {
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    win.setAlwaysOnTop(true, "floating");
+  } else {
     win.setAlwaysOnTop(true, "floating");
   }
 }
@@ -232,9 +234,20 @@ export class PinManager {
   private readonly pins = new Map<string, PinEntry>();
   private readonly creationOrder: string[] = [];
   private readonly mruOrder: string[] = [];
+  private captureExcluded = false;
 
   getWindowIds(): readonly number[] {
     return collectCgWindowIds(Array.from(this.pins.values(), (entry) => entry.window));
+  }
+
+  setCaptureExcluded(excluded: boolean): void {
+    this.captureExcluded = excluded;
+    if (process.platform !== "win32") return;
+    for (const entry of this.pins.values()) {
+      if (!entry.window.isDestroyed()) {
+        entry.window.setContentProtection(excluded);
+      }
+    }
   }
 
   getPinCount(): number {
@@ -267,7 +280,7 @@ export class PinManager {
         }
         existing.shown = true;
         win.showInactive();
-        applyMacPinWindowBehavior(win);
+        applyPinWindowBehavior(win);
         win.setOpacity(existing.state.opacity);
         win.setIgnoreMouseEvents(existing.state.clickThrough, { forward: true });
       } else {
@@ -342,7 +355,10 @@ export class PinManager {
       },
     });
 
-    applyMacPinWindowBehavior(win);
+    applyPinWindowBehavior(win);
+    if (process.platform === "win32" && this.captureExcluded) {
+      win.setContentProtection(true);
+    }
     if (initial.aspectRatio > 0) {
       win.setAspectRatio(initial.aspectRatio);
     }
@@ -391,7 +407,7 @@ export class PinManager {
       if (win.isDestroyed() || entry.shown) return;
       entry.shown = true;
       win.showInactive();
-      applyMacPinWindowBehavior(win);
+      applyPinWindowBehavior(win);
       if (entry.state.opacity < 1) {
         win.setOpacity(entry.state.opacity);
       }
@@ -654,7 +670,7 @@ export class PinManager {
     if (!entry.shown) {
       entry.shown = true;
       entry.window.showInactive();
-      applyMacPinWindowBehavior(entry.window);
+      applyPinWindowBehavior(entry.window);
     }
     return entry.state;
   }
@@ -810,7 +826,7 @@ export class PinManager {
       }
       entry.shown = true;
       win.showInactive();
-      applyMacPinWindowBehavior(win);
+      applyPinWindowBehavior(win);
       win.setOpacity(entry.state.opacity);
       win.setIgnoreMouseEvents(entry.state.clickThrough, { forward: true });
     }

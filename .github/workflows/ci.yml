@@ -11,7 +11,11 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,7 +26,17 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun run desktop:build && bun run design:build
+      - name: Package Windows portable app
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          bun run desktop:win
+          $exe = Get-ChildItem -Path "apps/desktop/dist/snap-win32-*/snap.exe" -ErrorAction Stop | Select-Object -First 1
+          if (-not $exe) { throw "Missing packaged snap.exe" }
+          Write-Host "Verified packaged Windows binary: $($exe.FullName)"
       - name: Check commit messages
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             COMMITS=$(git log --no-merges --format=%s "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}")

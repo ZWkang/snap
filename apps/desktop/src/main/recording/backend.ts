@@ -1,6 +1,7 @@
 import type {
   RecordingFps,
   Rect,
+  RedactEffectBlock,
   VideoClip,
   VideoEffectBlock,
   VideoGlobalEffects,
@@ -178,6 +179,10 @@ export type TranscodeHelperEvent =
 export interface RecoverHelperResult {
   readonly ok: boolean;
   readonly recovered: boolean;
+  readonly partial?: boolean;
+  readonly hasAudio?: boolean;
+  readonly fps?: number;
+  readonly codec?: string;
   readonly durationMs?: number;
   readonly width?: number;
   readonly height?: number;
@@ -185,11 +190,18 @@ export interface RecoverHelperResult {
   readonly reason?: string;
 }
 
+export interface ExtractFrameHelperOptions {
+  readonly redactions?: readonly RedactEffectBlock[];
+}
+
 export interface ExtractFrameHelperResult {
   readonly ok: boolean;
   readonly outputPath: string;
   readonly width: number;
   readonly height: number;
+  readonly actualTimeMs?: number;
+  readonly actualFrameDurationMs?: number;
+  readonly redactionsApplied?: boolean;
   readonly error?: string;
 }
 
@@ -216,11 +228,27 @@ export interface TranscodeJobHandle {
   readonly done: Promise<Extract<TranscodeHelperEvent, { readonly type: "done" }>>;
 }
 
+export interface StartRecordingOptions {
+  readonly signal?: AbortSignal;
+}
+
+export interface RecordingBackendCapabilities {
+  readonly supportsWindowCapture?: boolean;
+  readonly supportsLiveMute?: boolean;
+  readonly hidesCursorInRaw?: boolean;
+}
+
 export interface RecordingBackend {
   isAvailable(): boolean;
+  getUnavailableReason?(): string;
+  getCapabilities?(): RecordingBackendCapabilities;
   getPermissions(): Promise<NativeRecordingPermissions>;
   listAudioDevices(): Promise<AudioDevicesSnapshot>;
-  startRecording(config: RecordHelperConfig): Promise<RecordingSessionHandle>;
+  startRecording(
+    config: RecordHelperConfig,
+    options?: StartRecordingOptions,
+  ): Promise<RecordingSessionHandle>;
+  reapLingeringProcesses?(timeoutMs?: number): Promise<boolean>;
   startTranscode(config: TranscodeHelperConfig, jobId?: string): TranscodeJobHandle;
   recoverRecording(
     damagedPath: string,
@@ -231,6 +259,7 @@ export interface RecordingBackend {
     videoPath: string,
     timeMs: number,
     outputPngPath: string,
+    options?: ExtractFrameHelperOptions,
   ): Promise<ExtractFrameHelperResult>;
   copyFileToClipboard(filePath: string): Promise<ClipboardFileHelperResult>;
   getTimelinePreview?(

@@ -181,6 +181,85 @@ final class SnapHelperTests: XCTestCase {
       cutSegments: [TimeRangeMs(startMs: 0, endMs: 5_000)]
     )
     XCTAssertTrue(empty.isEmpty)
+
+    // Round-15 P1-11: Explicit empty `clips: []` MUST resolve to [] (causing TranscodeError.emptyTimeline)
+    // and NEVER fall back to full uncut source video via EncodingMath.computeKeptSegments.
+    let explicitEmptyConfig = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      clips: []
+    )
+    XCTAssertTrue(
+      TranscodeCommand.resolveClips(config: explicitEmptyConfig, totalDurationMs: 2_000).isEmpty
+    )
+
+    let fullyCutV1Config = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      trim: TimeRangeMs(startMs: 0, endMs: 2_000),
+      cutSegments: [TimeRangeMs(startMs: 0, endMs: 2_000)]
+    )
+    XCTAssertTrue(
+      TranscodeCommand.resolveClips(config: fullyCutV1Config, totalDurationMs: 2_000).isEmpty
+    )
+
+    // Round-16 P2-6: 1.0ms clips & kept segments MUST be accepted while < 1.0ms are rejected.
+    let oneMsExplicitConfig = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      clips: [
+        TranscodeClipSpec(
+          id: "c1",
+          sourceStartMs: 1_001,
+          sourceEndMs: 1_002,
+          speed: 1.0,
+          mute: false,
+          transitionIn: nil
+        )
+      ]
+    )
+    XCTAssertEqual(
+      TranscodeCommand.resolveClips(config: oneMsExplicitConfig, totalDurationMs: 2_000).count,
+      1
+    )
+
+    let subMsExplicitConfig = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      clips: [
+        TranscodeClipSpec(
+          id: "c-sub",
+          sourceStartMs: 0,
+          sourceEndMs: 0.999,
+          speed: 1.0,
+          mute: false,
+          transitionIn: nil
+        )
+      ]
+    )
+    XCTAssertTrue(
+      TranscodeCommand.resolveClips(config: subMsExplicitConfig, totalDurationMs: 2_000).isEmpty
+    )
+
+    XCTAssertEqual(
+      EncodingMath.computeKeptSegments(
+        durationMs: 1.0,
+        trim: TimeRangeMs(startMs: 0, endMs: 1.0),
+        cutSegments: nil
+      ).count,
+      1
+    )
+    XCTAssertTrue(
+      EncodingMath.computeKeptSegments(
+        durationMs: 0.999,
+        trim: TimeRangeMs(startMs: 0, endMs: 0.999),
+        cutSegments: nil
+      ).isEmpty
+    )
   }
 
   // MARK: - 3. Pure Swift Differential GIF89a Encoder Tests
@@ -1252,7 +1331,8 @@ final class SnapHelperTests: XCTestCase {
     fps: Int,
     durationSeconds: Double,
     includeAudio: Bool,
-    silentAudio: Bool
+    silentAudio: Bool,
+    audioDurationSeconds: Double? = nil
   ) async throws {
     let sink = try FragmentedMp4FileSink(outputURL: url)
     let writer = AVAssetWriter(contentType: .mpeg4Movie)
@@ -1299,7 +1379,10 @@ final class SnapHelperTests: XCTestCase {
     let totalFrames = max(1, Int((durationSeconds * Double(fps)).rounded()))
     let sampleRate = 48_000
     let chunkFrames = 960
-    let totalAudioFrames = max(chunkFrames, Int(durationSeconds * Double(sampleRate)))
+    let totalAudioFrames = max(
+      chunkFrames,
+      Int((audioDurationSeconds ?? durationSeconds) * Double(sampleRate))
+    )
 
     struct UncheckedBox<T>: @unchecked Sendable { let value: T }
     let vInBox = UncheckedBox(value: videoInput)
@@ -1941,5 +2024,496 @@ final class SnapHelperTests: XCTestCase {
     XCTAssertLessThanOrEqual(plan.outputSize.width, 540)
     XCTAssertEqual(plan.outputSize.width % 2, 0)
     XCTAssertEqual(plan.outputSize.height % 2, 0)
+  }
+
+  func testExtractFrameReportsActualTimeAndVfrLongFrameDuration() async throws {
+    let vfrURL = tempDir.appendingPathComponent("vfr-held-frame.mp4")
+    let writer = try AVAssetWriter(outputURL: vfrURL, fileType: .mp4)
+    let videoSettings = EncodingMath.videoOutputSettings(
+      width: 160,
+      height: 120,
+      fps: 30,
+      bitrate: 800_000
+    )
+    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+    videoInput.expectsMediaDataInRealTime = false
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+      assetWriterInput: videoInput,
+      sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: 160,
+        kCVPixelBufferHeightKey as String: 120,
+      ]
+    )
+    writer.add(videoInput)
+    XCTAssertTrue(writer.startWriting())
+    writer.startSession(atSourceTime: .zero)
+
+    let grayPB = try makeSolidBGRA(width: 160, height: 120, b: 64, g: 64, r: 64)
+    let whitePB = try makeSolidBGRA(width: 160, height: 120, b: 255, g: 255, r: 255)
+    let bluePB = try makeSolidBGRA(width: 160, height: 120, b: 220, g: 40, r: 20)
+    let schedule: [(Double, CVPixelBuffer)] = [
+      (0.000, grayPB),
+      (1.000, whitePB),
+      (1.520, bluePB),
+      (2.000, bluePB),
+    ]
+    for (sec, pb) in schedule {
+      while !videoInput.isReadyForMoreMediaData {
+        try await Task.sleep(nanoseconds: 5_000_000)
+      }
+      XCTAssertTrue(
+        adaptor.append(pb, withPresentationTime: CMTime(seconds: sec, preferredTimescale: 600))
+      )
+    }
+    videoInput.markAsFinished()
+    await writer.finishWriting()
+    XCTAssertEqual(writer.status, .completed)
+
+    let png1100 = tempDir.appendingPathComponent("vfr-1100.png")
+    let res1100 = try await ExtractFrameCommand.extractFrame(
+      videoPath: vfrURL.path,
+      timeMs: 1100,
+      outputPngPath: png1100.path
+    )
+    XCTAssertTrue(res1100.ok)
+    XCTAssertNotNil(res1100.actualTimeMs)
+    XCTAssertLessThanOrEqual(abs((res1100.actualTimeMs ?? 0) - 1000), 2)
+    XCTAssertGreaterThanOrEqual(res1100.actualFrameDurationMs ?? 0, 500)
+
+    let png1400 = tempDir.appendingPathComponent("vfr-1400.png")
+    let res1400 = try await ExtractFrameCommand.extractFrame(
+      videoPath: vfrURL.path,
+      timeMs: 1400,
+      outputPngPath: png1400.path
+    )
+    XCTAssertTrue(res1400.ok)
+    XCTAssertLessThanOrEqual(abs((res1400.actualTimeMs ?? 0) - 1000), 2)
+    XCTAssertGreaterThanOrEqual(res1400.actualFrameDurationMs ?? 0, 500)
+  }
+
+  func testRound17OrphanedRedactionRejectionOneMsClipAndFrameDurationIntervalRedaction() async throws {
+    // 1) VideoEffectsEvaluator display-interval redaction across clip seams and mid-frame spans
+    let stage = VideoEffectsEvaluator.computeStageLayout(
+      sourceWidth: 640,
+      sourceHeight: 360,
+      backdrop: TranscodeBackdropSpec(preset: "none", padding: 0, outerRadius: 0, innerRadius: 0, background: "#000000", shadow: false),
+      aspectRatio: "auto"
+    )
+    let global = TranscodeGlobalEffectsSpec(
+      preset: "none",
+      backdrop: TranscodeBackdropSpec(preset: "none", padding: 0, outerRadius: 0, innerRadius: 0, background: "#000000", shadow: false),
+      aspectRatio: "auto",
+      cursor: TranscodeCursorSpec(mode: "hidden", scale: 1.0, smoothing: "none", clickRipple: "none", autoHideIdleMs: 0)
+    )
+    let seamClips = [
+      TranscodeClipSpec(id: "clip-a", sourceStartMs: 0, sourceEndMs: 1001, speed: 1.0, mute: false),
+      TranscodeClipSpec(id: "clip-b", sourceStartMs: 1001, sourceEndMs: 1002, speed: 1.0, mute: false),
+    ]
+    let redactB = TranscodeEffectSpec(
+      id: "redact-b",
+      kind: "redact",
+      clipId: "clip-b",
+      sourceStartMs: 1001,
+      sourceEndMs: 1002,
+      enabled: true,
+      rect: RectPayload(x: 0.1, y: 0.1, width: 0.5, height: 0.5),
+      mode: "solid"
+    )
+    let seamSegments = VideoEffectsEvaluator.buildTimelineSegments(clips: seamClips)
+    let instantFrame = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 1000.0,
+      segments: seamSegments,
+      stage: stage,
+      globalEffects: global,
+      effects: [redactB],
+      telemetry: .empty,
+      smoothedTrack: [],
+      frameDurationMs: 0.0
+    )
+    XCTAssertEqual(instantFrame.redacts.count, 0)
+
+    let intervalFrame = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 1000.0,
+      segments: seamSegments,
+      stage: stage,
+      globalEffects: global,
+      effects: [redactB],
+      telemetry: .empty,
+      smoothedTrack: [],
+      frameDurationMs: 1000.0 / 30.0
+    )
+    XCTAssertEqual(intervalFrame.redacts.map { $0.block.id }, ["redact-b"])
+
+    // Mid-frame redaction inside a single clip
+    let singleClip = [TranscodeClipSpec(id: "clip-1", sourceStartMs: 0, sourceEndMs: 2000, speed: 1.0, mute: false)]
+    let midRedact = TranscodeEffectSpec(
+      id: "redact-mid",
+      kind: "redact",
+      clipId: "clip-1",
+      sourceStartMs: 1010,
+      sourceEndMs: 1015,
+      enabled: true,
+      rect: RectPayload(x: 0.2, y: 0.2, width: 0.4, height: 0.4),
+      mode: "solid"
+    )
+    let singleSegments = VideoEffectsEvaluator.buildTimelineSegments(clips: singleClip)
+    let midHit = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 1000.0,
+      segments: singleSegments,
+      stage: stage,
+      globalEffects: global,
+      effects: [midRedact],
+      telemetry: .empty,
+      smoothedTrack: [],
+      frameDurationMs: 1000.0 / 30.0
+    )
+    XCTAssertEqual(midHit.redacts.map { $0.block.id }, ["redact-mid"])
+
+    let midMiss = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 900.0,
+      segments: singleSegments,
+      stage: stage,
+      globalEffects: global,
+      effects: [midRedact],
+      telemetry: .empty,
+      smoothedTrack: [],
+      frameDurationMs: 1000.0 / 30.0
+    )
+    XCTAssertEqual(midMiss.redacts.count, 0)
+
+    // 2) validateEnabledRedactions rejects orphaned enabled redactions and allows disabled ones
+    let orphanEffect = TranscodeEffectSpec(
+      id: "redact-orphan",
+      kind: "redact",
+      clipId: "clip-missing",
+      sourceStartMs: 0,
+      sourceEndMs: 500,
+      enabled: true,
+      rect: RectPayload(x: 0, y: 0, width: 1, height: 1),
+      mode: "solid"
+    )
+    XCTAssertThrowsError(
+      try TranscodeCommand.validateEnabledRedactions(clips: singleClip, effects: [orphanEffect])
+    ) { err in
+      guard case TranscodeError.orphanedRedaction = err else {
+        XCTFail("Expected TranscodeError.orphanedRedaction, got \(err)")
+        return
+      }
+    }
+    let disabledOrphan = TranscodeEffectSpec(
+      id: "redact-disabled",
+      kind: "redact",
+      clipId: "clip-missing",
+      sourceStartMs: 0,
+      sourceEndMs: 500,
+      enabled: false,
+      rect: RectPayload(x: 0, y: 0, width: 1, height: 1),
+      mode: "solid"
+    )
+    XCTAssertNoThrow(
+      try TranscodeCommand.validateEnabledRedactions(clips: singleClip, effects: [disabledOrphan])
+    )
+
+    // 3) End-to-end TranscodeCommand.run rejects orphaned redaction and exports exact 1ms clip cleanly
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snap-r17-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let rawMp4 = dir.appendingPathComponent("raw.mp4")
+    try await generateSyntheticFragmentedMp4(at: rawMp4, width: 160, height: 120, fps: 30, durationSeconds: 1.5)
+
+    let orphanOut = dir.appendingPathComponent("orphan-out.mp4")
+    do {
+      _ = try await TranscodeCommand.run(
+        config: TranscodeHelperConfig(
+          inputPath: rawMp4.path,
+          outputPath: orphanOut.path,
+          format: .mp4Original,
+          clips: [TranscodeClipSpec(id: "clip-1", sourceStartMs: 0, sourceEndMs: 500, speed: 1.0, mute: false)],
+          effects: [orphanEffect]
+        ),
+        onProgress: { _, _ in }
+      )
+      XCTFail("Expected TranscodeCommand.run to throw TranscodeError.orphanedRedaction")
+    } catch TranscodeError.orphanedRedaction {
+      XCTAssertFalse(FileManager.default.fileExists(atPath: orphanOut.path))
+    }
+
+    // Exact 1ms clip [1000, 1001) exports cleanly via 60000 timescale (MP4 + GIF)
+    let oneMsMp4 = dir.appendingPathComponent("one-ms.mp4")
+    let mp4Summary = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: rawMp4.path,
+        outputPath: oneMsMp4.path,
+        format: .mp4Original,
+        clips: [TranscodeClipSpec(id: "clip-1ms", sourceStartMs: 1000, sourceEndMs: 1001, speed: 1.0, mute: true)]
+      ),
+      onProgress: { _, _ in }
+    )
+    XCTAssertGreaterThan(mp4Summary.sizeBytes, 0)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: oneMsMp4.path))
+
+    let oneMsGif = dir.appendingPathComponent("one-ms.gif")
+    let gifSummary = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: rawMp4.path,
+        outputPath: oneMsGif.path,
+        format: .gifCompact,
+        clips: [TranscodeClipSpec(id: "clip-1ms", sourceStartMs: 1000, sourceEndMs: 1001, speed: 1.0, mute: true)]
+      ),
+      onProgress: { _, _ in }
+    )
+    XCTAssertGreaterThan(gifSummary.sizeBytes, 0)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: oneMsGif.path))
+  }
+
+  func testRound18SpeedEndRedactionPrecisionPostInsertOrphanCheckAndV1SubMsCutParity() async throws {
+    // 1) P1-2: 4x speed clip [0, 1001) has exact timeline duration 250.25ms (NOT rounded to 250ms),
+    // so the final 30fps frame interval covers [1000, 1001) and applies the 1ms trailing redaction.
+    let speedClips = [
+      TranscodeClipSpec(id: "fast-1", sourceStartMs: 0, sourceEndMs: 1001, speed: 4.0, mute: true)
+    ]
+    let speedSegments = VideoEffectsEvaluator.buildTimelineSegments(clips: speedClips)
+    XCTAssertEqual(speedSegments.count, 1)
+    XCTAssertEqual(speedSegments[0].timelineDurationMs, 250.25, accuracy: 1e-6)
+
+    let tailRedact = TranscodeEffectSpec(
+      id: "redact-tail-1ms",
+      kind: "redact",
+      clipId: "fast-1",
+      sourceStartMs: 1000,
+      sourceEndMs: 1001,
+      enabled: true,
+      rect: RectPayload(x: 0.1, y: 0.1, width: 0.5, height: 0.5),
+      mode: "solid"
+    )
+    let noBackdrop = TranscodeBackdropSpec(
+      preset: "none",
+      padding: 0,
+      outerRadius: 0,
+      innerRadius: 0,
+      background: "#000000",
+      shadow: false
+    )
+    let stage = VideoEffectsEvaluator.computeStageLayout(
+      sourceWidth: 640,
+      sourceHeight: 360,
+      backdrop: noBackdrop,
+      aspectRatio: "auto"
+    )
+    let global = TranscodeGlobalEffectsSpec(
+      preset: "raw",
+      backdrop: noBackdrop,
+      aspectRatio: "auto",
+      cursor: TranscodeCursorSpec(
+        mode: "hidden",
+        scale: 1,
+        smoothing: "none",
+        clickRipple: "none",
+        autoHideIdleMs: 0
+      )
+    )
+    let lastFrameAt30Fps = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 7.0 * (1000.0 / 30.0), // 233.333ms..266.667ms overlaps [250.0, 250.25) -> [1000, 1001)
+      segments: speedSegments,
+      stage: stage,
+      globalEffects: global,
+      effects: [tailRedact],
+      telemetry: .empty,
+      smoothedTrack: [],
+      frameDurationMs: 1000.0 / 30.0
+    )
+    XCTAssertEqual(
+      lastFrameAt30Fps.redacts.map { $0.block.id },
+      ["redact-tail-1ms"],
+      "Round-18 P1-2: 4x clip [0, 1001) MUST NOT drop trailing [1000, 1001) redaction due to ms rounding"
+    )
+
+    // 2) P2-4 parity: V1 sub-1ms cut-trim intersection MUST NOT be dropped before merging
+    let keptSubMsCuts = EncodingMath.computeKeptSegments(
+      durationMs: 2000.0,
+      trim: TimeRangeMs(startMs: 1000.0, endMs: 2000.0),
+      cutSegments: [
+        TimeRangeMs(startMs: 0.0, endMs: 1000.8),
+        TimeRangeMs(startMs: 1001.2, endMs: 2000.0),
+      ]
+    )
+    XCTAssertEqual(keptSubMsCuts.count, 0)
+
+    // 3) P2-6: Media with 1.0s video track + 2.0s audio track -> clip B [1000, 1001) gets dropped
+    // when intersecting with video track timeRange, so post-insert validation MUST throw orphanedRedaction.
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snap-r18-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let mismatchedTracksMp4 = dir.appendingPathComponent("short-video-long-audio.mp4")
+    try await generateSyntheticMp4Custom(
+      at: mismatchedTracksMp4,
+      width: 160,
+      height: 120,
+      fps: 30,
+      durationSeconds: 1.0,
+      includeAudio: true,
+      silentAudio: true,
+      audioDurationSeconds: 2.0
+    )
+
+    let droppedClipRedact = TranscodeEffectSpec(
+      id: "redact-on-dropped-clip-b",
+      kind: "redact",
+      clipId: "clip-b",
+      sourceStartMs: 1000,
+      sourceEndMs: 1001,
+      enabled: true,
+      rect: RectPayload(x: 0, y: 0, width: 1, height: 1),
+      mode: "solid"
+    )
+    let outMp4 = dir.appendingPathComponent("should-not-exist.mp4")
+    do {
+      _ = try await TranscodeCommand.run(
+        config: TranscodeHelperConfig(
+          inputPath: mismatchedTracksMp4.path,
+          outputPath: outMp4.path,
+          format: .mp4Original,
+          clips: [
+            TranscodeClipSpec(id: "clip-a", sourceStartMs: 0, sourceEndMs: 900, speed: 1.0, mute: false),
+            TranscodeClipSpec(id: "clip-b", sourceStartMs: 1000, sourceEndMs: 1001, speed: 1.0, mute: false),
+          ],
+          effects: [droppedClipRedact]
+        ),
+        onProgress: { _, _ in }
+      )
+      XCTFail("Round-18 P2-6: Expected TranscodeError.orphanedRedaction when video-track clamping drops clip-b")
+    } catch TranscodeError.orphanedRedaction {
+      XCTAssertFalse(FileManager.default.fileExists(atPath: outMp4.path))
+    }
+  }
+
+  func testRound19Gif30sTailRedactionCapAndOriginal1MsTrim() async throws {
+    // 1) P1-10: Three-clip project A=[0,1001)@4x + B=[1001,30750)@1x + C=[30750,30751)@4x (with redaction)
+    // has Core duration 30000ms and exact duration 29999.5ms (0.75ms remaining before C).
+    // capGifClips MUST retain clip C and its redaction MUST be evaluated in the final 10fps GIF frame.
+    let clips30s = [
+      TranscodeClipSpec(id: "clip-a", sourceStartMs: 0, sourceEndMs: 1001, speed: 4.0, mute: true),
+      TranscodeClipSpec(id: "clip-b", sourceStartMs: 1001, sourceEndMs: 30750, speed: 1.0, mute: true),
+      TranscodeClipSpec(id: "clip-c", sourceStartMs: 30750, sourceEndMs: 30751, speed: 4.0, mute: true),
+    ]
+    let capped = TranscodeCommand.capGifClips(clips30s)
+    XCTAssertEqual(
+      capped.map(\.id),
+      ["clip-a", "clip-b", "clip-c"],
+      "Round-19 P1-10: capGifClips MUST retain 4x 1ms tail clip C when 0.75ms remains under 30s cap"
+    )
+
+    let segments = VideoEffectsEvaluator.buildTimelineSegments(clips: capped)
+    XCTAssertEqual(segments.count, 3)
+    XCTAssertEqual(segments[2].timelineStartMs, 29999.25, accuracy: 1e-6)
+    XCTAssertEqual(segments[2].timelineDurationMs, 0.25, accuracy: 1e-6)
+
+    let tailRedact = TranscodeEffectSpec(
+      id: "redact-clip-c",
+      kind: "redact",
+      clipId: "clip-c",
+      sourceStartMs: 30750,
+      sourceEndMs: 30751,
+      enabled: true,
+      rect: RectPayload(x: 0.2, y: 0.2, width: 0.5, height: 0.5),
+      mode: "solid"
+    )
+    let noBackdrop = TranscodeBackdropSpec(
+      preset: "none",
+      padding: 0,
+      outerRadius: 0,
+      innerRadius: 0,
+      background: "#000000",
+      shadow: false
+    )
+    let stage = VideoEffectsEvaluator.computeStageLayout(
+      sourceWidth: 640,
+      sourceHeight: 360,
+      backdrop: noBackdrop,
+      aspectRatio: "auto"
+    )
+    let global = TranscodeGlobalEffectsSpec(
+      preset: "raw",
+      backdrop: noBackdrop,
+      aspectRatio: "auto",
+      cursor: TranscodeCursorSpec(
+        mode: "hidden",
+        scale: 1,
+        smoothing: "none",
+        clickRipple: "none",
+        autoHideIdleMs: 0
+      )
+    )
+    let lastGifFrame = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 29900.0,
+      segments: segments,
+      stage: stage,
+      globalEffects: global,
+      effects: [tailRedact],
+      telemetry: .empty,
+      smoothedTrack: [],
+      frameDurationMs: 100.0
+    )
+    XCTAssertEqual(
+      lastGifFrame.redacts.map { $0.block.id },
+      ["redact-clip-c"],
+      "Round-19 P1-10: Final 10fps GIF frame at 29900ms MUST include clip C redaction"
+    )
+
+    // Partial tail clip [30750, 30751)@1x with 0.75ms remaining MUST also be kept (truncated to 0.75ms = 45 ticks)
+    let clips1xTail = [
+      TranscodeClipSpec(id: "clip-a", sourceStartMs: 0, sourceEndMs: 1001, speed: 4.0, mute: true),
+      TranscodeClipSpec(id: "clip-b", sourceStartMs: 1001, sourceEndMs: 30750, speed: 1.0, mute: true),
+      TranscodeClipSpec(id: "clip-c-1x", sourceStartMs: 30750, sourceEndMs: 30751, speed: 1.0, mute: true),
+    ]
+    let capped1x = TranscodeCommand.capGifClips(clips1xTail)
+    XCTAssertEqual(capped1x.map(\.id), ["clip-a", "clip-b", "clip-c-1x"])
+    XCTAssertEqual(capped1x[2].sourceEndMs - capped1x[2].sourceStartMs, 0.75, accuracy: 1e-6)
+
+    // 2) P2-1: mp4Original export with 1ms start trim (sourceStartMs: 1, no other effects)
+    // MUST NOT take faststartRemuxNoEdits passthrough (stage must report "encoding", not "remuxing").
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snap-r19-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let rawMp4 = dir.appendingPathComponent("raw-1ms-trim.mp4")
+    try await generateSyntheticFragmentedMp4(at: rawMp4, width: 160, height: 120, fps: 30, durationSeconds: 1.5)
+
+    final class StageCollector: @unchecked Sendable {
+      private let lock = NSLock()
+      private var stages: [String] = []
+      func append(_ stage: String) {
+        lock.withLock { stages.append(stage) }
+      }
+      func snapshot() -> [String] {
+        lock.withLock { stages }
+      }
+    }
+    let stages = StageCollector()
+    let trimmedOut = dir.appendingPathComponent("trimmed-1ms.mp4")
+    let summary = try await TranscodeCommand.run(
+      config: TranscodeHelperConfig(
+        inputPath: rawMp4.path,
+        outputPath: trimmedOut.path,
+        format: .mp4Original,
+        clips: [
+          TranscodeClipSpec(id: "clip-1", sourceStartMs: 1.0, sourceEndMs: 1500.0, speed: 1.0, mute: false)
+        ]
+      ),
+      onProgress: { _, stage in stages.append(stage) }
+    )
+    XCTAssertGreaterThan(summary.sizeBytes, 0)
+    let recordedStages = stages.snapshot()
+    XCTAssertFalse(
+      recordedStages.contains("remuxing"),
+      "Round-19 P2-1: 1ms start trim MUST NOT bypass re-encode via faststartRemuxNoEdits (stages=\(recordedStages))"
+    )
+    XCTAssertTrue(
+      recordedStages.contains("encoding"),
+      "Round-19 P2-1: 1ms start trim MUST execute re-encode pipeline (stages=\(recordedStages))"
+    )
   }
 }

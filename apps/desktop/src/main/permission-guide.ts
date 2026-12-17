@@ -11,7 +11,7 @@ import {
   type WindowSnapTarget,
 } from "../shared/ipc";
 import { probeScreenRecordingRegistration } from "./capture/backend";
-import type { MacOsNativeBridge } from "./macos-native";
+import type { PlatformNativeBridge } from "./platform/native-bridge";
 
 const INTRO_WIDTH = 360;
 const INTRO_HEIGHT = 416;
@@ -32,7 +32,7 @@ interface OnboardingPendingRecord {
 
 export interface PermissionGuideCallbacks {
   readonly getPermissions: () => CapturePermissions;
-  readonly nativeBridge: MacOsNativeBridge;
+  readonly nativeBridge: PlatformNativeBridge;
   readonly onHideStudio: () => void;
   readonly onShowStudio: () => void;
   readonly onGranted: (permissions: CapturePermissions) => void;

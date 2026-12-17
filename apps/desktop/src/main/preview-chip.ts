@@ -83,6 +83,8 @@ export class PreviewChipManager {
         skipTransformProcessType: true,
       });
       win.setAlwaysOnTop(true, "floating", 1);
+    } else {
+      win.setAlwaysOnTop(true, "floating");
     }
     win.showInactive();
   }
@@ -223,6 +225,8 @@ export class PreviewChipManager {
         skipTransformProcessType: true,
       });
       win.setAlwaysOnTop(true, "floating", 1);
+    } else {
+      win.setAlwaysOnTop(true, "floating");
     }
 
     this.loaded = false;

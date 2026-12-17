@@ -86,22 +86,33 @@ function viewfinderCoverage(
   return Math.max(0, Math.min(1, 0.5 - minDist));
 }
 
+function shouldUseDarkTraySurface(): boolean {
+  if (process.platform === "win32") {
+    return nativeTheme.shouldUseDarkColorsForSystemIntegratedUI;
+  }
+  return nativeTheme.shouldUseDarkColors;
+}
+
 /**
- * Crisp 18x18pt (@2x Retina 36x36px) macOS Template viewfinder icon for the menu bar tray.
+ * Crisp 18x18pt (@2x Retina 36x36px) viewfinder icon for the menu bar / system tray.
+ * On macOS uses a monochrome Template image; on Windows/Linux adapts stroke color to system theme.
  * Uses nativeImage.createFromBitmap because Electron's createFromDataURL does not decode SVG.
  */
 export function createTrayIcon(): Electron.NativeImage {
   const size = 36;
   const buffer = Buffer.alloc(size * size * 4);
+  const isMac = process.platform === "darwin";
+  const fg = isMac ? 0 : shouldUseDarkTraySurface() ? 245 : 24;
 
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
       const cov = viewfinderCoverage(x + 0.5, y + 0.5, size, 6.5, 6.5, 1.55, 3.1);
       const alpha = clampByte(cov * 255);
+      const premul = isMac ? 0 : clampByte(fg * cov);
       const offset = (y * size + x) * 4;
-      buffer[offset] = 0;
-      buffer[offset + 1] = 0;
-      buffer[offset + 2] = 0;
+      buffer[offset] = premul;
+      buffer[offset + 1] = premul;
+      buffer[offset + 2] = premul;
       buffer[offset + 3] = alpha;
     }
   }
@@ -111,7 +122,7 @@ export function createTrayIcon(): Electron.NativeImage {
     height: size,
     scaleFactor: 2,
   });
-  if (process.platform === "darwin") {
+  if (isMac) {
     icon.setTemplateImage(true);
   }
   return icon;
@@ -125,7 +136,7 @@ export function createTrayIcon(): Electron.NativeImage {
 export function createRecordingTrayIcon(paused = false): Electron.NativeImage {
   const size = 36;
   const buffer = Buffer.alloc(size * size * 4);
-  const darkMenuBar = nativeTheme.shouldUseDarkColors;
+  const darkMenuBar = shouldUseDarkTraySurface();
   const fg = darkMenuBar ? 250 : 18;
   const halo = darkMenuBar ? 12 : 250;
 

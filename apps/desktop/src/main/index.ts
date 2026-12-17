@@ -18,6 +18,7 @@ import {
   type RecordingPreferences,
   type RecordingTarget,
   type Rect,
+  type RedactEffectBlock,
   type SettingsTabId,
   type SnapDocument,
   type VideoProjectDocument,
@@ -52,6 +53,7 @@ import {
   type OverlayPreparePayload,
   type PreviewChipAction,
   type PruneRecordingsOptions,
+  type RecordingDiscardConfirmContext,
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
   type RecordingToastPayload,
@@ -66,6 +68,7 @@ import {
   type VideoExportRequest,
   type WindowSnapTarget,
 } from "../shared/ipc";
+import { normalizeComparablePath } from "../shared/platform";
 import { FileAppPreferencesStore } from "./app-preferences";
 import {
   createCaptureBackend,
@@ -73,7 +76,6 @@ import {
   resolveMacAppBundlePath,
 } from "./capture/backend";
 import { createAppDragIcon } from "./icons";
-import { MacOsNativeBridge } from "./macos-native";
 import { OverlayPool } from "./overlay-pool";
 import {
   consumeOnboardingPending,
@@ -82,11 +84,14 @@ import {
 } from "./permission-guide";
 import { PinManager } from "./pin-manager";
 import { resolvePinLogicalDimensions } from "./pin-bounds";
+import { createPlatformNativeBridge } from "./platform/native-bridge";
 import { PreviewChipManager } from "./preview-chip";
 import { installMediaProtocol, registerMediaSchemePrivileges, SessionFrameStore } from "./protocol";
 import { RecordingBorderWindow } from "./recording/border-window";
+import { applyRedactionsToBgraBitmap } from "./recording/image-redaction";
+import { createRecordingBackend } from "./recording/create-backend";
+import { resolveWindowsTargetLogicalRect } from "./recording/windows-ffmpeg-backend";
 import { RecordingHudWindow } from "./recording/hud-window";
-import { MacOsSckRecordingBackend } from "./recording/macos-sck-backend";
 import {
   RecordingManager,
   type RecordingDisplayInfo,
@@ -107,7 +112,6 @@ import {
   isSafeRevealCandidatePath,
   normalizeStudioMediaVariant,
   resolveExistingRegularFile,
-  resolveVideoMediaVariantPath,
   restoreStandardBoundsState,
   type StudioWindowBoundsState,
 } from "./studio-window-helpers";
@@ -120,7 +124,6 @@ const libraryStore = new CaptureLibraryStore({
   baseDir: () => join(app.getPath("userData"), "library"),
 });
 const captureBackend = createCaptureBackend();
-const recordingBackend = new MacOsSckRecordingBackend();
 const recordingPreferencesStore = new FileRecordingPreferencesStore(() =>
   join(app.getPath("userData"), "recording-preferences.json"),
 );
@@ -132,7 +135,73 @@ const pinManager = new PinManager();
 const previewChipManager = new PreviewChipManager();
 const recordingBorderWindow = new RecordingBorderWindow();
 const recordingHudWindow = new RecordingHudWindow();
-const nativeBridge = new MacOsNativeBridge();
+const nativeBridge = createPlatformNativeBridge(process.platform, {
+  convertPhysicalRectToDip: (physicalRect) => {
+    try {
+      const converted = screen.screenToDipRect(null, {
+        x: Math.round(physicalRect.x),
+        y: Math.round(physicalRect.y),
+        width: Math.max(1, Math.round(physicalRect.width)),
+        height: Math.max(1, Math.round(physicalRect.height)),
+      });
+      return {
+        x: converted.x,
+        y: converted.y,
+        width: converted.width,
+        height: converted.height,
+      };
+    } catch {
+      return physicalRect;
+    }
+  },
+});
+const recordingBackend = createRecordingBackend(process.platform, {
+  searchOptions: { isPackaged: app.isPackaged },
+  getCursorScreenPoint: () => screen.getCursorScreenPoint(),
+  resolveCaptureGeometry: async (target) => {
+    if (target.kind === "window") {
+      return null;
+    }
+    const displays = screen.getAllDisplays();
+    const display = displays.find((d) => d.id === target.displayId);
+    if (!display) {
+      return null;
+    }
+    const logicalRect = resolveWindowsTargetLogicalRect(target, display.bounds);
+    if (!logicalRect) {
+      return null;
+    }
+    try {
+      const physical = screen.dipToScreenRect(null, {
+        x: Math.round(logicalRect.x),
+        y: Math.round(logicalRect.y),
+        width: Math.max(16, Math.round(logicalRect.width)),
+        height: Math.max(16, Math.round(logicalRect.height)),
+      });
+      return {
+        logicalRect,
+        physicalRect: {
+          x: physical.x,
+          y: physical.y,
+          width: physical.width,
+          height: physical.height,
+        },
+      };
+    } catch {
+      const scale = display.scaleFactor > 0 ? display.scaleFactor : 1;
+      return {
+        logicalRect,
+        physicalRect: {
+          x: Math.round(logicalRect.x * scale),
+          y: Math.round(logicalRect.y * scale),
+          width: Math.max(16, Math.round(logicalRect.width * scale)),
+          height: Math.max(16, Math.round(logicalRect.height * scale)),
+        },
+      };
+    }
+  },
+});
+
 let hotkeyCapturePaused = false;
 
 const settingsWindowManager = new SettingsWindowManager({
@@ -217,10 +286,12 @@ function isAllowedRendererNavigation(targetUrl: string): boolean {
   try {
     const parsed = new URL(targetUrl);
     if (parsed.protocol === "file:") {
-      const targetPath = resolvePath(fileURLToPath(parsed));
-      return (
-        targetPath === RENDERER_ROOT_DIR || targetPath.startsWith(`${RENDERER_ROOT_DIR}${sep}`)
+      const targetPath = normalizeComparablePath(
+        resolvePath(fileURLToPath(parsed)),
+        process.platform,
       );
+      const rootPath = normalizeComparablePath(RENDERER_ROOT_DIR, process.platform);
+      return targetPath === rootPath || targetPath.startsWith(`${rootPath}${sep}`);
     }
     const devRendererUrl = process.env.ELECTRON_RENDERER_URL;
     if (!app.isPackaged && devRendererUrl) {
@@ -404,16 +475,23 @@ const recordingHost: RecordingHost = {
   requestMicrophoneAccess: requestMacMicrophoneAccess,
   showMotionOverlay: (payloads, focusedDisplayId) =>
     overlayPool.prepareAndShow(payloads, focusedDisplayId),
-  hideOverlay: () => {
-    overlayPool.hideAll();
+  hideOverlay: (expectedSessionId?: string) => {
+    const ownerSessionId = expectedSessionId ?? recordingManager.getStateSnapshot().sessionId;
+    overlayPool.hideMotionOverlay(ownerSessionId);
   },
   bridgeOverlayFromScreenshot: async (
     request: BridgeFromScreenshotRequest,
     prefs: RecordingPreferences,
     lastSelection: RecordingTarget | null,
+    downgradedFromWindow?: WindowSnapTarget | null,
   ) => {
-    const ok = await overlayPool.bridgeToMotion(request, prefs, lastSelection);
-    if (ok) {
+    const ok = await overlayPool.bridgeToMotion(
+      request,
+      prefs,
+      lastSelection,
+      downgradedFromWindow,
+    );
+    if (ok && sessionState.sessionId === request.sessionId) {
       unregisterCaptureEscapeShortcut();
     }
     return ok;
@@ -429,7 +507,10 @@ const recordingHost: RecordingHost = {
     const bridgedSessionId = overlayPool.consumeSavedStillSessionId();
     if (bridgedSessionId) {
       sessionFrameStore.clearSession(bridgedSessionId);
-      if (sessionState.phase !== "idle") {
+      if (overlayPool.getActiveSessionId() === bridgedSessionId) {
+        overlayPool.hideAll();
+      }
+      if (sessionState.phase !== "idle" && sessionState.sessionId === bridgedSessionId) {
         unregisterCaptureEscapeShortcut();
         sessionState = transitionCaptureSession(sessionState, { type: "CANCEL" });
       }
@@ -457,6 +538,7 @@ const recordingHost: RecordingHost = {
     recordingHudWindow.hide();
   },
   collectExclusionWindowIds: (excludePins) => {
+    pinManager.setCaptureExcluded(excludePins);
     const ids = new Set<number>();
     for (const id of overlayPool.getWindowIds()) {
       ids.add(id);
@@ -503,6 +585,9 @@ const recordingHost: RecordingHost = {
     };
   },
   broadcastState: (snapshot: RecordingStateSnapshot) => {
+    if (snapshot.phase === "idle" || snapshot.phase === "failed") {
+      pinManager.setCaptureExcluded(false);
+    }
     recordingBorderWindow.pushState(snapshot);
     recordingHudWindow.pushState(snapshot);
     broadcastToRecordingConsumers(IPC_CHANNELS.recordingStateChanged, snapshot);
@@ -544,6 +629,8 @@ const recordingHost: RecordingHost = {
   hideRecordingReview: () => hideStudioForRecording(),
   createPinForImageItem: (itemId) => createPinForItem(itemId),
   writePngToClipboard: (pngBuffer) => writePngToClipboard(pngBuffer),
+  applyImageRedactions: async (pngBuffer, redactions) =>
+    applyRedactionsToPngBuffer(pngBuffer, redactions),
   showSaveVideoDialog: async (defaultFileName, extension) => {
     const targetWindow =
       studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()
@@ -619,6 +706,20 @@ async function writePngToClipboard(pngBuffer: Buffer): Promise<void> {
   await clipboard.write([item]);
 }
 
+function applyRedactionsToPngBuffer(
+  pngBuffer: Buffer,
+  redactions: readonly RedactEffectBlock[],
+): Buffer {
+  if (redactions.length === 0) return pngBuffer;
+  const img = nativeImage.createFromBuffer(pngBuffer);
+  const { width, height } = img.getSize();
+  if (width <= 0 || height <= 0) {
+    throw new Error("无法解码待脱敏的视频帧图像");
+  }
+  const bitmap = Buffer.from(img.toBitmap());
+  applyRedactionsToBgraBitmap(bitmap, width, height, redactions);
+  return nativeImage.createFromBitmap(bitmap, { width, height }).toPNG();
+}
 function formatDefaultFileName(): string {
   return formatCaptureFileName(appPreferencesStore.get().fileNameTemplate, new Date());
 }
@@ -694,6 +795,7 @@ function getOrCreateStudioWindow(): BrowserWindow {
     minHeight: 540,
     title: WORKSPACE_NAME,
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
+    autoHideMenuBar: process.platform !== "darwin",
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#000000" : "#fafafa",
     show: false,
     webPreferences: {
@@ -703,6 +805,10 @@ function getOrCreateStudioWindow(): BrowserWindow {
       sandbox: true,
     },
   });
+
+  if (process.platform !== "darwin") {
+    win.setMenuBarVisibility(false);
+  }
 
   studioWindowReady = false;
   studioRendererHydrated = false;
@@ -734,7 +840,7 @@ function getOrCreateStudioWindow(): BrowserWindow {
     if (process.platform === "darwin") {
       win.setVisibleOnAllWorkspaces(false);
     }
-    if (!isQuitting && process.platform === "darwin") {
+    if (!isQuitting) {
       event.preventDefault();
       notifyStudioWindowMode(win, "standard");
       void hideStudioWindowSafely(win);
@@ -979,22 +1085,10 @@ function expandStudioToStandard(): void {
 
 async function resolveVideoItemMediaPath(
   itemId: string,
-  item: CaptureItemSummary,
+  _item: CaptureItemSummary,
   variant: StudioMediaDragVariant | undefined,
 ): Promise<string | null> {
-  const [exportedLibraryPath, primaryPath] = await Promise.all([
-    variant === "exported"
-      ? libraryStore.resolveMediaFilePath(itemId, "exported")
-      : Promise.resolve(null),
-    libraryStore.getPrimaryMediaFilePath(itemId),
-  ]);
-  return resolveVideoMediaVariantPath({
-    variant,
-    latestExportedPath: recordingManager.getLatestExportedPath(itemId),
-    exportedLibraryPath,
-    savedPath: item.savedPath,
-    primaryPath,
-  });
+  return recordingManager.resolveVerifiedVideoMediaPath(itemId, variant);
 }
 
 function collectAllowedRevealPaths(): readonly string[] {
@@ -1343,6 +1437,7 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
     let savedPath: string | null = null;
     let cancelled = false;
     let ocrText: string | undefined;
+    let ocrError: string | undefined;
 
     let item = await libraryStore.createItem({
       pngBuffer,
@@ -1416,9 +1511,24 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         clipboard.writeText(ocrResult.fullText);
         item = (await libraryStore.updateOcrText(item.id, ocrResult.fullText)) ?? item;
         maybeShowPreviewChip({ item, badgeText: "OCR 已复制", mediaKind: "image" });
+      } else if (!ocrResult.ok) {
+        ocrError = ocrResult.error ?? "OCR 识别失败";
+        await writePngToClipboard(pngBuffer);
+        maybeShowPreviewChip({
+          item,
+          badgeText: "OCR 识别失败 · 已复制原图",
+          badgeTone: "destructive",
+          badgeDetail: ocrError,
+          mediaKind: "image",
+        });
       } else {
         await writePngToClipboard(pngBuffer);
-        maybeShowPreviewChip({ item, badgeText: "未识到文字 · 已复制", mediaKind: "image" });
+        maybeShowPreviewChip({
+          item,
+          badgeText: "未识到文字 · 已复制原图",
+          badgeTone: "warning",
+          mediaKind: "image",
+        });
       }
     } else if (request.action === "studio") {
       void runBackgroundOcr(item.id, pngBuffer);
@@ -1444,6 +1554,17 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
       !hasAnyVisibleAppWindow()
     ) {
       app.hide();
+    }
+
+    if (ocrError) {
+      return {
+        ok: false,
+        action: request.action,
+        item,
+        savedPath,
+        cancelled,
+        error: ocrError,
+      };
     }
 
     return { ok: true, action: request.action, item, savedPath, ocrText, cancelled };
@@ -1482,6 +1603,8 @@ function registerIpcHandlers(): void {
       await shell.openExternal(
         "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
       );
+    } else if (process.platform === "win32") {
+      await shell.openExternal("ms-settings:privacy-microphone").catch(() => undefined);
     }
   });
 
@@ -1650,8 +1773,11 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     IPC_CHANNELS.recordingEnterArranging,
-    (_event, pendingSelection?: RecordingTarget | null) =>
-      recordingManager.enterArranging(pendingSelection),
+    (
+      _event,
+      pendingSelection?: RecordingTarget | null,
+      downgradedFromWindow?: WindowSnapTarget | null,
+    ) => recordingManager.enterArranging(pendingSelection, downgradedFromWindow),
   );
 
   ipcMain.handle(IPC_CHANNELS.recordingResumeFromArranging, () =>
@@ -1676,8 +1802,17 @@ function registerIpcHandlers(): void {
     recordingManager.retakeLastTarget(itemId),
   );
 
-  ipcMain.handle(IPC_CHANNELS.recordingDiscard, (_event, force?: boolean) =>
-    recordingManager.discard(Boolean(force)),
+  ipcMain.handle(
+    IPC_CHANNELS.recordingDiscard,
+    (_event, force?: boolean, confirmContext?: RecordingDiscardConfirmContext) =>
+      recordingManager.discard(Boolean(force), confirmContext),
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.recordingClearDiscardConfirm,
+    (_event, context?: { readonly sessionId?: string; readonly expiresAtMs?: number }) => {
+      recordingManager.clearDiscardConfirm(context);
+    },
   );
 
   ipcMain.handle(IPC_CHANNELS.recordingToggleMicMute, (_event, muted?: boolean) =>
@@ -1690,7 +1825,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.recordingMarkHighlight, () => recordingManager.markHighlight());
 
-  ipcMain.handle(IPC_CHANNELS.recordingGetState, () => recordingManager.getStateSnapshot());
+  ipcMain.handle(IPC_CHANNELS.recordingGetState, (event) => {
+    recordingHudWindow.flushPendingToast(event.sender);
+    return recordingManager.getStateSnapshot();
+  });
 
   ipcMain.on(IPC_CHANNELS.recordingHudMoveBy, (_event, payload: { dx: number; dy: number }) => {
     if (!isRecord(payload)) return;
@@ -1713,6 +1851,15 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.recordingHudSetCollapsed, (_event, collapsed: boolean) =>
     recordingManager.hudSetCollapsed(Boolean(collapsed)),
   );
+
+  ipcMain.on(IPC_CHANNELS.recordingHudDismissToast, (event, id: unknown, deliverySeq?: unknown) => {
+    if (typeof id !== "string" || id.length === 0) return;
+    const validDeliverySeq =
+      typeof deliverySeq === "number" && Number.isInteger(deliverySeq) && deliverySeq > 0
+        ? deliverySeq
+        : undefined;
+    recordingHudWindow.dismissToast(id, event.sender, validDeliverySeq);
+  });
 
   // --- Studio & Library IPC handlers ---
   ipcMain.handle(IPC_CHANNELS.studioListRecent, (_event, query?: string) =>
@@ -1803,7 +1950,7 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(IPC_CHANNELS.studioGetVideoDocument, (_event, itemId: string) =>
-    recordingManager.getVideoDocument(itemId),
+    recordingManager.getVideoDocument(itemId, { strict: true }),
   );
 
   ipcMain.handle(
@@ -1855,7 +2002,8 @@ function registerIpcHandlers(): void {
       if (!item) return;
 
       if (isVideoAsset(item)) {
-        const normalizedVariant = normalizeStudioMediaVariant(variant);
+        const normalizedVariant =
+          variant === undefined ? undefined : normalizeStudioMediaVariant(variant);
         void Promise.all([
           resolveVideoItemMediaPath(itemId, item, normalizedVariant),
           libraryStore.readPosterBuffer(itemId),
@@ -1959,36 +2107,7 @@ function registerIpcHandlers(): void {
     const item = libraryStore.getItem(itemId);
     if (!item) return { ok: false };
     if (isVideoAsset(item)) {
-      const exportedPath = await resolveVideoItemMediaPath(itemId, item, "exported");
-      if (exportedPath) {
-        try {
-          const res = await recordingBackend.copyFileToClipboard(exportedPath);
-          return { ok: res.ok };
-        } catch {
-          return { ok: false };
-        }
-      }
-      if (item.hasVideoEdits) {
-        const loaded = await recordingManager.getVideoDocument(itemId);
-        const preset =
-          loaded?.document.exportPreset ??
-          (item.mediaKind === "gif" ? "gif-compact" : "mp4-original");
-        const exported = await recordingManager.exportVideo({
-          itemId,
-          preset,
-          mode: "copy",
-          ...(loaded?.document ? { document: loaded.document } : {}),
-        });
-        return { ok: exported.ok };
-      }
-      const primaryPath = await libraryStore.getPrimaryMediaFilePath(itemId);
-      if (!primaryPath) return { ok: false };
-      try {
-        const res = await recordingBackend.copyFileToClipboard(primaryPath);
-        return { ok: res.ok };
-      } catch {
-        return { ok: false };
-      }
+      return recordingManager.copyVideoItem(itemId);
     }
     const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
     if (!buffer) return { ok: false };
@@ -2273,9 +2392,10 @@ function registerIpcHandlers(): void {
     if (!item) return;
 
     if (isVideoAsset(item)) {
-      // Strictly use poster.jpg as the drag icon thumbnail — never pass MP4 bytes to nativeImage
+      // Strictly use poster.jpg as the drag icon thumbnail — never pass MP4 bytes to nativeImage,
+      // and resolve via resolveVideoItemMediaPath so invalidated/untrusted raw.mp4 is never dragged.
       void Promise.all([
-        libraryStore.getPrimaryMediaFilePath(itemId),
+        resolveVideoItemMediaPath(itemId, item, undefined),
         libraryStore.readPosterBuffer(itemId),
       ])
         .then(([filePath, posterBuffer]) => {
@@ -2314,7 +2434,9 @@ function registerIpcHandlers(): void {
       const item = libraryStore.getItem(itemId);
       if (action === "copy-path") {
         if (!item) return;
-        const targetPath = item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId));
+        const targetPath = isVideoAsset(item)
+          ? await resolveVideoItemMediaPath(itemId, item, undefined)
+          : (item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId)));
         if (targetPath) {
           await clipboard.writeText(targetPath);
         }
@@ -2333,7 +2455,9 @@ function registerIpcHandlers(): void {
       }
       if (action === "reveal") {
         if (!item) return;
-        const targetPath = item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId));
+        const targetPath = isVideoAsset(item)
+          ? await resolveVideoItemMediaPath(itemId, item, undefined)
+          : (item.savedPath ?? (await libraryStore.getPrimaryMediaFilePath(itemId)));
         if (targetPath) {
           shell.showItemInFolder(targetPath);
         }
@@ -2341,10 +2465,7 @@ function registerIpcHandlers(): void {
       }
       if (action === "copy") {
         if (item && isVideoAsset(item)) {
-          const primaryPath = await libraryStore.getPrimaryMediaFilePath(itemId);
-          if (primaryPath) {
-            await recordingBackend.copyFileToClipboard(primaryPath).catch(() => undefined);
-          }
+          await recordingManager.copyVideoItem(itemId).catch(() => undefined);
           return;
         }
         const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
@@ -2773,7 +2894,13 @@ void app.whenReady().then(async () => {
         cancelActiveCapture(false);
       }
       const recPhase = recordingManager.getStateSnapshot().phase;
-      if (recPhase === "selecting" || recPhase === "countdown" || recPhase === "arranging") {
+      if (
+        recPhase === "selecting" ||
+        recPhase === "countdown" ||
+        recPhase === "arranging" ||
+        recPhase === "recording" ||
+        recPhase === "paused"
+      ) {
         void recordingManager.handleDisplayTopologyChanged();
       }
       recordingHudWindow.reclampToDisplays();
@@ -2867,11 +2994,24 @@ app.on("before-quit", (event) => {
     event.preventDefault();
     if (!quitFlushInProgress) {
       quitFlushInProgress = true;
-      void recordingManager.flushForQuit(3_000).finally(() => {
-        quitFlushCompleted = true;
-        cleanupAllResources();
-        app.exit(0);
-      });
+      void recordingManager
+        .flushForQuit(3_000)
+        .then((result) => {
+          quitFlushInProgress = false;
+          if (result.ok && !result.remainingProcesses && !recordingManager.isBusy()) {
+            quitFlushCompleted = true;
+            cleanupAllResources();
+            app.exit(0);
+            return;
+          }
+          isQuitting = false;
+          quitFlushCompleted = false;
+        })
+        .catch(() => {
+          quitFlushInProgress = false;
+          isQuitting = false;
+          quitFlushCompleted = false;
+        });
     }
     return;
   }
@@ -2880,7 +3020,7 @@ app.on("before-quit", (event) => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
+  if (process.platform !== "darwin" && !appTray) {
     app.quit();
   }
 });

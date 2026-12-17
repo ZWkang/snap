@@ -1,12 +1,14 @@
 import {
   CLIP_FADE_IN_DURATION_MS,
   computeVideoTimelineLayout,
+  hasVideoEdits,
   type CalloutAnnotationNode,
   type Point,
   type Rect,
   type VideoClip,
   type VideoCursorMode,
   type VideoEffectBlock,
+  type VideoExportPreset,
   type VideoProjectDocument,
   type VideoTelemetryData,
   type VideoTimelineClipSegment,
@@ -814,4 +816,98 @@ export function centerCalloutAnnotation(
   const dx = targetX - bounds.x;
   const dy = targetY - bounds.y;
   return applyCalloutStageDrag(ann, "callout-move", { x: dx, y: dy }, maxW, maxH);
+}
+
+export interface VideoExportedArtifactSnapshot {
+  readonly outputPath: string;
+  readonly byteSize: number;
+  readonly preset: VideoExportPreset;
+  readonly docSignature: string;
+}
+
+export function buildVideoDocSignature(doc: VideoProjectDocument): string {
+  return JSON.stringify({
+    clips: doc.clips,
+    audio: doc.audio,
+    globalEffects: doc.globalEffects,
+    effects: doc.effects,
+    exportPreset: doc.exportPreset,
+  });
+}
+
+export function resolveInitialExportedArtifact(
+  initialDocument: VideoProjectDocument,
+  verifiedExportPath: string | undefined,
+  byteSize: number,
+  verifiedExportPreset?: VideoExportPreset,
+  verifiedExportStale?: boolean,
+): VideoExportedArtifactSnapshot | null {
+  if (verifiedExportStale) {
+    return {
+      outputPath: verifiedExportPath ?? "",
+      byteSize,
+      preset: verifiedExportPreset ?? initialDocument.exportPreset,
+      docSignature: "__stale_export__",
+    };
+  }
+  if (!verifiedExportPath) {
+    return null;
+  }
+  const isGifPath = verifiedExportPath.toLowerCase().endsWith(".gif");
+  if (verifiedExportPreset !== undefined) {
+    if (
+      (isGifPath && verifiedExportPreset !== "gif-compact") ||
+      (!isGifPath && verifiedExportPreset === "gif-compact")
+    ) {
+      return null;
+    }
+    return {
+      outputPath: verifiedExportPath,
+      byteSize,
+      preset: verifiedExportPreset,
+      docSignature: buildVideoDocSignature({
+        ...initialDocument,
+        exportPreset: verifiedExportPreset,
+      }),
+    };
+  }
+  if (!isGifPath) {
+    return null;
+  }
+  return {
+    outputPath: verifiedExportPath,
+    byteSize,
+    preset: "gif-compact",
+    docSignature: buildVideoDocSignature({
+      ...initialDocument,
+      exportPreset: "gif-compact",
+    }),
+  };
+}
+
+export function computeVideoExportSyncState(
+  doc: VideoProjectDocument,
+  lastExported: VideoExportedArtifactSnapshot | null,
+): {
+  readonly edited: boolean;
+  readonly docSignature: string;
+  readonly activeExportMatchesDoc: boolean;
+  readonly needsExportSync: boolean;
+} {
+  const edited = hasVideoEdits(doc);
+  const docSignature = buildVideoDocSignature(doc);
+  const activeExportMatchesDoc = Boolean(
+    lastExported &&
+    lastExported.docSignature === docSignature &&
+    lastExported.preset === doc.exportPreset,
+  );
+  const hasConflictingExport = Boolean(lastExported && !activeExportMatchesDoc);
+  const needsExportSync = Boolean(
+    (edited ||
+      doc.exportPreset !== "mp4-original" ||
+      doc.source.cursorHiddenInRaw ||
+      hasConflictingExport) &&
+    !activeExportMatchesDoc,
+  );
+  return { edited, docSignature, activeExportMatchesDoc, needsExportSync };
 }

@@ -171,13 +171,13 @@ public enum EncodingMath {
 
     let trimStart = max(0.0, min(durationMs, trim?.startMs ?? 0.0))
     let trimEnd = max(trimStart, min(durationMs, trim?.endMs ?? durationMs))
-    guard trimEnd - trimStart > 1.0 else { return [] }
+    guard trimEnd - trimStart >= 1.0 else { return [] }
 
     var normalizedCuts: [(Double, Double)] = []
     for seg in cutSegments ?? [] {
       let s = max(trimStart, min(trimEnd, seg.startMs))
       let e = max(trimStart, min(trimEnd, seg.endMs))
-      if e - s > 1.0 {
+      if e > s {
         normalizedCuts.append((s, e))
       }
     }
@@ -195,12 +195,12 @@ public enum EncodingMath {
     var kept: [TimeRangeMs] = []
     var cursor = trimStart
     for cut in mergedCuts {
-      if cut.0 - cursor > 1.0 {
+      if cut.0 - cursor >= 1.0 {
         kept.append(TimeRangeMs(startMs: cursor, endMs: cut.0))
       }
       cursor = max(cursor, cut.1)
     }
-    if trimEnd - cursor > 1.0 {
+    if trimEnd - cursor >= 1.0 {
       kept.append(TimeRangeMs(startMs: cursor, endMs: trimEnd))
     }
 

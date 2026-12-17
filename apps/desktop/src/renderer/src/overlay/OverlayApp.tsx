@@ -51,6 +51,7 @@ import type {
 } from "../../../shared/ipc";
 import { useAppTheme } from "../lib/use-app-theme";
 import { PreRecordDock, type PreRecordPopoverKind } from "./PreRecordDock";
+import { IS_MAC, formatKey } from "../lib/platform";
 
 const LOUPE_COLS = 15;
 const LOUPE_ROWS = 11;
@@ -296,6 +297,7 @@ export function OverlayApp() {
   const micAudioCtxRef = useRef<AudioContext | null>(null);
   const micRafRef = useRef<number | null>(null);
   const startingRecordingRef = useRef(false);
+  const revertingToScreenshotRef = useRef(false);
   const prepareRevisionRef = useRef(0);
   const suppressLostCaptureRef = useRef(false);
 
@@ -431,6 +433,7 @@ export function OverlayApp() {
     }
     stopMicTestIfActive();
     startingRecordingRef.current = false;
+    revertingToScreenshotRef.current = false;
     setIsDragging(false);
     setCursorInside(false);
     setSelection(null);
@@ -612,6 +615,7 @@ export function OverlayApp() {
           dragRef.current = { kind: "none" };
           lastSnapClickRef.current = null;
           startingRecordingRef.current = false;
+          revertingToScreenshotRef.current = false;
           selectionRef.current = validInitSelection;
           cursorRef.current = initPt;
           hoveredWindowRef.current = initialHover;
@@ -623,8 +627,16 @@ export function OverlayApp() {
           setHoveredWindow(initialHover);
           setSnappedWindow(null);
           setShowRuler(false);
-          setRecordingTargetKind(coversFull ? "fullscreen" : "region");
-          setDowngradedFromWindow(null);
+          const initialDowngraded: WindowSnapTarget | null =
+            motionMode && payload.initialDowngradedFromWindow
+              ? {
+                  ...payload.initialDowngradedFromWindow,
+                  bounds: clampRectToBounds(payload.initialDowngradedFromWindow.bounds, bounds),
+                }
+              : null;
+
+          setRecordingTargetKind(coversFull && !initialDowngraded ? "fullscreen" : "region");
+          setDowngradedFromWindow(initialDowngraded);
           setOpenPopover(null);
           setMicTestActive(false);
           setMicTestRms(0);
@@ -681,10 +693,12 @@ export function OverlayApp() {
                           title: restoredTarget.windowTitle ?? state.targetWindowTitle ?? "",
                           bounds: validInitSelection,
                         };
-                    setSnappedWindow(restoredWindow);
-                    setRecordingTargetKind("window");
+                    setSnappedWindow(IS_MAC ? restoredWindow : null);
+                    setDowngradedFromWindow(IS_MAC ? null : restoredWindow);
+                    setRecordingTargetKind(IS_MAC ? "window" : "region");
                   } else if (restoredTarget.kind === "fullscreen") {
                     setSnappedWindow(null);
+                    setDowngradedFromWindow(null);
                     setRecordingTargetKind("fullscreen");
                   }
                 }
@@ -1113,8 +1127,8 @@ export function OverlayApp() {
     const clamped = clampRectToBounds(downgradedFromWindow.bounds, bounds);
     const restored: WindowSnapTarget = { ...downgradedFromWindow, bounds: clamped };
     updateSelection(clamped);
-    setSnappedWindow(restored);
-    setRecordingTargetKind("window");
+    setSnappedWindow(IS_MAC ? restored : null);
+    setRecordingTargetKind(IS_MAC ? "window" : "region");
     setDowngradedFromWindow(null);
     setRecordingError(null);
   }, [downgradedFromWindow, session, updateSelection]);
@@ -1158,8 +1172,9 @@ export function OverlayApp() {
         const targetWin: WindowSnapTarget = { ...matched, bounds: clamped };
         window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
         updateSelection(clamped);
-        setSnappedWindow(targetWin);
-        setRecordingTargetKind("window");
+        setSnappedWindow(IS_MAC ? targetWin : null);
+        setDowngradedFromWindow(IS_MAC ? null : targetWin);
+        setRecordingTargetKind(IS_MAC ? "window" : "region");
         return;
       }
       setRecordingError("上次录制的窗口当前已关闭或不在当前屏幕");
@@ -1197,11 +1212,17 @@ export function OverlayApp() {
   }, [session]);
 
   const handleRevertToScreenshot = useCallback(async () => {
-    stopMicTestIfActive();
-    setOpenPopover(null);
-    const res = await window.desktop?.recording.revertToScreenshot();
-    if (res && !res.ok) {
-      void window.desktop?.recording.discard(true);
+    if (revertingToScreenshotRef.current || startingRecordingRef.current) return;
+    revertingToScreenshotRef.current = true;
+    try {
+      stopMicTestIfActive();
+      setOpenPopover(null);
+      const res = await window.desktop?.recording.revertToScreenshot();
+      if (res && !res.ok && !res.cancelled) {
+        void window.desktop?.recording.discard(true);
+      }
+    } finally {
+      revertingToScreenshotRef.current = false;
     }
   }, [stopMicTestIfActive]);
 
@@ -1209,8 +1230,8 @@ export function OverlayApp() {
     stopMicTestIfActive();
     setOpenPopover(null);
     const pendingTarget = buildCurrentRecordingTarget(selectionRef.current);
-    await window.desktop?.recording.enterArranging(pendingTarget);
-  }, [buildCurrentRecordingTarget, stopMicTestIfActive]);
+    await window.desktop?.recording.enterArranging(pendingTarget, downgradedFromWindow);
+  }, [buildCurrentRecordingTarget, downgradedFromWindow, stopMicTestIfActive]);
 
   const handleCancelMotion = useCallback(async () => {
     stopMicTestIfActive();
@@ -1221,7 +1242,15 @@ export function OverlayApp() {
   const handleBeginRecording = useCallback(async () => {
     const desktop = window.desktop;
     const rect = selectionRef.current;
-    if (!desktop || !session || !rect || startingRecordingRef.current) return;
+    if (
+      !desktop ||
+      !session ||
+      !rect ||
+      startingRecordingRef.current ||
+      revertingToScreenshotRef.current
+    ) {
+      return;
+    }
     if (
       recordingTargetKindRef.current === "region" &&
       (rect.width < RECORDING_LIMITS.minDimensionPx ||
@@ -1607,9 +1636,10 @@ export function OverlayApp() {
           window.desktop?.overlay.claimActiveDisplay(session.sessionId, session.displayId);
         }
         updateSelection(candidate.bounds);
-        setSnappedWindow(candidate);
-        setDowngradedFromWindow(null);
-        setRecordingTargetKind("window");
+        const allowMotionWindowTarget = session?.intent !== "motion" || IS_MAC;
+        setSnappedWindow(allowMotionWindowTarget ? candidate : null);
+        setDowngradedFromWindow(session?.intent === "motion" && !IS_MAC ? candidate : null);
+        setRecordingTargetKind(allowMotionWindowTarget ? "window" : "region");
         updateHoveredWindow(null);
         if (session?.intent !== "motion" && session?.initialAction === "ocr") {
           void commitSelection("ocr", candidate.bounds, candidate);
@@ -2318,16 +2348,22 @@ export function OverlayApp() {
                     >
                       <span className="inline-flex items-center gap-1.5 rounded-sm bg-warning-soft px-1.5 py-0.5 font-medium text-warning">
                         <AlertTriangleIcon className="size-3.5 shrink-0" />
-                        <span>已切为「屏幕区域录制」· 选区内通知/弹窗将入镜</span>
+                        <span>
+                          {IS_MAC
+                            ? "已切为「屏幕区域录制」· 选区内通知/弹窗将入镜"
+                            : "已按窗口范围设为「屏幕区域录制」· 选区内其他窗口/通知将入镜"}
+                        </span>
                       </span>
-                      <button
-                        type="button"
-                        onClick={restoreDowngradedWindow}
-                        className="inline-flex h-5 shrink-0 items-center gap-1 rounded-md border border-warning/40 bg-card px-1.5 font-medium text-foreground transition-colors hover:bg-muted"
-                      >
-                        <RotateCcwIcon className="size-3 shrink-0" />
-                        <span>恢复仅录此窗口</span>
-                      </button>
+                      {IS_MAC ? (
+                        <button
+                          type="button"
+                          onClick={restoreDowngradedWindow}
+                          className="inline-flex h-5 shrink-0 items-center gap-1 rounded-md border border-warning/40 bg-card px-1.5 font-medium text-foreground transition-colors hover:bg-muted"
+                        >
+                          <RotateCcwIcon className="size-3 shrink-0" />
+                          <span>恢复仅录此窗口</span>
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
 
@@ -2515,7 +2551,7 @@ export function OverlayApp() {
               >
                 <CountdownReadout value={Math.max(1, recordingState.countdownRemaining)} />
                 <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground whitespace-nowrap">
-                  <Kbd>⌃⇧V</Kbd>
+                  <Kbd>{formatKey("Control+Shift+V")}</Kbd>
                   <span>跳过</span>
                   <span>·</span>
                   <Kbd>Esc</Kbd>

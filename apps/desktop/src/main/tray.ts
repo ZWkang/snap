@@ -70,7 +70,7 @@ export function createAppTray(
         click: () => callbacks.onCapture("area", "default"),
       },
       {
-        label: "区域 / 窗口录屏",
+        label: process.platform === "darwin" ? "区域 / 窗口录屏" : "区域 / 全屏录屏",
         accelerator: hotkeys.record,
         click: () => callbacks.onStartRecording(),
       },
@@ -229,13 +229,18 @@ export function createAppTray(
 
   const handleThemeUpdated = (): void => {
     if (tray.isDestroyed()) return;
-    if (lastIconVariant !== "idle") {
+    if (lastIconVariant !== "idle" || process.platform !== "darwin") {
       applyIcon(currentPhase, true);
     }
   };
 
   nativeTheme.on("updated", handleThemeUpdated);
   tray.setContextMenu(buildIdleMenu());
+  if (process.platform !== "darwin") {
+    tray.on("click", () => {
+      callbacks.onOpenStudio();
+    });
+  }
 
   return {
     tray,

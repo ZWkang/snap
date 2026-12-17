@@ -1,6 +1,8 @@
 import {
   FRAME_PRESETS,
+  collectBurnInNodeIds,
   getInkSpec,
+  partitionSceneRenderLayers,
   type AnnotationNode,
   type ArrowAnnotationNode,
   type EllipseAnnotationNode,
@@ -27,6 +29,7 @@ import {
   estimateTextLineWidthFallback,
   getTextSurfaceSpec,
   getTextTypographySpec,
+  resolveTextBackground,
 } from "./text-annotation-layout";
 
 export interface ExportOptions {
@@ -606,7 +609,9 @@ function drawTextNode(ctx: CanvasRenderingContext2D, node: TextAnnotationNode): 
   const ink = getInkSpec(node.ink);
   const lines = node.text.split("\n");
   const typography = getTextTypographySpec(node.fontFamily, node.fontSize);
-  const surface = getTextSurfaceSpec(node.ink, node.withPill);
+  const resolvedBg = resolveTextBackground(node.ink, node.withPill, node.background);
+  const hasPill = resolvedBg !== "none";
+  const surface = getTextSurfaceSpec(node.ink, hasPill, resolvedBg);
 
   ctx.save();
   ctx.font = typography.canvasFont;
@@ -618,14 +623,14 @@ function drawTextNode(ctx: CanvasRenderingContext2D, node: TextAnnotationNode): 
     lines,
     fontFamily: node.fontFamily,
     fontSize: node.fontSize,
-    withPill: node.withPill,
+    withPill: hasPill,
     measureLine: (line) => ctx.measureText(line).width,
   });
 
   const { x, y } = node.position;
   const { lineHeight } = typography;
 
-  if (node.withPill) {
+  if (hasPill) {
     traceRoundedRect(
       ctx,
       visualBounds.x,
@@ -660,6 +665,43 @@ function drawTextNode(ctx: CanvasRenderingContext2D, node: TextAnnotationNode): 
     }
   }
   ctx.restore();
+}
+
+function drawSceneNode(
+  ctx: CanvasRenderingContext2D,
+  image: HTMLImageElement | ImageBitmap,
+  doc: SnapDocument,
+  node: AnnotationNode,
+  scale: number,
+): void {
+  switch (node.type) {
+    case "redact":
+      drawRedactNode(ctx, image, doc, node, scale);
+      break;
+    case "rect":
+      drawRectNode(ctx, node);
+      break;
+    case "ellipse":
+      drawEllipseNode(ctx, node);
+      break;
+    case "line":
+      drawLineNode(ctx, node);
+      break;
+    case "arrow":
+      drawArrowNode(ctx, node);
+      break;
+    case "freehand":
+      drawFreehandNode(ctx, node);
+      break;
+    case "step":
+      drawStepNode(ctx, node);
+      break;
+    case "text":
+      drawTextNode(ctx, node);
+      break;
+    default:
+      break;
+  }
 }
 
 export function renderDocumentToCanvas(
@@ -752,58 +794,19 @@ export function renderDocumentToCanvas(
     crop.height,
   );
 
-  // Partition nodes for layered rendering
-  const redactNodes: RedactAnnotationNode[] = [];
-  const spotlightNodes: SpotlightAnnotationNode[] = [];
-  const vectorNodes: AnnotationNode[] = [];
+  const { preSpotlightNodes, spotlightNodes, postSpotlightNodes } = partitionSceneRenderLayers(doc);
 
-  for (const id of doc.nodeOrder) {
-    const node = doc.nodes[id];
-    if (!node) continue;
-    if (node.type === "redact") {
-      redactNodes.push(node);
-    } else if (node.type === "spotlight") {
-      spotlightNodes.push(node);
-    } else {
-      vectorNodes.push(node);
-    }
+  // 2a. Leading redactions directly over pixels (dimmed cleanly by spotlights if present)
+  for (const node of preSpotlightNodes) {
+    drawSceneNode(ctx, image, doc, node, scale);
   }
 
-  // 2a. Irreversible redaction layer (directly over pixels)
-  for (const redact of redactNodes) {
-    drawRedactNode(ctx, image, doc, redact, scale);
-  }
-
-  // 2b. Spotlight dim scrim with evenodd cutouts
+  // 2b. Spotlight dim scrim with unioned cutouts
   drawSpotlights(ctx, crop, spotlightNodes);
 
-  // 2c. Vector annotation nodes in document order
-  for (const node of vectorNodes) {
-    switch (node.type) {
-      case "rect":
-        drawRectNode(ctx, node);
-        break;
-      case "ellipse":
-        drawEllipseNode(ctx, node);
-        break;
-      case "line":
-        drawLineNode(ctx, node);
-        break;
-      case "arrow":
-        drawArrowNode(ctx, node);
-        break;
-      case "freehand":
-        drawFreehandNode(ctx, node);
-        break;
-      case "step":
-        drawStepNode(ctx, node);
-        break;
-      case "text":
-        drawTextNode(ctx, node);
-        break;
-      default:
-        break;
-    }
+  // 2c. Foreground annotations and subsequent redactions strictly in document draw order
+  for (const node of postSpotlightNodes) {
+    drawSceneNode(ctx, image, doc, node, scale);
   }
 
   ctx.restore();
@@ -882,20 +885,22 @@ export async function exportDocumentToPngBytes(
 }
 
 /**
- * Renders ONLY the raw uncropped image with all redact nodes irreversibly applied,
- * so the main process can permanently overwrite the underlying raw image pixels.
+ * Renders the raw uncropped image with all redact nodes (plus any earlier annotations
+ * visually covered by those redactions) irreversibly applied in draw order, so the main
+ * process can permanently overwrite the underlying raw image pixels without flipping layers.
  */
 export async function exportBurnedRawPngBytes(
   image: HTMLImageElement,
   doc: SnapDocument,
+  burnedIds: ReadonlySet<string> = collectBurnInNodeIds(doc, getAnnotationNodeBounds),
 ): Promise<Uint8Array> {
-  const redactNodes: Record<string, AnnotationNode> = {};
-  const redactOrder: string[] = [];
+  const burnedNodes: Record<string, AnnotationNode> = {};
+  const burnedOrder: string[] = [];
   for (const id of doc.nodeOrder) {
     const node = doc.nodes[id];
-    if (node?.type === "redact") {
-      redactNodes[id] = node;
-      redactOrder.push(id);
+    if (node && burnedIds.has(id)) {
+      burnedNodes[id] = node;
+      burnedOrder.push(id);
     }
   }
 
@@ -903,8 +908,8 @@ export async function exportBurnedRawPngBytes(
     ...doc,
     cropRect: { x: 0, y: 0, width: doc.source.width, height: doc.source.height },
     backdrop: FRAME_PRESETS.none,
-    nodes: redactNodes,
-    nodeOrder: redactOrder,
+    nodes: burnedNodes,
+    nodeOrder: burnedOrder,
   };
 
   return exportDocumentToPngBytes(image, rawOnlyDoc, {
@@ -975,12 +980,13 @@ export function getAnnotationNodeBounds(node: AnnotationNode): Rect {
         height: (STEP_RADIUS + 2) * 2,
       };
     case "text": {
+      const hasPill = resolveTextBackground(node.ink, node.withPill, node.background) !== "none";
       return computeTextVisualBounds({
         position: node.position,
         lines: node.text.split("\n"),
         fontFamily: node.fontFamily,
         fontSize: node.fontSize,
-        withPill: node.withPill,
+        withPill: hasPill,
         measureLine: (line) => measureTextLineWidth(line, node),
       });
     }

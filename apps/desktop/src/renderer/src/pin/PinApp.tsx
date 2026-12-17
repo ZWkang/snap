@@ -15,6 +15,7 @@ import {
   PIN_MIN_ZOOM,
   type PinWindowState,
 } from "../../../shared/ipc";
+import { IS_MAC, formatKey } from "../lib/platform";
 
 import { useAppTheme } from "../lib/use-app-theme";
 
@@ -532,7 +533,7 @@ export function PinApp() {
           <>
             <button
               type="button"
-              title="复制图片 (⌘C)"
+              title={`复制图片 (${formatKey("CommandOrControl+C")})`}
               aria-label="复制图片"
               onClick={() => void handleCopy()}
               className={cn(
@@ -555,7 +556,7 @@ export function PinApp() {
 
             <button
               type="button"
-              title="开启鼠标穿透 (⌃⇧T)"
+              title={`开启鼠标穿透 (${formatKey("Control+Shift+T")})`}
               aria-label="开启鼠标穿透"
               aria-pressed={pinState.clickThrough}
               onClick={handleToggleClickThrough}
@@ -603,7 +604,7 @@ export function PinApp() {
           <span className="opacity-35">|</span>
           <button
             type="button"
-            title="点击切换透明度（Option + 滚轮微调）"
+            title={`点击切换透明度（${IS_MAC ? "Option" : "Alt"} + 滚轮微调）`}
             aria-label={`当前透明度 ${opacityPercent}%`}
             onClick={handleCycleOpacity}
             className="rounded px-0.5 text-white/90 hover:bg-white/15 hover:text-white"
@@ -620,7 +621,11 @@ export function PinApp() {
           className="pointer-events-none fixed right-2 bottom-2 z-20 flex h-6 items-center gap-1 rounded-[7px] px-2 font-mono text-[10.5px] font-medium whitespace-nowrap tabular-nums"
         >
           <LockIcon className="size-3 shrink-0" />
-          <span>{isCompact ? "⌃⇧T 解锁" : "穿透中 · ⌃⇧T 解锁"}</span>
+          <span>
+            {isCompact
+              ? `${formatKey("Control+Shift+T")} 解锁`
+              : `穿透中 · ${formatKey("Control+Shift+T")} 解锁`}
+          </span>
         </div>
       ) : null}
 

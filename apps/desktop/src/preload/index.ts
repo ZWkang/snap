@@ -28,6 +28,7 @@ import {
   type PreviewChipAction,
   type PreviewChipPayload,
   type PruneRecordingsOptions,
+  type RecordingDiscardConfirmContext,
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
   type RecordingToastPayload,
@@ -38,6 +39,7 @@ import {
   type StudioWindowMode,
   type VideoExportProgressPayload,
   type VideoExportRequest,
+  type WindowSnapTarget,
 } from "../shared/ipc";
 
 function subscribeIpc<T>(channel: string, listener: (payload: T) => void): () => void {
@@ -61,6 +63,7 @@ function subscribeIpcVoid(channel: string, listener: () => void): () => void {
 }
 
 const desktopApi: DesktopApi = {
+  platform: process.platform,
   versions: {
     electron: process.versions.electron,
     chrome: process.versions.chrome,
@@ -125,8 +128,15 @@ const desktopApi: DesktopApi = {
     bridgeFromScreenshot: (request: BridgeFromScreenshotRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingBridgeFromScreenshot, request),
     revertToScreenshot: () => ipcRenderer.invoke(IPC_CHANNELS.recordingRevertToScreenshot),
-    enterArranging: (pendingSelection?: RecordingTarget | null) =>
-      ipcRenderer.invoke(IPC_CHANNELS.recordingEnterArranging, pendingSelection),
+    enterArranging: (
+      pendingSelection?: RecordingTarget | null,
+      downgradedFromWindow?: WindowSnapTarget | null,
+    ) =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.recordingEnterArranging,
+        pendingSelection,
+        downgradedFromWindow,
+      ),
     resumeFromArranging: () => ipcRenderer.invoke(IPC_CHANNELS.recordingResumeFromArranging),
     cancelArranging: () => ipcRenderer.invoke(IPC_CHANNELS.recordingCancelArranging),
     begin: (request: BeginRecordingRequest) =>
@@ -136,7 +146,12 @@ const desktopApi: DesktopApi = {
     stop: () => ipcRenderer.invoke(IPC_CHANNELS.recordingStop),
     restart: () => ipcRenderer.invoke(IPC_CHANNELS.recordingRestart),
     retakeLast: (itemId?: string) => ipcRenderer.invoke(IPC_CHANNELS.recordingRetakeLast, itemId),
-    discard: (force?: boolean) => ipcRenderer.invoke(IPC_CHANNELS.recordingDiscard, force),
+    discard: (force?: boolean, confirmContext?: RecordingDiscardConfirmContext) =>
+      ipcRenderer.invoke(IPC_CHANNELS.recordingDiscard, force, confirmContext),
+    clearDiscardConfirm: (context?: {
+      readonly sessionId?: string;
+      readonly expiresAtMs?: number;
+    }) => ipcRenderer.invoke(IPC_CHANNELS.recordingClearDiscardConfirm, context),
     toggleMicMute: (muted?: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingToggleMicMute, muted),
     toggleSysAudioMute: (muted?: boolean) =>
@@ -157,6 +172,9 @@ const desktopApi: DesktopApi = {
     },
     hudSetCollapsed: (collapsed: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.recordingHudSetCollapsed, collapsed),
+    hudDismissToast: (id: string, deliverySeq?: number) => {
+      ipcRenderer.send(IPC_CHANNELS.recordingHudDismissToast, id, deliverySeq);
+    },
     onStateChanged: (listener: (snapshot: RecordingStateSnapshot) => void) =>
       subscribeIpc(IPC_CHANNELS.recordingStateChanged, listener),
     onMeter: (listener: (meter: RecordingMeterPayload) => void) =>
@@ -189,7 +207,7 @@ const desktopApi: DesktopApi = {
     revealPath: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.studioRevealPath, filePath),
     revealItem: (itemId: string, variant?: StudioMediaDragVariant) =>
       ipcRenderer.invoke(IPC_CHANNELS.studioRevealItem, itemId, variant),
-    startDrag: (itemId: string, variant: StudioMediaDragVariant = "primary") => {
+    startDrag: (itemId: string, variant?: StudioMediaDragVariant) => {
       ipcRenderer.send(IPC_CHANNELS.studioStartDrag, itemId, variant);
     },
     getWindowState: () => ipcRenderer.invoke(IPC_CHANNELS.studioGetWindowState),

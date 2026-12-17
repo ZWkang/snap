@@ -41,6 +41,7 @@ import {
 } from "react";
 import type { VideoTimelinePreview } from "../../../shared/ipc";
 import { formatDurationPrecise } from "../lib/format-media";
+import { formatKey } from "../lib/platform";
 import {
   computeDraggedEffectSourceRange,
   computeEffectHandleLayout,
@@ -846,7 +847,7 @@ export function VideoTimelineV2({
                 size="icon-xs"
                 variant="ghost"
                 className="size-5 text-muted-foreground"
-                title="适配全长 (⇧Z)"
+                title={`适配全长 (${formatKey("Shift+Z")})`}
                 aria-label="适配全长"
                 onClick={() => applyZoom(1)}
               >

@@ -81,6 +81,7 @@ import {
 import { useEffect, useState, type CSSProperties, type DragEvent } from "react";
 import type { CaptureItemSummary } from "../../../shared/ipc";
 import { formatByteSizeCompact, formatDurationPrecise } from "../lib/format-media";
+import { PLATFORM_LABELS, formatKey } from "../lib/platform";
 import type { VideoTimelineSelection } from "./VideoTimelineV2";
 import {
   CLIP_FADE_IN_DURATION_MS,
@@ -786,7 +787,7 @@ export function VideoHeaderRightControls({
                   拖出成片文件
                 </span>
                 <span className="mt-0.5 truncate text-[10px] leading-tight text-muted-foreground">
-                  拖入 GitHub · Slack · 访达
+                  {PLATFORM_LABELS.dragDestinations}
                 </span>
               </div>
               <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums">
@@ -809,7 +810,7 @@ export function VideoHeaderRightControls({
                 <DownloadIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <span>另存为文件</span>
               </span>
-              <Kbd>⌘S</Kbd>
+              <Kbd>{formatKey("CommandOrControl+S")}</Kbd>
             </button>
             <button
               type="button"
@@ -821,7 +822,7 @@ export function VideoHeaderRightControls({
             >
               <span className="inline-flex items-center gap-2">
                 <FolderOpenIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                <span>在访达中显示</span>
+                <span>{PLATFORM_LABELS.revealInFileManager}</span>
               </span>
             </button>
           </div>
@@ -933,7 +934,9 @@ export function VideoHeaderRightControls({
             <>
               <CopyIcon className="size-3.5" />
               <span>复制成片</span>
-              <Kbd className="bg-primary-foreground/15 text-primary-foreground">⌘C</Kbd>
+              <Kbd className="bg-primary-foreground/15 text-primary-foreground">
+                {formatKey("CommandOrControl+C")}
+              </Kbd>
             </>
           )}
         </Button>
