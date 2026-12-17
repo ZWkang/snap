@@ -18,6 +18,7 @@ import {
   type PinActionFeedbackPayload,
   type PinWindowState,
 } from "../shared/ipc";
+import { createAppDragIcon } from "./icons";
 import {
   clampBoundsToWorkArea,
   computeAnchoredDragBounds,
@@ -27,6 +28,7 @@ import {
   type PinDragAnchor,
 } from "./pin-bounds";
 import { collectCgWindowIds } from "./recording/window-id";
+import { canDecodeAsDragIconBuffer } from "./studio-window-helpers";
 
 const MAX_PIN_WINDOWS = 16;
 const MAX_CLOSED_PIN_HISTORY = 10;
@@ -732,20 +734,27 @@ export class PinManager {
   startNativeFileDrag(pinId: string, filePath: string, previewPngBuffer: Buffer | null): boolean {
     const entry = this.pins.get(pinId);
     if (!entry || entry.window.isDestroyed()) return false;
-    let icon = previewPngBuffer
-      ? nativeImage.createFromBuffer(previewPngBuffer)
+    let icon = canDecodeAsDragIconBuffer(previewPngBuffer)
+      ? nativeImage.createFromBuffer(Buffer.from(previewPngBuffer))
       : nativeImage.createEmpty();
-    if (!icon.isEmpty()) {
-      const size = icon.getSize();
-      const maxEdge = 96;
-      if (size.width > maxEdge || size.height > maxEdge) {
-        const scale = maxEdge / Math.max(size.width, size.height);
-        icon = icon.resize({
-          width: Math.max(16, Math.round(size.width * scale)),
-          height: Math.max(16, Math.round(size.height * scale)),
-          quality: "good",
-        });
-      }
+    if (icon.isEmpty()) {
+      icon = createAppDragIcon();
+    }
+    if (icon.isEmpty()) {
+      return false;
+    }
+    const size = icon.getSize();
+    const maxEdge = 96;
+    if (size.width > maxEdge || size.height > maxEdge) {
+      const scale = maxEdge / Math.max(size.width, size.height);
+      icon = icon.resize({
+        width: Math.max(16, Math.round(size.width * scale)),
+        height: Math.max(16, Math.round(size.height * scale)),
+        quality: "good",
+      });
+    }
+    if (icon.isEmpty()) {
+      return false;
     }
     entry.window.webContents.startDrag({ file: filePath, icon });
     return true;

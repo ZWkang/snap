@@ -3099,6 +3099,28 @@ export class RecordingManager {
         this.registerDynamicShortcuts();
         this.startDiskGuardMonitor();
         this.broadcastState();
+        if (captureKeystrokes && process.platform === "darwin") {
+          void this.backend
+            .getPermissions()
+            .then((permissions) => {
+              if (
+                this.disposed ||
+                this.activeSession !== session ||
+                permissions.inputMonitoring === "granted"
+              ) {
+                return;
+              }
+              this.emitToast({
+                id: "input-monitoring-required",
+                tone: "warning",
+                title: "按键显示需要「输入监控」权限",
+                detail: "请在系统设置 → 隐私与安全性 → 输入监控 中允许 Snap 后生效",
+                durationMs: 6_000,
+                action: { id: "open-settings", label: "前往设置" },
+              });
+            })
+            .catch(() => undefined);
+        }
         return { ok: true };
       } catch (error) {
         const backendReaped = this.backend.reapLingeringProcesses
@@ -3243,11 +3265,13 @@ export class RecordingManager {
       }
 
       case "keystroke": {
-        this.host.broadcastKeystroke?.({
-          elapsedMs: event.elapsedMs,
-          label: event.label,
-          isShortcut: event.isShortcut,
-        });
+        if (event.isShortcut) {
+          this.host.broadcastKeystroke?.({
+            elapsedMs: event.elapsedMs,
+            label: event.label,
+            isShortcut: true,
+          });
+        }
         break;
       }
 

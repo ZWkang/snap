@@ -65,6 +65,7 @@ public final class TelemetryRecorder: @unchecked Sendable {
   private let onKeystroke: (@Sendable (Int, String, Bool) -> Void)?
 
   private let queue = DispatchQueue(label: "com.snap.helper.telemetry", qos: .utility)
+  private let stateLock = NSLock()
   private let shapeLock = NSLock()
   private var cachedCursorShape: String = "arrow"
   private var timer: DispatchSourceTimer?
@@ -73,7 +74,7 @@ public final class TelemetryRecorder: @unchecked Sendable {
   private var keystrokeTap: CFMachPort?
   private var keystrokeRunLoopSource: CFRunLoopSource?
   private var keystrokeRunLoop: CFRunLoop?
-  private let keystrokeStoppedSemaphore = DispatchSemaphore(value: 1)
+  private let keystrokeGroup = DispatchGroup()
 
   private var fileHandle: FileHandle?
   private var pendingLines: [String] = []
@@ -119,9 +120,17 @@ public final class TelemetryRecorder: @unchecked Sendable {
     }
   }
 
+  private func isStoppedLocked() -> Bool {
+    stateLock.withLock { stopped }
+  }
+
+  private func activeKeystrokeTapIfRunning() -> CFMachPort? {
+    stateLock.withLock { stopped ? nil : keystrokeTap }
+  }
+
   public func start() {
     queue.async { [weak self] in
-      guard let self, !self.stopped else { return }
+      guard let self, !self.isStoppedLocked() else { return }
       do {
         let url = URL(fileURLWithPath: self.outputPath)
         try ExtractFrameCommand.ensureParentDirectory(for: url)
@@ -159,7 +168,7 @@ public final class TelemetryRecorder: @unchecked Sendable {
       shapeProbe.resume()
       self.shapeTimer = shapeProbe
 
-      if self.captureKeystrokes && CGPreflightListenEventAccess() {
+      if self.captureKeystrokes && !self.isStoppedLocked() && CGPreflightListenEventAccess() {
         self.startKeystrokeTapLocked()
       }
     }
@@ -179,28 +188,40 @@ public final class TelemetryRecorder: @unchecked Sendable {
   }
 
   public func stop(deleteFile: Bool = false) {
-    var runLoopToStop: CFRunLoop?
+    let transition: (shouldProceed: Bool, tap: CFMachPort?, runLoop: CFRunLoop?) = stateLock.withLock {
+      if stopped {
+        return (false, nil, nil)
+      }
+      stopped = true
+      return (true, keystrokeTap, keystrokeRunLoop)
+    }
+    guard transition.shouldProceed else { return }
+
     queue.sync {
-      guard !self.stopped else { return }
-      self.stopped = true
       self.timer?.cancel()
       self.timer = nil
       self.flushTimer?.cancel()
       self.flushTimer = nil
       self.shapeTimer?.cancel()
       self.shapeTimer = nil
-
-      if let tap = self.keystrokeTap {
-        CGEvent.tapEnable(tap: tap, enable: false)
-      }
-      runLoopToStop = self.keystrokeRunLoop
     }
-    if let rl = runLoopToStop {
+
+    let active = stateLock.withLock {
+      (tap: transition.tap ?? self.keystrokeTap, runLoop: transition.runLoop ?? self.keystrokeRunLoop)
+    }
+    if let tap = active.tap {
+      CGEvent.tapEnable(tap: tap, enable: false)
+    }
+    if let rl = active.runLoop {
+      // Schedule stop on the runloop itself so a stop racing ahead of CFRunLoopRun() still wakes and exits.
+      CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+        CFRunLoopStop(rl)
+      }
       CFRunLoopStop(rl)
+      CFRunLoopWakeUp(rl)
     }
     // Wait briefly for the listen-only keystroke tap thread to exit cleanly before closing fileHandle
-    _ = keystrokeStoppedSemaphore.wait(timeout: .now() + .milliseconds(500))
-    keystrokeStoppedSemaphore.signal()
+    _ = keystrokeGroup.wait(timeout: .now() + .milliseconds(500))
 
     queue.sync {
       if deleteFile {
@@ -242,7 +263,7 @@ public final class TelemetryRecorder: @unchecked Sendable {
   }
 
   private func sampleTick() {
-    guard !stopped else { return }
+    guard !isStoppedLocked() else { return }
     guard let elapsedMs = elapsedMsProvider() else {
       // Reset button edge trackers across pause gaps so resuming does not fabricate a click
       prevLeftDown = false
@@ -293,7 +314,7 @@ public final class TelemetryRecorder: @unchecked Sendable {
   }
 
   private func recordHighlightMarkLocked() {
-    guard !stopped, let elapsedMs = elapsedMsProvider() else { return }
+    guard !isStoppedLocked(), let elapsedMs = elapsedMsProvider() else { return }
     let captureRect = captureRectProvider()
     let norm: TelemetryNormalizedPoint
     if let raw = pointerSampler() {
@@ -308,8 +329,10 @@ public final class TelemetryRecorder: @unchecked Sendable {
   }
 
   private func startKeystrokeTapLocked() {
+    guard !isStoppedLocked() else { return }
     let eventMask = CGEventMask(1 << CGEventType.keyDown.rawValue)
-    let userInfo = Unmanaged.passUnretained(self).toOpaque()
+    let retainedSelf = Unmanaged.passRetained(self)
+    let userInfo = retainedSelf.toOpaque()
     guard let tap = CGEvent.tapCreate(
       tap: .cgSessionEventTap,
       place: .headInsertEventTap,
@@ -319,7 +342,7 @@ public final class TelemetryRecorder: @unchecked Sendable {
         guard let refcon else { return Unmanaged.passUnretained(event) }
         let recorder = Unmanaged<TelemetryRecorder>.fromOpaque(refcon).takeUnretainedValue()
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-          if let activeTap = recorder.keystrokeTap {
+          if let activeTap = recorder.activeKeystrokeTapIfRunning() {
             CGEvent.tapEnable(tap: activeTap, enable: true)
           }
           return Unmanaged.passUnretained(event)
@@ -331,39 +354,70 @@ public final class TelemetryRecorder: @unchecked Sendable {
       },
       userInfo: userInfo
     ) else {
+      retainedSelf.release()
       return
     }
     guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
       CFMachPortInvalidate(tap)
+      retainedSelf.release()
       return
     }
-    self.keystrokeTap = tap
-    self.keystrokeRunLoopSource = source
-    keystrokeStoppedSemaphore.wait()
 
-    let thread = Thread { [weak self] in
-      defer {
-        self?.queue.async {
-          if let tap = self?.keystrokeTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-          }
-          self?.keystrokeTap = nil
-          self?.keystrokeRunLoopSource = nil
-          self?.keystrokeRunLoop = nil
-        }
-        self?.keystrokeStoppedSemaphore.signal()
+    let registered: Bool = stateLock.withLock {
+      if stopped {
+        return false
       }
+      self.keystrokeTap = tap
+      self.keystrokeRunLoopSource = source
+      return true
+    }
+    guard registered else {
+      CGEvent.tapEnable(tap: tap, enable: false)
+      CFMachPortInvalidate(tap)
+      retainedSelf.release()
+      return
+    }
+
+    let group = self.keystrokeGroup
+    group.enter()
+
+    let thread = Thread {
+      let recorder = retainedSelf.takeUnretainedValue()
       let rl = CFRunLoopGetCurrent()
-      self?.queue.sync {
-        if self?.stopped == true { return }
-        self?.keystrokeRunLoop = rl
+      var addedSource = false
+      defer {
+        CGEvent.tapEnable(tap: tap, enable: false)
+        if addedSource, let rl {
+          CFRunLoopRemoveSource(rl, source, .commonModes)
+        }
+        CFMachPortInvalidate(tap)
+        recorder.stateLock.withLock {
+          recorder.keystrokeTap = nil
+          recorder.keystrokeRunLoopSource = nil
+          recorder.keystrokeRunLoop = nil
+        }
+        retainedSelf.release()
+        group.leave()
       }
-      if self?.stopped == true { return }
+
+      guard let rl else { return }
+      let canEnterRunLoop: Bool = recorder.stateLock.withLock {
+        if recorder.stopped {
+          return false
+        }
+        recorder.keystrokeRunLoop = rl
+        return true
+      }
+      guard canEnterRunLoop else { return }
+
       CFRunLoopAddSource(rl, source, .commonModes)
+      addedSource = true
+
+      guard !recorder.isStoppedLocked() else { return }
       CGEvent.tapEnable(tap: tap, enable: true)
+      guard !recorder.isStoppedLocked() else { return }
+
       CFRunLoopRun()
-      CFRunLoopRemoveSource(rl, source, .commonModes)
     }
     thread.name = "com.snap.helper.keystrokes"
     thread.qualityOfService = .userInteractive
@@ -371,6 +425,7 @@ public final class TelemetryRecorder: @unchecked Sendable {
   }
 
   private func handleKeyDownEvent(_ event: CGEvent) {
+    guard !isStoppedLocked() else { return }
     // Strictly skip password fields and secure text entry sessions
     if IsSecureEventInputEnabled() { return }
     let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
@@ -378,20 +433,23 @@ public final class TelemetryRecorder: @unchecked Sendable {
     guard let formatted = Self.formatKeyEvent(keyCode: keyCode, flags: flags, event: event) else {
       return
     }
-    let elapsedMs = elapsedMsProvider()
-    guard let tMs = elapsedMs else { return }
-    let escapedLabel = formatted.label
+    recordFormattedKeystroke(label: formatted.label, isShortcut: formatted.isShortcut)
+  }
+
+  internal func recordFormattedKeystroke(label: String, isShortcut: Bool) {
+    guard !isStoppedLocked(), let tMs = elapsedMsProvider() else { return }
+    let escapedLabel = label
       .replacingOccurrences(of: "\\", with: "\\\\")
       .replacingOccurrences(of: "\"", with: "\\\"")
-    let shortcutStr = formatted.isShortcut ? "true" : "false"
+    let shortcutStr = isShortcut ? "true" : "false"
     queue.async { [weak self] in
-      guard let self, !self.stopped else { return }
+      guard let self, self.fileHandle != nil else { return }
       self.pendingLines.append("{\"t\":\(tMs),\"k\":\"key\",\"label\":\"\(escapedLabel)\",\"s\":\(shortcutStr)}")
       if self.pendingLines.count >= 120 {
         self.flushLocked(synchronize: false)
       }
     }
-    onKeystroke?(tMs, formatted.label, formatted.isShortcut)
+    onKeystroke?(tMs, label, isShortcut)
   }
 
   private static func formatKeyEvent(

@@ -677,13 +677,14 @@ public enum VideoEffectsEvaluator {
 
     let totalMs = segments.last!.timelineEndMs
     let clampedMs = clamp(timelineMs, 0.0, totalMs)
-    var matchedSeg = segments.last!
-    for seg in segments {
+    var matchedIndex = segments.count - 1
+    for (idx, seg) in segments.enumerated() {
       if clampedMs < seg.timelineEndMs {
-        matchedSeg = seg
+        matchedIndex = idx
         break
       }
     }
+    let matchedSeg = segments[matchedIndex]
 
     let clip = matchedSeg.clip
     let speed = normalizeSpeed(clip.speed)
@@ -811,15 +812,27 @@ public enum VideoEffectsEvaluator {
 
     var activeKeystrokes: [EvaluatedKeystrokePillSpec] = []
     if let ksCfg = globalEffects.keystrokes, ksCfg.enabled, !telemetry.keystrokes.isEmpty {
+      var keptRunStartMs = clip.sourceStartMs
+      var walkIdx = matchedIndex
+      while walkIdx > 0 {
+        let prevClip = segments[walkIdx - 1].clip
+        let currClip = segments[walkIdx].clip
+        if prevClip.sourceEndMs == currClip.sourceStartMs {
+          keptRunStartMs = prevClip.sourceStartMs
+          walkIdx -= 1
+        } else {
+          break
+        }
+      }
       let holdMs = 1500.0
       let fadeOutMs = 320.0
       let shortcutsOnly = ksCfg.scope != "all"
-      let minT = sourceTimeMs - holdMs
+      let minSourceT = max(keptRunStartMs, sourceTimeMs - holdMs * speed)
       for item in telemetry.keystrokes.reversed() {
         if item.tMs > sourceTimeMs { continue }
-        if item.tMs < minT { break }
+        if item.tMs < minSourceT { break }
         if shortcutsOnly && !item.isShortcut { continue }
-        let ageMs = sourceTimeMs - item.tMs
+        let ageMs = (sourceTimeMs - item.tMs) / speed
         let remMs = holdMs - ageMs
         let alpha: Double
         if ageMs < 90.0 {

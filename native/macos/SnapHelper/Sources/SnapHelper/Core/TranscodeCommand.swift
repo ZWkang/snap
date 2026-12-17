@@ -223,7 +223,7 @@ public enum TranscodeCommand {
     }
   }
 
-  private static func requiresVisualCompositor(
+  internal static func requiresVisualCompositor(
     config: TranscodeHelperConfig,
     clips: [TranscodeClipSpec]
   ) -> Bool {
@@ -234,6 +234,7 @@ public enum TranscodeCommand {
       if global.backdrop.preset != "none" { return true }
       if global.aspectRatio != "auto" { return true }
       if global.cursor.mode != "hidden" { return true }
+      if global.keystrokes?.enabled == true { return true }
     }
     if let effects = config.effects, effects.contains(where: { $0.enabled }) {
       return true

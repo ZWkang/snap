@@ -39,15 +39,33 @@ export function parseWindowTargets(raw: unknown): readonly WindowSnapTarget[] {
   return results;
 }
 
-export function isSafeExternalQrUrl(raw: string): boolean {
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function canonicalizeSafeExternalQrUrl(raw: string): string | null {
+  if (typeof raw !== "string" || hasAsciiControlChar(raw)) return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048) return false;
+  if (!trimmed || trimmed.length > 2048) return null;
   try {
     const parsed = new URL(trimmed);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString();
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isSafeExternalQrUrl(raw: string): boolean {
+  return canonicalizeSafeExternalQrUrl(raw) !== null;
 }
 
 export function parseQrCodes(raw: unknown): readonly QrCodeDetection[] {

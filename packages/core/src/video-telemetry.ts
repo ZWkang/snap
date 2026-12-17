@@ -307,6 +307,8 @@ export function evaluateActiveKeystrokes(
     readonly holdMs?: number;
     readonly fadeOutMs?: number;
     readonly maxVisible?: number;
+    readonly minSourceMs?: number;
+    readonly clipSpeed?: number;
   },
 ): readonly EvaluatedKeystrokePill[] {
   if (!keystrokes || keystrokes.length === 0 || !Number.isFinite(sourceTimeMs)) {
@@ -316,15 +318,25 @@ export function evaluateActiveKeystrokes(
   const holdMs = Math.max(200, options?.holdMs ?? KEYSTROKE_DISPLAY_DURATION_MS);
   const fadeOutMs = Math.min(holdMs, Math.max(80, options?.fadeOutMs ?? KEYSTROKE_FADE_OUT_MS));
   const maxVisible = Math.max(1, options?.maxVisible ?? MAX_VISIBLE_KEYSTROKE_PILLS);
-  const minT = sourceTimeMs - holdMs;
+  const speed =
+    typeof options?.clipSpeed === "number" &&
+    Number.isFinite(options.clipSpeed) &&
+    options.clipSpeed > 0
+      ? options.clipSpeed
+      : 1;
+  const rawMinT = sourceTimeMs - holdMs * speed;
+  const minSourceT =
+    typeof options?.minSourceMs === "number" && Number.isFinite(options.minSourceMs)
+      ? Math.max(options.minSourceMs, rawMinT)
+      : rawMinT;
 
   const active: EvaluatedKeystrokePill[] = [];
   for (let i = keystrokes.length - 1; i >= 0; i -= 1) {
     const item = keystrokes[i]!;
     if (item.tMs > sourceTimeMs) continue;
-    if (item.tMs < minT) break;
+    if (item.tMs < minSourceT) break;
     if (scope === "shortcuts-only" && !item.isShortcut) continue;
-    const ageMs = sourceTimeMs - item.tMs;
+    const ageMs = (sourceTimeMs - item.tMs) / speed;
     const remainingMs = holdMs - ageMs;
     const alpha =
       ageMs < 90

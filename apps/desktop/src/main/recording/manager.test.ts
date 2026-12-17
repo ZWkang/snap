@@ -36,6 +36,7 @@ import {
   type NativeRecordingPermissions,
   type OverlayPreparePayload,
   type PreviewChipPayload,
+  type RecordingKeystrokePayload,
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
   type RecordingToastPayload,
@@ -252,6 +253,7 @@ class MockRecordingSessionHandle implements RecordingSessionHandle {
 
 class MockRecordingBackend implements RecordingBackend {
   available = true;
+  inputMonitoringPermission: ScreenPermissionState | undefined = undefined;
   readonly startedConfigs: RecordHelperConfig[] = [];
   readonly transcodeConfigs: TranscodeHelperConfig[] = [];
   readonly copiedFiles: string[] = [];
@@ -272,6 +274,9 @@ class MockRecordingBackend implements RecordingBackend {
     return {
       screen: "granted",
       microphone: "granted",
+      ...(this.inputMonitoringPermission !== undefined
+        ? { inputMonitoring: this.inputMonitoringPermission }
+        : {}),
       macOsVersion: "15.4",
       supportsSystemAudio: true,
       supportsNativeMicrophone: true,
@@ -411,6 +416,7 @@ interface MockHostContext {
   readonly toasts: RecordingToastPayload[];
   readonly states: RecordingStateSnapshot[];
   readonly meters: RecordingMeterPayload[];
+  readonly keystrokes: RecordingKeystrokePayload[];
   readonly previewPayloads: PreviewChipPayload[];
   readonly exportProgressEvents: VideoExportProgressPayload[];
   readonly createdItems: CaptureItemSummary[];
@@ -434,6 +440,7 @@ function createMockHost(): MockHostContext {
   const toasts: RecordingToastPayload[] = [];
   const states: RecordingStateSnapshot[] = [];
   const meters: RecordingMeterPayload[] = [];
+  const keystrokes: RecordingKeystrokePayload[] = [];
   const previewPayloads: PreviewChipPayload[] = [];
   const exportProgressEvents: VideoExportProgressPayload[] = [];
   const createdItems: CaptureItemSummary[] = [];
@@ -447,6 +454,7 @@ function createMockHost(): MockHostContext {
     toasts,
     states,
     meters,
+    keystrokes,
     previewPayloads,
     exportProgressEvents,
     createdItems,
@@ -538,6 +546,9 @@ function createMockHost(): MockHostContext {
       },
       broadcastMeter: (meter) => {
         meters.push(meter);
+      },
+      broadcastKeystroke: (payload) => {
+        keystrokes.push(payload);
       },
       broadcastToast: (toast) => {
         toasts.push(toast);
@@ -11912,6 +11923,125 @@ describe("RecordingManager full lifecycle & guards", () => {
         assert.deepEqual(copiedBytes, ["FRESH_ORIGINAL_REEXPORT"]);
         manager.dispose();
       }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards only shortcut keystrokes live and emits non-blocking Input Monitoring warning on macOS when denied", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-rec-w4-keystrokes-"));
+    try {
+      const store = new CaptureLibraryStore({ baseDir: workDir });
+      await store.init();
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      backend.inputMonitoringPermission = "denied";
+      const prefs = new MemoryRecordingPreferencesStore();
+      await prefs.update({ keystrokeOverlay: true });
+      const hostCtx = createMockHost();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: prefs,
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+
+      const selectRes = await manager.startSelection();
+      assert.equal(selectRes.ok, true);
+      const beginRes = await manager.begin({
+        sessionId: manager.getStateSnapshot().sessionId ?? undefined,
+        target: {
+          kind: "region",
+          displayId: 1,
+          localRect: { x: 100, y: 100, width: 640, height: 360 },
+          scaleFactor: 2,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: {
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+        },
+      });
+      assert.equal(beginRes.ok, true);
+      assert.equal(backend.startedConfigs[0]?.captureKeystrokes, true);
+      await flushMicrotasks();
+
+      if (process.platform === "darwin") {
+        assert.ok(
+          hostCtx.toasts.some(
+            (t) =>
+              t.id === "input-monitoring-required" &&
+              t.tone === "warning" &&
+              t.action?.id === "open-settings",
+          ),
+          "macOS recording with keystrokeOverlay=true and denied Input Monitoring must emit non-blocking warning toast",
+        );
+      }
+
+      const session = backend.lastSession;
+      assert.ok(session);
+      // Plain typed characters MUST NOT be broadcast live; shortcuts MUST be broadcast
+      session.emit({ type: "keystroke", elapsedMs: 120, label: "p", isShortcut: false });
+      session.emit({ type: "keystroke", elapsedMs: 180, label: "a", isShortcut: false });
+      session.emit({ type: "keystroke", elapsedMs: 250, label: "⌘K", isShortcut: true });
+      session.emit({ type: "keystroke", elapsedMs: 310, label: "s", isShortcut: false });
+      session.emit({ type: "keystroke", elapsedMs: 420, label: "⇧⌘P", isShortcut: true });
+
+      assert.deepEqual(hostCtx.keystrokes, [
+        { elapsedMs: 250, label: "⌘K", isShortcut: true },
+        { elapsedMs: 420, label: "⇧⌘P", isShortcut: true },
+      ]);
+
+      await manager.stop();
+      manager.dispose();
+
+      // Granted Input Monitoring MUST NOT emit the permission warning toast
+      backend.inputMonitoringPermission = "granted";
+      const grantedHost = createMockHost();
+      const manager2 = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: prefs,
+        host: grantedHost.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+      assert.equal((await manager2.startSelection()).ok, true);
+      assert.equal(
+        (
+          await manager2.begin({
+            sessionId: manager2.getStateSnapshot().sessionId ?? undefined,
+            target: {
+              kind: "region",
+              displayId: 1,
+              localRect: { x: 100, y: 100, width: 640, height: 360 },
+              scaleFactor: 2,
+            },
+            format: "mp4",
+            fps: 30,
+            countdownSeconds: 0,
+            audio: {
+              captureSystemAudio: false,
+              captureMicrophone: false,
+              microphoneDeviceId: null,
+            },
+          })
+        ).ok,
+        true,
+      );
+      await flushMicrotasks();
+      assert.equal(
+        grantedHost.toasts.some((t) => t.id === "input-monitoring-required"),
+        false,
+      );
+      await manager2.stop();
+      manager2.dispose();
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

@@ -378,9 +378,21 @@ export function evaluateVideoFrame(
 
   const camera = evaluateCameraZoom(activeZoom, sourceTimeMs, clip.speed, followCursorPos);
   const keystrokeCfg = doc.globalEffects.keystrokes;
+  let keptRunStartMs = clip.sourceStartMs;
+  for (let i = clipIndex - 1; i >= 0; i -= 1) {
+    const prevClip = doc.clips[i]!;
+    if (prevClip.sourceEndMs <= prevClip.sourceStartMs) continue;
+    if (prevClip.sourceEndMs === keptRunStartMs) {
+      keptRunStartMs = prevClip.sourceStartMs;
+    } else {
+      break;
+    }
+  }
   const keystrokes = keystrokeCfg?.enabled
     ? evaluateActiveKeystrokes(telemetry.keystrokes, sourceTimeMs, {
         scope: keystrokeCfg.scope,
+        minSourceMs: keptRunStartMs,
+        clipSpeed: normalizeVideoClipSpeed(clip.speed),
       })
     : [];
 

@@ -14,9 +14,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { addCutSegment, setVideoMuted, setVideoTrim } from "@snap/core";
+import { addCutSegment, createSnapDocument, setVideoMuted, setVideoTrim } from "@snap/core";
 import { BackgroundOcrQueue } from "../ocr-queue";
 import { CaptureLibraryStore, isValidVideoProjectDocument, probeDiscardMarker } from "../storage";
+import { scaleSnapDocumentToLogical } from "../storage/fs-safety";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -1435,5 +1436,55 @@ describe("CaptureLibraryStore v2 (videos, refCount locks, independent LRU, stagi
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
+  });
+
+  it("drops collapsed narrow cutouts instead of emitting invalid end <= start strips in scaleSnapDocumentToLogical", () => {
+    const base = createSnapDocument("cutout-test", {
+      width: 2000,
+      height: 1000,
+      scaleFactor: 2,
+      colorSpace: "srgb",
+    });
+    const docWithMixedCutouts = {
+      ...base,
+      cutouts: [
+        // 1px strip at 2x -> start=Math.round(101*0.5)=51, end=Math.round(102*0.5)=51 -> collapses and must be dropped
+        {
+          id: "narrow-v",
+          axis: "vertical" as const,
+          start: 101,
+          end: 102,
+          seamStyle: "torn" as const,
+        },
+        // Normal strip -> start=200, end=250 -> survives
+        {
+          id: "wide-h",
+          axis: "horizontal" as const,
+          start: 400,
+          end: 500,
+          seamStyle: "clean" as const,
+        },
+      ],
+    };
+    const scaledMixed = scaleSnapDocumentToLogical(docWithMixedCutouts, 1000, 500);
+    assert.deepEqual(scaledMixed.cutouts, [
+      { id: "wide-h", axis: "horizontal", start: 200, end: 250, seamStyle: "clean" },
+    ]);
+
+    // When all cutouts collapse, scaled document must NOT retain stale unscaled cutouts
+    const docOnlyNarrow = {
+      ...base,
+      cutouts: [
+        {
+          id: "narrow-only",
+          axis: "vertical" as const,
+          start: 101,
+          end: 102,
+          seamStyle: "torn" as const,
+        },
+      ],
+    };
+    const scaledEmpty = scaleSnapDocumentToLogical(docOnlyNarrow, 1000, 500);
+    assert.equal(scaledEmpty.cutouts, undefined);
   });
 });

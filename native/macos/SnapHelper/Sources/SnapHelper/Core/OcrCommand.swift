@@ -69,10 +69,26 @@ public enum OcrCommand {
       )
     }
 
+    let qrCodes = Self.mapQrCodeDetections(
+      (barcodeRequest.results ?? []).map { barcode in
+        (
+          payload: barcode.payloadStringValue,
+          symbology: barcode.symbology.rawValue,
+          boundingBox: barcode.boundingBox
+        )
+      }
+    )
+
+    return OcrResponsePayload(lines: lines, qrCodes: qrCodes.isEmpty ? nil : qrCodes)
+  }
+
+  internal static func mapQrCodeDetections(
+    _ detections: [(payload: String?, symbology: String, boundingBox: CGRect)]
+  ) -> [QrCodePayload] {
     var qrCodes: [QrCodePayload] = []
     var seenPayloads: Set<String> = []
-    for barcode in barcodeRequest.results ?? [] {
-      guard let rawPayload = barcode.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+    for barcode in detections {
+      guard let rawPayload = barcode.payload?.trimmingCharacters(in: .whitespacesAndNewlines),
             !rawPayload.isEmpty,
             !seenPayloads.contains(rawPayload)
       else {
@@ -90,12 +106,11 @@ public enum OcrCommand {
       qrCodes.append(
         QrCodePayload(
           payload: rawPayload,
-          symbology: barcode.symbology.rawValue,
+          symbology: barcode.symbology,
           box: box
         )
       )
     }
-
-    return OcrResponsePayload(lines: lines, qrCodes: qrCodes.isEmpty ? nil : qrCodes)
+    return qrCodes
   }
 }

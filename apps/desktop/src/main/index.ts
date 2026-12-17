@@ -95,7 +95,7 @@ import {
   flattenPremultipliedBgraToWhite,
   resolveExportFormatFromPath,
 } from "./image-export";
-import { isSafeExternalQrUrl } from "./platform/ocr-format";
+import { canonicalizeSafeExternalQrUrl } from "./platform/ocr-format";
 import {
   BackgroundOcrQueue,
   isActiveRecordingPhase,
@@ -610,6 +610,8 @@ function encodePngBufferToJpeg(pngBuffer: Buffer, quality: number): Buffer {
 }
 
 const MAX_AUTO_SAVE_COLLISION_ATTEMPTS = 100;
+const MAX_CLIPBOARD_OVERLAY_EDGE = 2048;
+const MAX_CLIPBOARD_OVERLAY_DATA_URL_BYTES = 12 * 1024 * 1024;
 
 function scalePngBufferForExport(pngBuffer: Buffer, scaleFactor: number): Buffer {
   const exportScale = appPreferencesStore.get().exportScale;
@@ -1832,7 +1834,11 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
       });
       enqueueBackgroundOcr(item.id);
     } else if (request.action === "save") {
-      const saveResult = await savePngWithDialog(pngBuffer, undefined, request.appName);
+      const saveResult = await savePngWithDialog(
+        scalePngBufferForExport(pngBuffer, request.scaleFactor),
+        undefined,
+        request.appName,
+      );
       savedPath = saveResult.savedPath;
       cancelled = saveResult.cancelled;
       if (!cancelled && savedPath) {
@@ -2355,7 +2361,7 @@ async function finishScrollCapture(action: ScrollCaptureCommitAction): Promise<{
       });
     } else if (action === "save") {
       const saveResult = await savePngWithDialog(
-        finishResult.pngBuffer,
+        scalePngBufferForExport(finishResult.pngBuffer, finishResult.scaleFactor ?? 1),
         undefined,
         finishResult.appName,
       );
@@ -2520,7 +2526,12 @@ async function savePinItemWithDialog(pinId: string): Promise<{
       pinManager.sendActionFeedback(pinId, { label: "图像不可用" });
       return { ok: false, error: "图像不可用" };
     }
-    const result = await savePngWithDialog(buffer, undefined, item?.appName, null);
+    const result = await savePngWithDialog(
+      scalePngBufferForExport(buffer, item?.scaleFactor ?? state.scaleFactor),
+      undefined,
+      item?.appName,
+      null,
+    );
     if (!result.cancelled && result.savedPath) {
       await libraryStore.updateSavedPath(state.itemId, result.savedPath);
       notifyStudioHistoryChanged();
@@ -3157,43 +3168,58 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.studioBatchDelete, async (_event, itemIds: readonly string[]) => {
     if (!Array.isArray(itemIds) || itemIds.length === 0) {
-      return { ok: true, deletedCount: 0 };
+      return { ok: true, deletedCount: 0, deletedIds: [], failedCount: 0 };
     }
     const uniqueIds = Array.from(
       new Set(itemIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
     );
-    let deletedCount = 0;
+    const deletedIds: string[] = [];
+    let failedCount = 0;
     let closedAnyPin = false;
-    for (const itemId of uniqueIds) {
-      backgroundOcrQueue.cancel(itemId);
-      recordingManager.invalidateTimelinePreview(itemId);
-      const ok = await libraryStore.deleteItem(itemId);
-      if (ok) {
-        deletedCount += 1;
-        if (pinManager.closeByItemId(itemId, { recordHistory: false })) {
-          closedAnyPin = true;
+    try {
+      for (const itemId of uniqueIds) {
+        try {
+          backgroundOcrQueue.cancel(itemId);
+          recordingManager.invalidateTimelinePreview(itemId);
+          const ok = await libraryStore.deleteItem(itemId);
+          if (ok) {
+            deletedIds.push(itemId);
+            if (pinManager.closeByItemId(itemId, { recordHistory: false })) {
+              closedAnyPin = true;
+            }
+          } else {
+            failedCount += 1;
+          }
+        } catch {
+          failedCount += 1;
         }
       }
+    } finally {
+      if (closedAnyPin) {
+        recordingManager.refreshExclusions();
+      }
+      if (deletedIds.length > 0) {
+        recordingManager.pruneStaleCaches();
+        notifyStudioHistoryChanged();
+      }
     }
-    if (closedAnyPin) {
-      recordingManager.refreshExclusions();
-    }
-    if (deletedCount > 0) {
-      recordingManager.pruneStaleCaches();
-      notifyStudioHistoryChanged();
-    }
-    return { ok: true, deletedCount };
+    return {
+      ok: deletedIds.length > 0 || itemIds.length === 0,
+      deletedCount: deletedIds.length,
+      deletedIds,
+      failedCount,
+    };
   });
 
   ipcMain.handle(IPC_CHANNELS.studioBatchExport, async (_event, itemIds: readonly string[]) => {
     if (!Array.isArray(itemIds) || itemIds.length === 0) {
-      return { ok: false, exportedCount: 0, error: "未选择任何素材" };
+      return { ok: false, exportedCount: 0, skippedCount: 0, error: "未选择任何素材" };
     }
     const uniqueIds = Array.from(
       new Set(itemIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
     );
     if (uniqueIds.length === 0) {
-      return { ok: false, exportedCount: 0, error: "未选择任何素材" };
+      return { ok: false, exportedCount: 0, skippedCount: 0, error: "未选择任何素材" };
     }
     const targetWin =
       studioWindow && !studioWindow.isDestroyed() && studioWindow.isVisible()
@@ -3208,19 +3234,34 @@ function registerIpcHandlers(): void {
       ? await dialog.showOpenDialog(targetWin, openOptions)
       : await dialog.showOpenDialog(openOptions);
     if (picked.canceled || picked.filePaths.length === 0 || !picked.filePaths[0]) {
-      return { ok: true, exportedCount: 0, directory: null, cancelled: true };
+      return {
+        ok: true,
+        exportedCount: 0,
+        skippedCount: 0,
+        directory: null,
+        firstExportedPath: null,
+        cancelled: true,
+      };
     }
     const outDir = picked.filePaths[0];
     const prefs = appPreferencesStore.get();
     let exportedCount = 0;
+    let skippedCount = 0;
+    let firstExportedPath: string | null = null;
 
     for (const itemId of uniqueIds) {
       const item = libraryStore.getItem(itemId);
-      if (!item) continue;
+      if (!item) {
+        skippedCount += 1;
+        continue;
+      }
       try {
         if (isVideoAsset(item)) {
           const mediaPath = await resolveVideoItemMediaPath(itemId, item, undefined);
-          if (!mediaPath) continue;
+          if (!mediaPath) {
+            skippedCount += 1;
+            continue;
+          }
           const ext = mediaPath.toLowerCase().endsWith(".gif") ? "gif" : "mp4";
           const base = formatCaptureFileName(prefs.fileNameTemplate, new Date(item.createdAt), {
             appName: item.appName,
@@ -3242,17 +3283,30 @@ function registerIpcHandlers(): void {
               throw err;
             }
           }
-          if (destPath) {
-            trustedExternalSavedPaths.add(destPath);
-            exportedCount += 1;
+          if (!destPath) {
+            const fallbackName = buildCollisionCandidateFileName(
+              base,
+              Date.now() % 100_000,
+            ).replace(/(\.[^.]+)$/, `-${randomUUID().slice(0, 6)}$1`);
+            const fallbackPath = join(outDir, fallbackName);
+            await copyFile(mediaPath, fallbackPath, 1); // COPYFILE_EXCL = 1
+            destPath = fallbackPath;
           }
+          trustedExternalSavedPaths.add(destPath);
+          if (!firstExportedPath) {
+            firstExportedPath = destPath;
+          }
+          exportedCount += 1;
           continue;
         }
 
         const rawBuf =
           (await libraryStore.readImageBuffer(itemId, "rendered")) ??
           (await libraryStore.readImageBuffer(itemId, "raw"));
-        if (!rawBuf) continue;
+        if (!rawBuf) {
+          skippedCount += 1;
+          continue;
+        }
         const scaled = scalePngBufferForExport(rawBuf, item.scaleFactor);
         const encoded = encodeImageForExport(
           scaled,
@@ -3266,16 +3320,22 @@ function registerIpcHandlers(): void {
         });
         const destPath = await writeUniqueFileBuffer(outDir, fileName, encoded);
         trustedExternalSavedPaths.add(destPath);
+        if (!firstExportedPath) {
+          firstExportedPath = destPath;
+        }
         exportedCount += 1;
       } catch {
         // Skip individual broken item while completing rest of batch
+        skippedCount += 1;
       }
     }
 
     return {
       ok: exportedCount > 0,
       exportedCount,
+      skippedCount,
       directory: outDir,
+      firstExportedPath,
       cancelled: false,
       ...(exportedCount === 0 ? { error: "未能导出所选素材" } : {}),
     };
@@ -3294,10 +3354,27 @@ function registerIpcHandlers(): void {
     if (!img || img.isEmpty()) {
       return { ok: false, error: "剪贴板中当前没有图片" };
     }
-    const size = img.getSize();
-    const dataUrl = img.toDataURL();
+    let target = img;
+    let size = target.getSize();
+    if (size.width <= 0 || size.height <= 0) {
+      return { ok: false, error: "无法解码剪贴板图片" };
+    }
+    const longestEdge = Math.max(size.width, size.height);
+    if (longestEdge > MAX_CLIPBOARD_OVERLAY_EDGE) {
+      const scale = MAX_CLIPBOARD_OVERLAY_EDGE / longestEdge;
+      target = target.resize({
+        width: Math.max(1, Math.round(size.width * scale)),
+        height: Math.max(1, Math.round(size.height * scale)),
+        quality: "best",
+      });
+      size = target.getSize();
+    }
+    const dataUrl = target.toDataURL();
     if (!dataUrl || size.width <= 0 || size.height <= 0) {
       return { ok: false, error: "无法解码剪贴板图片" };
+    }
+    if (Buffer.byteLength(dataUrl, "utf8") > MAX_CLIPBOARD_OVERLAY_DATA_URL_BYTES) {
+      return { ok: false, error: "剪贴板图片体积超过 12 MB 上限" };
     }
     return { ok: true, dataUrl, width: size.width, height: size.height };
   });
@@ -3310,7 +3387,7 @@ function registerIpcHandlers(): void {
     }
     const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
     if (!buffer) return { ok: false };
-    await writePngToClipboard(buffer);
+    await writePngToClipboard(scalePngBufferForExport(buffer, item.scaleFactor));
     return { ok: true };
   });
 
@@ -3385,7 +3462,11 @@ function registerIpcHandlers(): void {
     const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
     if (!buffer) return { ok: false, error: "图像不可用" };
     try {
-      const result = await savePngWithDialog(buffer, undefined, item.appName);
+      const result = await savePngWithDialog(
+        scalePngBufferForExport(buffer, item.scaleFactor),
+        undefined,
+        item.appName,
+      );
       if (!result.cancelled && result.savedPath) {
         await libraryStore.updateSavedPath(itemId, result.savedPath);
         notifyStudioHistoryChanged();
@@ -3530,7 +3611,10 @@ function registerIpcHandlers(): void {
           void (async () => {
             const buffer = await libraryStore.readImageBuffer(state.itemId, "rendered");
             if (!buffer) return;
-            await writePngToClipboard(buffer);
+            const item = libraryStore.getItem(state.itemId);
+            await writePngToClipboard(
+              scalePngBufferForExport(buffer, item?.scaleFactor ?? state.scaleFactor),
+            );
             pinManager.sendActionFeedback(pinId, { label: "已复制图片", copied: true });
           })().catch(() => undefined);
         },
@@ -3788,7 +3872,7 @@ function registerIpcHandlers(): void {
         }
         const buffer = await libraryStore.readImageBuffer(itemId, "rendered");
         if (buffer) {
-          await writePngToClipboard(buffer);
+          await writePngToClipboard(scalePngBufferForExport(buffer, item?.scaleFactor ?? 1));
         }
         return;
       }
@@ -3873,11 +3957,12 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(IPC_CHANNELS.ocrOpenQrUrl, async (_event, rawUrl: string) => {
-    if (typeof rawUrl !== "string" || !isSafeExternalQrUrl(rawUrl)) {
+    const safeUrl = typeof rawUrl === "string" ? canonicalizeSafeExternalQrUrl(rawUrl) : null;
+    if (!safeUrl) {
       return { ok: false, error: "仅支持打开 http/https 安全链接" };
     }
     try {
-      await shell.openExternal(rawUrl.trim());
+      await shell.openExternal(safeUrl);
       return { ok: true };
     } catch (error) {
       return {

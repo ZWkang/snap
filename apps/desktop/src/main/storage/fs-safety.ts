@@ -186,14 +186,17 @@ export function scaleSnapDocumentToLogical(
     nextNodes[id] = scaleAnnotationNode(node, sx, sy, avgScale);
   }
 
-  const nextCutouts = doc.cutouts?.map((strip) => ({
-    ...strip,
-    start: Math.round(strip.start * (strip.axis === "horizontal" ? sy : sx)),
-    end: Math.round(strip.end * (strip.axis === "horizontal" ? sy : sx)),
-  }));
+  const nextCutouts = doc.cutouts
+    ?.map((strip) => ({
+      ...strip,
+      start: Math.round(strip.start * (strip.axis === "horizontal" ? sy : sx)),
+      end: Math.round(strip.end * (strip.axis === "horizontal" ? sy : sx)),
+    }))
+    .filter((strip) => strip.end > strip.start);
 
+  const { cutouts: _previousCutouts, ...restDoc } = doc;
   return {
-    ...doc,
+    ...restDoc,
     source: {
       ...doc.source,
       width: nextWidth,

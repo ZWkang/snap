@@ -17,6 +17,7 @@ import {
   generateAutoZoomBlocks,
   hasUnexportedPrivacyProtections,
   hasVideoEdits,
+  migrateVideoDocumentToV2,
   needsVideoCompositeExport,
   parseVideoTelemetryJsonl,
   serializeVideoTelemetryJsonl,
@@ -470,5 +471,119 @@ describe("@snap/core video effects v2, telemetry & render evaluation", () => {
     expect(needsVideoCompositeExport(doc)).toBe(true);
     const frame = evaluateVideoFrame(doc, parsed, 1_400);
     expect(frame.keystrokes?.map((p) => p.label)).toEqual(["⌘K", "⌘C"]);
+  });
+
+  test("isolates keystrokes across trimmed-start and cut-out gaps while preserving zero-gap split continuity and clip speed timing", () => {
+    const telemetry = parseVideoTelemetryJsonl(
+      [
+        JSON.stringify({ t: 1_800, k: "key", label: "⌘A", s: true }),
+        JSON.stringify({ t: 2_300, k: "key", label: "⌘B", s: true }),
+        JSON.stringify({ t: 3_800, k: "key", label: "⌘C", s: true }),
+        JSON.stringify({ t: 4_200, k: "key", label: "⌘D", s: true }),
+        JSON.stringify({ t: 6_000, k: "key", label: "⌘E", s: true }),
+      ].join("\n"),
+    );
+
+    const baseDoc = setVideoGlobalEffects(createVideoProjectDocument(SAMPLE_SOURCE), {
+      keystrokes: { enabled: true, scope: "shortcuts-only", position: "bottom-center" },
+    });
+
+    // 1) Trimmed-before start: clip starts at 2000ms, keystroke at 1800ms MUST NOT bleed in at 2100ms
+    const trimmedDoc = trimVideoClip(baseDoc, baseDoc.clips[0]!.id, {
+      startMs: 2_000,
+      endMs: 6_000,
+    });
+    const trimmedFrame = evaluateVideoFrame(trimmedDoc, telemetry, 100); // sourceTimeMs = 2100
+    expect(trimmedFrame.sourceTimeMs).toBe(2_100);
+    expect(trimmedFrame.keystrokes ?? []).toHaveLength(0);
+
+    // 2) Zero-gap split at 2500ms: keystroke at 2300ms MUST carry smoothly into right clip at 2600ms
+    const splitDoc = splitVideoClip(trimmedDoc, trimmedDoc.clips[0]!.id, 2_500);
+    const afterSeamFrame = evaluateVideoFrame(splitDoc, telemetry, 600); // sourceTimeMs = 2600
+    expect(afterSeamFrame.sourceTimeMs).toBe(2_600);
+    expect(afterSeamFrame.keystrokes?.map((p) => p.label)).toEqual(["⌘B"]);
+    expect(afterSeamFrame.keystrokes?.[0]?.ageMs).toBeCloseTo(300, 5);
+    expect(afterSeamFrame.keystrokes?.[0]?.alpha).toBeCloseTo(1, 5);
+
+    // 3) Cut-out gap [2500, 4000): keystrokes at 2300ms (before cut) and 3800ms (inside cut) MUST NOT bleed into [4000, 8000]
+    const cutDoc = splitVideoClip(splitDoc, splitDoc.clips[1]!.id, 4_000);
+    const withGapDoc = deleteVideoClip(cutDoc, cutDoc.clips[1]!.id);
+    // Clip 0 = [2000, 2500] (500ms timeline), Clip 1 = [4000, 6000]
+    const afterGapFrame = evaluateVideoFrame(withGapDoc, telemetry, 600); // timeline 600 => clip 1 local 100 => source 4100
+    expect(afterGapFrame.sourceTimeMs).toBe(4_100);
+    expect(afterGapFrame.keystrokes ?? []).toHaveLength(0);
+    // Keystroke at 4200ms inside clip 1 appears normally at source 4300ms
+    const insideClip1Frame = evaluateVideoFrame(withGapDoc, telemetry, 800); // source 4300
+    expect(insideClip1Frame.keystrokes?.map((p) => p.label)).toEqual(["⌘D"]);
+
+    // 4) Speed-adjusted hold & fade: at 2x speed, keystroke at 6000ms has real age = (source - 6000) / 2
+    const fastDoc = setVideoClipSpeed(baseDoc, baseDoc.clips[0]!.id, 2);
+    // At timeline 3750ms => source 7500ms => ageMs = (7500 - 6000) / 2 = 750ms (still full alpha 1.0, NOT expired!)
+    const fastMidFrame = evaluateVideoFrame(fastDoc, telemetry, 3_750);
+    expect(fastMidFrame.sourceTimeMs).toBe(7_500);
+    expect(fastMidFrame.keystrokes?.map((p) => p.label)).toEqual(["⌘E"]);
+    expect(fastMidFrame.keystrokes?.[0]?.ageMs).toBeCloseTo(750, 5);
+    expect(fastMidFrame.keystrokes?.[0]?.alpha).toBeCloseTo(1, 5);
+    // At timeline 4420ms => source 8840ms => ageMs = 1420ms => remaining 80ms => alpha = 80 / 320 = 0.25
+    const fastFadeFrame = evaluateVideoFrame(fastDoc, telemetry, 4_420);
+    expect(fastFadeFrame.sourceTimeMs).toBe(8_840);
+    expect(fastFadeFrame.keystrokes?.[0]?.ageMs).toBeCloseTo(1_420, 5);
+    expect(fastFadeFrame.keystrokes?.[0]?.alpha).toBeCloseTo(0.25, 5);
+    // At timeline 4500ms => source 9000ms => ageMs = 1500ms => faded out
+    const fastExpiredFrame = evaluateVideoFrame(fastDoc, telemetry, 4_500);
+    expect(fastExpiredFrame.keystrokes ?? []).toHaveLength(0);
+  });
+
+  test("preserves keystroke settings across applyVideoEffectPreset and normalizes malformed keystrokes JSON", () => {
+    const keystrokesOnlyTelemetry: VideoTelemetryData = {
+      version: 1,
+      cursorSamples: [],
+      clicks: [],
+      marks: [],
+      keystrokes: [{ tMs: 400, label: "⌘S", isShortcut: true }],
+    };
+
+    const initial = setVideoGlobalEffects(createVideoProjectDocument(SAMPLE_SOURCE), {
+      keystrokes: { enabled: true, scope: "all", position: "bottom-right" },
+    });
+    const afterPreset = applyVideoEffectPreset(initial, "clean-frame", keystrokesOnlyTelemetry);
+    expect(afterPreset.globalEffects.keystrokes).toEqual({
+      enabled: true,
+      scope: "all",
+      position: "bottom-right",
+    });
+    // Keystrokes-only telemetry counts as hasTelemetry so clean-frame keeps enhanced cursor (not hidden)
+    expect(afterPreset.globalEffects.cursor.mode).toBe("enhanced");
+    const afterRawPreset = applyVideoEffectPreset(initial, "raw", keystrokesOnlyTelemetry);
+    expect(afterRawPreset.globalEffects.cursor.mode).toBe("native-position");
+    expect(afterRawPreset.globalEffects.keystrokes).toEqual({
+      enabled: true,
+      scope: "all",
+      position: "bottom-right",
+    });
+
+    // Malformed keystrokes JSON must be normalized cleanly so Swift JSONDecoder never crashes
+    const malformedDoc = {
+      ...initial,
+      globalEffects: {
+        ...initial.globalEffects,
+        keystrokes: { enabled: "truthy", scope: 123, position: "invalid-corner" },
+      },
+    } as unknown as ReturnType<typeof createVideoProjectDocument>;
+    const normalized = migrateVideoDocumentToV2(malformedDoc);
+    expect(normalized.globalEffects.keystrokes).toEqual({
+      enabled: true,
+      scope: "shortcuts-only",
+      position: "bottom-center",
+    });
+
+    const nonObjectMalformed = {
+      ...initial,
+      globalEffects: {
+        ...initial.globalEffects,
+        keystrokes: "not-an-object",
+      },
+    } as unknown as ReturnType<typeof createVideoProjectDocument>;
+    expect(migrateVideoDocumentToV2(nonObjectMalformed).globalEffects.keystrokes).toBeUndefined();
   });
 });

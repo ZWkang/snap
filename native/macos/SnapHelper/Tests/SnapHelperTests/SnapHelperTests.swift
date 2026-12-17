@@ -2654,4 +2654,332 @@ final class SnapHelperTests: XCTestCase {
       "Round-19 P2-1: 1ms start trim MUST execute re-encode pipeline (stages=\(recordedStages))"
     )
   }
+
+  // MARK: - Wave 4 Audit Regression Tests
+
+  func testWave4MonotonicHostClockElapsedParity() {
+    let startHost = RecordingSessionController.monotonicHostSeconds()
+    var timeline = RecordingTimelineState()
+    let first = timeline.nextVideoPTS(
+      rawPTS: CMTime(seconds: 100.0, preferredTimescale: 600),
+      nowHost: startHost
+    )
+    XCTAssertNotNil(first)
+
+    let nowHost = RecordingSessionController.monotonicHostSeconds()
+    let elapsedWithMonotonicMs = Int((timeline.currentElapsedSeconds(nowHost: nowHost) * 1000.0).rounded())
+    XCTAssertGreaterThanOrEqual(elapsedWithMonotonicMs, 0)
+    XCTAssertLessThan(
+      elapsedWithMonotonicMs,
+      5_000,
+      "Monotonic host clock elapsedMs must stay near 0ms right after first frame, got \(elapsedWithMonotonicMs)ms"
+    )
+
+    // Verify wall-clock CFAbsoluteTimeGetCurrent() differs massively from monotonic host uptime
+    // (confirming the old bug would have produced a multi-year epoch jump in telemetry timestamps).
+    let wallClockDelta = abs(CFAbsoluteTimeGetCurrent() - startHost)
+    XCTAssertGreaterThan(
+      wallClockDelta,
+      86_400.0,
+      "CFAbsoluteTimeGetCurrent (2001 epoch) and CMClockGetHostTimeClock (boot uptime) must not be mixed"
+    )
+
+    // Verify pause/resume arithmetic on the same monotonic host clock stays exact
+    let paused = timeline.beginPause(nowHost: startHost + 2.0, hasMicAudioActive: false)
+    XCTAssertEqual(paused.elapsedMs, 2_000)
+    let resumed = timeline.endPause(nowHost: startHost + 5.0, hasMicAudioActive: false)
+    XCTAssertEqual(resumed.elapsedMs, 2_000)
+    let afterResumeMs = Int((timeline.currentElapsedSeconds(nowHost: startHost + 6.5) * 1000.0).rounded())
+    XCTAssertEqual(afterResumeMs, 3_500)
+  }
+
+  func testWave4TelemetryRecorderIdempotentStopAndKeystrokePersistence() throws {
+    // 1) Rapid start/stop cycles (both with and without keystroke capture enabled) must never deadlock or crash
+    for idx in 0..<12 {
+      let path = tempDir.appendingPathComponent("rapid-\(idx).jsonl").path
+      let recorder = TelemetryRecorder(
+        outputPath: path,
+        elapsedMsProvider: { 100 },
+        captureRectProvider: { CGRect(x: 0, y: 0, width: 1280, height: 720) },
+        pointerSampler: { nil },
+        captureKeystrokes: idx % 2 == 0
+      )
+      recorder.start()
+      recorder.stop(deleteFile: true)
+      recorder.stop(deleteFile: false)
+    }
+
+    // 2) Keystroke JSONL persistence + idempotent double-stop (second stop(deleteFile: true) MUST NOT delete saved file!)
+    final class TestClockState: @unchecked Sendable {
+      private let lock = NSLock()
+      private var clockMs: Int = 500
+      private var callbackCount: Int = 0
+      func nowMs() -> Int { lock.withLock { clockMs } }
+      func setMs(_ value: Int) { lock.withLock { clockMs = value } }
+      func incrementCallbacks() { lock.withLock { callbackCount += 1 } }
+      func callbacks() -> Int { lock.withLock { callbackCount } }
+    }
+    let persistedPath = tempDir.appendingPathComponent("persisted-keys.jsonl").path
+    let clockState = TestClockState()
+    let recorder = TelemetryRecorder(
+      outputPath: persistedPath,
+      elapsedMsProvider: { clockState.nowMs() },
+      captureRectProvider: { CGRect(x: 0, y: 0, width: 1280, height: 720) },
+      pointerSampler: { nil },
+      captureKeystrokes: false,
+      onKeystroke: { _, _, _ in
+        clockState.incrementCallbacks()
+      }
+    )
+    recorder.start()
+    recorder.recordFormattedKeystroke(label: "⌘K", isShortcut: true)
+    clockState.setMs(950)
+    recorder.recordFormattedKeystroke(label: "A", isShortcut: false)
+    clockState.setMs(1200)
+    recorder.recordFormattedKeystroke(label: "⌘\"", isShortcut: true)
+    recorder.stop(deleteFile: false)
+
+    // Second stop with deleteFile: true MUST be a strict no-op
+    recorder.stop(deleteFile: true)
+    // Post-stop keystrokes MUST be ignored
+    clockState.setMs(2000)
+    recorder.recordFormattedKeystroke(label: "⌘Z", isShortcut: true)
+
+    XCTAssertTrue(
+      FileManager.default.fileExists(atPath: persistedPath),
+      "Second stop(deleteFile: true) must NOT delete telemetry already saved by first stop(deleteFile: false)"
+    )
+    let parsed = ParsedTelemetry.load(fromPath: persistedPath)
+    XCTAssertEqual(parsed.keystrokes.count, 3)
+    XCTAssertEqual(parsed.keystrokes[0], ParsedTelemetryKeystroke(tMs: 500, label: "⌘K", isShortcut: true))
+    XCTAssertEqual(parsed.keystrokes[1], ParsedTelemetryKeystroke(tMs: 950, label: "A", isShortcut: false))
+    XCTAssertEqual(parsed.keystrokes[2], ParsedTelemetryKeystroke(tMs: 1200, label: "⌘\"", isShortcut: true))
+    XCTAssertEqual(clockState.callbacks(), 3)
+
+    // 3) First stop with deleteFile: true DOES delete the file cleanly
+    let abortedPath = tempDir.appendingPathComponent("aborted-keys.jsonl").path
+    let abortedRecorder = TelemetryRecorder(
+      outputPath: abortedPath,
+      elapsedMsProvider: { 250 },
+      captureRectProvider: { CGRect(x: 0, y: 0, width: 1280, height: 720) },
+      pointerSampler: { nil },
+      captureKeystrokes: false
+    )
+    abortedRecorder.start()
+    abortedRecorder.recordFormattedKeystroke(label: "⌘C", isShortcut: true)
+    abortedRecorder.stop(deleteFile: true)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: abortedPath))
+  }
+
+  func testWave4TranscodeRequiresVisualCompositorForKeystrokesOnly() {
+    let clips = [
+      TranscodeClipSpec(id: "clip-1", sourceStartMs: 0, sourceEndMs: 5000, speed: 1.0, mute: false, transitionIn: "none")
+    ]
+    let rawGlobal = TranscodeGlobalEffectsSpec(
+      preset: "raw",
+      backdrop: TranscodeBackdropSpec(preset: "none"),
+      aspectRatio: "auto",
+      cursor: TranscodeCursorSpec(mode: "hidden"),
+      keystrokes: nil
+    )
+    let rawConfig = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      clips: clips,
+      globalEffects: rawGlobal,
+      effects: []
+    )
+    XCTAssertFalse(TranscodeCommand.requiresVisualCompositor(config: rawConfig, clips: clips))
+
+    let disabledKsConfig = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      clips: clips,
+      globalEffects: TranscodeGlobalEffectsSpec(
+        preset: "raw",
+        backdrop: TranscodeBackdropSpec(preset: "none"),
+        aspectRatio: "auto",
+        cursor: TranscodeCursorSpec(mode: "hidden"),
+        keystrokes: TranscodeKeystrokeSpec(enabled: false, scope: "shortcuts-only", position: "bottom-center")
+      ),
+      effects: []
+    )
+    XCTAssertFalse(TranscodeCommand.requiresVisualCompositor(config: disabledKsConfig, clips: clips))
+
+    let enabledKsConfig = TranscodeHelperConfig(
+      inputPath: "/tmp/in.mp4",
+      outputPath: "/tmp/out.mp4",
+      format: .mp4Original,
+      clips: clips,
+      globalEffects: TranscodeGlobalEffectsSpec(
+        preset: "raw",
+        backdrop: TranscodeBackdropSpec(preset: "none"),
+        aspectRatio: "auto",
+        cursor: TranscodeCursorSpec(mode: "hidden"),
+        keystrokes: TranscodeKeystrokeSpec(enabled: true, scope: "shortcuts-only", position: "bottom-center")
+      ),
+      effects: []
+    )
+    XCTAssertTrue(
+      TranscodeCommand.requiresVisualCompositor(config: enabledKsConfig, clips: clips),
+      "requiresVisualCompositor MUST return true when global.keystrokes.enabled == true"
+    )
+  }
+
+  func testWave4VideoEffectsEvaluatorKeystrokesCutIsolationSplitContinuityAndSpeedParity() {
+    let jsonl = [
+      #"{"t":1800,"k":"key","label":"⌘A","s":true}"#,
+      #"{"t":2300,"k":"key","label":"⌘B","s":true}"#,
+      #"{"t":2350,"k":"key","label":"x","s":false}"#,
+      #"{"t":3800,"k":"key","label":"⌘C","s":true}"#,
+      #"{"t":4200,"k":"key","label":"⌘D","s":true}"#,
+      #"{"t":6000,"k":"key","label":"⌘E","s":true}"#,
+    ].joined(separator: "\n")
+    let telemetry = ParsedTelemetry.parseJsonl(jsonl)
+    XCTAssertEqual(telemetry.keystrokes.count, 6)
+
+    let stage = VideoEffectsEvaluator.computeStageLayout(
+      sourceWidth: 1280,
+      sourceHeight: 720,
+      backdrop: TranscodeBackdropSpec(preset: "none"),
+      aspectRatio: "auto"
+    )
+    let ksGlobal = TranscodeGlobalEffectsSpec(
+      preset: "raw",
+      backdrop: TranscodeBackdropSpec(preset: "none"),
+      aspectRatio: "auto",
+      cursor: TranscodeCursorSpec(mode: "hidden"),
+      keystrokes: TranscodeKeystrokeSpec(enabled: true, scope: "shortcuts-only", position: "bottom-center")
+    )
+
+    // 1) Trimmed start [2000, 6000]: 1800ms keystroke MUST NOT bleed in at source 2100ms
+    let trimmedSegs = VideoEffectsEvaluator.buildTimelineSegments(clips: [
+      TranscodeClipSpec(id: "c1", sourceStartMs: 2000, sourceEndMs: 6000, speed: 1.0, mute: false)
+    ])
+    let trimmedFrame = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 100.0,
+      segments: trimmedSegs,
+      stage: stage,
+      globalEffects: ksGlobal,
+      effects: [],
+      telemetry: telemetry,
+      smoothedTrack: []
+    )
+    XCTAssertEqual(trimmedFrame.sourceTimeMs, 2100.0, accuracy: 1e-6)
+    XCTAssertTrue(trimmedFrame.keystrokes.isEmpty)
+
+    // 2) Zero-gap split [2000, 2500] + [2500, 6000]: 2300ms keystroke MUST carry across seam at source 2600ms
+    let splitSegs = VideoEffectsEvaluator.buildTimelineSegments(clips: [
+      TranscodeClipSpec(id: "c1", sourceStartMs: 2000, sourceEndMs: 2500, speed: 1.0, mute: false),
+      TranscodeClipSpec(id: "c2", sourceStartMs: 2500, sourceEndMs: 6000, speed: 1.0, mute: false),
+    ])
+    let afterSeam = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 600.0,
+      segments: splitSegs,
+      stage: stage,
+      globalEffects: ksGlobal,
+      effects: [],
+      telemetry: telemetry,
+      smoothedTrack: []
+    )
+    XCTAssertEqual(afterSeam.sourceTimeMs, 2600.0, accuracy: 1e-6)
+    XCTAssertEqual(afterSeam.keystrokes.map(\.label), ["⌘B"])
+    XCTAssertEqual(afterSeam.keystrokes[0].alpha, 1.0, accuracy: 1e-6)
+
+    // 3) Cut gap [2000, 2500] + [4000, 6000]: 2300ms & 3800ms MUST NOT bleed into clip 2 at source 4100ms
+    let cutSegs = VideoEffectsEvaluator.buildTimelineSegments(clips: [
+      TranscodeClipSpec(id: "c1", sourceStartMs: 2000, sourceEndMs: 2500, speed: 1.0, mute: false),
+      TranscodeClipSpec(id: "c2", sourceStartMs: 4000, sourceEndMs: 6000, speed: 1.0, mute: false),
+    ])
+    let afterCut = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 600.0,
+      segments: cutSegs,
+      stage: stage,
+      globalEffects: ksGlobal,
+      effects: [],
+      telemetry: telemetry,
+      smoothedTrack: []
+    )
+    XCTAssertEqual(afterCut.sourceTimeMs, 4100.0, accuracy: 1e-6)
+    XCTAssertTrue(afterCut.keystrokes.isEmpty)
+
+    let insideClip2 = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 800.0,
+      segments: cutSegs,
+      stage: stage,
+      globalEffects: ksGlobal,
+      effects: [],
+      telemetry: telemetry,
+      smoothedTrack: []
+    )
+    XCTAssertEqual(insideClip2.keystrokes.map(\.label), ["⌘D"])
+
+    // 4) Speed-adjusted hold & fade (2x): 6000ms keystroke held for 1500ms * 2 = 3000ms source time
+    let fastSegs = VideoEffectsEvaluator.buildTimelineSegments(clips: [
+      TranscodeClipSpec(id: "c-fast", sourceStartMs: 0, sourceEndMs: 12000, speed: 2.0, mute: false)
+    ])
+    let fastMid = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 3750.0, // source = 7500ms, real age = 750ms
+      segments: fastSegs,
+      stage: stage,
+      globalEffects: ksGlobal,
+      effects: [],
+      telemetry: telemetry,
+      smoothedTrack: []
+    )
+    XCTAssertEqual(fastMid.keystrokes.map(\.label), ["⌘E"])
+    XCTAssertEqual(fastMid.keystrokes[0].alpha, 1.0, accuracy: 1e-6)
+
+    let fastFade = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 4420.0, // source = 8840ms, real age = 1420ms, rem = 80ms => alpha = 80/320 = 0.25
+      segments: fastSegs,
+      stage: stage,
+      globalEffects: ksGlobal,
+      effects: [],
+      telemetry: telemetry,
+      smoothedTrack: []
+    )
+    XCTAssertEqual(fastFade.keystrokes.count, 1)
+    XCTAssertEqual(fastFade.keystrokes[0].alpha, 0.25, accuracy: 1e-6)
+
+    let fastExpired = VideoEffectsEvaluator.evaluateFrame(
+      timelineMs: 4500.0, // source = 9000ms, real age = 1500ms => expired
+      segments: fastSegs,
+      stage: stage,
+      globalEffects: ksGlobal,
+      effects: [],
+      telemetry: telemetry,
+      smoothedTrack: []
+    )
+    XCTAssertTrue(fastExpired.keystrokes.isEmpty)
+  }
+
+  func testWave4OcrQrBoundingBoxYFlipAndDeduplication() {
+    let mapped = OcrCommand.mapQrCodeDetections([
+      // Vision bottom-left (x: 0.1, y: 0.7, w: 0.2, h: 0.2) => top-left y = 1.0 - 0.7 - 0.2 = 0.1
+      (payload: "  https://example.com/qr  ", symbology: "VNBarcodeSymbologyQR", boundingBox: CGRect(x: 0.1, y: 0.7, width: 0.2, height: 0.2)),
+      // Duplicate after trimming must be dropped
+      (payload: "https://example.com/qr", symbology: "VNBarcodeSymbologyQR", boundingBox: CGRect(x: 0.4, y: 0.4, width: 0.1, height: 0.1)),
+      // Empty/whitespace or nil payloads must be dropped
+      (payload: "   \n  ", symbology: "VNBarcodeSymbologyQR", boundingBox: CGRect(x: 0.2, y: 0.2, width: 0.1, height: 0.1)),
+      (payload: nil, symbology: "VNBarcodeSymbologyQR", boundingBox: CGRect(x: 0.2, y: 0.2, width: 0.1, height: 0.1)),
+      // Bottom-edge box (y: 0.05, h: 0.15) => top-left y = 1.0 - 0.05 - 0.15 = 0.80
+      (payload: "WIFI:S:Studio;;", symbology: "VNBarcodeSymbologyQR", boundingBox: CGRect(x: 0.65, y: 0.05, width: 0.25, height: 0.15)),
+    ])
+
+    XCTAssertEqual(mapped.count, 2)
+    XCTAssertEqual(mapped[0].payload, "https://example.com/qr")
+    XCTAssertEqual(mapped[0].box.x, 0.1, accuracy: 1e-6)
+    XCTAssertEqual(mapped[0].box.y, 0.1, accuracy: 1e-6)
+    XCTAssertEqual(mapped[0].box.width, 0.2, accuracy: 1e-6)
+    XCTAssertEqual(mapped[0].box.height, 0.2, accuracy: 1e-6)
+
+    XCTAssertEqual(mapped[1].payload, "WIFI:S:Studio;;")
+    XCTAssertEqual(mapped[1].box.x, 0.65, accuracy: 1e-6)
+    XCTAssertEqual(mapped[1].box.y, 0.80, accuracy: 1e-6)
+    XCTAssertEqual(mapped[1].box.width, 0.25, accuracy: 1e-6)
+    XCTAssertEqual(mapped[1].box.height, 0.15, accuracy: 1e-6)
+  }
 }

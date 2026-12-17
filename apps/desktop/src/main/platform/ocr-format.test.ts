@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  canonicalizeSafeExternalQrUrl,
   formatOcrText,
   groupLinesIntoRows,
   isSafeExternalQrUrl,
@@ -93,5 +94,19 @@ describe("shared OCR and window target parsers", () => {
     assert.equal(isSafeExternalQrUrl("http://localhost:3000/test"), true);
     assert.equal(isSafeExternalQrUrl("javascript:void(0)"), false);
     assert.equal(isSafeExternalQrUrl("file:///Users/test"), false);
+  });
+
+  it("rejects ASCII control characters in QR URLs and returns canonical URL strings", () => {
+    assert.equal(isSafeExternalQrUrl("https://example.com/a\nb"), false);
+    assert.equal(isSafeExternalQrUrl("https://example.com/a\rb"), false);
+    assert.equal(isSafeExternalQrUrl("https://ex\tample.com/path"), false);
+    assert.equal(isSafeExternalQrUrl("https://example.com/path\u0000"), false);
+    assert.equal(isSafeExternalQrUrl("https://example.com/path\u001f"), false);
+    assert.equal(isSafeExternalQrUrl("https://example.com/path\u007f"), false);
+    assert.equal(canonicalizeSafeExternalQrUrl("https://example.com/a\r\nb"), null);
+    assert.equal(
+      canonicalizeSafeExternalQrUrl("  https://Example.COM/docs?q=1  "),
+      "https://example.com/docs?q=1",
+    );
   });
 });

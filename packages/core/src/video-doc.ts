@@ -238,6 +238,28 @@ function normalizeDurationMs(durationMs: number): number {
   return Math.round(durationMs);
 }
 
+function normalizeVideoKeystrokeEffects(raw: unknown): VideoKeystrokeEffects | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const candidate = raw as {
+    readonly enabled?: unknown;
+    readonly scope?: unknown;
+    readonly position?: unknown;
+  };
+  const scope: VideoKeystrokeEffects["scope"] =
+    candidate.scope === "all" ? "all" : "shortcuts-only";
+  const position: VideoKeystrokeEffects["position"] =
+    candidate.position === "bottom-left" || candidate.position === "bottom-right"
+      ? candidate.position
+      : "bottom-center";
+  return {
+    enabled: Boolean(candidate.enabled),
+    scope,
+    position,
+  };
+}
+
 export function normalizeVideoClipSpeed(value: unknown): VideoClipSpeed {
   if (value === 0.5 || value === 1 || value === 1.5 || value === 2 || value === 4) {
     return value;
@@ -979,6 +1001,8 @@ export function migrateVideoDocumentToV2(
       ? rawCursor.clickRipple
       : "none";
 
+  const keystrokes = normalizeVideoKeystrokeEffects(doc.globalEffects.keystrokes);
+
   return {
     version: 2,
     source: {
@@ -1000,7 +1024,7 @@ export function migrateVideoDocumentToV2(
         clickRipple,
         autoHideIdleMs: clampNumber(Math.round(rawCursor?.autoHideIdleMs ?? 0), 0, 30_000),
       },
-      ...(doc.globalEffects.keystrokes ? { keystrokes: doc.globalEffects.keystrokes } : {}),
+      ...(keystrokes ? { keystrokes } : {}),
     },
     effects: normalizedEffects,
     ...(doc.telemetryRef ? { telemetryRef: doc.telemetryRef } : {}),
@@ -1314,6 +1338,9 @@ export function setVideoGlobalEffects(
       }
     : doc.globalEffects.cursor;
 
+  const normalizedPatchKeystrokes =
+    patch.keystrokes !== undefined ? normalizeVideoKeystrokeEffects(patch.keystrokes) : undefined;
+
   return {
     ...doc,
     globalEffects: {
@@ -1321,7 +1348,7 @@ export function setVideoGlobalEffects(
       ...(patch.preset ? { preset: patch.preset } : {}),
       ...(patch.backdrop ? { backdrop: patch.backdrop } : {}),
       ...(patch.aspectRatio ? { aspectRatio: patch.aspectRatio } : {}),
-      ...(patch.keystrokes !== undefined ? { keystrokes: patch.keystrokes } : {}),
+      ...(normalizedPatchKeystrokes ? { keystrokes: normalizedPatchKeystrokes } : {}),
       cursor: nextCursor,
     },
   };
@@ -1342,9 +1369,14 @@ export function applyVideoEffectPreset(
     (telemetry &&
       (telemetry.cursorSamples.length > 0 ||
         telemetry.clicks.length > 0 ||
-        telemetry.marks.length > 0)),
+        telemetry.marks.length > 0 ||
+        (telemetry.keystrokes?.length ?? 0) > 0)),
   );
-  const nextGlobal = createVideoGlobalEffectsForPreset(preset, { hasTelemetry });
+  const baseGlobal = createVideoGlobalEffectsForPreset(preset, { hasTelemetry });
+  const preservedKeystrokes = normalizeVideoKeystrokeEffects(doc.globalEffects.keystrokes);
+  const nextGlobal: VideoGlobalEffects = preservedKeystrokes
+    ? { ...baseGlobal, keystrokes: preservedKeystrokes }
+    : baseGlobal;
 
   // Always preserve user-authored manual effects (especially privacy redactions)
   const manualEffects = doc.effects.filter((e) => e.origin !== "auto");

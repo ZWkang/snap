@@ -418,7 +418,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
     stateLock.withLock { _finalExitCode }
   }
 
-  private static func monotonicHostSeconds() -> Double {
+  internal static func monotonicHostSeconds() -> Double {
     CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
   }
 
@@ -718,7 +718,7 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
         outputPath: telemetryPath,
         elapsedMsProvider: { [weak self] in
           guard let self else { return nil }
-          let now = CFAbsoluteTimeGetCurrent()
+          let now = Self.monotonicHostSeconds()
           return self.stateLock.withLock {
             guard self.isRunning, !self.timeline.isPaused, !self.isFinishing,
                   self.timeline.firstFrameHostTime != nil
