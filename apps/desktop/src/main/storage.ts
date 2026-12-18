@@ -1939,7 +1939,8 @@ export class CaptureLibraryStore implements MediaFileResolver {
           document: resolvedDoc,
           ...(telemetry.cursorSamples.length > 0 ||
           telemetry.clicks.length > 0 ||
-          telemetry.marks.length > 0
+          telemetry.marks.length > 0 ||
+          (telemetry.keystrokes?.length ?? 0) > 0
             ? { telemetry }
             : {}),
         };
