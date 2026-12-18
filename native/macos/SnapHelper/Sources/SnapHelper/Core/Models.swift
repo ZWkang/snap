@@ -468,6 +468,9 @@ public struct RecordEventPayload: Encodable, Sendable {
   public let aborted: Bool?
   public let label: String?
   public let isShortcut: Bool?
+  public let x: Double?
+  public let y: Double?
+  public let button: String?
 
   private init(
     type: String,
@@ -492,7 +495,10 @@ public struct RecordEventPayload: Encodable, Sendable {
     message: String? = nil,
     aborted: Bool? = nil,
     label: String? = nil,
-    isShortcut: Bool? = nil
+    isShortcut: Bool? = nil,
+    x: Double? = nil,
+    y: Double? = nil,
+    button: String? = nil
   ) {
     self.type = type
     self.sessionId = sessionId
@@ -517,6 +523,9 @@ public struct RecordEventPayload: Encodable, Sendable {
     self.aborted = aborted
     self.label = label
     self.isShortcut = isShortcut
+    self.x = x
+    self.y = y
+    self.button = button
   }
 
   public static func started(
@@ -618,6 +627,16 @@ public struct RecordEventPayload: Encodable, Sendable {
       elapsedMs: max(0, elapsedMs),
       label: label,
       isShortcut: isShortcut
+    )
+  }
+
+  public static func click(elapsedMs: Int, x: Double, y: Double, button: String) -> RecordEventPayload {
+    RecordEventPayload(
+      type: "click",
+      elapsedMs: max(0, elapsedMs),
+      x: clampFinite01(x),
+      y: clampFinite01(y),
+      button: button == "right" ? "right" : "left"
     )
   }
 

@@ -43,17 +43,23 @@ public final class TelemetryRecorder: @unchecked Sendable {
     public let leftButtonDown: Bool
     public let rightButtonDown: Bool
     public let cursorShape: String
+    public let leftClickCount: UInt32?
+    public let rightClickCount: UInt32?
 
     public init(
       quartzLocation: CGPoint,
       leftButtonDown: Bool,
       rightButtonDown: Bool,
-      cursorShape: String = "arrow"
+      cursorShape: String = "arrow",
+      leftClickCount: UInt32? = nil,
+      rightClickCount: UInt32? = nil
     ) {
       self.quartzLocation = quartzLocation
       self.leftButtonDown = leftButtonDown
       self.rightButtonDown = rightButtonDown
       self.cursorShape = cursorShape
+      self.leftClickCount = leftClickCount
+      self.rightClickCount = rightClickCount
     }
   }
 
@@ -63,6 +69,7 @@ public final class TelemetryRecorder: @unchecked Sendable {
   private let pointerSampler: @Sendable () -> RawPointerSample?
   private let captureKeystrokes: Bool
   private let onKeystroke: (@Sendable (Int, String, Bool) -> Void)?
+  private let onClick: (@Sendable (Int, Double, Double, String) -> Void)?
 
   private let queue = DispatchQueue(label: "com.snap.helper.telemetry", qos: .utility)
   private let stateLock = NSLock()
@@ -82,6 +89,8 @@ public final class TelemetryRecorder: @unchecked Sendable {
 
   private var prevLeftDown = false
   private var prevRightDown = false
+  private var prevLeftClickCount: UInt32?
+  private var prevRightClickCount: UInt32?
   private var lastEmittedX: Double?
   private var lastEmittedY: Double?
   private var lastEmittedShape: String?
@@ -94,27 +103,33 @@ public final class TelemetryRecorder: @unchecked Sendable {
     captureRectProvider: @escaping @Sendable () -> CGRect,
     pointerSampler: (@Sendable () -> RawPointerSample?)? = nil,
     captureKeystrokes: Bool = false,
-    onKeystroke: (@Sendable (Int, String, Bool) -> Void)? = nil
+    onKeystroke: (@Sendable (Int, String, Bool) -> Void)? = nil,
+    onClick: (@Sendable (Int, Double, Double, String) -> Void)? = nil
   ) {
     self.outputPath = outputPath
     self.elapsedMsProvider = elapsedMsProvider
     self.captureRectProvider = captureRectProvider
     self.captureKeystrokes = captureKeystrokes
     self.onKeystroke = onKeystroke
+    self.onClick = onClick
 
     if let pointerSampler {
       self.pointerSampler = pointerSampler
     } else {
-      // Weak-free static sampler reading thread-safe Quartz mouse state (zero TCC)
+      // Weak-free static sampler reading thread-safe Quartz mouse state + event counters (zero TCC)
       self.pointerSampler = {
         guard let location = CGEvent(source: nil)?.location else { return nil }
         let leftDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
         let rightDown = CGEventSource.buttonState(.combinedSessionState, button: .right)
+        let leftCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
+        let rightCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .rightMouseDown)
         return RawPointerSample(
           quartzLocation: location,
           leftButtonDown: leftDown,
           rightButtonDown: rightDown,
-          cursorShape: "arrow"
+          cursorShape: "arrow",
+          leftClickCount: leftCount,
+          rightClickCount: rightCount
         )
       }
     }
@@ -266,9 +281,11 @@ public final class TelemetryRecorder: @unchecked Sendable {
   private func sampleTick() {
     guard !isStoppedLocked() else { return }
     guard let elapsedMs = elapsedMsProvider() else {
-      // Reset button edge trackers across pause gaps so resuming does not fabricate a click
+      // Reset button edge & click-counter trackers across pause gaps so resuming does not fabricate a click
       prevLeftDown = false
       prevRightDown = false
+      prevLeftClickCount = nil
+      prevRightClickCount = nil
       return
     }
     guard let raw = pointerSampler() else { return }
@@ -295,19 +312,42 @@ public final class TelemetryRecorder: @unchecked Sendable {
       lastEmittedTMs = elapsedMs
     }
 
-    if raw.leftButtonDown && !prevLeftDown && norm.inside {
+    let leftCounterIncreased: Bool = {
+      guard let count = raw.leftClickCount, let prev = prevLeftClickCount else { return false }
+      let delta = count &- prev
+      return delta > 0 && delta < 0x8000_0000
+    }()
+    let rightCounterIncreased: Bool = {
+      guard let count = raw.rightClickCount, let prev = prevRightClickCount else { return false }
+      let delta = count &- prev
+      return delta > 0 && delta < 0x8000_0000
+    }()
+
+    // Combine button rising edge with event counter delta so sub-16ms trackpad taps are never dropped
+    let leftClicked = (raw.leftButtonDown && !prevLeftDown) || leftCounterIncreased
+    let rightClicked = (raw.rightButtonDown && !prevRightDown) || rightCounterIncreased
+
+    if leftClicked && norm.inside {
       let xStr = String(format: "%.5f", norm.x)
       let yStr = String(format: "%.5f", norm.y)
       pendingLines.append("{\"t\":\(elapsedMs),\"k\":\"click\",\"x\":\(xStr),\"y\":\(yStr),\"b\":\"left\"}")
+      onClick?(elapsedMs, norm.x, norm.y, "left")
     }
-    if raw.rightButtonDown && !prevRightDown && norm.inside {
+    if rightClicked && norm.inside {
       let xStr = String(format: "%.5f", norm.x)
       let yStr = String(format: "%.5f", norm.y)
       pendingLines.append("{\"t\":\(elapsedMs),\"k\":\"click\",\"x\":\(xStr),\"y\":\(yStr),\"b\":\"right\"}")
+      onClick?(elapsedMs, norm.x, norm.y, "right")
     }
 
     prevLeftDown = raw.leftButtonDown
     prevRightDown = raw.rightButtonDown
+    if let count = raw.leftClickCount {
+      prevLeftClickCount = count
+    }
+    if let count = raw.rightClickCount {
+      prevRightClickCount = count
+    }
 
     if pendingLines.count >= 120 {
       flushLocked(synchronize: false)

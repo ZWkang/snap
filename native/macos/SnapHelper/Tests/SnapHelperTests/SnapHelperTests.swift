@@ -3075,4 +3075,140 @@ final class SnapHelperTests: XCTestCase {
     XCTAssertEqual(result[1].title, "Actions")
     XCTAssertEqual(result[1].bounds, RectPayload(x: 80, y: 90, width: 400, height: 52))
   }
+
+  func testTelemetryRecorderCounterDetectsFastTrackpadTapsEmitsLiveClicksAndRebasesLegacyEpoch() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("snap-telemetry-tap-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let telemetryFile = dir.appendingPathComponent("telemetry.jsonl")
+    final class MutableBox: @unchecked Sendable {
+      let lock = NSLock()
+      var elapsedMs: Int? = 0
+      var pointer = TelemetryRecorder.RawPointerSample(
+        quartzLocation: CGPoint(x: 200, y: 150),
+        leftButtonDown: false,
+        rightButtonDown: false,
+        leftClickCount: 10,
+        rightClickCount: 5
+      )
+      var liveClicks: [(Int, Double, Double, String)] = []
+    }
+    let box = MutableBox()
+
+    let recorder = TelemetryRecorder(
+      outputPath: telemetryFile.path,
+      elapsedMsProvider: { box.lock.withLock { box.elapsedMs } },
+      captureRectProvider: { CGRect(x: 100, y: 50, width: 400, height: 200) },
+      pointerSampler: { box.lock.withLock { box.pointer } },
+      onClick: { t, x, y, button in
+        box.lock.withLock { box.liveClicks.append((t, x, y, button)) }
+      }
+    )
+    recorder.start()
+
+    // Tick 0 establishes baseline counters (10 / 5) -> no phantom click
+    recorder.sampleNow()
+
+    // Tick 1: fast tap-to-click completed between ticks (buttonDown still false, counter incremented 10 -> 11)
+    box.lock.withLock {
+      box.elapsedMs = 300
+      box.pointer = TelemetryRecorder.RawPointerSample(
+        quartzLocation: CGPoint(x: 300, y: 150),
+        leftButtonDown: false,
+        rightButtonDown: false,
+        leftClickCount: 11,
+        rightClickCount: 5
+      )
+    }
+    recorder.sampleNow()
+
+    // Tick 2: normal right-click (both rising edge AND counter increment) -> MUST emit exactly once
+    box.lock.withLock {
+      box.elapsedMs = 600
+      box.pointer = TelemetryRecorder.RawPointerSample(
+        quartzLocation: CGPoint(x: 340, y: 110),
+        leftButtonDown: false,
+        rightButtonDown: true,
+        leftClickCount: 11,
+        rightClickCount: 6
+      )
+    }
+    recorder.sampleNow()
+
+    // Tick 3: paused gap + clicks while paused -> resuming MUST NOT fabricate a click
+    box.lock.withLock { box.elapsedMs = nil }
+    recorder.sampleNow()
+    box.lock.withLock {
+      box.elapsedMs = 900
+      box.pointer = TelemetryRecorder.RawPointerSample(
+        quartzLocation: CGPoint(x: 340, y: 110),
+        leftButtonDown: false,
+        rightButtonDown: false,
+        leftClickCount: 15,
+        rightClickCount: 9
+      )
+    }
+    recorder.sampleNow()
+
+    // Tick 4: outside-bounds tap MUST NOT record or emit live click
+    box.lock.withLock {
+      box.elapsedMs = 1100
+      box.pointer = TelemetryRecorder.RawPointerSample(
+        quartzLocation: CGPoint(x: 20, y: 20),
+        leftButtonDown: false,
+        rightButtonDown: false,
+        leftClickCount: 16,
+        rightClickCount: 9
+      )
+    }
+    recorder.sampleNow()
+    recorder.stop()
+
+    let parsed = ParsedTelemetry.load(fromPath: telemetryFile.path)
+    XCTAssertEqual(parsed.clicks.count, 2)
+    XCTAssertEqual(parsed.clicks[0].tMs, 300, accuracy: 1e-6)
+    XCTAssertEqual(parsed.clicks[0].button, "left")
+    XCTAssertEqual(parsed.clicks[0].x, 0.5, accuracy: 1e-4)
+    XCTAssertEqual(parsed.clicks[0].y, 0.5, accuracy: 1e-4)
+    XCTAssertEqual(parsed.clicks[1].tMs, 600, accuracy: 1e-6)
+    XCTAssertEqual(parsed.clicks[1].button, "right")
+
+    let emitted = box.lock.withLock { box.liveClicks }
+    XCTAssertEqual(emitted.count, 2)
+    XCTAssertEqual(emitted[0].0, 300)
+    XCTAssertEqual(emitted[0].3, "left")
+    XCTAssertEqual(emitted[1].0, 600)
+    XCTAssertEqual(emitted[1].3, "right")
+
+    // Legacy epoch-shifted telemetry.jsonl parity with @snap/core
+    let legacy = [
+      #"{"t":817199138777,"k":"c","x":0.2,"y":0.3,"s":"arrow","in":true}"#,
+      #"{"t":817199145195,"k":"click","x":0.55,"y":0.37,"b":"left"}"#,
+      #"{"t":817199147694,"k":"c","x":0.66,"y":0.10,"s":"arrow","in":false}"#,
+    ].joined(separator: "\n")
+    let rebased = ParsedTelemetry.parseJsonl(legacy, maxDurationMs: 9090)
+    XCTAssertEqual(rebased.cursorSamples.count, 2)
+    XCTAssertEqual(rebased.cursorSamples[0].tMs, 0, accuracy: 1e-6)
+    XCTAssertEqual(rebased.clicks.count, 1)
+    XCTAssertEqual(rebased.clicks[0].tMs, 6418, accuracy: 1e-6)
+
+    // Follow-cursor camera MUST hold last inside position instead of chasing off-screen clamped edge (y=1.0)
+    let followTrack = VideoEffectsEvaluator.buildSmoothedCursorTrack(
+      samples: [
+        ParsedTelemetryCursorSample(tMs: 1000, x: 0.5, y: 0.4, shape: "arrow", inside: true),
+        ParsedTelemetryCursorSample(tMs: 2000, x: 0.66, y: 0.48, shape: "arrow", inside: true),
+        ParsedTelemetryCursorSample(tMs: 2400, x: 0.72, y: 1.0, shape: "arrow", inside: false),
+      ],
+      smoothing: "none",
+      clicks: []
+    )
+    let insideTarget = VideoEffectsEvaluator.sampleFollowCursorTarget(smoothedTrack: followTrack, sourceTimeMs: 2000)
+    let exitedTarget = VideoEffectsEvaluator.sampleFollowCursorTarget(smoothedTrack: followTrack, sourceTimeMs: 2800)
+    XCTAssertNotNil(insideTarget)
+    XCTAssertNotNil(exitedTarget)
+    XCTAssertEqual(exitedTarget!.x, insideTarget!.x, accuracy: 1e-4)
+    XCTAssertEqual(exitedTarget!.y, insideTarget!.y, accuracy: 1e-4)
+  }
 }

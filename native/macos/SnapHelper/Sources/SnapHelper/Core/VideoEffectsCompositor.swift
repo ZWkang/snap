@@ -70,11 +70,17 @@ public struct ParsedTelemetry: Equatable, Sendable {
     return parseJsonl(content)
   }
 
+  private static let legacyEpochOffsetThresholdMs: Double = 1_000_000_000.0
+  private static let legacyEpochMaxSpanGraceMs: Double = 5_000.0
+  private static let legacyEpochDefaultMaxSpanMs: Double = 86_400_000.0
+
   public static func parseJsonl(_ text: String, maxDurationMs: Double? = nil) -> ParsedTelemetry {
     var cursorSamples: [ParsedTelemetryCursorSample] = []
     var clicks: [ParsedTelemetryClick] = []
     var marks: [ParsedTelemetryMark] = []
     var keystrokes: [ParsedTelemetryKeystroke] = []
+    var minRawT = Double.infinity
+    var maxRawT = -Double.infinity
 
     text.enumerateLines { rawLine, _ in
       let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -89,13 +95,14 @@ public struct ParsedTelemetry: Equatable, Sendable {
         return
       }
       let tMs = rawT.rounded()
-      if let maxDurationMs, tMs > maxDurationMs { return }
       let kind = (obj["k"] as? String) ?? (obj["kind"] as? String) ?? ""
       if kind == "key" || kind == "keystroke" {
         if let rawLabel = (obj["label"] as? String) ?? (obj["l"] as? String) {
           let trimmed = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
           if !trimmed.isEmpty {
             let isShortcut = (obj["s"] as? Bool) ?? (obj["isShortcut"] as? Bool) ?? false
+            minRawT = min(minRawT, tMs)
+            maxRawT = max(maxRawT, tMs)
             keystrokes.append(
               ParsedTelemetryKeystroke(
                 tMs: tMs,
@@ -120,23 +127,69 @@ public struct ParsedTelemetry: Equatable, Sendable {
       case "c", "cursor":
         let shape = (obj["s"] as? String) ?? (obj["shape"] as? String) ?? "arrow"
         let inside = (obj["in"] as? Bool) ?? (obj["inside"] as? Bool) ?? true
+        minRawT = min(minRawT, tMs)
+        maxRawT = max(maxRawT, tMs)
         cursorSamples.append(
           ParsedTelemetryCursorSample(tMs: tMs, x: x, y: y, shape: shape, inside: inside)
         )
       case "click":
         let button = ((obj["b"] as? String) ?? (obj["button"] as? String)) == "right" ? "right" : "left"
+        minRawT = min(minRawT, tMs)
+        maxRawT = max(maxRawT, tMs)
         clicks.append(ParsedTelemetryClick(tMs: tMs, x: x, y: y, button: button))
       case "mark":
+        minRawT = min(minRawT, tMs)
+        maxRawT = max(maxRawT, tMs)
         marks.append(ParsedTelemetryMark(tMs: tMs, x: x, y: y))
       default:
         break
       }
     }
 
-    cursorSamples.sort { $0.tMs < $1.tMs }
-    clicks.sort { $0.tMs < $1.tMs }
-    marks.sort { $0.tMs < $1.tMs }
-    keystrokes.sort { $0.tMs < $1.tMs }
+    // Rebase legacy recordings affected by the pre-fix CFAbsoluteTime vs monotonic-host-clock offset
+    let maxAllowedSpan = (maxDurationMs ?? legacyEpochDefaultMaxSpanMs) + legacyEpochMaxSpanGraceMs
+    let epochRebaseMs: Double =
+      minRawT.isFinite
+      && minRawT >= legacyEpochOffsetThresholdMs
+      && (maxRawT - minRawT) <= maxAllowedSpan
+      ? minRawT
+      : 0.0
+
+    let filterT: (Double) -> Double? = { raw in
+      let adjusted = raw - epochRebaseMs
+      guard adjusted >= 0 else { return nil }
+      if let maxDurationMs, adjusted > maxDurationMs { return nil }
+      return adjusted
+    }
+
+    cursorSamples = cursorSamples.compactMap { s in
+      guard let t = filterT(s.tMs) else { return nil }
+      return epochRebaseMs > 0
+        ? ParsedTelemetryCursorSample(tMs: t, x: s.x, y: s.y, shape: s.shape, inside: s.inside)
+        : s
+    }.sorted { $0.tMs < $1.tMs }
+
+    clicks = clicks.compactMap { c in
+      guard let t = filterT(c.tMs) else { return nil }
+      return epochRebaseMs > 0
+        ? ParsedTelemetryClick(tMs: t, x: c.x, y: c.y, button: c.button)
+        : c
+    }.sorted { $0.tMs < $1.tMs }
+
+    marks = marks.compactMap { m in
+      guard let t = filterT(m.tMs) else { return nil }
+      return epochRebaseMs > 0
+        ? ParsedTelemetryMark(tMs: t, x: m.x, y: m.y)
+        : m
+    }.sorted { $0.tMs < $1.tMs }
+
+    keystrokes = keystrokes.compactMap { k in
+      guard let t = filterT(k.tMs) else { return nil }
+      return epochRebaseMs > 0
+        ? ParsedTelemetryKeystroke(tMs: t, label: k.label, isShortcut: k.isShortcut)
+        : k
+    }.sorted { $0.tMs < $1.tMs }
+
     return ParsedTelemetry(
       cursorSamples: cursorSamples,
       clicks: clicks,
@@ -537,6 +590,51 @@ public enum VideoEffectsEvaluator {
     )
   }
 
+  public static func sampleFollowCursorTarget(
+    smoothedTrack: [SmoothedCursorSample],
+    sourceTimeMs: Double
+  ) -> CGPoint? {
+    guard !smoothedTrack.isEmpty else { return nil }
+
+    var lo = 0
+    var hi = smoothedTrack.count - 1
+    while lo < hi {
+      let mid = (lo + hi + 1) >> 1
+      if smoothedTrack[mid].tMs <= sourceTimeMs {
+        lo = mid
+      } else {
+        hi = mid - 1
+      }
+    }
+
+    let a = smoothedTrack[lo]
+    if a.inside {
+      let b = smoothedTrack[min(lo + 1, smoothedTrack.count - 1)]
+      if b.tMs > a.tMs, sourceTimeMs >= a.tMs, sourceTimeMs <= b.tMs, b.inside {
+        let dt = b.tMs - a.tMs
+        if dt <= 250.0 {
+          let ratio = (sourceTimeMs - a.tMs) / dt
+          return CGPoint(
+            x: clamp(a.x + (b.x - a.x) * ratio, 0.0, 1.0),
+            y: clamp(a.y + (b.y - a.y) * ratio, 0.0, 1.0)
+          )
+        }
+      }
+      return CGPoint(x: clamp(a.x, 0.0, 1.0), y: clamp(a.y, 0.0, 1.0))
+    }
+
+    // Never chase clamped off-screen coordinates (e.g. cursor leaving to hit the Stop HUD)
+    if lo > 0 {
+      for idx in stride(from: lo - 1, through: 0, by: -1) {
+        let prev = smoothedTrack[idx]
+        if prev.inside {
+          return CGPoint(x: clamp(prev.x, 0.0, 1.0), y: clamp(prev.y, 0.0, 1.0))
+        }
+      }
+    }
+    return nil
+  }
+
   public static func evaluateCameraZoom(
     zoom: TranscodeEffectSpec?,
     sourceTimeMs: Double,
@@ -782,26 +880,10 @@ public enum VideoEffectsEvaluator {
       }
     }
 
-    var followCursorPoint: CGPoint?
-    if activeZoom?.focusMode == "follow-cursor", !smoothedTrack.isEmpty {
-      if cursor.visible {
-        followCursorPoint = CGPoint(x: cursor.x, y: cursor.y)
-      } else {
-        let rawCursor = sampleCursor(
-          smoothedTrack: smoothedTrack,
-          clicks: telemetry.clicks,
-          sourceTimeMs: sourceTimeMs,
-          cursor: TranscodeCursorSpec(
-            mode: "enhanced",
-            scale: globalEffects.cursor.scale,
-            smoothing: globalEffects.cursor.smoothing,
-            clickRipple: "none",
-            autoHideIdleMs: 0
-          )
-        )
-        followCursorPoint = CGPoint(x: rawCursor.x, y: rawCursor.y)
-      }
-    }
+    let followCursorPoint: CGPoint? =
+      activeZoom?.focusMode == "follow-cursor"
+      ? sampleFollowCursorTarget(smoothedTrack: smoothedTrack, sourceTimeMs: sourceTimeMs)
+      : nil
 
     let camera = evaluateCameraZoom(
       zoom: activeZoom,

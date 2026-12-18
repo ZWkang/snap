@@ -741,6 +741,16 @@ public final class RecordingSessionController: NSObject, SCStreamDelegate, SCStr
               isShortcut: isShortcut
             )
           )
+        },
+        onClick: { elapsedMs, x, y, button in
+          ThreadSafeIO.shared.emitNDJSON(
+            RecordEventPayload.click(
+              elapsedMs: elapsedMs,
+              x: x,
+              y: y,
+              button: button
+            )
+          )
         }
       )
       self.telemetryRecorder = recorder
