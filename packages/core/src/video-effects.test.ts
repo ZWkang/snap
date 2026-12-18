@@ -623,4 +623,98 @@ describe("@snap/core video effects v2, telemetry & render evaluation", () => {
     const reset = resetVideoProjectEdits(demoDoc);
     expect(reset.globalEffects.cursor.mode).toBe("hidden");
   });
+
+  test("recovers legacy epoch-shifted telemetry.jsonl and preserves late end-of-clip auto-zoom clicks", () => {
+    // Reproduces legacy pre-fix macOS recordings where t was shifted by CFAbsoluteTime - monotonicHost (~817B ms)
+    const epochBase = 817_199_138_777;
+    const legacyJsonl = [
+      JSON.stringify({ t: epochBase, k: "c", x: 0.2, y: 0.3, s: "arrow", in: true }),
+      JSON.stringify({ t: epochBase + 6_418, k: "click", x: 0.55, y: 0.37, b: "left" }),
+      JSON.stringify({ t: epochBase + 8_850, k: "click", x: 0.82, y: 0.22, b: "right" }),
+      JSON.stringify({ t: epochBase + 8_917, k: "c", x: 0.82, y: 0.22, s: "pointer", in: true }),
+    ].join("\n");
+
+    const parsed = parseVideoTelemetryJsonl(legacyJsonl, 9_090);
+    expect(parsed.cursorSamples).toHaveLength(2);
+    expect(parsed.cursorSamples[0]?.tMs).toBe(0);
+    expect(parsed.clicks.map((c) => [c.tMs, c.button])).toEqual([
+      [6_418, "left"],
+      [8_850, "right"],
+    ]);
+
+    // Both the mid-clip click and the late click (240ms before clip end) generate valid >=500ms zoom blocks
+    const zooms = generateAutoZoomBlocks(parsed, "clip-1", 0, 9_090);
+    expect(zooms).toHaveLength(2);
+    expect(zooms[1]?.sourceEndMs).toBe(9_090);
+    expect((zooms[1]?.sourceEndMs ?? 0) - (zooms[1]?.sourceStartMs ?? 0)).toBeGreaterThanOrEqual(
+      500,
+    );
+
+    // Corrupt file with implausible multi-hour span MUST NOT be rebased
+    const corruptJsonl = [
+      JSON.stringify({ t: epochBase, k: "c", x: 0.2, y: 0.3, s: "arrow", in: true }),
+      JSON.stringify({ t: epochBase + 60_000, k: "click", x: 0.5, y: 0.5, b: "left" }),
+    ].join("\n");
+    const corruptParsed = parseVideoTelemetryJsonl(corruptJsonl, 9_090);
+    expect(corruptParsed.cursorSamples).toHaveLength(0);
+    expect(corruptParsed.clicks).toHaveLength(0);
+  });
+
+  test("splits distinct click regions into fixed-point zooms, trims tail on departure/exit, and never chases off-screen cursor in follow-cursor mode", () => {
+    // Reproduces real 5.1s recording where clicks at two distinct buttons were followed by moving down to hit HUD Stop
+    const telemetry: VideoTelemetryData = {
+      version: 1,
+      cursorSamples: [
+        { tMs: 900, x: 0.8, y: 0.08, shape: "arrow", inside: true },
+        { tMs: 1_700, x: 0.81, y: 0.09, shape: "pointer", inside: true },
+        { tMs: 2_400, x: 0.78, y: 0.13, shape: "arrow", inside: true },
+        { tMs: 3_050, x: 0.72, y: 0.2, shape: "arrow", inside: true },
+        { tMs: 3_500, x: 0.72, y: 0.2, shape: "arrow", inside: true },
+        { tMs: 3_820, x: 0.66, y: 0.48, shape: "arrow", inside: true },
+        { tMs: 4_140, x: 0.72, y: 1.0, shape: "arrow", inside: false },
+      ],
+      clicks: [
+        { tMs: 994, x: 0.8, y: 0.084, button: "left" },
+        { tMs: 1_673, x: 0.811, y: 0.094, button: "left" },
+        { tMs: 3_095, x: 0.722, y: 0.197, button: "left" },
+        { tMs: 3_339, x: 0.722, y: 0.197, button: "left" },
+        { tMs: 3_491, x: 0.722, y: 0.197, button: "left" },
+      ],
+      marks: [],
+    };
+
+    const zooms = generateAutoZoomBlocks(telemetry, "clip-1", 0, 5_127);
+    expect(zooms).toHaveLength(2);
+    expect(zooms[0]?.focusMode).toBe("fixed-point");
+    expect(zooms[1]?.focusMode).toBe("fixed-point");
+    expect(zooms[0]?.anchor.x).toBeCloseTo(0.8055, 2);
+    expect(zooms[1]?.anchor.y).toBeCloseTo(0.197, 2);
+    // Block 1 cleanly releases before Block 2 starts; Block 2 finishes before cursor exits frame at 4140ms
+    expect(zooms[0]!.sourceEndMs).toBeLessThan(zooms[1]!.sourceStartMs);
+    expect(zooms[1]!.sourceEndMs).toBeLessThan(4_140);
+
+    // Manual follow-cursor zoom MUST hold last inside position rather than slamming to clamped y=1.0 when cursor exits
+    const followDoc = addVideoEffect(
+      createVideoProjectDocument({ ...SAMPLE_SOURCE, durationMs: 5_127 }, { preset: "raw" }),
+      {
+        id: "manual-follow",
+        kind: "zoom",
+        clipId: "clip-1",
+        sourceStartMs: 3_000,
+        sourceEndMs: 5_000,
+        enabled: true,
+        origin: "manual",
+        scale: 2.0,
+        focusMode: "follow-cursor",
+        anchor: { x: 0.5, y: 0.5 },
+        enterMs: 0,
+        exitMs: 0,
+        easing: "smooth",
+      },
+    );
+    const insideFrame = evaluateVideoFrame(followDoc, telemetry, 3_820);
+    const exitedFrame = evaluateVideoFrame(followDoc, telemetry, 4_500);
+    expect(exitedFrame.camera.centerY).toBeCloseTo(insideFrame.camera.centerY, 4);
+    expect(exitedFrame.camera.centerY).toBeLessThan(0.6);
+  });
 });

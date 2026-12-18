@@ -67,15 +67,18 @@ export const CLICK_RIPPLE_DURATION_MS = 280;
 export const CURSOR_IDLE_FADE_MS = 250;
 
 export const AUTO_ZOOM_DEFAULTS = {
-  clusterGapMs: 1800,
-  clusterMaxDist: 0.25,
+  clusterGapMs: 1050,
+  clusterMaxDist: 0.1,
   defaultScale: 1.6,
   markScale: 1.85,
-  enterMs: 350,
-  exitMs: 420,
-  minHoldMs: 1200,
+  enterMs: 320,
+  exitMs: 360,
+  minHoldMs: 1000,
   leadInMs: 220,
-  tailOutMs: 950,
+  tailOutMs: 750,
+  departDist: 0.18,
+  departExitLeadMs: 260,
+  minPostClickMs: 320,
   minBlockDurationMs: 500,
   minGapMs: 200,
   highFreqWindowMs: 5000,
@@ -129,9 +132,15 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+const LEGACY_EPOCH_OFFSET_THRESHOLD_MS = 1_000_000_000;
+const LEGACY_EPOCH_MAX_SPAN_GRACE_MS = 5_000;
+const LEGACY_EPOCH_DEFAULT_MAX_SPAN_MS = 86_400_000;
+
 /**
  * Parses append-only `telemetry.jsonl` emitted by SnapHelper.
  * Malformed or truncated trailing lines (e.g. from crash recovery) are safely ignored.
+ * Also recovers legacy recordings whose timestamps were shifted by a constant wall-clock
+ * epoch offset (all `t >= 1_000_000_000` ms with a plausible recording span).
  */
 export function parseVideoTelemetryJsonl(
   jsonl: string,
@@ -151,6 +160,9 @@ export function parseVideoTelemetryJsonl(
   const marks: VideoTelemetryMark[] = [];
   const keystrokes: VideoTelemetryKeystroke[] = [];
 
+  let minRawT = Number.POSITIVE_INFINITY;
+  let maxRawT = Number.NEGATIVE_INFINITY;
+
   const lines = jsonl.split(/\r?\n/);
   for (const rawLine of lines) {
     const line = rawLine.trim();
@@ -166,7 +178,6 @@ export function parseVideoTelemetryJsonl(
     const rawT = rec.t ?? rec.tMs;
     if (!isFiniteNumber(rawT) || rawT < 0) continue;
     const tMs = Math.round(rawT);
-    if (maxMs !== null && tMs > maxMs) continue;
 
     const kind = rec.k ?? rec.kind;
     if (kind === "key" || kind === "keystroke") {
@@ -175,6 +186,8 @@ export function parseVideoTelemetryJsonl(
       const label = rawLabel.trim().slice(0, 24);
       if (!label) continue;
       const isShortcut = typeof rec.s === "boolean" ? rec.s : Boolean(rec.isShortcut);
+      if (tMs < minRawT) minRawT = tMs;
+      if (tMs > maxRawT) maxRawT = tMs;
       keystrokes.push({ tMs, label, isShortcut });
       continue;
     }
@@ -185,6 +198,8 @@ export function parseVideoTelemetryJsonl(
 
     if (kind === "c" || kind === "cursor") {
       const inside = typeof rec.in === "boolean" ? rec.in : rec.inside !== false;
+      if (tMs < minRawT) minRawT = tMs;
+      if (tMs > maxRawT) maxRawT = tMs;
       cursorSamples.push({
         tMs,
         x: clamp(x, 0, 1),
@@ -193,6 +208,8 @@ export function parseVideoTelemetryJsonl(
         inside,
       });
     } else if (kind === "click") {
+      if (tMs < minRawT) minRawT = tMs;
+      if (tMs > maxRawT) maxRawT = tMs;
       clicks.push({
         tMs,
         x: clamp(x, 0, 1),
@@ -200,6 +217,8 @@ export function parseVideoTelemetryJsonl(
         button: normalizeButton(rec.b ?? rec.button),
       });
     } else if (kind === "mark") {
+      if (tMs < minRawT) minRawT = tMs;
+      if (tMs > maxRawT) maxRawT = tMs;
       marks.push({
         tMs,
         x: clamp(x, 0, 1),
@@ -208,17 +227,39 @@ export function parseVideoTelemetryJsonl(
     }
   }
 
-  cursorSamples.sort((a, b) => a.tMs - b.tMs);
-  clicks.sort((a, b) => a.tMs - b.tMs);
-  marks.sort((a, b) => a.tMs - b.tMs);
-  keystrokes.sort((a, b) => a.tMs - b.tMs);
+  // Rebase legacy recordings affected by the pre-fix CFAbsoluteTime vs monotonic-host-clock offset
+  const maxAllowedSpan =
+    (maxMs ?? LEGACY_EPOCH_DEFAULT_MAX_SPAN_MS) + LEGACY_EPOCH_MAX_SPAN_GRACE_MS;
+  const epochRebaseMs =
+    Number.isFinite(minRawT) &&
+    minRawT >= LEGACY_EPOCH_OFFSET_THRESHOLD_MS &&
+    maxRawT - minRawT <= maxAllowedSpan
+      ? minRawT
+      : 0;
+
+  const finalize = <T extends { readonly tMs: number }>(items: readonly T[]): T[] => {
+    const out: T[] = [];
+    for (const item of items) {
+      const adjustedT = item.tMs - epochRebaseMs;
+      if (adjustedT < 0) continue;
+      if (maxMs !== null && adjustedT > maxMs) continue;
+      out.push(epochRebaseMs > 0 ? { ...item, tMs: adjustedT } : item);
+    }
+    out.sort((a, b) => a.tMs - b.tMs);
+    return out;
+  };
+
+  const finalCursorSamples = finalize(cursorSamples);
+  const finalClicks = finalize(clicks);
+  const finalMarks = finalize(marks);
+  const finalKeystrokes = finalize(keystrokes);
 
   return {
     version: 1,
-    cursorSamples,
-    clicks,
-    marks,
-    ...(keystrokes.length > 0 ? { keystrokes } : {}),
+    cursorSamples: finalCursorSamples,
+    clicks: finalClicks,
+    marks: finalMarks,
+    ...(finalKeystrokes.length > 0 ? { keystrokes: finalKeystrokes } : {}),
   };
 }
 
@@ -580,7 +621,17 @@ export function generateAutoZoomBlocks(
     return [];
   }
 
-  // Group into clusters
+  const cursorSamples = telemetry.cursorSamples;
+  const cursorLeftBetween = (tStart: number, tEnd: number): boolean => {
+    for (const sample of cursorSamples) {
+      if (sample.tMs <= tStart) continue;
+      if (sample.tMs >= tEnd) break;
+      if (!sample.inside) return true;
+    }
+    return false;
+  };
+
+  // Group into tight per-target clusters (bounded by time gap, step distance, centroid spread, and frame exit)
   const clusters: ZoomTriggerEvent[][] = [];
   for (const ev of events) {
     const current = clusters[clusters.length - 1];
@@ -590,8 +641,16 @@ export function generateAutoZoomBlocks(
     }
     const last = current[current.length - 1]!;
     const gap = ev.tMs - last.tMs;
-    const dist = Math.hypot(ev.x - last.x, ev.y - last.y);
-    if (gap <= AUTO_ZOOM_DEFAULTS.clusterGapMs && dist <= AUTO_ZOOM_DEFAULTS.clusterMaxDist) {
+    const stepDist = Math.hypot(ev.x - last.x, ev.y - last.y);
+    const centroidX = current.reduce((acc, item) => acc + item.x, 0) / current.length;
+    const centroidY = current.reduce((acc, item) => acc + item.y, 0) / current.length;
+    const centroidDist = Math.hypot(ev.x - centroidX, ev.y - centroidY);
+    if (
+      gap <= AUTO_ZOOM_DEFAULTS.clusterGapMs &&
+      stepDist <= AUTO_ZOOM_DEFAULTS.clusterMaxDist &&
+      centroidDist <= AUTO_ZOOM_DEFAULTS.clusterMaxDist &&
+      !cursorLeftBetween(last.tMs, ev.tMs)
+    ) {
       current.push(ev);
     } else {
       clusters.push([ev]);
@@ -605,6 +664,11 @@ export function generateAutoZoomBlocks(
     const last = cluster[cluster.length - 1]!;
     const hasMark = cluster.some((e) => e.isMark);
 
+    const markEvents = cluster.filter((e) => e.isMark);
+    const anchorSource = markEvents.length > 0 ? markEvents : cluster;
+    const avgX = anchorSource.reduce((acc, item) => acc + item.x, 0) / anchorSource.length;
+    const avgY = anchorSource.reduce((acc, item) => acc + item.y, 0) / anchorSource.length;
+
     let sourceStartMs = clamp(first.tMs - AUTO_ZOOM_DEFAULTS.leadInMs, startBound, endBound);
     let sourceEndMs = clamp(
       Math.max(
@@ -615,27 +679,47 @@ export function generateAutoZoomBlocks(
       endBound,
     );
 
+    // Trim trailing hold early if the cursor leaves the capture frame or departs far from the clicked target
+    const earliestReleaseMs = Math.min(endBound, last.tMs + AUTO_ZOOM_DEFAULTS.minPostClickMs);
+    for (const sample of cursorSamples) {
+      if (sample.tMs <= last.tMs) continue;
+      if (sample.tMs >= sourceEndMs) break;
+      if (!sample.inside) {
+        sourceEndMs = Math.min(sourceEndMs, Math.max(earliestReleaseMs, sample.tMs));
+        break;
+      }
+      const distFromAnchor = Math.hypot(sample.x - avgX, sample.y - avgY);
+      if (distFromAnchor > AUTO_ZOOM_DEFAULTS.departDist) {
+        sourceEndMs = Math.min(
+          sourceEndMs,
+          Math.max(earliestReleaseMs, sample.tMs + AUTO_ZOOM_DEFAULTS.departExitLeadMs),
+        );
+        break;
+      }
+    }
+
     // Ensure non-overlapping invariant with previous block
     const prev = blocks[blocks.length - 1];
-    if (prev && sourceStartMs < prev.sourceEndMs + AUTO_ZOOM_DEFAULTS.minGapMs) {
-      sourceStartMs = Math.max(sourceStartMs, prev.sourceEndMs + AUTO_ZOOM_DEFAULTS.minGapMs);
+    const minAllowedStart = prev
+      ? Math.max(startBound, prev.sourceEndMs + AUTO_ZOOM_DEFAULTS.minGapMs)
+      : startBound;
+    if (sourceStartMs < minAllowedStart) {
+      sourceStartMs = minAllowedStart;
       if (sourceEndMs < sourceStartMs + AUTO_ZOOM_DEFAULTS.minBlockDurationMs) {
         sourceEndMs = Math.min(endBound, sourceStartMs + AUTO_ZOOM_DEFAULTS.minHoldMs);
       }
     }
 
+    // Pull start slightly earlier when a late click is clamped against clip end
     if (sourceEndMs - sourceStartMs < AUTO_ZOOM_DEFAULTS.minBlockDurationMs) {
-      continue;
+      sourceStartMs = Math.max(
+        minAllowedStart,
+        sourceEndMs - AUTO_ZOOM_DEFAULTS.minBlockDurationMs,
+      );
     }
 
-    const markEvents = cluster.filter((e) => e.isMark);
-    const anchorSource = markEvents.length > 0 ? markEvents : cluster;
-    const avgX = anchorSource.reduce((acc, item) => acc + item.x, 0) / anchorSource.length;
-    const avgY = anchorSource.reduce((acc, item) => acc + item.y, 0) / anchorSource.length;
-
-    let maxSpread = 0;
-    for (const item of cluster) {
-      maxSpread = Math.max(maxSpread, Math.hypot(item.x - avgX, item.y - avgY));
+    if (sourceEndMs - sourceStartMs < AUTO_ZOOM_DEFAULTS.minBlockDurationMs) {
+      continue;
     }
 
     blocks.push({
@@ -647,7 +731,7 @@ export function generateAutoZoomBlocks(
       enabled: true,
       origin: "auto",
       scale: hasMark ? AUTO_ZOOM_DEFAULTS.markScale : AUTO_ZOOM_DEFAULTS.defaultScale,
-      focusMode: cluster.length > 1 && maxSpread > 0.04 ? "follow-cursor" : "fixed-point",
+      focusMode: "fixed-point",
       anchor: {
         x: clamp(Number(avgX.toFixed(4)), 0, 1),
         y: clamp(Number(avgY.toFixed(4)), 0, 1),

@@ -113,6 +113,49 @@ function evaluateFadeOpacity(
   return 1;
 }
 
+function sampleFollowCursorTarget(
+  smoothedTrack: readonly SmoothedCursorSample[],
+  sourceTimeMs: number,
+): Point | null {
+  if (smoothedTrack.length === 0) return null;
+
+  let lo = 0;
+  let hi = smoothedTrack.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (smoothedTrack[mid]!.tMs <= sourceTimeMs) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const a = smoothedTrack[lo]!;
+  if (a.inside) {
+    const b = smoothedTrack[Math.min(lo + 1, smoothedTrack.length - 1)]!;
+    if (b.tMs > a.tMs && sourceTimeMs >= a.tMs && sourceTimeMs <= b.tMs && b.inside) {
+      const dt = b.tMs - a.tMs;
+      if (dt <= 250) {
+        const ratio = (sourceTimeMs - a.tMs) / dt;
+        return {
+          x: clamp(a.x + (b.x - a.x) * ratio, 0, 1),
+          y: clamp(a.y + (b.y - a.y) * ratio, 0, 1),
+        };
+      }
+    }
+    return { x: clamp(a.x, 0, 1), y: clamp(a.y, 0, 1) };
+  }
+
+  // Never chase clamped off-screen coordinates (e.g. cursor leaving to hit the Stop HUD)
+  for (let i = lo - 1; i >= 0; i -= 1) {
+    const prev = smoothedTrack[i]!;
+    if (prev.inside) {
+      return { x: clamp(prev.x, 0, 1), y: clamp(prev.y, 0, 1) };
+    }
+  }
+  return null;
+}
+
 export function evaluateCameraZoom(
   zoom: ZoomEffectBlock | null,
   sourceTimeMs: number,
@@ -361,20 +404,11 @@ export function evaluateVideoFrame(
     }
   }
 
-  // For follow-cursor zoom, sample cursor even if cursor display is hidden so follow still works
-  let followCursorPos: Point | null = null;
-  if (activeZoom?.focusMode === "follow-cursor" && cursorTrack.length > 0) {
-    if (cursor.visible) {
-      followCursorPos = { x: cursor.x, y: cursor.y };
-    } else {
-      const rawCursor = sampleCursorAtSourceMs(cursorTrack, telemetry.clicks, sourceTimeMs, {
-        ...doc.globalEffects.cursor,
-        mode: "enhanced",
-        autoHideIdleMs: 0,
-      });
-      followCursorPos = { x: rawCursor.x, y: rawCursor.y };
-    }
-  }
+  // For follow-cursor zoom, follow only inside-frame cursor positions (never chase off-screen edges)
+  const followCursorPos: Point | null =
+    activeZoom?.focusMode === "follow-cursor"
+      ? sampleFollowCursorTarget(cursorTrack, sourceTimeMs)
+      : null;
 
   const camera = evaluateCameraZoom(activeZoom, sourceTimeMs, clip.speed, followCursorPos);
   const keystrokeCfg = doc.globalEffects.keystrokes;
