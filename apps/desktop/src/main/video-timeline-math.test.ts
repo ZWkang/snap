@@ -20,6 +20,7 @@ import {
 } from "@snap/core";
 import {
   applyCalloutStageDrag,
+  buildClipWaveformSvgPaths,
   centerCalloutAnnotation,
   computeDraggedEffectSourceRange,
   computeEffectHandleLayout,
@@ -36,6 +37,7 @@ import {
   resolveEffectTimeBasis,
   resolveInitialExportedArtifact,
   resolveVideoCursorCapability,
+  WAVEFORM_SILENCE_FLOOR,
 } from "../renderer/src/studio/video-timeline-math";
 
 describe("video-timeline-math", () => {
@@ -675,5 +677,81 @@ describe("video-timeline-math", () => {
       true,
       "Round-19 P2-2: Stale legacy cross-preset export MUST force needsExportSync=true on unedited mp4-original doc",
     );
+  });
+
+  it("returns null for silent or sub-noise-floor clips and builds segmented SVG area paths for audible runs", () => {
+    // Pure silence, sub-floor noise, empty, and invalid durations must render nothing
+    assert.equal(
+      buildClipWaveformSvgPaths({
+        peaks: [0, 0, WAVEFORM_SILENCE_FLOOR, -0.2, Number.NaN],
+        sourceStartMs: 0,
+        sourceEndMs: 5_000,
+        sourceDurationMs: 5_000,
+      }),
+      null,
+    );
+    assert.equal(
+      buildClipWaveformSvgPaths({
+        peaks: [],
+        sourceStartMs: 0,
+        sourceEndMs: 5_000,
+        sourceDurationMs: 5_000,
+      }),
+      null,
+    );
+    assert.equal(
+      buildClipWaveformSvgPaths({
+        peaks: [0.5, 0.8],
+        sourceStartMs: 2_000,
+        sourceEndMs: 2_000,
+        sourceDurationMs: 5_000,
+      }),
+      null,
+    );
+
+    // Two speech islands separated by silence produce two independent closed area sub-paths and two stroke sub-paths
+    const segmented = buildClipWaveformSvgPaths({
+      peaks: [0, 0.5, 0.9, 0, 0, 0.4, 0],
+      sourceStartMs: 0,
+      sourceEndMs: 7_000,
+      sourceDurationMs: 7_000,
+      viewBoxWidth: 600,
+      viewBoxHeight: 100,
+    });
+    assert.ok(segmented);
+    assert.equal(segmented.areaPath.split("Z").length - 1, 2);
+    assert.equal(segmented.strokePath.split("M ").length - 1, 2);
+    // First run ramps up from x=0 (silent index 0) to index 1 (x=100), index 2 (x=200), back down to index 3 (x=300)
+    assert.ok(segmented.areaPath.startsWith("M 0 100 L 100 "));
+    assert.ok(segmented.areaPath.includes("L 300 100 Z"));
+    // Second run ramps up from index 4 (x=400) to index 5 (x=500) and down to index 6 (x=600)
+    assert.ok(segmented.areaPath.includes("M 400 100 L 500 "));
+    assert.ok(segmented.areaPath.endsWith("L 600 100 Z"));
+
+    // Trimmed clip whose boundaries cut across active speech starts/ends vertically on clip edges
+    const trimmed = buildClipWaveformSvgPaths({
+      peaks: [0, 0, 0.6, 1.0, 0.7, 0, 0],
+      sourceStartMs: 2_100,
+      sourceEndMs: 4_900,
+      sourceDurationMs: 7_000,
+      viewBoxWidth: 1000,
+      viewBoxHeight: 100,
+    });
+    assert.ok(trimmed);
+    assert.ok(trimmed.areaPath.startsWith("M 0 100 L 0 "));
+    assert.ok(trimmed.areaPath.endsWith("L 1000 100 Z"));
+    // Max peak 1.0 respects 12% top headroom (y = 12, never 0)
+    assert.ok(trimmed.strokePath.includes(" 12 "));
+
+    // Single audible bin clip renders a clean full-width plateau
+    const single = buildClipWaveformSvgPaths({
+      peaks: [0.8],
+      sourceStartMs: 0,
+      sourceEndMs: 500,
+      sourceDurationMs: 500,
+    });
+    assert.ok(single);
+    assert.ok(single.areaPath.startsWith("M 0 100 L 0 "));
+    assert.ok(single.areaPath.endsWith("L 1000 100 Z"));
   });
 });

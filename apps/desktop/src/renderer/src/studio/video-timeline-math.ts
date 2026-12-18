@@ -885,6 +885,152 @@ export function resolveInitialExportedArtifact(
   };
 }
 
+export const WAVEFORM_SILENCE_FLOOR = 0.02;
+
+export interface ClipWaveformSvgPaths {
+  readonly areaPath: string;
+  readonly strokePath: string;
+  readonly viewBoxWidth: number;
+  readonly viewBoxHeight: number;
+}
+
+function roundSvgCoord(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+/**
+ * Builds continuous bottom-anchored SVG area & ridge paths for a clip's audio waveform.
+ * Returns null when the clip slice has no audible peaks above the noise floor so silent
+ * clips keep their filmstrip clean without artificial dot/bar artifacts.
+ */
+export function buildClipWaveformSvgPaths(params: {
+  readonly peaks: readonly number[];
+  readonly sourceStartMs: number;
+  readonly sourceEndMs: number;
+  readonly sourceDurationMs: number;
+  readonly viewBoxWidth?: number;
+  readonly viewBoxHeight?: number;
+}): ClipWaveformSvgPaths | null {
+  const {
+    peaks,
+    sourceStartMs,
+    sourceEndMs,
+    sourceDurationMs,
+    viewBoxWidth = 1000,
+    viewBoxHeight = 100,
+  } = params;
+  if (
+    peaks.length === 0 ||
+    !Number.isFinite(sourceDurationMs) ||
+    sourceDurationMs <= 0 ||
+    !Number.isFinite(sourceStartMs) ||
+    !Number.isFinite(sourceEndMs) ||
+    sourceEndMs <= sourceStartMs
+  ) {
+    return null;
+  }
+
+  const startRatio = clampNumber(sourceStartMs / sourceDurationMs, 0, 1);
+  const endRatio = clampNumber(sourceEndMs / sourceDurationMs, startRatio, 1);
+  const startIdx = Math.min(peaks.length - 1, Math.floor(startRatio * peaks.length));
+  const endIdx = Math.min(peaks.length, Math.max(startIdx + 1, Math.ceil(endRatio * peaks.length)));
+
+  const amplitudes: number[] = [];
+  let hasAudible = false;
+  for (let i = startIdx; i < endIdx; i += 1) {
+    const raw = peaks[i] ?? 0;
+    const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
+    if (clamped <= WAVEFORM_SILENCE_FLOOR) {
+      amplitudes.push(0);
+    } else {
+      const normalized = (clamped - WAVEFORM_SILENCE_FLOOR) / (1 - WAVEFORM_SILENCE_FLOOR);
+      amplitudes.push(Math.pow(normalized, 0.72));
+      hasAudible = true;
+    }
+  }
+
+  if (!hasAudible || amplitudes.length === 0) {
+    return null;
+  }
+
+  const width = Math.max(10, viewBoxWidth);
+  const height = Math.max(10, viewBoxHeight);
+  const topPadding = height * 0.12;
+  const usableHeight = height - topPadding;
+
+  if (amplitudes.length === 1) {
+    const y = roundSvgCoord(height - amplitudes[0]! * usableHeight);
+    return {
+      areaPath: `M 0 ${height} L 0 ${y} L ${width} ${y} L ${width} ${height} Z`,
+      strokePath: `M 0 ${y} L ${width} ${y}`,
+      viewBoxWidth: width,
+      viewBoxHeight: height,
+    };
+  }
+
+  const count = amplitudes.length;
+  const xAt = (idx: number): number => roundSvgCoord((idx / (count - 1)) * width);
+  const yAt = (idx: number): number => roundSvgCoord(height - amplitudes[idx]! * usableHeight);
+
+  const areaSegments: string[] = [];
+  const strokeSegments: string[] = [];
+
+  let i = 0;
+  while (i < count) {
+    if (amplitudes[i]! <= 0) {
+      i += 1;
+      continue;
+    }
+    const runStart = i;
+    while (i + 1 < count && amplitudes[i + 1]! > 0) {
+      i += 1;
+    }
+    const runEnd = i;
+    const hasLeftSilence = runStart > 0;
+    const hasRightSilence = runEnd < count - 1;
+
+    const areaParts: string[] = [];
+    const strokeParts: string[] = [];
+
+    if (hasLeftSilence) {
+      const xLeft = xAt(runStart - 1);
+      const xFirst = xAt(runStart);
+      const yFirst = yAt(runStart);
+      areaParts.push(`M ${xLeft} ${height}`, `L ${xFirst} ${yFirst}`);
+      strokeParts.push(`M ${xLeft} ${height}`, `L ${xFirst} ${yFirst}`);
+    } else {
+      const yFirst = yAt(0);
+      areaParts.push(`M 0 ${height}`, `L 0 ${yFirst}`);
+      strokeParts.push(`M 0 ${yFirst}`);
+    }
+
+    for (let k = runStart + 1; k <= runEnd; k += 1) {
+      const pt = `L ${xAt(k)} ${yAt(k)}`;
+      areaParts.push(pt);
+      strokeParts.push(pt);
+    }
+
+    if (hasRightSilence) {
+      const xRight = xAt(runEnd + 1);
+      areaParts.push(`L ${xRight} ${height}`, "Z");
+      strokeParts.push(`L ${xRight} ${height}`);
+    } else {
+      areaParts.push(`L ${width} ${height}`, "Z");
+    }
+
+    areaSegments.push(areaParts.join(" "));
+    strokeSegments.push(strokeParts.join(" "));
+    i += 1;
+  }
+
+  return {
+    areaPath: areaSegments.join(" "),
+    strokePath: strokeSegments.join(" "),
+    viewBoxWidth: width,
+    viewBoxHeight: height,
+  };
+}
+
 export function computeVideoExportSyncState(
   doc: VideoProjectDocument,
   lastExported: VideoExportedArtifactSnapshot | null,

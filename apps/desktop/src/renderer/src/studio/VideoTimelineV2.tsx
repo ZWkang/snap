@@ -30,8 +30,10 @@ import {
   ZoomOutIcon,
 } from "lucide-react";
 import {
+  memo,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -43,6 +45,7 @@ import type { VideoTimelinePreview } from "../../../shared/ipc";
 import { formatDurationPrecise } from "../lib/format-media";
 import { formatKey } from "../lib/platform";
 import {
+  buildClipWaveformSvgPaths,
   computeDraggedEffectSourceRange,
   computeEffectHandleLayout,
   computePlayheadScrollTarget,
@@ -131,6 +134,74 @@ type DragSession =
 const TRACK_HEADER_WIDTH = 30;
 const SNAP_THRESHOLD_PX = 6;
 const MIN_EFFECT_SPAN_MS = 200;
+
+interface ClipWaveformProps {
+  readonly peaks: readonly number[];
+  readonly sourceStartMs: number;
+  readonly sourceEndMs: number;
+  readonly sourceDurationMs: number;
+  readonly muted: boolean;
+}
+
+const ClipWaveform = memo(function ClipWaveform({
+  peaks,
+  sourceStartMs,
+  sourceEndMs,
+  sourceDurationMs,
+  muted,
+}: ClipWaveformProps) {
+  const gradientId = useId();
+  const paths = useMemo(
+    () =>
+      buildClipWaveformSvgPaths({
+        peaks,
+        sourceStartMs,
+        sourceEndMs,
+        sourceDurationMs,
+      }),
+    [peaks, sourceStartMs, sourceEndMs, sourceDurationMs],
+  );
+
+  if (!paths) return null;
+
+  const fillColor = muted ? "#ffffff" : "#4cc38a";
+  const topOpacity = muted ? 0.22 : 0.48;
+  const bottomOpacity = muted ? 0.05 : 0.1;
+  const strokeColor = muted ? "rgba(255, 255, 255, 0.38)" : "rgba(110, 231, 183, 0.85)";
+
+  return (
+    <div
+      aria-hidden="true"
+      className={cn(
+        "pointer-events-none absolute inset-x-0 bottom-0 h-[18px] bg-gradient-to-t to-transparent",
+        muted ? "from-black/35 via-black/10" : "from-black/55 via-black/20",
+      )}
+    >
+      <svg
+        viewBox={`0 0 ${paths.viewBoxWidth} ${paths.viewBoxHeight}`}
+        preserveAspectRatio="none"
+        className="block h-full w-full"
+      >
+        <defs>
+          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={fillColor} stopOpacity={topOpacity} />
+            <stop offset="100%" stopColor={fillColor} stopOpacity={bottomOpacity} />
+          </linearGradient>
+        </defs>
+        <path d={paths.areaPath} fill={`url(#${gradientId})`} />
+        <path
+          d={paths.strokePath}
+          fill="none"
+          stroke={strokeColor}
+          strokeWidth={1}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          vectorEffect="non-scaling-stroke"
+        />
+      </svg>
+    </div>
+  );
+});
 
 function pickRulerStepMs(totalMs: number, trackPx: number): number {
   if (totalMs <= 0 || trackPx <= 0) return 1000;
@@ -956,23 +1027,39 @@ export function VideoTimelineV2({
                 );
               })}
 
-              {/* Telemetry click 2px micro-dots */}
+              {/* Telemetry click markers (hover tooltip + click to jump) */}
               {mappedClicks.map((t, idx) => (
-                <div
+                <button
                   key={`click-${idx}-${t}`}
-                  title={`鼠标点击 ${formatDurationPrecise(t)}`}
-                  className="pointer-events-none absolute bottom-0.5 size-1 -translate-x-1/2 rounded-full bg-foreground/65"
-                  style={{ left: `${msToPx(t)}px` }}
+                  type="button"
+                  title={`鼠标点击 ${formatDurationPrecise(t)} · 点击定位`}
+                  aria-label={`定位到鼠标点击 ${formatDurationPrecise(t)}`}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    onSeek(t);
+                  }}
+                  className="absolute bottom-0.5 size-1.5 -translate-x-1/2 cursor-pointer rounded-full bg-foreground/70 transition-transform hover:scale-125 hover:bg-foreground"
+                  style={{
+                    left: `${Math.max(4, Math.min(Math.max(4, trackWidthPx - 4), msToPx(t)))}px`,
+                  }}
                 />
               ))}
 
               {/* Manual highlight mark gold diamonds */}
               {mappedMarks.map((t, idx) => (
-                <div
+                <button
                   key={`mark-${idx}-${t}`}
-                  title={`重点标记 ${formatDurationPrecise(t)}`}
-                  className="pointer-events-none absolute bottom-0.5 size-1.5 -translate-x-1/2 rotate-45 bg-warning"
-                  style={{ left: `${msToPx(t)}px` }}
+                  type="button"
+                  title={`重点标记 ${formatDurationPrecise(t)} · 点击定位`}
+                  aria-label={`定位到重点标记 ${formatDurationPrecise(t)}`}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    onSeek(t);
+                  }}
+                  className="absolute bottom-0.5 size-1.5 -translate-x-1/2 rotate-45 cursor-pointer bg-warning transition-transform hover:scale-125"
+                  style={{
+                    left: `${Math.max(4, Math.min(Math.max(4, trackWidthPx - 4), msToPx(t)))}px`,
+                  }}
                 />
               ))}
             </div>
@@ -1006,14 +1093,8 @@ export function VideoTimelineV2({
                     t.timeMs <= seg.clip.sourceEndMs + 500,
                 );
                 const clipMuted = doc.audio.mute || seg.clip.mute;
-                const peaks = timelinePreview?.waveformPeaks ?? [];
+                const peaks = timelinePreview?.waveformPeaks;
                 const srcDur = Math.max(1, doc.source.durationMs);
-                const startIdx = Math.floor((seg.clip.sourceStartMs / srcDur) * peaks.length);
-                const endIdx = Math.max(
-                  startIdx + 1,
-                  Math.ceil((seg.clip.sourceEndMs / srcDur) * peaks.length),
-                );
-                const waveSlice = hasAudio && peaks.length > 0 ? peaks.slice(startIdx, endIdx) : [];
 
                 return (
                   <div
@@ -1049,22 +1130,15 @@ export function VideoTimelineV2({
                       <div className="h-full w-full bg-muted/60" />
                     )}
 
-                    {/* Integrated subtle audio waveform strip along bottom edge */}
-                    {waveSlice.length > 0 ? (
-                      <div
-                        className={cn(
-                          "pointer-events-none absolute inset-x-0 bottom-0 flex h-3.5 items-end gap-px bg-gradient-to-t from-black/55 to-transparent px-1 pb-0.5",
-                          clipMuted && "opacity-25",
-                        )}
-                      >
-                        {waveSlice.map((peak, idx) => (
-                          <div
-                            key={idx}
-                            className="flex-1 rounded-full bg-white/75"
-                            style={{ height: `${Math.max(15, Math.round(peak * 100))}%` }}
-                          />
-                        ))}
-                      </div>
+                    {/* Continuous SVG audio waveform anchored to bottom edge (hidden when silent) */}
+                    {hasAudio && peaks && peaks.length > 0 ? (
+                      <ClipWaveform
+                        peaks={peaks}
+                        sourceStartMs={seg.clip.sourceStartMs}
+                        sourceEndMs={seg.clip.sourceEndMs}
+                        sourceDurationMs={srcDur}
+                        muted={clipMuted}
+                      />
                     ) : null}
 
                     {/* Subtle opening visual fade-in ramp ONLY when enabled (matches CLIP_FADE_IN_DURATION_MS) */}

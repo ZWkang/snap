@@ -2024,7 +2024,7 @@ export class VideoExportService {
       try {
         const preview = await getTimelinePreviewFn(videoPath, {
           frameCount: 12,
-          peakCount: 80,
+          peakCount: 180,
           thumbWidth: 180,
         });
         const isCurrentFlight = this.timelinePreviewInFlight.get(itemId) === loadPromise;
