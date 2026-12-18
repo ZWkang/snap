@@ -36,6 +36,32 @@ describe("scanTextForSecrets", () => {
     expect(scanTextForSecrets("safe.ts", sample)).toEqual([]);
   });
 
+  test("flags hardcoded personal OS home paths while allowing safe placeholders", () => {
+    const fakeUser = "jsmith";
+    const leaky = [
+      `const mac = "/Users/${fakeUser}/Snaps";`,
+      `const linux = "/home/${fakeUser}/workspace";`,
+      `const win = "C:\\\\Users\\\\${fakeUser}\\\\Documents";`,
+      `const bare = "/Users/${fakeUser}";`,
+    ].join("\n");
+    expect(scanTextForSecrets("leaky.ts", leaky).map((f) => f.rule)).toEqual([
+      "personal-home-path",
+      "personal-home-path",
+      "personal-home-path",
+      "personal-home-path",
+    ]);
+
+    const safe = [
+      'const mac = "/Users/alice/Snaps";',
+      'const dev = "/Users/dev/snap/app";',
+      'const shared = "/Users/Shared/snap";',
+      'const win = "C:/Users/Alice/AppData/Roaming\\\\snap\\\\";',
+      'const url = "https://example.com/home/pricing";',
+      'const home = "~/Pictures/snap";',
+    ].join("\n");
+    expect(scanTextForSecrets("safe-paths.ts", safe)).toEqual([]);
+  });
+
   test("skips broken symlinks and .build directories without crashing", () => {
     const dir = mkdtempSync(join(tmpdir(), "snap-secrets-test-"));
     try {

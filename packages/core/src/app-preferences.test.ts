@@ -61,10 +61,10 @@ describe("app-preferences", () => {
 
   it("preserves explicit empty privacy category selection and null saveDirectory", () => {
     const withCustomDir = normalizeAppPreferences({
-      saveDirectory: "/Users/zhou/Snaps",
+      saveDirectory: "/Users/alice/Snaps",
       enabledPrivacyCategories: [],
     });
-    expect(withCustomDir.saveDirectory).toBe("/Users/zhou/Snaps");
+    expect(withCustomDir.saveDirectory).toBe("/Users/alice/Snaps");
     expect(withCustomDir.enabledPrivacyCategories).toEqual([]);
 
     const resetDir = normalizeAppPreferences({ saveDirectory: null }, withCustomDir);

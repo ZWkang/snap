@@ -127,7 +127,7 @@ export function FormsAndFeedbackPage() {
 
             <Field data-invalid>
               <FieldLabel htmlFor="ff-path">Repository path (invalid)</FieldLabel>
-              <Input id="ff-path" aria-invalid defaultValue="/Users/zhou/missing-repo" />
+              <Input id="ff-path" aria-invalid defaultValue="/Users/alice/missing-repo" />
               <FieldDescription>
                 Directory not found. Select an existing Git repository.
               </FieldDescription>

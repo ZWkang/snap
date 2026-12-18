@@ -33,6 +33,45 @@ const SECRET_RULES: ReadonlyArray<{ name: string; pattern: RegExp }> = [
   },
 ];
 
+const SAFE_PATH_USERNAMES = new Set([
+  "actions",
+  "admin",
+  "alice",
+  "bob",
+  "charlie",
+  "ci",
+  "default",
+  "demo",
+  "dev",
+  "developer",
+  "example",
+  "guest",
+  "jane",
+  "john",
+  "public",
+  "runner",
+  "sample",
+  "shared",
+  "test",
+  "user",
+  "username",
+  "you",
+  "yourname",
+]);
+
+const PERSONAL_HOME_PATH_PATTERN =
+  /(?:^|[^\w.-])(?:\/(?:Users|home)\/|(?:\b[A-Za-z]:(?:\\|\/)+Users(?:\\|\/)+))([A-Za-z][A-Za-z0-9._-]{1,31})(?=[\\/]|$|["'`\s),;])/g;
+
+function hasPersonalHomePath(line: string): boolean {
+  for (const match of line.matchAll(PERSONAL_HOME_PATH_PATTERN)) {
+    const username = match[1];
+    if (username && !SAFE_PATH_USERNAMES.has(username.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const IGNORED_DIRS = new Set([
   ".git",
   ".agents",
@@ -63,6 +102,9 @@ export function scanTextForSecrets(file: string, content: string): SecretFinding
       if (rule.pattern.test(line)) {
         findings.push({ file, line: i + 1, rule: rule.name });
       }
+    }
+    if (hasPersonalHomePath(line)) {
+      findings.push({ file, line: i + 1, rule: "personal-home-path" });
     }
   }
   return findings;
