@@ -3,6 +3,7 @@ import type { Rect } from "@snap/core";
 import { app, BrowserWindow } from "electron";
 import {
   IPC_CHANNELS,
+  type RecordingClickPayload,
   type RecordingKeystrokePayload,
   type RecordingStateSnapshot,
 } from "../../shared/ipc";
@@ -62,7 +63,15 @@ export class RecordingBorderWindow {
   private pendingState: RecordingStateSnapshot | null = null;
 
   showForRegion(regionGlobalRect: Rect, snapshot?: RecordingStateSnapshot): void {
-    const bounds = computeOutsetBorderBounds(regionGlobalRect);
+    const isFullscreen = snapshot?.target?.kind === "fullscreen";
+    const bounds = isFullscreen
+      ? {
+          x: Math.round(regionGlobalRect.x),
+          y: Math.round(regionGlobalRect.y),
+          width: Math.max(16, Math.round(regionGlobalRect.width)),
+          height: Math.max(16, Math.round(regionGlobalRect.height)),
+        }
+      : computeOutsetBorderBounds(regionGlobalRect);
     const win = this.getOrCreateWindow(bounds);
     win.setBounds(bounds, false);
     applyBorderWindowBehavior(win);
@@ -84,6 +93,12 @@ export class RecordingBorderWindow {
   pushKeystroke(payload: RecordingKeystrokePayload): void {
     if (this.loaded && this.window && !this.window.isDestroyed()) {
       this.window.webContents.send(IPC_CHANNELS.recordingKeystroke, payload);
+    }
+  }
+
+  pushClick(payload: RecordingClickPayload): void {
+    if (this.loaded && this.window && !this.window.isDestroyed()) {
+      this.window.webContents.send(IPC_CHANNELS.recordingClick, payload);
     }
   }
 

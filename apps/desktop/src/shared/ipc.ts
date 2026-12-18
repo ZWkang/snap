@@ -127,6 +127,7 @@ export const IPC_CHANNELS = {
   recordingMeter: "recording:meter",
   recordingToast: "recording:toast",
   recordingKeystroke: "recording:keystroke",
+  recordingClick: "recording:click",
   pinCreate: "pin:create",
   pinUpdate: "pin:update",
   pinClose: "pin:close",
@@ -555,6 +556,13 @@ export interface RecordingKeystrokePayload {
   readonly isShortcut: boolean;
 }
 
+export interface RecordingClickPayload {
+  readonly elapsedMs: number;
+  readonly x: number;
+  readonly y: number;
+  readonly button: "left" | "right";
+}
+
 export type RecordingToastTone = "info" | "warning" | "error";
 
 export interface RecordingToastAction {
@@ -824,6 +832,7 @@ export interface DesktopApi {
     onMeter(listener: (meter: RecordingMeterPayload) => void): () => void;
     onToast(listener: (toast: RecordingToastPayload) => void): () => void;
     onKeystroke(listener: (payload: RecordingKeystrokePayload) => void): () => void;
+    onClick?(listener: (payload: RecordingClickPayload) => void): () => void;
   };
   studio: {
     listRecent(query?: string): Promise<readonly CaptureItemSummary[]>;

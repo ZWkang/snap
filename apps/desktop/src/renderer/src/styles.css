@@ -1,1 +1,12 @@
 @import "@snap/design/styles.css";
+
+@keyframes snap-live-click-ripple {
+  0% {
+    transform: translate(-50%, -50%) scale(0.28);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0;
+  }
+}

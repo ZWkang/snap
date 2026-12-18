@@ -33,6 +33,7 @@ import {
   type PreviewChipAction,
   type PreviewChipPayload,
   type PruneRecordingsOptions,
+  type RecordingClickPayload,
   type RecordingDiscardConfirmContext,
   type RecordingKeystrokePayload,
   type RecordingMeterPayload,
@@ -207,6 +208,8 @@ const desktopApi: DesktopApi = {
       subscribeIpc(IPC_CHANNELS.recordingToast, listener),
     onKeystroke: (listener: (payload: RecordingKeystrokePayload) => void) =>
       subscribeIpc(IPC_CHANNELS.recordingKeystroke, listener),
+    onClick: (listener: (payload: RecordingClickPayload) => void) =>
+      subscribeIpc(IPC_CHANNELS.recordingClick, listener),
   },
   studio: {
     listRecent: (query?: string) => ipcRenderer.invoke(IPC_CHANNELS.studioListRecent, query),

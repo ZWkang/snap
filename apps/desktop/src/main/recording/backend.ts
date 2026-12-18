@@ -129,6 +129,13 @@ export type RecordHelperEvent =
       readonly isShortcut: boolean;
     }
   | {
+      readonly type: "click";
+      readonly elapsedMs: number;
+      readonly x: number;
+      readonly y: number;
+      readonly button: "left" | "right";
+    }
+  | {
       readonly type: "error";
       readonly code: string;
       readonly message: string;

@@ -295,6 +295,19 @@ export function parseRecordHelperEvent(raw: unknown): RecordHelperEvent | null {
       };
     }
 
+    case "click": {
+      if (!isFiniteNumber(raw.elapsedMs) || !isFiniteNumber(raw.x) || !isFiniteNumber(raw.y)) {
+        return null;
+      }
+      return {
+        type: "click",
+        elapsedMs: Math.max(0, raw.elapsedMs),
+        x: Math.min(1, Math.max(0, raw.x)),
+        y: Math.min(1, Math.max(0, raw.y)),
+        button: raw.button === "right" ? "right" : "left",
+      };
+    }
+
     case "error": {
       if (typeof raw.code !== "string" || typeof raw.message !== "string") return null;
       return { type: "error", code: raw.code, message: raw.message };

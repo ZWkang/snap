@@ -442,10 +442,19 @@ export async function startWindowsRecordingSession(
           const nx = (event.x - rect.x) / rect.width;
           const ny = (event.y - rect.y) / rect.height;
           if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
+          const normX = Number(nx.toFixed(4));
+          const normY = Number(ny.toFixed(4));
           clicks.push({
             tMs: elapsedMs,
-            x: Number(nx.toFixed(4)),
-            y: Number(ny.toFixed(4)),
+            x: normX,
+            y: normY,
+            button: event.button,
+          });
+          emit({
+            type: "click",
+            elapsedMs,
+            x: normX,
+            y: normY,
             button: event.button,
           });
         },

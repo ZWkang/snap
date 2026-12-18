@@ -1101,7 +1101,7 @@ export class RecordingManager {
 
     const phaseAfterSend = this.currentPhase();
     const refreshActiveBorder = (): void => {
-      if (session.target.kind === "region") {
+      if (session.target.kind === "region" || session.target.kind === "fullscreen") {
         const liveDisplay = this.findDisplayForTarget(session.target);
         if (liveDisplay) {
           session.targetDisplaySnapshot = {
@@ -1790,7 +1790,7 @@ export class RecordingManager {
           bounds: { ...nextDisplay.bounds },
           scaleFactor: nextDisplay.scaleFactor,
         };
-        if (target.kind === "region") {
+        if (target.kind === "region" || target.kind === "fullscreen") {
           const updatedRect = this.resolveTargetGlobalRect(target, nextDisplay);
           if (updatedRect) {
             this.host.showBorderWindow(updatedRect, this.getStateSnapshot());
@@ -2939,7 +2939,10 @@ export class RecordingManager {
     const targetGlobalRect = this.resolveTargetGlobalRect(effectiveTarget, display);
 
     const snapshotBeforeStart = this.getStateSnapshot();
-    if (effectiveTarget.kind === "region" && targetGlobalRect) {
+    if (
+      (effectiveTarget.kind === "region" || effectiveTarget.kind === "fullscreen") &&
+      targetGlobalRect
+    ) {
       this.host.showBorderWindow(targetGlobalRect, snapshotBeforeStart);
     } else {
       this.host.hideBorderWindow();
@@ -3270,6 +3273,23 @@ export class RecordingManager {
             elapsedMs: event.elapsedMs,
             label: event.label,
             isShortcut: true,
+          });
+        }
+        break;
+      }
+
+      case "click": {
+        const effects = this.preferencesStore.get().defaultEffects;
+        if (
+          this.state.phase === "recording" &&
+          effects.preset !== "raw" &&
+          (effects.clickRipple || effects.autoZoom)
+        ) {
+          this.host.broadcastClick?.({
+            elapsedMs: event.elapsedMs,
+            x: event.x,
+            y: event.y,
+            button: event.button,
           });
         }
         break;

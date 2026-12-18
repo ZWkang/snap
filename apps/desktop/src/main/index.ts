@@ -890,6 +890,10 @@ const recordingHost: RecordingHost = {
     recordingBorderWindow.pushKeystroke(payload);
     broadcastToRecordingConsumers(IPC_CHANNELS.recordingKeystroke, payload);
   },
+  broadcastClick: (payload) => {
+    recordingBorderWindow.pushClick(payload);
+    broadcastToRecordingConsumers(IPC_CHANNELS.recordingClick, payload);
+  },
   broadcastToast: (toast: RecordingToastPayload) => {
     recordingHudWindow.pushToast(toast);
     broadcastToRecordingConsumers(IPC_CHANNELS.recordingToast, toast);

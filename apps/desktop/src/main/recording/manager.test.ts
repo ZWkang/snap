@@ -36,6 +36,7 @@ import {
   type NativeRecordingPermissions,
   type OverlayPreparePayload,
   type PreviewChipPayload,
+  type RecordingClickPayload,
   type RecordingKeystrokePayload,
   type RecordingMeterPayload,
   type RecordingStateSnapshot,
@@ -417,6 +418,7 @@ interface MockHostContext {
   readonly states: RecordingStateSnapshot[];
   readonly meters: RecordingMeterPayload[];
   readonly keystrokes: RecordingKeystrokePayload[];
+  readonly clicks: RecordingClickPayload[];
   readonly previewPayloads: PreviewChipPayload[];
   readonly exportProgressEvents: VideoExportProgressPayload[];
   readonly createdItems: CaptureItemSummary[];
@@ -441,6 +443,7 @@ function createMockHost(): MockHostContext {
   const states: RecordingStateSnapshot[] = [];
   const meters: RecordingMeterPayload[] = [];
   const keystrokes: RecordingKeystrokePayload[] = [];
+  const clicks: RecordingClickPayload[] = [];
   const previewPayloads: PreviewChipPayload[] = [];
   const exportProgressEvents: VideoExportProgressPayload[] = [];
   const createdItems: CaptureItemSummary[] = [];
@@ -455,6 +458,7 @@ function createMockHost(): MockHostContext {
     states,
     meters,
     keystrokes,
+    clicks,
     previewPayloads,
     exportProgressEvents,
     createdItems,
@@ -549,6 +553,9 @@ function createMockHost(): MockHostContext {
       },
       broadcastKeystroke: (payload) => {
         keystrokes.push(payload);
+      },
+      broadcastClick: (payload) => {
+        clicks.push(payload);
       },
       broadcastToast: (toast) => {
         toasts.push(toast);
@@ -12042,6 +12049,76 @@ describe("RecordingManager full lifecycle & guards", () => {
       );
       await manager2.stop();
       manager2.dispose();
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards live click events when effects are active, suppresses in raw preset, and mounts fullscreen overlay", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "snap-rec-live-clicks-"));
+    try {
+      const store = new CaptureLibraryStore({ baseDir: workDir });
+      await store.init();
+      const clock = new FakeClock();
+      const backend = new MockRecordingBackend();
+      const prefs = new MemoryRecordingPreferencesStore();
+      const hostCtx = createMockHost();
+
+      const manager = new RecordingManager({
+        backend,
+        libraryStore: store,
+        preferencesStore: prefs,
+        host: hostCtx.host,
+        now: () => clock.nowMs,
+        timers: clock.adapter,
+      });
+
+      assert.equal((await manager.startSelection()).ok, true);
+      const beginRes = await manager.begin({
+        sessionId: manager.getStateSnapshot().sessionId ?? undefined,
+        target: {
+          kind: "fullscreen",
+          displayId: 1,
+          bounds: { x: 0, y: 0, width: 1440, height: 900 },
+          scaleFactor: 2,
+        },
+        format: "mp4",
+        fps: 30,
+        countdownSeconds: 0,
+        audio: {
+          captureSystemAudio: false,
+          captureMicrophone: false,
+          microphoneDeviceId: null,
+        },
+      });
+      assert.equal(beginRes.ok, true);
+      // Fullscreen recording mounts click-through overlay for live ripples/keystrokes
+      assert.deepEqual(hostCtx.borderRect, { x: 0, y: 0, width: 1440, height: 900 });
+
+      const session = backend.lastSession;
+      assert.ok(session);
+      session.emit({ type: "click", elapsedMs: 420, x: 0.4, y: 0.5, button: "left" });
+      session.emit({ type: "click", elapsedMs: 900, x: 0.7, y: 0.25, button: "right" });
+      assert.deepEqual(hostCtx.clicks, [
+        { elapsedMs: 420, x: 0.4, y: 0.5, button: "left" },
+        { elapsedMs: 900, x: 0.7, y: 0.25, button: "right" },
+      ]);
+
+      // Raw preset suppresses live click feedback
+      await prefs.update({
+        defaultEffects: {
+          preset: "raw",
+          backdropPreset: "none",
+          cursorEnhanced: false,
+          clickRipple: false,
+          autoZoom: false,
+        },
+      });
+      session.emit({ type: "click", elapsedMs: 1200, x: 0.3, y: 0.3, button: "left" });
+      assert.equal(hostCtx.clicks.length, 2);
+
+      await manager.stop();
+      manager.dispose();
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
