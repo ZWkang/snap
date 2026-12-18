@@ -3211,4 +3211,85 @@ final class SnapHelperTests: XCTestCase {
     XCTAssertEqual(exitedTarget!.x, insideTarget!.x, accuracy: 1e-4)
     XCTAssertEqual(exitedTarget!.y, insideTarget!.y, accuracy: 1e-4)
   }
+
+  func testCaptureScreenBmpEncodingAndStreamFraming() throws {
+    // Construct a 2x2 RGBA CGImage with 4 distinct corner colors:
+    // Top-left: Red (255,0,0), Top-right: Green (0,255,0)
+    // Bottom-left: Blue (0,0,255), Bottom-right: Yellow (255,255,0)
+    let rgba: [UInt8] = [
+      255, 0, 0, 255,    0, 255, 0, 255,
+      0, 0, 255, 255,    255, 255, 0, 255,
+    ]
+    let provider = CGDataProvider(data: Data(rgba) as CFData)!
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    let srcImage = CGImage(
+      width: 2,
+      height: 2,
+      bitsPerComponent: 8,
+      bitsPerPixel: 32,
+      bytesPerRow: 8,
+      space: colorSpace,
+      bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+      provider: provider,
+      decode: nil,
+      shouldInterpolate: false,
+      intent: .defaultIntent
+    )!
+
+    let bmpData = try CaptureScreenCommand.encodeCGImageAsBMP(srcImage)
+    XCTAssertEqual(bmpData.count, 54 + 2 * 2 * 4)
+    XCTAssertEqual(bmpData[0], 0x42) // 'B'
+    XCTAssertEqual(bmpData[1], 0x4D) // 'M'
+    XCTAssertEqual(bmpData[54 + 3], 0xFF) // opaque alpha byte on first pixel
+
+    // Roundtrip decode via ImageIO to prove orientation & RGB channels are exact
+    let imageSource = CGImageSourceCreateWithData(bmpData as CFData, nil)
+    XCTAssertNotNil(imageSource)
+    let decoded = CGImageSourceCreateImageAtIndex(imageSource!, 0, nil)
+    XCTAssertNotNil(decoded)
+    XCTAssertEqual(decoded!.width, 2)
+    XCTAssertEqual(decoded!.height, 2)
+
+    var outRgba = [UInt8](repeating: 0, count: 16)
+    let readCtx = CGContext(
+      data: &outRgba,
+      width: 2,
+      height: 2,
+      bitsPerComponent: 8,
+      bytesPerRow: 8,
+      space: colorSpace,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    readCtx.draw(decoded!, in: CGRect(x: 0, y: 0, width: 2, height: 2))
+
+    // Top-left Red
+    XCTAssertEqual(outRgba[0], 255)
+    XCTAssertEqual(outRgba[1], 0)
+    XCTAssertEqual(outRgba[2], 0)
+    // Top-right Green
+    XCTAssertEqual(outRgba[4], 0)
+    XCTAssertEqual(outRgba[5], 255)
+    XCTAssertEqual(outRgba[6], 0)
+    // Bottom-left Blue
+    XCTAssertEqual(outRgba[8], 0)
+    XCTAssertEqual(outRgba[9], 0)
+    XCTAssertEqual(outRgba[10], 255)
+    // Bottom-right Yellow
+    XCTAssertEqual(outRgba[12], 255)
+    XCTAssertEqual(outRgba[13], 255)
+    XCTAssertEqual(outRgba[14], 0)
+
+    // Verify SNAPCAP1 framing & argument parsers
+    let packet = CapturedFramePacket(displayId: 42, physicalWidth: 2, physicalHeight: 2, bmpData: bmpData)
+    let stream = CaptureScreenCommand.encodeStream([packet])
+    XCTAssertEqual(stream.prefix(8), Data("SNAPCAP1".utf8))
+    XCTAssertEqual(stream.count, 12 + 16 + bmpData.count)
+
+    XCTAssertEqual(CaptureScreenCommand.parseDisplayIds(args: ["--display-ids", "1, 42, 99"]), [1, 42, 99])
+    let region = CaptureScreenCommand.parseRegionArgs(
+      args: ["--display-id", "7", "--x", "10", "--y", "20", "--width", "300", "--height", "200"]
+    )
+    XCTAssertEqual(region, CaptureScreenCommand.RegionArgs(displayId: 7, x: 10, y: 20, width: 300, height: 200))
+    XCTAssertNil(CaptureScreenCommand.parseRegionArgs(args: ["--display-id", "7", "--width", "0"]))
+  }
 }

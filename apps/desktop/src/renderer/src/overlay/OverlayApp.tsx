@@ -1,7 +1,11 @@
 import {
+  ANNOTATION_INKS,
   DEFAULT_RECORDING_PREFERENCES,
   RECORDING_LIMITS,
   clampRectToBounds,
+  formatColorValue,
+  getColorFormatLabel,
+  nextColorFormat,
   normalizeRect,
   nudgeRect,
   placeDimensionPill,
@@ -9,12 +13,17 @@ import {
   placeFloatingHud,
   placeLoupe,
   resizeRectByHandle,
+  rgbToHex,
   toPhysicalRect,
+  type AnnotationNode,
+  type ColorFormat,
+  type InkTokenId,
   type Point,
   type RecordingPreferences,
   type RecordingTarget,
   type Rect,
   type ResizeHandle,
+  type RgbColor,
   type Size,
 } from "@snap/core";
 import { CountdownReadout, Kbd, MotionProvider, Separator, cn } from "@snap/design";
@@ -22,18 +31,28 @@ import {
   AlertTriangleIcon,
   AppWindowIcon,
   ArrowLeftIcon,
+  ArrowUpRightIcon,
   BoxSelectIcon,
   CheckIcon,
+  CircleIcon,
   CopyIcon,
   DownloadIcon,
+  Grid2x2Icon,
   HistoryIcon,
+  ListOrderedIcon,
   Maximize2Icon,
   PanelsTopLeftIcon,
+  PenLineIcon,
   PencilIcon,
   PinIcon,
+  Redo2Icon,
   RotateCcwIcon,
   ScanTextIcon,
   ScrollTextIcon,
+  SquareIcon,
+  Trash2Icon,
+  TypeIcon,
+  Undo2Icon,
   XIcon,
 } from "lucide-react";
 import {
@@ -52,7 +71,17 @@ import type {
   RecordingStateSnapshot,
   WindowSnapTarget,
 } from "../../../shared/ipc";
+import { OverlayAnnotationLayer } from "./OverlayAnnotationLayer";
 import { PreRecordDock, type PreRecordPopoverKind } from "./PreRecordDock";
+import {
+  adjustSelectionEdgeByKey,
+  buildOverlayRenderDocument,
+  buildSelectionAnnotationsPayload,
+  type ArrowKeyName,
+  type OverlayAnnotTool,
+  type OverlayRedactStyle,
+} from "./overlay-annotations";
+import { renderDocumentToCanvas } from "../studio/render-scene";
 import { IS_MAC, formatKey } from "../lib/platform";
 import { useAppTheme } from "../lib/use-app-theme";
 import {
@@ -81,9 +110,58 @@ const LOUPE_ROWS = 11;
 const LOUPE_CELL = 8;
 const LOUPE_CANVAS_W = LOUPE_COLS * LOUPE_CELL;
 const LOUPE_CANVAS_H = LOUPE_ROWS * LOUPE_CELL;
-const LOUPE_BOX_SIZE = { width: 132, height: 140 } as const;
+const LOUPE_BOX_SIZE = { width: 160, height: 146 } as const;
 const DOCK_SIZE = { width: 608, height: 40 } as const;
+const DOCK_WITH_ANNOT_SIZE = { width: 616, height: 82 } as const;
 const OCR_DOCK_SIZE = { width: 492, height: 40 } as const;
+
+interface OverlayAnnotSnapshot {
+  readonly nodes: Readonly<Record<string, AnnotationNode>>;
+  readonly nodeOrder: readonly string[];
+}
+
+interface OverlayAnnotHistory {
+  readonly past: readonly OverlayAnnotSnapshot[];
+  readonly present: OverlayAnnotSnapshot;
+  readonly future: readonly OverlayAnnotSnapshot[];
+}
+
+const EMPTY_ANNOT_SNAPSHOT: OverlayAnnotSnapshot = { nodes: {}, nodeOrder: [] };
+const EMPTY_ANNOT_HISTORY: OverlayAnnotHistory = {
+  past: [],
+  present: EMPTY_ANNOT_SNAPSHOT,
+  future: [],
+};
+
+const OVERLAY_ANNOT_TOOLS: readonly {
+  readonly id: Exclude<OverlayAnnotTool, "none">;
+  readonly label: string;
+  readonly keycap: string;
+  readonly icon: typeof SquareIcon;
+}[] = [
+  { id: "rect", label: "矩形框", keycap: "1", icon: SquareIcon },
+  { id: "ellipse", label: "椭圆框", keycap: "2", icon: CircleIcon },
+  { id: "arrow", label: "箭头", keycap: "3", icon: ArrowUpRightIcon },
+  { id: "freehand", label: "画笔", keycap: "4", icon: PenLineIcon },
+  { id: "text", label: "文字", keycap: "5", icon: TypeIcon },
+  { id: "redact", label: "马赛克 / 打码", keycap: "6", icon: Grid2x2Icon },
+  { id: "step", label: "步骤序号", keycap: "7", icon: ListOrderedIcon },
+] as const;
+
+const OVERLAY_STROKE_PRESETS: readonly { readonly value: number; readonly label: string }[] = [
+  { value: 2, label: "细" },
+  { value: 3.5, label: "中" },
+  { value: 5.5, label: "粗" },
+] as const;
+
+const OVERLAY_REDACT_STYLES: readonly {
+  readonly id: OverlayRedactStyle;
+  readonly label: string;
+}[] = [
+  { id: "mosaic", label: "马赛克" },
+  { id: "blur", label: "模糊" },
+  { id: "solid", label: "纯黑" },
+] as const;
 const DEFAULT_PRE_RECORD_DOCK_SIZE: Size = { width: 540, height: 40 };
 const PILL_SIZE = { width: 136, height: 24 } as const;
 const PILL_WITH_APP_SIZE = { width: 260, height: 24 } as const;
@@ -197,14 +275,6 @@ const HANDLES: readonly {
   { id: "sw", posClass: "-left-1 -bottom-1", cursor: "nesw-resize" },
   { id: "w", posClass: "-left-1 top-1/2 -translate-y-1/2", cursor: "ew-resize" },
 ];
-
-function toHexByte(n: number): string {
-  return n.toString(16).padStart(2, "0").toUpperCase();
-}
-
-function rgbToHex(r: number, g: number, b: number): string {
-  return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
-}
 
 function clampValue(value: number, min: number, max: number): number {
   if (max < min) return min;
@@ -475,8 +545,15 @@ export function OverlayApp() {
   const axSessionUntrustedRef = useRef<boolean>(false);
   const snapGuidesRef = useRef<SnapGuides | null>(null);
   const altKeyRef = useRef(false);
+  const shiftBareTapRef = useRef(false);
   const sampledHexRef = useRef<string>("#0A0A0A");
+  const sampledRgbRef = useRef<RgbColor>({ r: 10, g: 10, b: 10 });
+  const colorFormatRef = useRef<ColorFormat>("hex");
   const lastSnapClickRef = useRef<{ windowId: number; at: number } | null>(null);
+  const lastFreeSelectionClickRef = useRef<{ at: number } | null>(null);
+  const historyOffsetRef = useRef(0);
+  const historyTotalRef = useRef(0);
+  const historySeqRef = useRef(0);
   const copiedHexTimerRef = useRef<number | null>(null);
   const readyTimerRef = useRef<number | null>(null);
   const moveRafRef = useRef<number | null>(null);
@@ -499,6 +576,20 @@ export function OverlayApp() {
   const [cursor, setCursor] = useState<Point>({ x: 320, y: 240 });
   const [cursorInside, setCursorInside] = useState(false);
   const [sampledHex, setSampledHex] = useState<string>("#0A0A0A");
+  const [sampledRgb, setSampledRgb] = useState<RgbColor>({ r: 10, g: 10, b: 10 });
+  const [colorFormat, setColorFormat] = useState<ColorFormat>("hex");
+  const [historyOffset, setHistoryOffset] = useState(0);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [activeAnnotTool, setActiveAnnotTool] = useState<OverlayAnnotTool>("none");
+  const [activeAnnotInk, setActiveAnnotInk] = useState<InkTokenId>("crimson");
+  const [annotStrokeWidth, setAnnotStrokeWidth] = useState<number>(3.5);
+  const [annotRedactStyle, setAnnotRedactStyle] = useState<OverlayRedactStyle>("mosaic");
+  const [annotHistory, setAnnotHistory] = useState<OverlayAnnotHistory>(EMPTY_ANNOT_HISTORY);
+  const activeAnnotToolRef = useRef<OverlayAnnotTool>("none");
+  activeAnnotToolRef.current = activeAnnotTool;
+  const annotHistoryRef = useRef<OverlayAnnotHistory>(EMPTY_ANNOT_HISTORY);
+  annotHistoryRef.current = annotHistory;
+  const isEditingAnnotTextRef = useRef(false);
   const [isDragging, setIsDragging] = useState(false);
   const [copiedHexFlash, setCopiedHexFlash] = useState(false);
   const [snapMode, setSnapMode] = useState<"window" | "free">("window");
@@ -1011,7 +1102,19 @@ export function OverlayApp() {
     sessionRef.current = null;
     snapGuidesRef.current = null;
     altKeyRef.current = false;
+    shiftBareTapRef.current = false;
     lastSnapClickRef.current = null;
+    lastFreeSelectionClickRef.current = null;
+    historySeqRef.current += 1;
+    historyOffsetRef.current = 0;
+    historyTotalRef.current = 0;
+    setHistoryOffset(0);
+    setHistoryTotal(0);
+    activeAnnotToolRef.current = "none";
+    annotHistoryRef.current = EMPTY_ANNOT_HISTORY;
+    isEditingAnnotTextRef.current = false;
+    setActiveAnnotTool("none");
+    setAnnotHistory(EMPTY_ANNOT_HISTORY);
     if (copiedHexTimerRef.current !== null) {
       window.clearTimeout(copiedHexTimerRef.current);
       copiedHexTimerRef.current = null;
@@ -1107,12 +1210,186 @@ export function OverlayApp() {
     lCtx.stroke();
 
     const pixel = bCtx.getImageData(px, py, 1, 1).data;
-    const nextHex = rgbToHex(pixel[0] ?? 0, pixel[1] ?? 0, pixel[2] ?? 0);
+    const nextRgb: RgbColor = {
+      r: pixel[0] ?? 0,
+      g: pixel[1] ?? 0,
+      b: pixel[2] ?? 0,
+    };
+    const nextHex = rgbToHex(nextRgb.r, nextRgb.g, nextRgb.b);
     if (nextHex !== sampledHexRef.current) {
       sampledHexRef.current = nextHex;
+      sampledRgbRef.current = nextRgb;
       setSampledHex(nextHex);
+      setSampledRgb(nextRgb);
     }
   }, []);
+
+  const resetInlineAnnotations = useCallback(() => {
+    activeAnnotToolRef.current = "none";
+    annotHistoryRef.current = EMPTY_ANNOT_HISTORY;
+    isEditingAnnotTextRef.current = false;
+    setActiveAnnotTool("none");
+    setAnnotHistory(EMPTY_ANNOT_HISTORY);
+  }, []);
+
+  const handleCommitInlineAnnotation = useCallback((node: AnnotationNode) => {
+    const prev = annotHistoryRef.current;
+    const nextPresent: OverlayAnnotSnapshot = {
+      nodes: { ...prev.present.nodes, [node.id]: node },
+      nodeOrder: prev.present.nodeOrder.includes(node.id)
+        ? prev.present.nodeOrder
+        : [...prev.present.nodeOrder, node.id],
+    };
+    const nextHistory: OverlayAnnotHistory = {
+      past: [...prev.past.slice(-29), prev.present],
+      present: nextPresent,
+      future: [],
+    };
+    annotHistoryRef.current = nextHistory;
+    setAnnotHistory(nextHistory);
+  }, []);
+
+  const handleUndoInlineAnnotation = useCallback(() => {
+    const prev = annotHistoryRef.current;
+    if (prev.past.length === 0) return;
+    const previous = prev.past[prev.past.length - 1]!;
+    const nextHistory: OverlayAnnotHistory = {
+      past: prev.past.slice(0, -1),
+      present: previous,
+      future: [prev.present, ...prev.future],
+    };
+    annotHistoryRef.current = nextHistory;
+    setAnnotHistory(nextHistory);
+  }, []);
+
+  const handleRedoInlineAnnotation = useCallback(() => {
+    const prev = annotHistoryRef.current;
+    if (prev.future.length === 0) return;
+    const next = prev.future[0]!;
+    const nextHistory: OverlayAnnotHistory = {
+      past: [...prev.past, prev.present],
+      present: next,
+      future: prev.future.slice(1),
+    };
+    annotHistoryRef.current = nextHistory;
+    setAnnotHistory(nextHistory);
+  }, []);
+
+  const handleToggleAnnotTool = useCallback((tool: Exclude<OverlayAnnotTool, "none">) => {
+    const next = activeAnnotToolRef.current === tool ? "none" : tool;
+    activeAnnotToolRef.current = next;
+    setActiveAnnotTool(next);
+  }, []);
+
+  const handleEditingAnnotTextChange = useCallback((editing: boolean) => {
+    isEditingAnnotTextRef.current = editing;
+  }, []);
+
+  const stepHistoryReplay = useCallback(
+    async (delta: number) => {
+      const desktop = window.desktop;
+      const activeSession = sessionRef.current;
+      if (!desktop || !activeSession || activeSession.intent === "motion") return;
+      const maxHistory = Math.max(historyTotalRef.current, activeSession.historyCount ?? 0);
+      if (maxHistory <= 0) return;
+
+      const nextOffset = clampValue(historyOffsetRef.current + delta, 0, maxHistory);
+      if (nextOffset === historyOffsetRef.current) return;
+
+      const reqSeq = ++historySeqRef.current;
+      const reqSessionId = activeSession.sessionId;
+      try {
+        let bytes: Uint8Array | null = null;
+        let mimeType = "image/bmp";
+        let restoredRect: Rect | null = null;
+        let resolvedTotal = maxHistory;
+
+        if (nextOffset === 0) {
+          const liveFrame = await desktop.overlay.getSessionFrame(
+            activeSession.sessionId,
+            activeSession.displayId,
+          );
+          if (!liveFrame || liveFrame.bytes.byteLength === 0) return;
+          bytes = liveFrame.bytes;
+          mimeType = liveFrame.mimeType;
+        } else {
+          const snapshot = await desktop.overlay.getHistorySnapshot(
+            activeSession.sessionId,
+            activeSession.displayId,
+            nextOffset,
+          );
+          if (!snapshot || snapshot.bytes.byteLength === 0) return;
+          bytes = snapshot.bytes;
+          mimeType = snapshot.mimeType;
+          restoredRect = snapshot.committedRect ?? null;
+          resolvedTotal = snapshot.totalCount;
+        }
+
+        const blob = new Blob([new Uint8Array(bytes)], { type: mimeType });
+        const bitmap = await createImageBitmap(blob);
+        if (
+          historySeqRef.current !== reqSeq ||
+          sessionRef.current?.sessionId !== reqSessionId ||
+          sessionRef.current?.intent === "motion"
+        ) {
+          bitmap.close();
+          return;
+        }
+
+        if (bitmapRef.current) {
+          bitmapRef.current.close();
+        }
+        bitmapRef.current = bitmap;
+
+        const canvas = backingCanvasRef.current;
+        if (canvas) {
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          const ctx = canvas.getContext("2d", { willReadFrequently: true });
+          backingCtxRef.current = ctx;
+          if (ctx) {
+            ctx.clearRect(0, 0, bitmap.width, bitmap.height);
+            ctx.drawImage(bitmap, 0, 0);
+          }
+        }
+        loupeCtxRef.current = null;
+
+        historyOffsetRef.current = nextOffset;
+        historyTotalRef.current = resolvedTotal;
+        setHistoryOffset(nextOffset);
+        setHistoryTotal(resolvedTotal);
+        resetInlineAnnotations();
+
+        const bounds: Rect = {
+          x: 0,
+          y: 0,
+          width: activeSession.width,
+          height: activeSession.height,
+        };
+        if (restoredRect) {
+          const clamped = clampRectToBounds(restoredRect, bounds);
+          if (clamped.width >= 4 && clamped.height >= 4) {
+            updateSelection(clamped);
+            clearHoverSnap();
+            setSnappedWindow(null);
+          } else {
+            updateSelection(null);
+          }
+        } else if (nextOffset === 0) {
+          updateSelection(null);
+          setSnappedWindow(null);
+        } else {
+          updateSelection(null);
+          setSnappedWindow(null);
+        }
+
+        updateLoupeAt(cursorRef.current, activeSession);
+      } catch {
+        // Ignore transient decode failure during rapid stepping
+      }
+    },
+    [clearHoverSnap, resetInlineAnnotations, updateLoupeAt, updateSelection],
+  );
 
   useEffect(() => {
     const desktop = window.desktop;
@@ -1207,6 +1484,14 @@ export function OverlayApp() {
 
           dragRef.current = { kind: "none" };
           lastSnapClickRef.current = null;
+          lastFreeSelectionClickRef.current = null;
+          shiftBareTapRef.current = false;
+          historySeqRef.current += 1;
+          historyOffsetRef.current = 0;
+          historyTotalRef.current = motionMode ? 0 : (payload.historyCount ?? 0);
+          setHistoryOffset(0);
+          setHistoryTotal(motionMode ? 0 : (payload.historyCount ?? 0));
+          resetInlineAnnotations();
           startingRecordingRef.current = false;
           startingScrollCaptureRef.current = false;
           revertingToScreenshotRef.current = false;
@@ -1483,6 +1768,42 @@ export function OverlayApp() {
         if (!pngBlob) return;
 
         const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
+
+        let renderedPngBytes: Uint8Array | undefined;
+        let initialAnnotations: ReturnType<typeof buildSelectionAnnotationsPayload> | undefined;
+        const annotSnapshot = annotHistoryRef.current.present;
+        if (annotSnapshot.nodeOrder.length > 0 && bitmapRef.current) {
+          const annotatedCanvas = document.createElement("canvas");
+          annotatedCanvas.width = phys.width;
+          annotatedCanvas.height = phys.height;
+          const annotatedCtx = annotatedCanvas.getContext("2d");
+          if (annotatedCtx) {
+            const doc = buildOverlayRenderDocument({
+              sessionId: session.sessionId,
+              displayWidth: session.width,
+              displayHeight: session.height,
+              scaleFactor: session.scaleFactor,
+              selection: targetRect,
+              nodes: annotSnapshot.nodes,
+              nodeOrder: annotSnapshot.nodeOrder,
+            });
+            renderDocumentToCanvas(annotatedCtx, bitmapRef.current, doc, session.scaleFactor, {
+              includeBackdrop: false,
+            });
+            const renderedBlob = await new Promise<Blob | null>((resolve) =>
+              annotatedCanvas.toBlob(resolve, "image/png"),
+            );
+            if (renderedBlob) {
+              renderedPngBytes = new Uint8Array(await renderedBlob.arrayBuffer());
+              initialAnnotations = buildSelectionAnnotationsPayload(
+                annotSnapshot.nodes,
+                annotSnapshot.nodeOrder,
+                targetRect,
+              );
+            }
+          }
+        }
+
         await desktop.capture.commit({
           sessionId: session.sessionId,
           displayId: session.displayId,
@@ -1490,6 +1811,9 @@ export function OverlayApp() {
           scaleFactor: session.scaleFactor,
           action,
           pngBytes,
+          ...(renderedPngBytes && initialAnnotations
+            ? { renderedPngBytes, initialAnnotations }
+            : {}),
           ...(targetWindow
             ? { appName: targetWindow.appName, windowTitle: targetWindow.title }
             : {}),
@@ -1905,6 +2229,7 @@ export function OverlayApp() {
     const desktop = window.desktop;
     const rect = selectionRef.current;
     if (!desktop || !session || !rect || rect.width < 4 || rect.height < 4) return;
+    resetInlineAnnotations();
     const res = await desktop.recording.bridgeFromScreenshot({
       sessionId: session.sessionId,
       displayId: session.displayId,
@@ -2382,10 +2707,39 @@ export function OverlayApp() {
       }
 
       // Pure screenshot mode (0 regression, strictly no bare V/G keys)
+      if (isEditingAnnotTextRef.current) {
+        return;
+      }
+
+      if (event.key === "Shift" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        if (!event.repeat) {
+          shiftBareTapRef.current = true;
+        }
+        return;
+      }
+      shiftBareTapRef.current = false;
+
       if (event.key === "Escape") {
         event.preventDefault();
+        if (activeAnnotToolRef.current !== "none") {
+          activeAnnotToolRef.current = "none";
+          setActiveAnnotTool("none");
+          return;
+        }
         void window.desktop?.capture.cancel();
         return;
+      }
+
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "z") {
+        if (annotHistoryRef.current.past.length > 0 || annotHistoryRef.current.future.length > 0) {
+          event.preventDefault();
+          if (event.shiftKey) {
+            handleRedoInlineAnnotation();
+          } else {
+            handleUndoInlineAnnotation();
+          }
+          return;
+        }
       }
 
       if (event.key === "Tab") {
@@ -2400,9 +2754,29 @@ export function OverlayApp() {
         return;
       }
 
+      if (
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        dragRef.current.kind === "none"
+      ) {
+        if (event.key === "," || event.code === "Comma") {
+          event.preventDefault();
+          void stepHistoryReplay(1);
+          return;
+        }
+        if (event.key === "." || event.code === "Period") {
+          event.preventDefault();
+          void stepHistoryReplay(-1);
+          return;
+        }
+      }
+
       if (event.key.toLowerCase() === "c" && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
-        void window.desktop?.clipboard.writeText(sampledHexRef.current);
+        const formattedColor = formatColorValue(sampledRgbRef.current, colorFormatRef.current);
+        void window.desktop?.clipboard.writeText(formattedColor);
         setCopiedHexFlash(true);
         if (copiedHexTimerRef.current !== null) {
           window.clearTimeout(copiedHexTimerRef.current);
@@ -2447,26 +2821,49 @@ export function OverlayApp() {
           ? hoverSnapRef.current.target
           : null;
 
+      if (
+        hasValidStillSelection &&
+        session.initialAction !== "ocr" &&
+        session.initialAction !== "scroll" &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        !event.repeat
+      ) {
+        const matchedTool = OVERLAY_ANNOT_TOOLS.find((tool) => tool.keycap === event.key);
+        if (matchedTool) {
+          event.preventDefault();
+          handleToggleAnnotTool(matchedTool.id);
+          return;
+        }
+      }
+
       if (hasValidStillSelection && currentSelection) {
-        const step = event.shiftKey ? 10 : 1;
-        if (event.key === "ArrowUp") {
+        if (
+          event.key === "ArrowUp" ||
+          event.key === "ArrowDown" ||
+          event.key === "ArrowLeft" ||
+          event.key === "ArrowRight"
+        ) {
           event.preventDefault();
-          updateSelection(nudgeRect(currentSelection, 0, -step, bounds));
-          return;
-        }
-        if (event.key === "ArrowDown") {
-          event.preventDefault();
-          updateSelection(nudgeRect(currentSelection, 0, step, bounds));
-          return;
-        }
-        if (event.key === "ArrowLeft") {
-          event.preventDefault();
-          updateSelection(nudgeRect(currentSelection, -step, 0, bounds));
-          return;
-        }
-        if (event.key === "ArrowRight") {
-          event.preventDefault();
-          updateSelection(nudgeRect(currentSelection, step, 0, bounds));
+          if (event.altKey && !event.metaKey && !event.ctrlKey) {
+            updateSelection(
+              adjustSelectionEdgeByKey(
+                currentSelection,
+                event.key as ArrowKeyName,
+                event.shiftKey,
+                bounds,
+                1,
+                8,
+              ),
+            );
+            return;
+          }
+          const step = event.shiftKey ? 10 : 1;
+          const dx = event.key === "ArrowLeft" ? -step : event.key === "ArrowRight" ? step : 0;
+          const dy = event.key === "ArrowUp" ? -step : event.key === "ArrowDown" ? step : 0;
+          updateSelection(nudgeRect(currentSelection, dx, dy, bounds));
           return;
         }
       }
@@ -2539,6 +2936,15 @@ export function OverlayApp() {
     };
 
     const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "Shift" && shiftBareTapRef.current) {
+        shiftBareTapRef.current = false;
+        if (sessionRef.current && sessionRef.current.intent !== "motion") {
+          const next = nextColorFormat(colorFormatRef.current);
+          colorFormatRef.current = next;
+          setColorFormat(next);
+        }
+        return;
+      }
       if (event.key !== "Alt") return;
       if (altKeyRef.current) {
         altKeyRef.current = false;
@@ -2574,11 +2980,15 @@ export function OverlayApp() {
     handleBeginRecording,
     handleCancelMotion,
     handleOpenPopoverChange,
+    handleRedoInlineAnnotation,
     handleRevertToScreenshot,
     handleSelectFullscreenRecording,
     handleStartScrollCapture,
+    handleToggleAnnotTool,
+    handleUndoInlineAnnotation,
     refreshHoverSnapAt,
     session,
+    stepHistoryReplay,
     toggleSnapMode,
     updateRecordingPrefs,
     updateSelection,
@@ -2759,26 +3169,42 @@ export function OverlayApp() {
       return;
     }
 
-    if (
-      session?.intent !== "motion" &&
-      drag.kind === "move" &&
-      !drag.moved &&
-      snappedWindow &&
-      lastSnapClickRef.current
-    ) {
-      const elapsed = Date.now() - lastSnapClickRef.current.at;
-      if (
-        lastSnapClickRef.current.windowId === snappedWindow.windowId &&
-        elapsed <= DOUBLE_CLICK_MS
-      ) {
-        lastSnapClickRef.current = null;
-        if (session?.initialAction === "scroll") {
-          void handleStartScrollCapture(drag.originRect, snappedWindow);
-        } else {
-          const action: CaptureCommitAction = session?.initialAction === "ocr" ? "ocr" : "copy";
-          void commitSelection(action, drag.originRect, snappedWindow);
+    if (session?.intent !== "motion" && drag.kind === "move" && !drag.moved) {
+      if (snappedWindow && lastSnapClickRef.current) {
+        const elapsed = Date.now() - lastSnapClickRef.current.at;
+        if (
+          lastSnapClickRef.current.windowId === snappedWindow.windowId &&
+          elapsed <= DOUBLE_CLICK_MS
+        ) {
+          lastSnapClickRef.current = null;
+          lastFreeSelectionClickRef.current = null;
+          if (session?.initialAction === "scroll") {
+            void handleStartScrollCapture(drag.originRect, snappedWindow);
+          } else {
+            const action: CaptureCommitAction = session?.initialAction === "ocr" ? "ocr" : "copy";
+            void commitSelection(action, drag.originRect, snappedWindow);
+          }
+          return;
         }
       }
+
+      const now = Date.now();
+      if (
+        lastFreeSelectionClickRef.current &&
+        now - lastFreeSelectionClickRef.current.at <= DOUBLE_CLICK_MS
+      ) {
+        lastFreeSelectionClickRef.current = null;
+        if (session?.initialAction === "scroll") {
+          void handleStartScrollCapture(drag.originRect, snappedWindow ?? null);
+        } else {
+          const action: CaptureCommitAction = session?.initialAction === "ocr" ? "ocr" : "copy";
+          void commitSelection(action, drag.originRect, snappedWindow ?? null);
+        }
+        return;
+      }
+      lastFreeSelectionClickRef.current = { at: now };
+    } else if (drag.kind === "move" && drag.moved) {
+      lastFreeSelectionClickRef.current = null;
     }
   }, [
     applyPointerMove,
@@ -2824,6 +3250,7 @@ export function OverlayApp() {
 
   function handlePointerDownStage(event: PointerEvent<HTMLDivElement>) {
     if (!session) return;
+    shiftBareTapRef.current = false;
     const motionMode = session.intent === "motion";
     if (motionMode && recordingStateRef.current?.phase === "countdown") return;
 
@@ -2838,8 +3265,14 @@ export function OverlayApp() {
       cursorRef.current = pt;
       setCursor(pt);
       updateCursorInside(true);
+      if (!motionMode && activeAnnotToolRef.current !== "none") {
+        activeAnnotToolRef.current = "none";
+        setActiveAnnotTool("none");
+        return;
+      }
       if (selectionRef.current || dragRef.current.kind !== "none") {
         cancelActiveDrag();
+        resetInlineAnnotations();
         updateSelection(null);
         setSnappedWindow(null);
         setDowngradedFromWindow(null);
@@ -2913,6 +3346,7 @@ export function OverlayApp() {
       modifierPressed,
     };
     if (!snapCandidate) {
+      resetInlineAnnotations();
       syncSnapGuides(null);
       setSnappedWindow(null);
       setDowngradedFromWindow(null);
@@ -3132,7 +3566,22 @@ export function OverlayApp() {
         ? activeSnapPreview.bounds
         : null;
 
-  const stillDockSize = isOcrMode ? OCR_DOCK_SIZE : DOCK_SIZE;
+  const showInlineAnnotBar = Boolean(!isMotionIntent && !isOcrMode && !isScrollMode);
+  const stillDockSize = isOcrMode
+    ? OCR_DOCK_SIZE
+    : showInlineAnnotBar
+      ? DOCK_WITH_ANNOT_SIZE
+      : DOCK_SIZE;
+  const nextInlineStepNumber = (() => {
+    let maxStep = 0;
+    for (const id of annotHistory.present.nodeOrder) {
+      const node = annotHistory.present.nodes[id];
+      if (node?.type === "step" && node.stepNumber > maxStep) {
+        maxStep = node.stepNumber;
+      }
+    }
+    return maxStep + 1;
+  })();
 
   const stillDockPos =
     !isMotionIntent && hasValidSelection && selection
@@ -3150,10 +3599,46 @@ export function OverlayApp() {
         })
       : null;
 
-  const pillPos =
+  const pillSize = snappedWindow ? PILL_WITH_APP_SIZE : PILL_SIZE;
+  const rawPillPos =
     !isCountdown && hasValidSelection && selection
-      ? placeDimensionPill(selection, viewport, snappedWindow ? PILL_WITH_APP_SIZE : PILL_SIZE, 8)
+      ? placeDimensionPill(selection, viewport, pillSize, 8)
       : null;
+
+  const activeDockRect: Rect | null =
+    !isMotionIntent && stillDockPos
+      ? {
+          x: stillDockPos.x,
+          y: stillDockPos.y,
+          width: stillDockSize.width,
+          height: stillDockSize.height,
+        }
+      : isMotionIntent && motionDockPos
+        ? {
+            x: motionDockPos.x,
+            y: motionDockPos.y,
+            width: preRecordDockSize.width,
+            height: preRecordDockSize.height,
+          }
+        : null;
+
+  const pillPos =
+    rawPillPos &&
+    selection &&
+    activeDockRect &&
+    rawPillPos.x < activeDockRect.x + activeDockRect.width &&
+    rawPillPos.x + pillSize.width > activeDockRect.x &&
+    rawPillPos.y < activeDockRect.y + activeDockRect.height &&
+    rawPillPos.y + pillSize.height > activeDockRect.y
+      ? {
+          x: Math.round(
+            clampValue(selection.x + 8, 8, Math.max(8, viewport.width - pillSize.width - 8)),
+          ),
+          y: Math.round(
+            clampValue(selection.y + 8, 8, Math.max(8, viewport.height - pillSize.height - 8)),
+          ),
+        }
+      : rawPillPos;
 
   const windowBadgePos = activeSnapPreview
     ? placeWindowBadge(activeSnapPreview.bounds, viewport, safeTopInset, estimatedBadgeWidth)
@@ -3785,12 +4270,12 @@ export function OverlayApp() {
               </div>
             ) : null}
 
-            {/* Selection Frame (1px outer dual-contrast hairline + 8 handles + move drag) */}
+            {/* Selection Frame (1px outer dual-contrast hairline + inline annotations + 8 handles + move drag) */}
             {!isCountdown && hasValidSelection && selection ? (
               <div
                 onPointerDown={handlePointerDownMove}
                 onDoubleClick={() => {
-                  if (!isMotionIntent) {
+                  if (!isMotionIntent && activeAnnotTool === "none") {
                     if (isScrollMode) {
                       void handleStartScrollCapture();
                     } else {
@@ -3806,16 +4291,40 @@ export function OverlayApp() {
                   height: `${selection.height + 2}px`,
                   border: "1px solid #ffffff",
                   boxShadow: "0 0 0 1px rgba(0, 0, 0, 0.78)",
-                  cursor: "move",
+                  cursor: activeAnnotTool !== "none" ? "crosshair" : "move",
                 }}
               >
+                {showInlineAnnotBar && session ? (
+                  <OverlayAnnotationLayer
+                    sessionId={session.sessionId}
+                    displayWidth={session.width}
+                    displayHeight={session.height}
+                    scaleFactor={session.scaleFactor}
+                    bitmap={bitmapRef.current}
+                    selection={selection}
+                    activeTool={activeAnnotTool}
+                    activeInk={activeAnnotInk}
+                    strokeWidth={annotStrokeWidth}
+                    redactStyle={annotRedactStyle}
+                    nodes={annotHistory.present.nodes}
+                    nodeOrder={annotHistory.present.nodeOrder}
+                    nextStep={nextInlineStepNumber}
+                    onCommitNode={handleCommitInlineAnnotation}
+                    onExitTool={() => {
+                      activeAnnotToolRef.current = "none";
+                      setActiveAnnotTool("none");
+                    }}
+                    onEditingTextChange={handleEditingAnnotTextChange}
+                  />
+                ) : null}
+
                 {HANDLES.map((h) => (
                   <button
                     key={h.id}
                     type="button"
                     aria-label={`Resize ${h.id}`}
                     onPointerDown={(e) => handlePointerDownHandle(h.id, e)}
-                    className={`absolute size-2.5 rounded-[2px] border ${h.posClass}`}
+                    className={`absolute z-10 size-2.5 rounded-[2px] border ${h.posClass}`}
                     style={{
                       backgroundColor: "#ffffff",
                       borderColor: "rgba(0,0,0,0.8)",
@@ -3900,7 +4409,7 @@ export function OverlayApp() {
             {!isMotionIntent && hasValidSelection && selection && stillDockPos ? (
               <div
                 onPointerDown={(e) => e.stopPropagation()}
-                className="fixed z-30 flex h-10 max-w-[calc(100vw-24px)] items-center gap-1 overflow-hidden rounded-xl bg-popover p-1 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)] transition-opacity duration-150"
+                className="fixed z-30 flex max-w-[calc(100vw-24px)] flex-col items-start gap-1.5 transition-opacity duration-150"
                 style={{
                   left: `${stillDockPos.x}px`,
                   top: `${stillDockPos.y}px`,
@@ -3908,121 +4417,263 @@ export function OverlayApp() {
                   pointerEvents: isDragging ? "none" : "auto",
                 }}
               >
-                {!isOcrMode ? (
-                  <button
-                    type="button"
-                    onClick={() => void commitSelection("ocr")}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <ScanTextIcon className="size-3.5 shrink-0" />
-                    <span>OCR</span>
-                    <Kbd>O</Kbd>
-                  </button>
+                {showInlineAnnotBar ? (
+                  <div className="flex h-9 max-w-full items-center gap-0.5 overflow-hidden rounded-xl bg-popover px-1.5 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
+                    {OVERLAY_ANNOT_TOOLS.map((tool) => {
+                      const ToolIcon = tool.icon;
+                      const active = activeAnnotTool === tool.id;
+                      return (
+                        <button
+                          key={tool.id}
+                          type="button"
+                          title={`${tool.label} (${tool.keycap})`}
+                          aria-label={tool.label}
+                          aria-pressed={active}
+                          onClick={() => handleToggleAnnotTool(tool.id)}
+                          className={cn(
+                            "inline-flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors",
+                            active
+                              ? "bg-foreground text-background"
+                              : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                          )}
+                        >
+                          <ToolIcon className="size-3.5" />
+                        </button>
+                      );
+                    })}
+
+                    {activeAnnotTool !== "none" ? (
+                      <>
+                        <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />
+                        {activeAnnotTool === "redact" ? (
+                          <div className="flex items-center gap-0.5">
+                            {OVERLAY_REDACT_STYLES.map((styleOpt) => (
+                              <button
+                                key={styleOpt.id}
+                                type="button"
+                                onClick={() => setAnnotRedactStyle(styleOpt.id)}
+                                className={cn(
+                                  "h-6 rounded-md px-1.5 text-[11px] font-medium transition-colors",
+                                  annotRedactStyle === styleOpt.id
+                                    ? "bg-muted text-foreground"
+                                    : "text-muted-foreground hover:bg-muted/70 hover:text-foreground",
+                                )}
+                              >
+                                {styleOpt.label}
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1">
+                            {ANNOTATION_INKS.map((ink) => (
+                              <button
+                                key={ink.id}
+                                type="button"
+                                title={ink.label}
+                                aria-label={ink.label}
+                                aria-pressed={activeAnnotInk === ink.id}
+                                onClick={() => setActiveAnnotInk(ink.id)}
+                                className={cn(
+                                  "inline-flex size-5 items-center justify-center rounded-full transition-transform",
+                                  activeAnnotInk === ink.id
+                                    ? "ring-2 ring-foreground ring-offset-1 ring-offset-popover"
+                                    : "hover:scale-110",
+                                )}
+                              >
+                                <span
+                                  className="size-3.5 rounded-full border border-black/20"
+                                  style={{ backgroundColor: ink.hex }}
+                                />
+                              </button>
+                            ))}
+
+                            {activeAnnotTool !== "text" && activeAnnotTool !== "step" ? (
+                              <>
+                                <Separator
+                                  orientation="vertical"
+                                  className="mx-0.5 h-3.5 shrink-0"
+                                />
+                                {OVERLAY_STROKE_PRESETS.map((preset) => (
+                                  <button
+                                    key={preset.value}
+                                    type="button"
+                                    title={`线宽：${preset.label}`}
+                                    aria-label={`线宽 ${preset.label}`}
+                                    onClick={() => setAnnotStrokeWidth(preset.value)}
+                                    className={cn(
+                                      "inline-flex h-6 w-6 items-center justify-center rounded-md text-[10.5px] font-medium",
+                                      annotStrokeWidth === preset.value
+                                        ? "bg-muted text-foreground"
+                                        : "text-muted-foreground hover:bg-muted/70 hover:text-foreground",
+                                    )}
+                                  >
+                                    {preset.label}
+                                  </button>
+                                ))}
+                              </>
+                            ) : null}
+                          </div>
+                        )}
+                      </>
+                    ) : null}
+
+                    {annotHistory.past.length > 0 || annotHistory.future.length > 0 ? (
+                      <>
+                        <Separator orientation="vertical" className="mx-1 h-4 shrink-0" />
+                        <button
+                          type="button"
+                          title={`撤销标注 (${formatKey("CommandOrControl+Z")})`}
+                          aria-label="撤销标注"
+                          disabled={annotHistory.past.length === 0}
+                          onClick={handleUndoInlineAnnotation}
+                          className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
+                        >
+                          <Undo2Icon className="size-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title={`重做标注 (${formatKey("CommandOrControl+Shift+Z")})`}
+                          aria-label="重做标注"
+                          disabled={annotHistory.future.length === 0}
+                          onClick={handleRedoInlineAnnotation}
+                          className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
+                        >
+                          <Redo2Icon className="size-3.5" />
+                        </button>
+                      </>
+                    ) : null}
+
+                    {annotHistory.present.nodeOrder.length > 0 ? (
+                      <button
+                        type="button"
+                        title="清空当前标注"
+                        aria-label="清空当前标注"
+                        onClick={resetInlineAnnotations}
+                        className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-destructive"
+                      >
+                        <Trash2Icon className="size-3.5" />
+                      </button>
+                    ) : null}
+                  </div>
                 ) : null}
 
-                {!isOcrMode && !isScrollMode ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleStartScrollCapture()}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <ScrollTextIcon className="size-3.5 shrink-0" />
-                    <span>长截图</span>
-                    <Kbd>L</Kbd>
-                  </button>
-                ) : null}
-
-                <button
-                  type="button"
-                  onClick={() => void commitSelection("pin")}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                >
-                  <PinIcon className="size-3.5 shrink-0" />
-                  <span>贴图</span>
-                  <Kbd>P</Kbd>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void commitSelection("studio")}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                >
-                  <PencilIcon className="size-3.5 shrink-0" />
-                  <span>精修</span>
-                  <Kbd>E</Kbd>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void commitSelection("save")}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                >
-                  <DownloadIcon className="size-3.5 shrink-0" />
-                  <span>保存</span>
-                </button>
-
-                {/* Single 32x32px icon-only Bridge-to-Recording trigger (right of Save, left of Separator/X) */}
-                <button
-                  type="button"
-                  title="录此区域"
-                  aria-label="录此区域"
-                  onClick={() => void handleBridgeFromScreenshot()}
-                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-                >
-                  <span className="inline-flex size-4 items-center justify-center rounded-full border border-current">
-                    <span className="size-1.5 rounded-full bg-destructive" />
-                  </span>
-                </button>
-
-                {isOcrMode || isScrollMode ? (
-                  <button
-                    type="button"
-                    onClick={() => void commitSelection("copy")}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <CopyIcon className="size-3.5 shrink-0" />
-                    <span>复制</span>
-                  </button>
-                ) : null}
-
-                <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0" />
-
-                <button
-                  type="button"
-                  aria-label="取消捕获"
-                  onClick={() => void window.desktop?.capture.cancel()}
-                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
-                >
-                  <XIcon className="size-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    void (isScrollMode
-                      ? handleStartScrollCapture()
-                      : commitSelection(defaultCommitAction))
-                  }
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground shadow-[var(--shadow-btn-primary)] hover:opacity-90"
-                >
-                  {isScrollMode ? (
-                    <>
-                      <ScrollTextIcon className="size-3.5 shrink-0" />
-                      <span>长截图</span>
-                    </>
-                  ) : isOcrMode ? (
-                    <>
+                <div className="flex h-10 max-w-full items-center gap-1 overflow-hidden rounded-xl bg-popover p-1 text-popover-foreground whitespace-nowrap shadow-[var(--shadow-overlay)]">
+                  {!isOcrMode ? (
+                    <button
+                      type="button"
+                      onClick={() => void commitSelection("ocr")}
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
                       <ScanTextIcon className="size-3.5 shrink-0" />
                       <span>OCR</span>
-                    </>
-                  ) : (
-                    <>
+                      <Kbd>O</Kbd>
+                    </button>
+                  ) : null}
+
+                  {!isOcrMode && !isScrollMode ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleStartScrollCapture()}
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <ScrollTextIcon className="size-3.5 shrink-0" />
+                      <span>长截图</span>
+                      <Kbd>L</Kbd>
+                    </button>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    onClick={() => void commitSelection("pin")}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <PinIcon className="size-3.5 shrink-0" />
+                    <span>贴图</span>
+                    <Kbd>P</Kbd>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void commitSelection("studio")}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <PencilIcon className="size-3.5 shrink-0" />
+                    <span>精修</span>
+                    <Kbd>E</Kbd>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void commitSelection("save")}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <DownloadIcon className="size-3.5 shrink-0" />
+                    <span>保存</span>
+                  </button>
+
+                  {/* Single 32x32px icon-only Bridge-to-Recording trigger (right of Save, left of Separator/X) */}
+                  <button
+                    type="button"
+                    title="录此区域"
+                    aria-label="录此区域"
+                    onClick={() => void handleBridgeFromScreenshot()}
+                    className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <span className="inline-flex size-4 items-center justify-center rounded-full border border-current">
+                      <span className="size-1.5 rounded-full bg-destructive" />
+                    </span>
+                  </button>
+
+                  {isOcrMode || isScrollMode ? (
+                    <button
+                      type="button"
+                      onClick={() => void commitSelection("copy")}
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
                       <CopyIcon className="size-3.5 shrink-0" />
                       <span>复制</span>
-                    </>
-                  )}
-                  <Kbd className="bg-primary-foreground/15 text-primary-foreground">⏎</Kbd>
-                </button>
+                    </button>
+                  ) : null}
+
+                  <Separator orientation="vertical" className="mx-0.5 h-5 shrink-0" />
+
+                  <button
+                    type="button"
+                    aria-label="取消捕获"
+                    onClick={() => void window.desktop?.capture.cancel()}
+                    className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <XIcon className="size-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void (isScrollMode
+                        ? handleStartScrollCapture()
+                        : commitSelection(defaultCommitAction))
+                    }
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-primary px-2.5 text-xs font-medium text-primary-foreground shadow-[var(--shadow-btn-primary)] hover:opacity-90"
+                  >
+                    {isScrollMode ? (
+                      <>
+                        <ScrollTextIcon className="size-3.5 shrink-0" />
+                        <span>长截图</span>
+                      </>
+                    ) : isOcrMode ? (
+                      <>
+                        <ScanTextIcon className="size-3.5 shrink-0" />
+                        <span>OCR</span>
+                      </>
+                    ) : (
+                      <>
+                        <CopyIcon className="size-3.5 shrink-0" />
+                        <span>复制</span>
+                      </>
+                    )}
+                    <Kbd className="bg-primary-foreground/15 text-primary-foreground">⏎</Kbd>
+                  </button>
+                </div>
               </div>
             ) : null}
 
@@ -4053,16 +4704,42 @@ export function OverlayApp() {
               />
             ) : null}
 
+            {/* Snip History Replay Indicator (visible ONLY when replaying past frozen captures) */}
+            {!isMotionIntent && historyOffset > 0 && historyTotal > 0 ? (
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                style={{
+                  ...OPTICAL_PILL_STYLE,
+                  top: `${Math.max(12, safeTopInset + 10)}px`,
+                }}
+                className="fixed left-1/2 z-30 flex h-7 -translate-x-1/2 items-center gap-2 rounded-lg px-2.5 text-[11px] font-medium whitespace-nowrap tabular-nums"
+              >
+                <HistoryIcon className="size-3.5 shrink-0 text-amber-400" />
+                <span>
+                  历史回放 {historyOffset}/{historyTotal}
+                </span>
+                <span className="opacity-40">·</span>
+                <span className="text-[10.5px] opacity-80">, / . 切换</span>
+                <button
+                  type="button"
+                  onClick={() => void stepHistoryReplay(-historyOffset)}
+                  className="ml-0.5 rounded bg-white/15 px-1.5 py-0.5 text-[10.5px] hover:bg-white/25"
+                >
+                  回到当前
+                </button>
+              </div>
+            ) : null}
+
             {/* 15x11 Real-Pixel Optical Loupe (Solid 1px Hairline) */}
             <div
-              className="pointer-events-none fixed flex w-[132px] flex-col gap-1.5 rounded-xl bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-overlay)]"
+              className="pointer-events-none fixed flex w-[160px] flex-col gap-1.5 rounded-xl bg-popover p-1.5 text-popover-foreground shadow-[var(--shadow-overlay)]"
               style={{
                 left: `${loupePos.x}px`,
                 top: `${loupePos.y}px`,
                 display: showLoupe ? "flex" : "none",
               }}
             >
-              <div className="relative h-[88px] w-[120px] overflow-hidden rounded-lg border border-border">
+              <div className="relative h-[88px] w-[120px] self-center overflow-hidden rounded-lg border border-border">
                 <canvas
                   ref={loupeCanvasRef}
                   width={LOUPE_CANVAS_W}
@@ -4085,9 +4762,11 @@ export function OverlayApp() {
 
               <div className="flex flex-col gap-0.5 px-0.5 font-mono text-[10px] font-medium tabular-nums">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">POS</span>
-                  <span className="truncate">
-                    {Math.round(cursor.x)}, {Math.round(cursor.y)}
+                  <span className="text-muted-foreground">
+                    POS {Math.round(cursor.x)}, {Math.round(cursor.y)}
+                  </span>
+                  <span className="text-[9.5px] text-muted-foreground">
+                    {getColorFormatLabel(colorFormat)} · ⇧
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-1">
@@ -4096,7 +4775,9 @@ export function OverlayApp() {
                       className="size-2.5 shrink-0 rounded-[2px] border border-border"
                       style={{ backgroundColor: sampledHex }}
                     />
-                    <span className="truncate">{copiedHexFlash ? "已复制" : sampledHex}</span>
+                    <span className="truncate">
+                      {copiedHexFlash ? "已复制" : formatColorValue(sampledRgb, colorFormat)}
+                    </span>
                   </span>
                   {copiedHexFlash ? (
                     <CheckIcon className="size-3 shrink-0 text-positive" />

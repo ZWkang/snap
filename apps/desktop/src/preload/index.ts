@@ -29,6 +29,7 @@ import {
   type OverlayPreparePayload,
   type PermissionGuideState,
   type PinActionFeedbackPayload,
+  type PinUpdatePatch,
   type PinWindowState,
   type PreviewChipAction,
   type PreviewChipPayload,
@@ -132,6 +133,8 @@ const desktopApi: DesktopApi = {
     },
     getSessionFrame: (sessionId: string, displayId: number) =>
       ipcRenderer.invoke(IPC_CHANNELS.overlayGetSessionFrame, sessionId, displayId),
+    getHistorySnapshot: (sessionId: string, displayId: number, offset: number) =>
+      ipcRenderer.invoke(IPC_CHANNELS.overlayGetHistorySnapshot, sessionId, displayId, offset),
     claimActiveDisplay: (sessionId: string, displayId: number) => {
       ipcRenderer.send(IPC_CHANNELS.overlayClaimActiveDisplay, { sessionId, displayId });
     },
@@ -284,8 +287,9 @@ const desktopApi: DesktopApi = {
   pin: {
     create: (itemId: string, pngBytes?: Uint8Array, bounds?: Rect) =>
       ipcRenderer.invoke(IPC_CHANNELS.pinCreate, itemId, pngBytes, bounds),
-    update: (pinId: string, patch: { opacity?: number; zoom?: number; clickThrough?: boolean }) =>
+    update: (pinId: string, patch: PinUpdatePatch) =>
       ipcRenderer.invoke(IPC_CHANNELS.pinUpdate, pinId, patch),
+    copyImage: (pinId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinCopyImage, pinId),
     close: (pinId: string) => ipcRenderer.invoke(IPC_CHANNELS.pinClose, pinId),
     closeCurrent: () => ipcRenderer.invoke(IPC_CHANNELS.pinCloseCurrent),
     closeAll: () => ipcRenderer.invoke(IPC_CHANNELS.pinCloseAll),

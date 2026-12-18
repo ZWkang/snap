@@ -11,6 +11,8 @@ private func usageAndExit() -> Never {
     """
     Usage: snap-helper <command> [args]
       windows [--exclude-pid <pid>] [--window-id <id>]
+      capture-displays [--display-ids <id1,id2,...>]
+      capture-region --display-id <id> --x <double> --y <double> --width <double> --height <double>
       ax-element --x <double> --y <double> --pid <pid>
       ocr <imagePath>
       devices
@@ -72,6 +74,39 @@ case "windows":
   } catch {
     ThreadSafeIO.shared.writeStderr("Failed to encode windows JSON: \(error.localizedDescription)")
     exit(1)
+  }
+
+case "capture-displays":
+  let requestedIds = CaptureScreenCommand.parseDisplayIds(args: subArgs)
+  runAsyncMain {
+    do {
+      let packets = try await CaptureScreenCommand.captureDisplays(requestedIds: requestedIds)
+      let payload = CaptureScreenCommand.encodeStream(packets)
+      try FileHandle.standardOutput.write(contentsOf: payload)
+      return 0
+    } catch {
+      ThreadSafeIO.shared.writeStderr(error.localizedDescription)
+      return 1
+    }
+  }
+
+case "capture-region":
+  guard let regionArgs = CaptureScreenCommand.parseRegionArgs(args: subArgs) else {
+    ThreadSafeIO.shared.writeStderr(
+      "Usage: snap-helper capture-region --display-id <id> --x <double> --y <double> --width <double> --height <double>"
+    )
+    exit(1)
+  }
+  runAsyncMain {
+    do {
+      let packet = try await CaptureScreenCommand.captureRegion(regionArgs)
+      let payload = CaptureScreenCommand.encodeStream([packet])
+      try FileHandle.standardOutput.write(contentsOf: payload)
+      return 0
+    } catch {
+      ThreadSafeIO.shared.writeStderr(error.localizedDescription)
+      return 1
+    }
   }
 
 case "ax-element":

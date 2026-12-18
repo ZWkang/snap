@@ -1,5 +1,6 @@
 import {
   DEFAULT_APP_HOTKEYS,
+  type AnnotationNode,
   type AppHotkeyId,
   type AppPreferences,
   type AppPreferencesPatch,
@@ -22,8 +23,9 @@ import {
   type VideoTelemetryData,
   type WindowSnapClickBehavior,
 } from "@snap/core";
+import type { PinRotation } from "./pin-transform";
 
-export type { WindowSnapClickBehavior };
+export type { PinRotation, WindowSnapClickBehavior };
 
 export const IPC_CHANNELS = {
   ping: "app:ping",
@@ -51,6 +53,7 @@ export const IPC_CHANNELS = {
   overlayFrameReady: "overlay:frame-ready",
   overlayPrepareFailed: "overlay:prepare-failed",
   overlayGetSessionFrame: "overlay:get-session-frame",
+  overlayGetHistorySnapshot: "overlay:get-history-snapshot",
   overlayClaimActiveDisplay: "overlay:claim-active-display",
   overlayClearSelection: "overlay:clear-selection",
   overlayHitTestElement: "overlay:hit-test-element",
@@ -142,6 +145,7 @@ export const IPC_CHANNELS = {
   pinDragMove: "pin:drag-move",
   pinDragEnd: "pin:drag-end",
   pinShowContextMenu: "pin:show-context-menu",
+  pinCopyImage: "pin:copy-image",
   pinSaveItem: "pin:save-item",
   pinActionFeedback: "pin:action-feedback",
   pinToggleAll: "pin:toggle-all",
@@ -287,6 +291,17 @@ export interface ImageBytesPayload {
   readonly mimeType: string;
 }
 
+export interface OverlayHistorySnapshotPayload {
+  readonly offset: number;
+  readonly totalCount: number;
+  readonly capturedAt: number;
+  readonly bytes: Uint8Array;
+  readonly mimeType: string;
+  readonly physicalWidth: number;
+  readonly physicalHeight: number;
+  readonly committedRect?: Rect | null;
+}
+
 export interface OverlayClearSelectionPayload {
   readonly sessionId: string;
   readonly activeDisplayId: number;
@@ -371,6 +386,12 @@ export interface OverlayPreparePayload {
   readonly initialDowngradedFromWindow?: WindowSnapTarget | null;
   readonly elementSnapEnabled?: boolean;
   readonly accessibilityGranted?: boolean;
+  readonly historyCount?: number;
+}
+
+export interface OverlayInitialAnnotationsPayload {
+  readonly nodes: Readonly<Record<string, AnnotationNode>>;
+  readonly nodeOrder: readonly string[];
 }
 
 export type CaptureCommitAction = "copy" | "save" | "studio" | "pin" | "ocr";
@@ -382,6 +403,8 @@ export interface CaptureCommitRequest {
   readonly scaleFactor: number;
   readonly action: CaptureCommitAction;
   readonly pngBytes: Uint8Array;
+  readonly renderedPngBytes?: Uint8Array;
+  readonly initialAnnotations?: OverlayInitialAnnotationsPayload;
   readonly appName?: string;
   readonly windowTitle?: string;
 }
@@ -455,9 +478,22 @@ export const PIN_MAX_OPACITY = 1;
 export const PIN_MIN_ZOOM = 0.25;
 export const PIN_MAX_ZOOM = 4;
 
+export type PinSourceKind = "image" | "text" | "color";
+
+export interface PinUpdatePatch {
+  readonly opacity?: number;
+  readonly zoom?: number;
+  readonly clickThrough?: boolean;
+  readonly rotation?: PinRotation;
+  readonly flipX?: boolean;
+  readonly flipY?: boolean;
+  readonly collapsed?: boolean;
+}
+
 export interface PinActionFeedbackPayload {
   readonly label: string;
   readonly copied?: boolean;
+  readonly swatchHex?: string;
 }
 
 export interface PinWindowState {
@@ -470,6 +506,13 @@ export interface PinWindowState {
   readonly opacity: number;
   readonly zoom: number;
   readonly clickThrough: boolean;
+  readonly rotation: PinRotation;
+  readonly flipX: boolean;
+  readonly flipY: boolean;
+  readonly collapsed: boolean;
+  readonly sourceKind?: PinSourceKind;
+  readonly sourceText?: string;
+  readonly colorHex?: string;
   readonly pulseToken?: number;
 }
 
@@ -772,6 +815,11 @@ export interface DesktopApi {
     notifyFrameReady(sessionId: string, displayId: number): void;
     notifyPrepareFailed(sessionId: string, displayId: number, error: string): void;
     getSessionFrame(sessionId: string, displayId: number): Promise<ImageBytesPayload | null>;
+    getHistorySnapshot(
+      sessionId: string,
+      displayId: number,
+      offset: number,
+    ): Promise<OverlayHistorySnapshotPayload | null>;
     claimActiveDisplay(sessionId: string, displayId: number): void;
     hitTestElement(request: ElementHitTestRequest): Promise<ElementHitTestResult>;
   };
@@ -960,10 +1008,8 @@ export interface DesktopApi {
       pngBytes?: Uint8Array,
       bounds?: Rect,
     ): Promise<{ ok: boolean; pinId?: string; deduplicated?: boolean }>;
-    update(
-      pinId: string,
-      patch: { opacity?: number; zoom?: number; clickThrough?: boolean },
-    ): Promise<{ ok: boolean }>;
+    update(pinId: string, patch: PinUpdatePatch): Promise<{ ok: boolean }>;
+    copyImage(pinId: string): Promise<{ ok: boolean }>;
     close(pinId: string): Promise<void>;
     closeCurrent(): Promise<void>;
     closeAll(): Promise<void>;

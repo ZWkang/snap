@@ -129,7 +129,7 @@ export function createAppTray(
       },
       { type: "separator" },
       {
-        label: "贴图剪贴板图片",
+        label: "贴图剪贴板内容（图 / 文 / 色）",
         accelerator: hotkeys.pinClipboard,
         click: () => callbacks.onPinClipboard(),
       },
@@ -230,7 +230,7 @@ export function createAppTray(
       ...topItems,
       { type: "separator" },
       {
-        label: "贴图剪贴板图片",
+        label: "贴图剪贴板内容（图 / 文 / 色）",
         accelerator: hotkeys.pinClipboard,
         click: () => callbacks.onPinClipboard(),
       },

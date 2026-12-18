@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import { basename, join, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import {
   INITIAL_CAPTURE_SESSION,
   isVideoAsset,
   normalizeMediaKind,
+  parseColorText,
   transitionCaptureSession,
   WORKSPACE_NAME,
   type AppHotkeyId,
@@ -63,7 +64,10 @@ import {
   type HotkeyRegistrationMap,
   type ImageBytesPayload,
   type LastStillSelection,
+  type OverlayHistorySnapshotPayload,
   type OverlayPreparePayload,
+  type PinUpdatePatch,
+  type PinWindowState,
   type PreviewChipAction,
   type PruneRecordingsOptions,
   type RecordingDiscardConfirmContext,
@@ -84,6 +88,7 @@ import {
   type VideoExportRequest,
   type WindowSnapTarget,
 } from "../shared/ipc";
+import { stepPinRotation, transformRgbaOrBgraBuffer } from "../shared/pin-transform";
 import { normalizeComparablePath } from "../shared/platform";
 import {
   createIntegrationsController,
@@ -96,7 +101,9 @@ import {
   probeScreenRecordingRegistration,
   resolveMacAppBundlePath,
 } from "./capture/backend";
+import { decodeBmpToBgra } from "./capture/bmp-decode";
 import { CaptureDelayController } from "./capture/delay-countdown";
+import { CaptureHistoryRing } from "./capture/history-ring";
 import { createAppDragIcon } from "./icons";
 import {
   buildCollisionCandidateFileName,
@@ -120,7 +127,11 @@ import {
   PermissionGuideManager,
 } from "./permission-guide";
 import { PinManager } from "./pin-manager";
-import { resolvePinLogicalDimensions } from "./pin-bounds";
+import {
+  PIN_COLOR_CARD_SIZE,
+  computeTextPinInitialSize,
+  resolvePinLogicalDimensions,
+} from "./pin-bounds";
 import { createPlatformNativeBridge } from "./platform/native-bridge";
 import { PreviewChipManager } from "./preview-chip";
 import { installMediaProtocol, registerMediaSchemePrivileges, SessionFrameStore } from "./protocol";
@@ -161,6 +172,7 @@ import { createAppTray, type AppTrayController } from "./tray";
 registerMediaSchemePrivileges();
 
 const sessionFrameStore = new SessionFrameStore();
+const captureHistoryRing = new CaptureHistoryRing();
 const libraryStore = new CaptureLibraryStore({
   baseDir: () => join(app.getPath("userData"), "library"),
 });
@@ -365,6 +377,22 @@ const scrollCaptureHud = new ScrollCaptureHudController({
   },
 });
 
+function decodeCapturedBufferToNativeImage(
+  buffer: Buffer,
+  mimeType: "image/bmp" | "image/png",
+): Electron.NativeImage {
+  if (mimeType === "image/bmp") {
+    const decoded = decodeBmpToBgra(buffer);
+    if (decoded) {
+      return nativeImage.createFromBitmap(decoded.bgra, {
+        width: decoded.width,
+        height: decoded.height,
+      });
+    }
+  }
+  return nativeImage.createFromBuffer(buffer);
+}
+
 const scrollCaptureController = new ScrollCaptureController({
   grabRegionFrame: async (target: ScrollCaptureStartRequest): Promise<RgbaFrame | null> => {
     const resolved = resolveDisplayAndClampedRect(target.displayId, target.rect);
@@ -374,6 +402,13 @@ const scrollCaptureController = new ScrollCaptureController({
     const captured = await captureBackend.captureRegion(resolved.display, resolved.localRect);
     if (!captured) {
       return null;
+    }
+    if (captured.mimeType === "image/bmp") {
+      const decoded = decodeBmpToBgra(captured.buffer);
+      if (!decoded) {
+        return null;
+      }
+      return bgraToRgba(decoded.bgra, decoded.width, decoded.height);
     }
     const image = nativeImage.createFromBuffer(captured.buffer);
     if (image.isEmpty()) {
@@ -1856,8 +1891,13 @@ async function startCapture(
       if (!targetFrame) {
         throw new Error("未找到当前显示器帧");
       }
-      const img = nativeImage.createFromBuffer(targetFrame.buffer);
-      const pngBuffer = targetFrame.mimeType === "image/png" ? targetFrame.buffer : img.toPNG();
+      const pngBuffer =
+        targetFrame.mimeType === "image/png"
+          ? targetFrame.buffer
+          : decodeCapturedBufferToNativeImage(targetFrame.buffer, targetFrame.mimeType).toPNG();
+      if (pngBuffer.byteLength === 0) {
+        throw new Error("未能解码当前显示器画面");
+      }
       const prefs = appPreferencesStore.get();
       if (prefs.autoCopyOnCapture) {
         await writePngToClipboard(
@@ -1911,6 +1951,19 @@ async function startCapture(
     }
 
     sessionFrameStore.clearAllSessions();
+    captureHistoryRing.pushSession(
+      sessionId,
+      frames.map((frame) => ({
+        displayId: frame.display.id,
+        buffer: frame.buffer,
+        mimeType: frame.mimeType,
+        width: frame.display.bounds.width,
+        height: frame.display.bounds.height,
+        scaleFactor: frame.display.scaleFactor,
+        physicalWidth: frame.physicalWidth,
+        physicalHeight: frame.physicalHeight,
+      })),
+    );
     const overlayPrefs = appPreferencesStore.get();
     const accessibilityGranted = getMacAccessibilityPermission() === "granted";
     const payloads: OverlayPreparePayload[] = frames.map((frame) => {
@@ -1920,6 +1973,7 @@ async function startCapture(
         frame.buffer,
         frame.mimeType,
       );
+      const historyCount = captureHistoryRing.countOlderForDisplay(sessionId, frame.display.id);
       return {
         sessionId,
         displayId: frame.display.id,
@@ -1946,6 +2000,7 @@ async function startCapture(
         lastStillSelection,
         elementSnapEnabled: overlayPrefs.elementSnapEnabled,
         accessibilityGranted,
+        historyCount,
       };
     });
 
@@ -2020,17 +2075,25 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
         ? { windowTitle: request.windowTitle }
         : {}),
     });
+    captureHistoryRing.recordCommittedSelection(request.sessionId, request.displayId, request.rect);
   }
 
   try {
-    const pngBuffer = Buffer.from(request.pngBytes);
+    const rawPngBuffer = Buffer.from(request.pngBytes);
+    const hasInlineAnnotations = Boolean(
+      request.initialAnnotations &&
+      request.initialAnnotations.nodeOrder.length > 0 &&
+      request.renderedPngBytes &&
+      request.renderedPngBytes.byteLength > 0,
+    );
+    const pngBuffer = hasInlineAnnotations ? Buffer.from(request.renderedPngBytes!) : rawPngBuffer;
     let savedPath: string | null = null;
     let cancelled = false;
     let ocrText: string | undefined;
     let ocrError: string | undefined;
 
     let item = await libraryStore.createItem({
-      pngBuffer,
+      pngBuffer: rawPngBuffer,
       width: request.rect.width,
       height: request.rect.height,
       scaleFactor: request.scaleFactor,
@@ -2039,6 +2102,21 @@ async function handleCommitCapture(request: CaptureCommitRequest): Promise<Captu
       windowTitle: request.windowTitle,
       defaultFramePreset: appPreferencesStore.get().defaultFramePreset,
     });
+
+    if (hasInlineAnnotations && request.initialAnnotations) {
+      const loadedDoc = await libraryStore.getDocument(item.id);
+      if (loadedDoc) {
+        const annotatedDoc: SnapDocument = {
+          ...loadedDoc.document,
+          nodes: { ...request.initialAnnotations.nodes },
+          nodeOrder: [...request.initialAnnotations.nodeOrder],
+        };
+        const savedAnnotated = await libraryStore.saveDocument(item.id, annotatedDoc, pngBuffer);
+        if (savedAnnotated) {
+          item = savedAnnotated;
+        }
+      }
+    }
 
     if (request.action === "copy") {
       const prefs = appPreferencesStore.get();
@@ -2352,7 +2430,7 @@ async function repeatLastCapture(): Promise<{
     if (!captured) {
       return { ok: false, error: "未能捕获上次选区画面" };
     }
-    const image = nativeImage.createFromBuffer(captured.buffer);
+    const image = decodeCapturedBufferToNativeImage(captured.buffer, captured.mimeType);
     if (image.isEmpty()) {
       return { ok: false, error: "未能解码上次选区画面" };
     }
@@ -2710,25 +2788,147 @@ async function importClipboardImageItem(): Promise<{
   return { ok: true, item };
 }
 
+function transformPinPngBuffer(pngBuffer: Buffer, state: PinWindowState): Buffer {
+  if (state.rotation === 0 && !state.flipX && !state.flipY) {
+    return pngBuffer;
+  }
+  const img = nativeImage.createFromBuffer(pngBuffer);
+  if (img.isEmpty()) return pngBuffer;
+  const size = img.getSize();
+  if (size.width <= 0 || size.height <= 0) return pngBuffer;
+  const bitmap = img.toBitmap();
+  if (bitmap.byteLength < size.width * size.height * 4) return pngBuffer;
+  const transformed = transformRgbaOrBgraBuffer(bitmap, size.width, size.height, {
+    rotation: state.rotation,
+    flipX: state.flipX,
+    flipY: state.flipY,
+  });
+  const outImage = nativeImage.createFromBitmap(Buffer.from(transformed.data), {
+    width: transformed.width,
+    height: transformed.height,
+  });
+  return outImage.isEmpty() ? pngBuffer : outImage.toPNG();
+}
+
+async function copyPinContent(pinId: string): Promise<{ ok: boolean }> {
+  const entry = pinManager.getEntry(pinId);
+  if (!entry) return { ok: false };
+  const { state } = entry;
+  if (state.sourceKind === "color") {
+    const value = state.colorHex ?? state.sourceText ?? "";
+    if (!value) return { ok: false };
+    await clipboard.writeText(value);
+    pinManager.sendActionFeedback(pinId, {
+      label: `已复制 ${value}`,
+      copied: true,
+      swatchHex: state.colorHex,
+    });
+    return { ok: true };
+  }
+  if (state.sourceKind === "text") {
+    const value = state.sourceText ?? "";
+    if (!value) return { ok: false };
+    await clipboard.writeText(value);
+    pinManager.sendActionFeedback(pinId, { label: "已复制文本", copied: true });
+    return { ok: true };
+  }
+  const buffer =
+    (await libraryStore.readImageBuffer(state.itemId, "rendered")) ??
+    (await libraryStore.readImageBuffer(state.itemId, "raw"));
+  if (!buffer) return { ok: false };
+  const item = libraryStore.getItem(state.itemId);
+  const transformed = transformPinPngBuffer(buffer, state);
+  await writePngToClipboard(
+    scalePngBufferForExport(transformed, item?.scaleFactor ?? state.scaleFactor),
+  );
+  pinManager.sendActionFeedback(pinId, { label: "已复制图片", copied: true });
+  return { ok: true };
+}
+
 async function pinClipboardImage(): Promise<{ ok: boolean; pinId?: string; error?: string }> {
   const imported = await importClipboardImageItem();
-  if (!imported.ok || !imported.item) {
-    if (Notification.isSupported()) {
-      new Notification({
-        title: "snap",
-        body: imported.error ?? "剪贴板中没有可贴图的图片",
-      }).show();
-    }
-    return { ok: false, error: imported.error ?? "剪贴板中当前没有图片" };
+  if (imported.ok && imported.item) {
+    const created = await createPinForItem(imported.item.id);
+    return created.ok
+      ? { ok: true, pinId: created.pinId }
+      : { ok: false, error: "无法创建悬浮贴图" };
   }
-  const created = await createPinForItem(imported.item.id);
-  return created.ok ? { ok: true, pinId: created.pinId } : { ok: false, error: "无法创建悬浮贴图" };
+
+  const rawText = await clipboard.readText().catch(() => "");
+  const trimmedText = rawText.trim();
+  if (trimmedText) {
+    const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const scaleFactor =
+      Number.isFinite(display.scaleFactor) && display.scaleFactor > 0 ? display.scaleFactor : 1;
+    const initialOpacity = appPreferencesStore.get().defaultPinOpacity;
+    const parsedColor = parseColorText(trimmedText);
+    if (parsedColor) {
+      const { state } = pinManager.createPin({
+        itemId: `clipboard-color:${parsedColor.hex}`,
+        imageUrl: "",
+        width: PIN_COLOR_CARD_SIZE.width,
+        height: PIN_COLOR_CARD_SIZE.height,
+        scaleFactor,
+        initialOpacity,
+        sourceKind: "color",
+        sourceText: trimmedText,
+        colorHex: parsedColor.hex,
+      });
+      recordingManager.refreshExclusions();
+      return { ok: true, pinId: state.pinId };
+    }
+
+    const digest = createHash("sha1").update(trimmedText).digest("hex").slice(0, 16);
+    const cardSize = computeTextPinInitialSize(trimmedText);
+    const { state } = pinManager.createPin({
+      itemId: `clipboard-text:${digest}`,
+      imageUrl: "",
+      width: cardSize.width,
+      height: cardSize.height,
+      scaleFactor,
+      initialOpacity,
+      sourceKind: "text",
+      sourceText: trimmedText,
+    });
+    recordingManager.refreshExclusions();
+    return { ok: true, pinId: state.pinId };
+  }
+
+  if (Notification.isSupported()) {
+    new Notification({
+      title: "snap",
+      body: "剪贴板中没有可贴图的图片、文本或色值",
+    }).show();
+  }
+  return { ok: false, error: "剪贴板中没有可贴图的图片、文本或色值" };
 }
 
 async function reopenLastClosedPin(): Promise<{ ok: boolean; pinId?: string; error?: string }> {
   while (pinManager.getClosedPinCount() > 0) {
     const snapshot = pinManager.popLastClosedPin();
     if (!snapshot) break;
+    if (snapshot.sourceKind === "text" || snapshot.sourceKind === "color") {
+      const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+      const scaleFactor =
+        Number.isFinite(display.scaleFactor) && display.scaleFactor > 0 ? display.scaleFactor : 1;
+      const result = pinManager.createPin({
+        itemId: snapshot.itemId,
+        imageUrl: "",
+        width: snapshot.bounds.width,
+        height: snapshot.bounds.height,
+        scaleFactor,
+        bounds: snapshot.bounds,
+        initialOpacity: snapshot.opacity,
+        initialRotation: snapshot.rotation,
+        initialFlipX: snapshot.flipX,
+        initialFlipY: snapshot.flipY,
+        sourceKind: snapshot.sourceKind,
+        sourceText: snapshot.sourceText,
+        colorHex: snapshot.colorHex,
+      });
+      recordingManager.refreshExclusions();
+      return { ok: true, pinId: result.state.pinId };
+    }
     const item = libraryStore.getItem(snapshot.itemId);
     if (!item || isVideoAsset(item)) {
       continue;
@@ -2741,6 +2941,9 @@ async function reopenLastClosedPin(): Promise<{ ok: boolean; pinId?: string; err
       scaleFactor: item.scaleFactor,
       bounds: snapshot.bounds,
       initialOpacity: snapshot.opacity,
+      initialRotation: snapshot.rotation,
+      initialFlipX: snapshot.flipX,
+      initialFlipY: snapshot.flipY,
     });
     recordingManager.refreshExclusions();
     return { ok: true, pinId: result.state.pinId };
@@ -2765,6 +2968,25 @@ async function savePinItemWithDialog(pinId: string): Promise<{
   inFlightPinSaves.add(pinId);
   try {
     const { state } = entry;
+    if (state.sourceKind === "text" || state.sourceKind === "color") {
+      const textContent = state.sourceText ?? state.colorHex ?? "";
+      const activeDir = resolveActiveSaveDirectory();
+      await mkdir(activeDir, { recursive: true }).catch(() => undefined);
+      const result = await dialog.showSaveDialog({
+        title: "保存文本贴图",
+        defaultPath: join(activeDir, `snap-note-${Date.now()}.txt`),
+        filters: [{ name: "纯文本", extensions: ["txt", "md"] }],
+      });
+      if (result.canceled || !result.filePath) {
+        return { ok: true, savedPath: null, cancelled: true };
+      }
+      await writeFile(result.filePath, textContent, "utf8");
+      trustedExternalSavedPaths.add(result.filePath);
+      if (pinManager.getEntry(pinId)) {
+        pinManager.sendActionFeedback(pinId, { label: "已保存文本" });
+      }
+      return { ok: true, savedPath: result.filePath, cancelled: false };
+    }
     const item = libraryStore.getItem(state.itemId);
     const buffer =
       (await libraryStore.readImageBuffer(state.itemId, "rendered")) ??
@@ -2776,8 +2998,9 @@ async function savePinItemWithDialog(pinId: string): Promise<{
       pinManager.sendActionFeedback(pinId, { label: "图像不可用" });
       return { ok: false, error: "图像不可用" };
     }
+    const transformed = transformPinPngBuffer(buffer, state);
     const result = await savePngWithDialog(
-      scalePngBufferForExport(buffer, item?.scaleFactor ?? state.scaleFactor),
+      scalePngBufferForExport(transformed, item?.scaleFactor ?? state.scaleFactor),
       undefined,
       item?.appName,
       null,
@@ -3028,6 +3251,37 @@ function registerIpcHandlers(): void {
           frame.buffer.byteLength,
         ),
         mimeType: frame.mimeType,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.overlayGetHistorySnapshot,
+    (
+      event,
+      sessionId: string,
+      displayId: number,
+      offset: number,
+    ): OverlayHistorySnapshotPayload | null => {
+      if (!overlayPool.isOverlayWebContents(event.sender)) return null;
+      const slotDisplayId = overlayPool.getSlotDisplayId(event.sender);
+      if (slotDisplayId === null || slotDisplayId !== displayId) return null;
+      if (overlayPool.getActiveSessionId() !== sessionId) return null;
+      const lookup = captureHistoryRing.getOlderSnapshot(sessionId, displayId, offset);
+      if (!lookup) return null;
+      return {
+        offset: lookup.offset,
+        totalCount: lookup.totalCount,
+        capturedAt: lookup.capturedAt,
+        bytes: new Uint8Array(
+          lookup.frame.buffer.buffer,
+          lookup.frame.buffer.byteOffset,
+          lookup.frame.buffer.byteLength,
+        ),
+        mimeType: lookup.frame.mimeType,
+        physicalWidth: lookup.frame.physicalWidth,
+        physicalHeight: lookup.frame.physicalHeight,
+        committedRect: lookup.committedRect,
       };
     },
   );
@@ -3856,12 +4110,13 @@ function registerIpcHandlers(): void {
       createPinForItem(itemId, pngBytes, bounds),
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.pinUpdate,
-    (_event, pinId: string, patch: { opacity?: number; zoom?: number; clickThrough?: boolean }) => {
-      const updated = pinManager.updatePin(pinId, patch);
-      return { ok: updated !== null };
-    },
+  ipcMain.handle(IPC_CHANNELS.pinUpdate, (_event, pinId: string, patch: PinUpdatePatch) => {
+    const updated = pinManager.updatePin(pinId, patch);
+    return { ok: updated !== null };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.pinCopyImage, (_event, pinId: string) =>
+    typeof pinId === "string" ? copyPinContent(pinId) : { ok: false },
   );
 
   ipcMain.handle(IPC_CHANNELS.pinClose, (_event, pinId: string) => {
@@ -3929,71 +4184,74 @@ function registerIpcHandlers(): void {
     const entry = pinManager.getEntry(pinId);
     if (!entry) return;
     const { window: pinWindow, state } = entry;
+    const isImagePin = !state.sourceKind || state.sourceKind === "image";
+    const isTransformed = state.rotation !== 0 || state.flipX || state.flipY;
 
     const menu = Menu.buildFromTemplate([
       {
-        label: "复制图片",
+        label:
+          state.sourceKind === "color"
+            ? `复制色值 (${state.colorHex ?? ""})`
+            : state.sourceKind === "text"
+              ? "复制文本"
+              : "复制图片",
         accelerator: "CommandOrControl+C",
         click: () => {
-          void (async () => {
-            const buffer = await libraryStore.readImageBuffer(state.itemId, "rendered");
-            if (!buffer) return;
-            const item = libraryStore.getItem(state.itemId);
-            await writePngToClipboard(
-              scalePngBufferForExport(buffer, item?.scaleFactor ?? state.scaleFactor),
-            );
-            pinManager.sendActionFeedback(pinId, { label: "已复制图片", copied: true });
-          })().catch(() => undefined);
+          void copyPinContent(pinId).catch(() => undefined);
         },
       },
       {
-        label: "另存为…",
+        label: isImagePin ? "另存为…" : "保存为文本…",
         accelerator: "CommandOrControl+S",
         click: () => {
           void savePinItemWithDialog(pinId).catch(() => undefined);
         },
       },
-      {
-        label: "OCR 提取文字",
-        accelerator: "O",
-        click: () => {
-          void (async () => {
-            const buffer =
-              (await libraryStore.readImageBuffer(state.itemId, "rendered")) ??
-              (await libraryStore.readImageBuffer(state.itemId, "raw"));
-            if (!buffer) {
-              pinManager.sendActionFeedback(pinId, { label: "图像不可用" });
-              return;
-            }
-            const result = await nativeBridge.recognizeImageBuffer(
-              buffer,
-              appPreferencesStore.get().defaultOcrMode,
-            );
-            if (!result.ok) {
-              pinManager.sendActionFeedback(pinId, { label: "OCR 不可用" });
-              return;
-            }
-            if (!result.fullText.trim()) {
-              const firstQr = result.qrCodes?.[0];
-              if (firstQr) {
-                clipboard.writeText(firstQr.payload);
-                backgroundOcrQueue.cancel(state.itemId);
-                await libraryStore.updateOcrText(state.itemId, firstQr.payload);
-                notifyStudioHistoryChanged();
-                pinManager.sendActionFeedback(pinId, { label: "二维码已复制", copied: true });
-                return;
-              }
-              pinManager.sendActionFeedback(pinId, { label: "未识别到文字" });
-              return;
-            }
-            clipboard.writeText(result.fullText);
-            backgroundOcrQueue.cancel(state.itemId);
-            await libraryStore.updateOcrText(state.itemId, result.fullText);
-            notifyStudioHistoryChanged();
-            pinManager.sendActionFeedback(pinId, { label: "OCR 已复制" });
-          })().catch(() => undefined);
-        },
-      },
+      ...(isImagePin
+        ? [
+            {
+              label: "OCR 提取文字",
+              accelerator: "O",
+              click: () => {
+                void (async () => {
+                  const buffer =
+                    (await libraryStore.readImageBuffer(state.itemId, "rendered")) ??
+                    (await libraryStore.readImageBuffer(state.itemId, "raw"));
+                  if (!buffer) {
+                    pinManager.sendActionFeedback(pinId, { label: "图像不可用" });
+                    return;
+                  }
+                  const result = await nativeBridge.recognizeImageBuffer(
+                    transformPinPngBuffer(buffer, state),
+                    appPreferencesStore.get().defaultOcrMode,
+                  );
+                  if (!result.ok) {
+                    pinManager.sendActionFeedback(pinId, { label: "OCR 不可用" });
+                    return;
+                  }
+                  if (!result.fullText.trim()) {
+                    const firstQr = result.qrCodes?.[0];
+                    if (firstQr) {
+                      clipboard.writeText(firstQr.payload);
+                      backgroundOcrQueue.cancel(state.itemId);
+                      await libraryStore.updateOcrText(state.itemId, firstQr.payload);
+                      notifyStudioHistoryChanged();
+                      pinManager.sendActionFeedback(pinId, { label: "二维码已复制", copied: true });
+                      return;
+                    }
+                    pinManager.sendActionFeedback(pinId, { label: "未识别到文字" });
+                    return;
+                  }
+                  clipboard.writeText(result.fullText);
+                  backgroundOcrQueue.cancel(state.itemId);
+                  await libraryStore.updateOcrText(state.itemId, result.fullText);
+                  notifyStudioHistoryChanged();
+                  pinManager.sendActionFeedback(pinId, { label: "OCR 已复制" });
+                })().catch(() => undefined);
+              },
+            },
+          ]
+        : []),
       ...(pinManager.getClosedPinCount() > 0
         ? [
             {
@@ -4005,16 +4263,93 @@ function registerIpcHandlers(): void {
             },
           ]
         : []),
+      ...(isImagePin
+        ? [
+            {
+              label: "进 Studio 编辑（自动退避）",
+              accelerator: "E",
+              click: () => {
+                pinManager.closePin(pinId);
+                recordingManager.refreshExclusions();
+                openItemInStudio(state.itemId);
+              },
+            },
+          ]
+        : []),
+      { type: "separator" },
       {
-        label: "进 Studio 编辑（自动退避）",
-        accelerator: "E",
+        label: state.collapsed ? "展开贴图" : "折叠为缩略图",
+        accelerator: "M",
         click: () => {
-          pinManager.closePin(pinId);
-          recordingManager.refreshExclusions();
-          openItemInStudio(state.itemId);
+          const next = !state.collapsed;
+          pinManager.updatePin(pinId, { collapsed: next });
+          pinManager.sendActionFeedback(pinId, { label: next ? "缩略图模式" : "已展开" });
         },
       },
-      { type: "separator" },
+      ...(isImagePin
+        ? [
+            {
+              label: "旋转与翻转",
+              submenu: [
+                {
+                  label: "逆时针旋转 90°",
+                  accelerator: "1",
+                  click: () => {
+                    const next = stepPinRotation(state.rotation, -90);
+                    pinManager.updatePin(pinId, { rotation: next });
+                    pinManager.sendActionFeedback(pinId, { label: `旋转 ${next}°` });
+                  },
+                },
+                {
+                  label: "顺时针旋转 90°",
+                  accelerator: "2",
+                  click: () => {
+                    const next = stepPinRotation(state.rotation, 90);
+                    pinManager.updatePin(pinId, { rotation: next });
+                    pinManager.sendActionFeedback(pinId, { label: `旋转 ${next}°` });
+                  },
+                },
+                { type: "separator" as const },
+                {
+                  label: "水平翻转",
+                  accelerator: "3",
+                  type: "checkbox" as const,
+                  checked: state.flipX,
+                  click: () => {
+                    pinManager.updatePin(pinId, { flipX: !state.flipX });
+                    pinManager.sendActionFeedback(pinId, { label: "水平翻转" });
+                  },
+                },
+                {
+                  label: "垂直翻转",
+                  accelerator: "4",
+                  type: "checkbox" as const,
+                  checked: state.flipY,
+                  click: () => {
+                    pinManager.updatePin(pinId, { flipY: !state.flipY });
+                    pinManager.sendActionFeedback(pinId, { label: "垂直翻转" });
+                  },
+                },
+                ...(isTransformed
+                  ? [
+                      { type: "separator" as const },
+                      {
+                        label: "重置变换",
+                        click: () => {
+                          pinManager.updatePin(pinId, {
+                            rotation: 0,
+                            flipX: false,
+                            flipY: false,
+                          });
+                          pinManager.sendActionFeedback(pinId, { label: "已重置变换" });
+                        },
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          ]
+        : []),
       {
         label: "缩放比例",
         submenu: [
@@ -4685,6 +5020,7 @@ function cleanupAllResources(): void {
   pinManager.destroyAll();
   previewChipManager.destroy();
   sessionFrameStore.clearAllSessions();
+  captureHistoryRing.clear();
   appTray?.destroy();
   appTray = null;
 }

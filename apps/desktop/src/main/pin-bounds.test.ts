@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  PIN_COLLAPSED_THUMBNAIL_SIZE,
   clampBoundsToWorkArea,
   computeAnchoredDragBounds,
+  computeCollapsedThumbnailBounds,
+  computeExpandedPinBounds,
   computePinProportionalSize,
+  computeRotatedPinLayout,
+  computeTextPinInitialSize,
   readPngDimensionsFromBytes,
   resolvePinLogicalDimensions,
   selectPinForClickThroughToggle,
@@ -170,5 +175,60 @@ describe("pin PNG sizing and exact-aspect proportional zoom", () => {
       const actualRatio = zoomed.width / zoomed.height;
       assert.ok(Math.abs(actualRatio - trueAspect) < 0.005);
     }
+  });
+
+  it("swaps dimensions on 90/270 rotation and clamps cleanly to workArea", () => {
+    const layout = computeRotatedPinLayout({
+      currentBounds: { x: 100, y: 120, width: 400, height: 200 },
+      baseWidth: 400,
+      baseHeight: 200,
+      baseAspectRatio: 2,
+      zoom: 1,
+      rotation: 90,
+      workArea: PRIMARY_DISPLAY.workArea,
+      maxDimension: 1600,
+      minLongestEdge: 160,
+      minShortEdge: 48,
+    });
+    assert.equal(layout.bounds.width, 200);
+    assert.equal(layout.bounds.height, 400);
+    assert.equal(layout.aspectRatio, 0.5);
+    assert.ok(layout.bounds.y >= PRIMARY_DISPLAY.workArea.y);
+  });
+
+  it("collapses to thumbnail square and restores expanded size anchored near current position", () => {
+    const collapsed = computeCollapsedThumbnailBounds(
+      { x: 1460, y: 12, width: 320, height: 200 },
+      PRIMARY_DISPLAY.workArea,
+    );
+    assert.equal(collapsed.width, PIN_COLLAPSED_THUMBNAIL_SIZE);
+    assert.equal(collapsed.height, PIN_COLLAPSED_THUMBNAIL_SIZE);
+    assert.equal(collapsed.y, PRIMARY_DISPLAY.workArea.y);
+    assert.ok(collapsed.x + collapsed.width <= PRIMARY_DISPLAY.workArea.width);
+
+    const expanded = computeExpandedPinBounds(
+      collapsed,
+      { width: 360, height: 240 },
+      PRIMARY_DISPLAY.workArea,
+    );
+    assert.equal(expanded.width, 360);
+    assert.equal(expanded.height, 240);
+    assert.ok(expanded.x + expanded.width <= PRIMARY_DISPLAY.workArea.width);
+    assert.ok(expanded.y >= PRIMARY_DISPLAY.workArea.y);
+  });
+
+  it("computes bounded initial dimensions for clipboard text cards", () => {
+    const shortSize = computeTextPinInitialSize("hello");
+    assert.ok(shortSize.width >= 224 && shortSize.width <= 460);
+    assert.ok(shortSize.height >= 88 && shortSize.height <= 380);
+
+    const longText = Array.from(
+      { length: 40 },
+      () =>
+        "这是一段很长的中文测试文本用于验证最大宽高夹紧，确保超出窗口上限时不会溢出屏幕工作区边界",
+    ).join("\n");
+    const longSize = computeTextPinInitialSize(longText);
+    assert.equal(longSize.width, 460);
+    assert.equal(longSize.height, 380);
   });
 });

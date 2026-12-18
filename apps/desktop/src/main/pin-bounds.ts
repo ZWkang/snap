@@ -1,3 +1,8 @@
+import { isQuarterTurnRotation, type PinRotation } from "../shared/pin-transform";
+
+export const PIN_COLLAPSED_THUMBNAIL_SIZE = 64;
+export const PIN_COLOR_CARD_SIZE = { width: 228, height: 156 } as const;
+
 export interface PinRect {
   readonly x: number;
   readonly y: number;
@@ -369,4 +374,121 @@ export function computePinProportionalSize({
   const currentMax = Math.max(width, height, 1);
   const effectiveZoom = Number((currentMax / baseMax).toFixed(3));
   return { width, height, effectiveZoom };
+}
+
+export function computeRotatedPinLayout(params: {
+  readonly currentBounds: PinRect;
+  readonly baseWidth: number;
+  readonly baseHeight: number;
+  readonly baseAspectRatio: number;
+  readonly zoom: number;
+  readonly rotation: PinRotation;
+  readonly workArea: PinRect;
+  readonly maxDimension: number;
+  readonly minLongestEdge: number;
+  readonly minShortEdge: number;
+}): {
+  readonly bounds: PinRect;
+  readonly aspectRatio: number;
+  readonly effectiveZoom: number;
+} {
+  const quarterTurn = isQuarterTurnRotation(params.rotation);
+  const effBaseW = quarterTurn ? params.baseHeight : params.baseWidth;
+  const effBaseH = quarterTurn ? params.baseWidth : params.baseHeight;
+  const effAspect = quarterTurn
+    ? 1 / Math.max(0.01, params.baseAspectRatio)
+    : Math.max(0.01, params.baseAspectRatio);
+  const maxW = Math.min(
+    params.maxDimension,
+    Math.max(params.minLongestEdge, params.workArea.width),
+  );
+  const maxH = Math.min(
+    params.maxDimension,
+    Math.max(params.minLongestEdge, params.workArea.height),
+  );
+  const sized = computePinProportionalSize({
+    baseWidth: effBaseW,
+    baseHeight: effBaseH,
+    aspectRatio: effAspect,
+    zoom: params.zoom,
+    maxWidth: maxW,
+    maxHeight: maxH,
+    minLongestEdge: params.minLongestEdge,
+    minShortEdge: params.minShortEdge,
+  });
+  const centered: PinRect = {
+    x: Math.round(params.currentBounds.x + (params.currentBounds.width - sized.width) / 2),
+    y: Math.round(params.currentBounds.y + (params.currentBounds.height - sized.height) / 2),
+    width: sized.width,
+    height: sized.height,
+  };
+  return {
+    bounds: clampBoundsToWorkArea(centered, params.workArea),
+    aspectRatio: effAspect,
+    effectiveZoom: sized.effectiveZoom,
+  };
+}
+
+export function computeCollapsedThumbnailBounds(
+  currentBounds: PinRect,
+  workArea: PinRect,
+  thumbnailSize = PIN_COLLAPSED_THUMBNAIL_SIZE,
+): PinRect {
+  const size = Math.max(48, Math.round(thumbnailSize));
+  return clampBoundsToWorkArea(
+    {
+      x: Math.round(currentBounds.x),
+      y: Math.round(currentBounds.y),
+      width: size,
+      height: size,
+    },
+    workArea,
+  );
+}
+
+export function computeExpandedPinBounds(
+  collapsedBounds: PinRect,
+  expandedSize: { readonly width: number; readonly height: number },
+  workArea: PinRect,
+): PinRect {
+  return clampBoundsToWorkArea(
+    {
+      x: Math.round(collapsedBounds.x),
+      y: Math.round(collapsedBounds.y),
+      width: Math.max(48, Math.round(expandedSize.width)),
+      height: Math.max(48, Math.round(expandedSize.height)),
+    },
+    workArea,
+  );
+}
+
+function estimateCharUnits(line: string): number {
+  let units = 0;
+  for (const ch of line) {
+    const code = ch.codePointAt(0) ?? 0;
+    // CJK / fullwidth characters occupy roughly 1.85 Latin columns
+    units += code > 0x2e7f ? 1.85 : 1;
+  }
+  return units;
+}
+
+export function computeTextPinInitialSize(text: string): {
+  readonly width: number;
+  readonly height: number;
+} {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  let maxUnits = 0;
+  for (const line of lines) {
+    maxUnits = Math.max(maxUnits, estimateCharUnits(line));
+  }
+  const width = Math.round(clampNumber(maxUnits * 8.2 + 44, 224, 460));
+  const colsPerLine = Math.max(14, Math.floor((width - 36) / 8.2));
+  let wrappedLines = 0;
+  for (const line of lines) {
+    const units = Math.max(1, estimateCharUnits(line));
+    wrappedLines += Math.max(1, Math.ceil(units / colsPerLine));
+  }
+  const height = Math.round(clampNumber(wrappedLines * 21 + 48, 88, 380));
+  return { width, height };
 }

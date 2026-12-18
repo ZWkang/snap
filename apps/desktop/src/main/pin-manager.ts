@@ -16,13 +16,24 @@ import {
   PIN_MIN_OPACITY,
   PIN_MIN_ZOOM,
   type PinActionFeedbackPayload,
+  type PinSourceKind,
+  type PinUpdatePatch,
   type PinWindowState,
 } from "../shared/ipc";
+import {
+  isQuarterTurnRotation,
+  normalizePinRotation,
+  type PinRotation,
+} from "../shared/pin-transform";
 import { createAppDragIcon } from "./icons";
 import {
+  PIN_COLLAPSED_THUMBNAIL_SIZE,
   clampBoundsToWorkArea,
   computeAnchoredDragBounds,
+  computeCollapsedThumbnailBounds,
+  computeExpandedPinBounds,
   computePinProportionalSize,
+  computeRotatedPinLayout,
   selectPinForClickThroughToggle,
   type PinDisplayArea,
   type PinDragAnchor,
@@ -37,6 +48,12 @@ export interface ClosedPinSnapshot {
   readonly itemId: string;
   readonly bounds: Rect;
   readonly opacity: number;
+  readonly rotation?: PinRotation;
+  readonly flipX?: boolean;
+  readonly flipY?: boolean;
+  readonly sourceKind?: PinSourceKind;
+  readonly sourceText?: string;
+  readonly colorHex?: string;
 }
 const MIN_PIN_DIMENSION = 160;
 const MAX_PIN_DIMENSION = 1600;
@@ -52,6 +69,12 @@ export interface CreatePinInput {
   readonly scaleFactor: number;
   readonly bounds?: Rect;
   readonly initialOpacity?: number;
+  readonly initialRotation?: PinRotation;
+  readonly initialFlipX?: boolean;
+  readonly initialFlipY?: boolean;
+  readonly sourceKind?: PinSourceKind;
+  readonly sourceText?: string;
+  readonly colorHex?: string;
 }
 
 export interface CreatePinResult {
@@ -59,11 +82,7 @@ export interface CreatePinResult {
   readonly deduplicated: boolean;
 }
 
-export interface UpdatePinPatch {
-  readonly opacity?: number;
-  readonly zoom?: number;
-  readonly clickThrough?: boolean;
-}
+export type UpdatePinPatch = PinUpdatePatch;
 
 export interface RefreshPinItemInput {
   readonly id: string;
@@ -78,11 +97,13 @@ interface PinEntry {
   readonly window: BrowserWindow;
   baseWidth: number;
   baseHeight: number;
+  baseAspectRatio: number;
   aspectRatio: number;
   state: PinWindowState;
   loaded: boolean;
   shown: boolean;
   savedBounds: Rectangle | null;
+  expandedSize: { readonly width: number; readonly height: number } | null;
   dragAnchor: PinDragAnchor | null;
   resizingProgrammatically: boolean;
 }
@@ -280,15 +301,25 @@ export class PinManager {
         });
     // Deduplicate same itemId so reopening cycles distinct pins
     this.removeClosedHistoryForItem(entry.state.itemId);
+    const recordWidth =
+      entry.state.collapsed && entry.expandedSize ? entry.expandedSize.width : rawBounds.width;
+    const recordHeight =
+      entry.state.collapsed && entry.expandedSize ? entry.expandedSize.height : rawBounds.height;
     this.closedHistory.push({
       itemId: entry.state.itemId,
       bounds: {
         x: rawBounds.x,
         y: rawBounds.y,
-        width: rawBounds.width,
-        height: rawBounds.height,
+        width: recordWidth,
+        height: recordHeight,
       },
       opacity: entry.state.opacity,
+      rotation: entry.state.rotation,
+      flipX: entry.state.flipX,
+      flipY: entry.state.flipY,
+      ...(entry.state.sourceKind ? { sourceKind: entry.state.sourceKind } : {}),
+      ...(entry.state.sourceText !== undefined ? { sourceText: entry.state.sourceText } : {}),
+      ...(entry.state.colorHex !== undefined ? { colorHex: entry.state.colorHex } : {}),
     });
     if (this.closedHistory.length > MAX_CLOSED_PIN_HISTORY) {
       this.closedHistory.shift();
@@ -346,13 +377,18 @@ export class PinManager {
         win.moveTop();
       }
 
-      this.refreshItemPins({
-        id: input.itemId,
-        imageUrl: input.imageUrl,
-        width: input.width,
-        height: input.height,
-        scaleFactor: input.scaleFactor > 0 ? input.scaleFactor : existing.state.scaleFactor,
-      });
+      if (existing.state.collapsed) {
+        this.updatePin(existing.pinId, { collapsed: false });
+      }
+      if (!existing.state.sourceKind || existing.state.sourceKind === "image") {
+        this.refreshItemPins({
+          id: input.itemId,
+          imageUrl: input.imageUrl,
+          width: input.width,
+          height: input.height,
+          scaleFactor: input.scaleFactor > 0 ? input.scaleFactor : existing.state.scaleFactor,
+        });
+      }
 
       const nextPulse = (existing.state.pulseToken ?? 0) + 1;
       existing.state = {
@@ -383,11 +419,48 @@ export class PinManager {
     const initial = computeInitialBounds(input, this.pins.size);
     const safeScale = input.scaleFactor > 0 ? input.scaleFactor : 1;
 
+    const initialRotation = normalizePinRotation(input.initialRotation ?? 0);
+    const initialFlipX = Boolean(input.initialFlipX);
+    const initialFlipY = Boolean(input.initialFlipY);
+    const initialQuarterTurn = isQuarterTurnRotation(initialRotation);
+    const initialAspect = initialQuarterTurn
+      ? 1 / Math.max(0.01, initial.aspectRatio)
+      : initial.aspectRatio;
+    const initialBounds = initialQuarterTurn
+      ? computeRotatedPinLayout({
+          currentBounds: {
+            x: initial.x,
+            y: initial.y,
+            width: initial.width,
+            height: initial.height,
+          },
+          baseWidth: initial.baseWidth,
+          baseHeight: initial.baseHeight,
+          baseAspectRatio: initial.aspectRatio,
+          zoom: 1,
+          rotation: initialRotation,
+          workArea: screen.getDisplayMatching({
+            x: initial.x,
+            y: initial.y,
+            width: initial.width,
+            height: initial.height,
+          }).workArea,
+          maxDimension: MAX_PIN_DIMENSION,
+          minLongestEdge: MIN_PIN_DIMENSION,
+          minShortEdge: MIN_SHORT_DIMENSION,
+        }).bounds
+      : {
+          x: initial.x,
+          y: initial.y,
+          width: initial.width,
+          height: initial.height,
+        };
+
     const win = new BrowserWindow({
-      x: initial.x,
-      y: initial.y,
-      width: initial.width,
-      height: initial.height,
+      x: initialBounds.x,
+      y: initialBounds.y,
+      width: initialBounds.width,
+      height: initialBounds.height,
       minWidth: MIN_SHORT_DIMENSION,
       minHeight: MIN_SHORT_DIMENSION,
       maxWidth: MAX_PIN_DIMENSION,
@@ -418,8 +491,8 @@ export class PinManager {
     if (process.platform === "win32" && this.captureExcluded) {
       win.setContentProtection(true);
     }
-    if (initial.aspectRatio > 0) {
-      win.setAspectRatio(initial.aspectRatio);
+    if (initialAspect > 0) {
+      win.setAspectRatio(initialAspect);
     }
 
     const resolvedOpacity = clampNumber(
@@ -434,12 +507,19 @@ export class PinManager {
       pinId,
       itemId: input.itemId,
       imageUrl: input.imageUrl,
-      width: initial.width,
-      height: initial.height,
+      width: initialBounds.width,
+      height: initialBounds.height,
       scaleFactor: safeScale,
       opacity: resolvedOpacity,
       zoom: 1,
       clickThrough: false,
+      rotation: initialRotation,
+      flipX: initialFlipX,
+      flipY: initialFlipY,
+      collapsed: false,
+      ...(input.sourceKind ? { sourceKind: input.sourceKind } : {}),
+      ...(input.sourceText !== undefined ? { sourceText: input.sourceText } : {}),
+      ...(input.colorHex !== undefined ? { colorHex: input.colorHex } : {}),
       pulseToken: 0,
     };
 
@@ -448,11 +528,13 @@ export class PinManager {
       window: win,
       baseWidth: initial.baseWidth,
       baseHeight: initial.baseHeight,
-      aspectRatio: initial.aspectRatio,
+      baseAspectRatio: initial.aspectRatio,
+      aspectRatio: initialAspect,
       state,
       loaded: false,
       shown: false,
       savedBounds: null,
+      expandedSize: null,
       dragAnchor: null,
       resizingProgrammatically: false,
     };
@@ -491,14 +573,12 @@ export class PinManager {
 
     win.on("resized", () => {
       this.touchPin(pinId);
-      if (entry.resizingProgrammatically || win.isDestroyed()) return;
+      if (entry.resizingProgrammatically || win.isDestroyed() || entry.state.collapsed) return;
       const bounds = win.getBounds();
-      const nextZoom = computeEffectiveZoom(
-        entry.baseWidth,
-        entry.baseHeight,
-        bounds.width,
-        bounds.height,
-      );
+      const quarterTurn = isQuarterTurnRotation(entry.state.rotation);
+      const effBaseW = quarterTurn ? entry.baseHeight : entry.baseWidth;
+      const effBaseH = quarterTurn ? entry.baseWidth : entry.baseHeight;
+      const nextZoom = computeEffectiveZoom(effBaseW, effBaseH, bounds.width, bounds.height);
       entry.state = {
         ...entry.state,
         width: bounds.width,
@@ -536,13 +616,13 @@ export class PinManager {
       const targetDisplay = screen.getDisplayMatching(currentBounds);
       const workArea = targetDisplay.workArea;
 
-      const prevAspect = entry.aspectRatio;
-      const nextAspect = logicalW / Math.max(1, logicalH);
+      const prevBaseAspect = entry.baseAspectRatio;
+      const nextBaseAspect = logicalW / Math.max(1, logicalH);
       let nextWidth = entry.state.width;
       let nextHeight = entry.state.height;
       let nextZoom = entry.state.zoom;
 
-      if (Math.abs(prevAspect - nextAspect) > 0.005) {
+      if (Math.abs(prevBaseAspect - nextBaseAspect) > 0.005) {
         const maxFitW = Math.min(
           MAX_PIN_DIMENSION,
           Math.max(MIN_PIN_DIMENSION, Math.round(workArea.width * 0.72)),
@@ -554,47 +634,45 @@ export class PinManager {
         const baseSized = computeProportionalSize(
           logicalW,
           logicalH,
-          nextAspect,
+          nextBaseAspect,
           1,
           maxFitW,
           maxFitH,
         );
         entry.baseWidth = baseSized.width;
         entry.baseHeight = baseSized.height;
-        entry.aspectRatio = nextAspect;
-        win.setAspectRatio(nextAspect);
+        entry.baseAspectRatio = nextBaseAspect;
 
-        const maxZoomW = Math.min(MAX_PIN_DIMENSION, Math.max(MIN_PIN_DIMENSION, workArea.width));
-        const maxZoomH = Math.min(MAX_PIN_DIMENSION, Math.max(MIN_PIN_DIMENSION, workArea.height));
-        const zoomed = computeProportionalSize(
-          entry.baseWidth,
-          entry.baseHeight,
-          nextAspect,
-          entry.state.zoom,
-          maxZoomW,
-          maxZoomH,
-        );
-        const centered = clampBoundsToWorkArea(
-          {
-            x: Math.round(currentBounds.x + (currentBounds.width - zoomed.width) / 2),
-            y: Math.round(currentBounds.y + (currentBounds.height - zoomed.height) / 2),
-            width: zoomed.width,
-            height: zoomed.height,
-          },
+        const rotated = computeRotatedPinLayout({
+          currentBounds,
+          baseWidth: entry.baseWidth,
+          baseHeight: entry.baseHeight,
+          baseAspectRatio: entry.baseAspectRatio,
+          zoom: entry.state.zoom,
+          rotation: entry.state.rotation,
           workArea,
-        );
-        nextWidth = centered.width;
-        nextHeight = centered.height;
-        nextZoom = zoomed.effectiveZoom;
+          maxDimension: MAX_PIN_DIMENSION,
+          minLongestEdge: MIN_PIN_DIMENSION,
+          minShortEdge: MIN_SHORT_DIMENSION,
+        });
+        entry.aspectRatio = rotated.aspectRatio;
+        if (entry.state.collapsed) {
+          entry.expandedSize = { width: rotated.bounds.width, height: rotated.bounds.height };
+        } else {
+          win.setAspectRatio(rotated.aspectRatio);
+          nextWidth = rotated.bounds.width;
+          nextHeight = rotated.bounds.height;
+          nextZoom = rotated.effectiveZoom;
 
-        entry.resizingProgrammatically = true;
-        try {
-          win.setBounds(centered, false);
-          if (entry.savedBounds && !win.isVisible()) {
-            entry.savedBounds = centered;
+          entry.resizingProgrammatically = true;
+          try {
+            win.setBounds(rotated.bounds, false);
+            if (entry.savedBounds && !win.isVisible()) {
+              entry.savedBounds = rotated.bounds;
+            }
+          } finally {
+            entry.resizingProgrammatically = false;
           }
-        } finally {
-          entry.resizingProgrammatically = false;
         }
       }
 
@@ -624,48 +702,143 @@ export class PinManager {
     let nextHeight = entry.state.height;
     let nextZoom = entry.state.zoom;
     let nextClickThrough = entry.state.clickThrough;
+    let nextRotation = entry.state.rotation;
+    let nextFlipX = entry.state.flipX;
+    let nextFlipY = entry.state.flipY;
+    let nextCollapsed = entry.state.collapsed;
 
     if (patch.opacity !== undefined && Number.isFinite(patch.opacity)) {
       nextOpacity = Number(clampNumber(patch.opacity, PIN_MIN_OPACITY, PIN_MAX_OPACITY).toFixed(3));
       win.setOpacity(nextOpacity);
     }
 
-    if (patch.zoom !== undefined && Number.isFinite(patch.zoom) && patch.zoom > 0) {
-      const clampedZoom = clampNumber(patch.zoom, PIN_MIN_ZOOM, PIN_MAX_ZOOM);
-      const currentBounds = win.getBounds();
-      const targetDisplay = screen.getDisplayMatching(currentBounds);
-      const workArea = targetDisplay.workArea;
-      const maxZoomW = Math.min(MAX_PIN_DIMENSION, Math.max(MIN_PIN_DIMENSION, workArea.width));
-      const maxZoomH = Math.min(MAX_PIN_DIMENSION, Math.max(MIN_PIN_DIMENSION, workArea.height));
-      const sized = computeProportionalSize(
-        entry.baseWidth,
-        entry.baseHeight,
-        entry.aspectRatio,
-        clampedZoom,
-        maxZoomW,
-        maxZoomH,
-      );
-      const centeredRaw = {
-        x: Math.round(currentBounds.x + (currentBounds.width - sized.width) / 2),
-        y: Math.round(currentBounds.y + (currentBounds.height - sized.height) / 2),
-        width: sized.width,
-        height: sized.height,
-      };
-      // Fix #1 (zoom guard): clamp resized bounds cleanly inside the display workArea
-      const clamped = clampBoundsToWorkArea(centeredRaw, workArea);
-      nextWidth = clamped.width;
-      nextHeight = clamped.height;
-      nextZoom = sized.effectiveZoom;
+    if (patch.flipX !== undefined) {
+      nextFlipX = Boolean(patch.flipX);
+    }
+    if (patch.flipY !== undefined) {
+      nextFlipY = Boolean(patch.flipY);
+    }
 
+    const applyBoundsProgrammatically = (bounds: Rectangle): void => {
       entry.resizingProgrammatically = true;
       try {
-        win.setBounds(clamped, false);
+        win.setBounds(bounds, false);
         if (entry.savedBounds && !win.isVisible()) {
-          entry.savedBounds = clamped;
+          entry.savedBounds = bounds;
         }
       } finally {
         entry.resizingProgrammatically = false;
       }
+    };
+
+    if (patch.collapsed !== undefined && patch.collapsed !== entry.state.collapsed) {
+      nextCollapsed = patch.collapsed;
+      const currentBounds = win.getBounds();
+      const targetDisplay = screen.getDisplayMatching(currentBounds);
+      const workArea = targetDisplay.workArea;
+
+      if (nextCollapsed) {
+        entry.expandedSize = { width: currentBounds.width, height: currentBounds.height };
+        const collapsedBounds = computeCollapsedThumbnailBounds(
+          currentBounds,
+          workArea,
+          PIN_COLLAPSED_THUMBNAIL_SIZE,
+        );
+        win.setResizable(false);
+        win.setAspectRatio(1);
+        applyBoundsProgrammatically(collapsedBounds);
+        nextWidth = collapsedBounds.width;
+        nextHeight = collapsedBounds.height;
+      } else {
+        const rotatedLayout = computeRotatedPinLayout({
+          currentBounds,
+          baseWidth: entry.baseWidth,
+          baseHeight: entry.baseHeight,
+          baseAspectRatio: entry.baseAspectRatio,
+          zoom: nextZoom,
+          rotation: nextRotation,
+          workArea,
+          maxDimension: MAX_PIN_DIMENSION,
+          minLongestEdge: MIN_PIN_DIMENSION,
+          minShortEdge: MIN_SHORT_DIMENSION,
+        });
+        const targetSize = entry.expandedSize ?? {
+          width: rotatedLayout.bounds.width,
+          height: rotatedLayout.bounds.height,
+        };
+        const restoredBounds = computeExpandedPinBounds(currentBounds, targetSize, workArea);
+        entry.aspectRatio = rotatedLayout.aspectRatio;
+        win.setResizable(true);
+        win.setAspectRatio(rotatedLayout.aspectRatio);
+        applyBoundsProgrammatically(restoredBounds);
+        entry.expandedSize = null;
+        nextWidth = restoredBounds.width;
+        nextHeight = restoredBounds.height;
+      }
+    }
+
+    if (patch.rotation !== undefined) {
+      const normalizedRotation = normalizePinRotation(patch.rotation);
+      if (normalizedRotation !== nextRotation) {
+        const prevQuarter = isQuarterTurnRotation(nextRotation);
+        const nextQuarter = isQuarterTurnRotation(normalizedRotation);
+        nextRotation = normalizedRotation;
+        if (prevQuarter !== nextQuarter) {
+          const currentBounds = win.getBounds();
+          const targetDisplay = screen.getDisplayMatching(currentBounds);
+          const workArea = targetDisplay.workArea;
+          const rotated = computeRotatedPinLayout({
+            currentBounds,
+            baseWidth: entry.baseWidth,
+            baseHeight: entry.baseHeight,
+            baseAspectRatio: entry.baseAspectRatio,
+            zoom: nextZoom,
+            rotation: nextRotation,
+            workArea,
+            maxDimension: MAX_PIN_DIMENSION,
+            minLongestEdge: MIN_PIN_DIMENSION,
+            minShortEdge: MIN_SHORT_DIMENSION,
+          });
+          entry.aspectRatio = rotated.aspectRatio;
+          if (nextCollapsed) {
+            entry.expandedSize = { width: rotated.bounds.width, height: rotated.bounds.height };
+          } else {
+            win.setAspectRatio(rotated.aspectRatio);
+            applyBoundsProgrammatically(rotated.bounds);
+            nextWidth = rotated.bounds.width;
+            nextHeight = rotated.bounds.height;
+            nextZoom = rotated.effectiveZoom;
+          }
+        }
+      }
+    }
+
+    if (
+      !nextCollapsed &&
+      patch.zoom !== undefined &&
+      Number.isFinite(patch.zoom) &&
+      patch.zoom > 0
+    ) {
+      const clampedZoom = clampNumber(patch.zoom, PIN_MIN_ZOOM, PIN_MAX_ZOOM);
+      const currentBounds = win.getBounds();
+      const targetDisplay = screen.getDisplayMatching(currentBounds);
+      const workArea = targetDisplay.workArea;
+      const rotated = computeRotatedPinLayout({
+        currentBounds,
+        baseWidth: entry.baseWidth,
+        baseHeight: entry.baseHeight,
+        baseAspectRatio: entry.baseAspectRatio,
+        zoom: clampedZoom,
+        rotation: nextRotation,
+        workArea,
+        maxDimension: MAX_PIN_DIMENSION,
+        minLongestEdge: MIN_PIN_DIMENSION,
+        minShortEdge: MIN_SHORT_DIMENSION,
+      });
+      nextWidth = rotated.bounds.width;
+      nextHeight = rotated.bounds.height;
+      nextZoom = rotated.effectiveZoom;
+      applyBoundsProgrammatically(rotated.bounds);
     }
 
     if (patch.clickThrough !== undefined) {
@@ -683,6 +856,10 @@ export class PinManager {
       height: nextHeight,
       zoom: nextZoom,
       clickThrough: nextClickThrough,
+      rotation: nextRotation,
+      flipX: nextFlipX,
+      flipY: nextFlipY,
+      collapsed: nextCollapsed,
     };
 
     entry.state = nextState;

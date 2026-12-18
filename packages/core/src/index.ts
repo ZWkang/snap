@@ -319,6 +319,24 @@ export {
 } from "./ocr-table";
 
 export {
+  COLOR_FORMAT_ORDER,
+  formatColorValue,
+  getColorFormatLabel,
+  hslToRgb,
+  nextColorFormat,
+  parseColorText,
+  pickContrastTextColor,
+  rgbToHex,
+  rgbToHsl,
+  rgbToHsv,
+  type ColorFormat,
+  type HslColor,
+  type HsvColor,
+  type ParsedColor,
+  type RgbColor,
+} from "./color";
+
+export {
   SAFE_CONTROL_ITEM_ID_PATTERN,
   buildPostExportHookEnv,
   expandPostExportHookArgs,

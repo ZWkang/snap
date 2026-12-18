@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import type { Rect } from "@snap/core";
 import { app, desktopCapturer, screen, systemPreferences, type Display } from "electron";
 import type { CapturePermissions, ScreenPermissionState } from "../../shared/ipc";
+import { captureMacDisplaysViaHelper, captureMacRegionViaHelper } from "./mac-helper-capture";
 
 const execFileAsync = promisify(execFile);
 
@@ -247,6 +248,14 @@ export function createCaptureBackend(): CaptureBackend {
       const displays = getOrderedDisplays();
       if (process.platform === "darwin") {
         try {
+          const helperFrames = await captureMacDisplaysViaHelper(displays, app.isPackaged);
+          if (helperFrames && helperFrames.length === displays.length) {
+            return helperFrames;
+          }
+        } catch {
+          // Fall back cleanly to screencapture CLI when helper is unavailable or fails
+        }
+        try {
           const useRectBounds = displays.length > 1;
           return await Promise.all(
             displays.map((display, idx) => captureMacDisplayBmp(display, idx + 1, useRectBounds)),
@@ -259,6 +268,14 @@ export function createCaptureBackend(): CaptureBackend {
     },
     async captureRegion(display: Display, localRect: Rect): Promise<CapturedRegionFrame | null> {
       if (process.platform === "darwin") {
+        try {
+          const helperRegion = await captureMacRegionViaHelper(display, localRect, app.isPackaged);
+          if (helperRegion) {
+            return helperRegion;
+          }
+        } catch {
+          // Fall back cleanly to screencapture CLI
+        }
         try {
           return await captureMacRegionBmp(display, localRect);
         } catch {

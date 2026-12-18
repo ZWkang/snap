@@ -10,6 +10,7 @@ export interface HelperPathSearchOptions {
   readonly resourcesPath?: string | null;
   readonly execPath?: string | null;
   readonly cwd?: string;
+  readonly includeDevPaths?: boolean;
 }
 
 function isExecutableSync(candidate: string): boolean {
@@ -63,15 +64,17 @@ export function listSnapHelperSearchPaths(
     pushCandidate(resolveBundleContentsHelpers(execPath));
   }
 
-  const moduleDir = dirname(fileURLToPath(import.meta.url));
-  // Built bundle lives in apps/desktop/out/main/index.js -> ../../resources/bin/snap-helper
-  pushCandidate(resolve(moduleDir, "..", "..", "resources", "bin", SNAP_HELPER_NAME));
-  // Source module lives in apps/desktop/src/main/recording/helper-path.ts -> ../../../resources/bin/snap-helper
-  pushCandidate(resolve(moduleDir, "..", "..", "..", "resources", "bin", SNAP_HELPER_NAME));
+  if (options.includeDevPaths !== false) {
+    const moduleDir = dirname(fileURLToPath(import.meta.url));
+    // Built bundle lives in apps/desktop/out/main/index.js -> ../../resources/bin/snap-helper
+    pushCandidate(resolve(moduleDir, "..", "..", "resources", "bin", SNAP_HELPER_NAME));
+    // Source module lives in apps/desktop/src/main/recording/helper-path.ts -> ../../../resources/bin/snap-helper
+    pushCandidate(resolve(moduleDir, "..", "..", "..", "resources", "bin", SNAP_HELPER_NAME));
 
-  const cwd = options.cwd ?? process.cwd();
-  pushCandidate(resolve(cwd, "apps", "desktop", "resources", "bin", SNAP_HELPER_NAME));
-  pushCandidate(resolve(cwd, "resources", "bin", SNAP_HELPER_NAME));
+    const cwd = options.cwd ?? process.cwd();
+    pushCandidate(resolve(cwd, "apps", "desktop", "resources", "bin", SNAP_HELPER_NAME));
+    pushCandidate(resolve(cwd, "resources", "bin", SNAP_HELPER_NAME));
+  }
 
   return candidates;
 }
